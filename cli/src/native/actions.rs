@@ -199,6 +199,46 @@ pub(crate) const HAR_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Total budget for embedded bodies across one recording session.
 pub(crate) const HAR_MAX_TOTAL_BODY_BYTES: usize = 64 * 1024 * 1024;
 
+/// Env var that turns passive flow recording off, on, or read-only.
+const FLOW_AUTO_ENV: &str = "AGENT_BROWSER_FLOW_AUTO";
+/// Most requests a passive recording keeps.
+const PASSIVE_MAX_ENTRIES: usize = 200;
+/// Largest response body a passive recording keeps.
+const PASSIVE_MAX_BODY_BYTES: usize = 256 * 1024;
+/// Total budget for passive response bodies.
+const PASSIVE_MAX_TOTAL_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// How `AGENT_BROWSER_FLOW_AUTO` asks for passive recording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FlowAutoMode {
+    /// Unset: record only a local, anonymous, throwaway session.
+    Default,
+    /// `1`: also record a session that carries a profile, state, or restore key.
+    Always,
+    /// `read`: record, but never save a flow that writes.
+    Read,
+}
+
+impl FlowAutoMode {
+    /// The mode the environment asks for, or nothing when it opts out. An
+    /// unset or blank variable asks for the default.
+    fn from_env() -> Option<FlowAutoMode> {
+        let Ok(value) = std::env::var(FLOW_AUTO_ENV) else {
+            return Some(FlowAutoMode::Default);
+        };
+        match value.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "off" => None,
+            "1" | "true" | "on" | "yes" => Some(FlowAutoMode::Always),
+            "read" => Some(FlowAutoMode::Read),
+            _ => Some(FlowAutoMode::Default),
+        }
+    }
+
+    fn read_only(self) -> bool {
+        self == FlowAutoMode::Read
+    }
+}
+
 /// Records a page error for `errors` and for live viewers.
 fn record_page_error(tracker: &mut EventTracker, server: Option<&StreamServer>, error: &PageError) {
     tracker.add_error(error.text, error.url, error.line, error.column);
@@ -316,6 +356,10 @@ struct DrainedEvents {
     /// while HAR recording; bodies are fetched for these in
     /// `apply_drained_events` before Chrome evicts them (e.g. on navigation).
     har_finished_requests: Vec<(String, Option<String>)>,
+    /// (request_id, event session_id) pairs from `Network.loadingFinished`
+    /// while a passive recording keeps the request; bodies are fetched under
+    /// the passive caps in `apply_drained_events`.
+    passive_finished_requests: Vec<(String, Option<String>)>,
     /// Console/exception events emitted by an iframe session that was just
     /// attached in this same drain (for example when `fetch_handler_task`
     /// enabled Runtime before `active_iframe_sessions` was refreshed).
@@ -826,6 +870,24 @@ pub struct DaemonState {
     preloaded_flow: Option<Box<super::flow::Flow>>,
     pub har_recording: bool,
     pub har_entries: Vec<HarEntry>,
+    /// Whether this session records flows passively, without `--capture flow`:
+    /// the steps and first-party JSON requests are kept for a flow distilled
+    /// when the session closes.
+    pub flow_passive: bool,
+    /// First-party JSON requests a passive recording keeps, held apart from
+    /// `har_entries` so the user's HAR recording stays untouched.
+    pub passive_entries: Vec<HarEntry>,
+    /// Bytes of passive response bodies kept so far; enforces
+    /// [`PASSIVE_MAX_TOTAL_BODY_BYTES`].
+    pub passive_body_bytes: usize,
+    /// A passive recording dropped a request or a body its budget allows, so
+    /// what it kept is not the whole traffic a flow would need.
+    pub(crate) passive_overflow: bool,
+    /// The session logged in, set cookies, or sent credentials, so the browser
+    /// holds a user's account and no flow is distilled from it.
+    pub(crate) session_touched_auth: bool,
+    /// The page a passive recording measures first-party against.
+    passive_page: Option<String>,
     /// Commands and request tags captured while `--capture flow` is on.
     pub flow: super::flow::FlowRecorder,
     /// Registrable domain whose saved flows were last announced.
@@ -1373,6 +1435,12 @@ impl DaemonState {
             preloaded_flow: None,
             har_recording: false,
             har_entries: Vec::new(),
+            flow_passive: false,
+            passive_entries: Vec::new(),
+            passive_body_bytes: 0,
+            passive_overflow: false,
+            session_touched_auth: false,
+            passive_page: None,
             flow: Default::default(),
             flow_hinted: None,
             flow_stop: None,
@@ -3031,6 +3099,88 @@ impl DaemonState {
             }
         }
 
+        // The same for a passive recording, under its own small budget: only
+        // the JSON answers a flow replay reads back are worth a round trip.
+        if self.flow_passive && !drained.passive_finished_requests.is_empty() {
+            let mut to_fetch: Vec<(String, Option<String>)> = Vec::new();
+            for (request_id, session_id) in &drained.passive_finished_requests {
+                let Some(entry) = self
+                    .passive_entries
+                    .iter()
+                    .rev()
+                    .find(|e| &e.request_id == request_id)
+                else {
+                    continue;
+                };
+                if entry.response_body.is_some() {
+                    continue;
+                }
+                let size = entry.response_body_size.max(0) as usize;
+                if size > PASSIVE_MAX_BODY_BYTES
+                    || self.passive_body_bytes + size > PASSIVE_MAX_TOTAL_BODY_BYTES
+                {
+                    // A body the budget cannot hold leaves the flow without
+                    // the answer a run checks, so the session saves nothing.
+                    self.passive_overflow = true;
+                    continue;
+                }
+                to_fetch.push((request_id.clone(), session_id.clone()));
+            }
+
+            let mut fetched: Vec<(String, String, bool)> = Vec::new();
+            if let Some(ref mgr) = self.browser {
+                let active_sid = mgr.active_session_id().ok().map(String::from);
+                for (request_id, event_sid) in to_fetch {
+                    let Some(sid) = event_sid.or_else(|| active_sid.clone()) else {
+                        continue;
+                    };
+                    let Ok(result) = mgr
+                        .client
+                        .send_command(
+                            "Network.getResponseBody",
+                            Some(json!({ "requestId": &request_id })),
+                            Some(&sid),
+                        )
+                        .await
+                    else {
+                        continue;
+                    };
+                    let base64_encoded = result
+                        .get("base64Encoded")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if let Some(body) = result.get("body").and_then(|v| v.as_str()) {
+                        if !body.is_empty() {
+                            if body.len() <= PASSIVE_MAX_BODY_BYTES
+                                && self.passive_body_bytes + body.len()
+                                    <= PASSIVE_MAX_TOTAL_BODY_BYTES
+                            {
+                                self.passive_body_bytes += body.len();
+                                fetched.push((request_id, body.to_string(), base64_encoded));
+                            } else {
+                                // The body arrived but the budget it must fit
+                                // in refused it, so the traffic a flow would
+                                // check is incomplete.
+                                self.passive_overflow = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (request_id, body, base64_encoded) in fetched {
+                if let Some(entry) = self
+                    .passive_entries
+                    .iter_mut()
+                    .rev()
+                    .find(|e| e.request_id == request_id)
+                {
+                    entry.response_body = Some(body);
+                    entry.response_body_base64 = base64_encoded;
+                }
+            }
+        }
+
         // Popups and externally closed pages can change the active top-level
         // target without changing iframe topology. Refresh after either kind
         // of event so network capture stays scoped to the active page, but
@@ -3108,6 +3258,7 @@ impl DaemonState {
         let mut attached_other_sessions: Vec<String> = Vec::new();
         let mut detached_iframe_sessions: Vec<String> = Vec::new();
         let mut har_finished_requests: Vec<(String, Option<String>)> = Vec::new();
+        let mut passive_finished_requests: Vec<(String, Option<String>)> = Vec::new();
         let mut early_iframe_console_events: Vec<(String, String, Value)> = Vec::new();
         let mut closed_dialog_sessions: Vec<Option<String>> = Vec::new();
 
@@ -3341,7 +3492,7 @@ impl DaemonState {
                         && is_active_iframe_network_event(
                             &event.method,
                             event.session_id.as_deref(),
-                            self.har_recording || self.request_tracking,
+                            self.har_recording || self.request_tracking || self.flow_passive,
                             &self.active_iframe_sessions,
                         );
 
@@ -3531,7 +3682,7 @@ impl DaemonState {
                             }
                         }
                         "Network.requestWillBeSent"
-                            if self.har_recording || self.request_tracking =>
+                            if self.har_recording || self.request_tracking || self.flow_passive =>
                         {
                             if let Some(request) = event.params.get("request") {
                                 let method = request
@@ -3550,72 +3701,57 @@ impl DaemonState {
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("")
                                     .to_string();
-                                if self.har_recording {
-                                    let wall_time = event
-                                        .params
-                                        .get("wallTime")
-                                        .and_then(|v| v.as_f64())
-                                        .unwrap_or(0.0);
-                                    let request_headers =
-                                        har_extract_headers(request.get("headers"));
-                                    let post_data = request
-                                        .get("postData")
-                                        .and_then(|v| v.as_str())
-                                        .map(String::from);
-                                    let request_body_size =
-                                        post_data.as_ref().map(|s| s.len() as i64).unwrap_or(0);
-                                    let resource_type = event
-                                        .params
-                                        .get("type")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("Other")
-                                        .to_string();
+                                if self.har_recording || self.flow_passive {
                                     // A redirect re-sends this request id; the hop it
                                     // answers ends here, with the redirect response.
                                     if let Some(redirect) = event.params.get("redirectResponse") {
-                                        if let Some(prev) = self
-                                            .har_entries
-                                            .iter_mut()
-                                            .rev()
-                                            .find(|e| e.request_id == request_id)
+                                        for entries in
+                                            [&mut self.har_entries, &mut self.passive_entries]
                                         {
-                                            har_fill_response(prev, redirect);
-                                            prev.loading_finished_timestamp = event
-                                                .params
-                                                .get("timestamp")
-                                                .and_then(|v| v.as_f64())
-                                                .or(Some(0.0));
+                                            if let Some(prev) = entries
+                                                .iter_mut()
+                                                .rev()
+                                                .find(|e| e.request_id == request_id)
+                                            {
+                                                har_fill_response(prev, redirect);
+                                                prev.loading_finished_timestamp = event
+                                                    .params
+                                                    .get("timestamp")
+                                                    .and_then(|v| v.as_f64())
+                                                    .or(Some(0.0));
+                                            }
                                         }
                                     }
+                                }
+                                if self.har_recording {
+                                    let entry =
+                                        har_entry_from_request(&event.params, request, &request_id);
+                                    let wall_time = entry.wall_time;
+                                    // The user's recording keeps every request, as before.
                                     if record_har_entry_into(
                                         &mut self.har_entries,
                                         &mut self.har_body_total_bytes,
-                                        HarEntry {
-                                            request_id: request_id.clone(),
-                                            wall_time,
-                                            method: method.clone(),
-                                            url: url.clone(),
-                                            request_headers,
-                                            post_data,
-                                            request_body_size,
-                                            resource_type,
-                                            status: None,
-                                            status_text: String::new(),
-                                            error: None,
-                                            http_version: "HTTP/1.1".to_string(),
-                                            response_headers: Vec::new(),
-                                            mime_type: String::new(),
-                                            redirect_url: String::new(),
-                                            response_body_size: -1,
-                                            cdp_timing: None,
-                                            loading_finished_timestamp: None,
-                                            response_started_timestamp: None,
-                                            response_completed_timestamp: None,
-                                            response_body: None,
-                                            response_body_base64: false,
-                                            remote_addr: None,
-                                        },
+                                        entry,
                                     ) {
+                                        self.flow.tag(&request_id, wall_time);
+                                    }
+                                }
+                                if self.flow_passive {
+                                    // Passive recording keeps only what a flow can
+                                    // replay, and its own small budget, so the user's
+                                    // entries and memory stay untouched.
+                                    let entry =
+                                        har_entry_from_request(&event.params, request, &request_id);
+                                    let wall_time = entry.wall_time;
+                                    let kept = keep_passive_request(
+                                        self.flow_passive,
+                                        self.flow.has_interactive_step(),
+                                        self.passive_page.as_deref(),
+                                        &mut self.passive_entries,
+                                        &mut self.passive_overflow,
+                                        entry,
+                                    );
+                                    if kept {
                                         self.flow.tag(&request_id, wall_time);
                                     }
                                 }
@@ -3652,7 +3788,7 @@ impl DaemonState {
                             }
                         }
                         "Network.responseReceived"
-                            if self.har_recording || self.request_tracking =>
+                            if self.har_recording || self.request_tracking || self.flow_passive =>
                         {
                             if let Some(response) = event.params.get("response") {
                                 let request_id = event
@@ -3671,6 +3807,16 @@ impl DaemonState {
                                             request_id.to_string(),
                                             std::time::Instant::now(),
                                         );
+                                        har_fill_response(entry, response);
+                                    }
+                                }
+                                if self.flow_passive {
+                                    if let Some(entry) = self
+                                        .passive_entries
+                                        .iter_mut()
+                                        .rev()
+                                        .find(|e| e.request_id == request_id)
+                                    {
                                         har_fill_response(entry, response);
                                     }
                                 }
@@ -3693,7 +3839,7 @@ impl DaemonState {
                             }
                         }
                         "Network.loadingFinished"
-                            if self.har_recording || self.request_tracking =>
+                            if self.har_recording || self.request_tracking || self.flow_passive =>
                         {
                             let request_id = event
                                 .params
@@ -3727,11 +3873,46 @@ impl DaemonState {
                                     }
                                 }
                             }
+                            if self.flow_passive {
+                                let timestamp =
+                                    event.params.get("timestamp").and_then(|v| v.as_f64());
+                                let encoded_data_length = event
+                                    .params
+                                    .get("encodedDataLength")
+                                    .and_then(|v| v.as_i64());
+                                let mut wanted = false;
+                                if let Some(entry) = self
+                                    .passive_entries
+                                    .iter_mut()
+                                    .rev()
+                                    .find(|e| e.request_id == request_id)
+                                {
+                                    if let Some(ts) = timestamp {
+                                        entry.loading_finished_timestamp = Some(ts);
+                                    }
+                                    if let Some(len) = encoded_data_length {
+                                        entry.response_body_size = len;
+                                    }
+                                    // Bodies are only fetched for the JSON
+                                    // answers a flow replay reads back.
+                                    wanted = entry.response_body.is_none()
+                                        && entry.status.is_some_and(|s| (200..300).contains(&s))
+                                        && entry.mime_type.to_ascii_lowercase().contains("json")
+                                        && entry.response_body_size
+                                            <= PASSIVE_MAX_BODY_BYTES as i64;
+                                }
+                                if wanted {
+                                    passive_finished_requests
+                                        .push((request_id.to_string(), event.session_id.clone()));
+                                }
+                            }
                             if self.request_tracking {
                                 self.tracked_requests.mark_finished(request_id);
                             }
                         }
-                        "Network.loadingFailed" if self.har_recording || self.request_tracking => {
+                        "Network.loadingFailed"
+                            if self.har_recording || self.request_tracking || self.flow_passive =>
+                        {
                             let request_id = event
                                 .params
                                 .get("requestId")
@@ -3739,6 +3920,17 @@ impl DaemonState {
                                 .unwrap_or("");
                             let timestamp = event.params.get("timestamp").and_then(|v| v.as_f64());
                             let error = loading_failure(&event.params);
+                            if self.flow_passive {
+                                if let Some(entry) = self
+                                    .passive_entries
+                                    .iter_mut()
+                                    .rev()
+                                    .find(|e| e.request_id == request_id)
+                                {
+                                    entry.error = Some(error.clone());
+                                    entry.loading_finished_timestamp = timestamp;
+                                }
+                            }
                             let entry = if self.har_recording {
                                 self.har_entries
                                     .iter_mut()
@@ -3832,6 +4024,7 @@ impl DaemonState {
             attached_other_sessions,
             detached_iframe_sessions,
             har_finished_requests,
+            passive_finished_requests,
             early_iframe_console_events,
             closed_dialog_sessions,
         }
@@ -4715,6 +4908,11 @@ fn begin_flow_step<'a>(
 }
 
 async fn record_flow_step(action: &str, cmd: &Value, state: &mut DaemonState) {
+    // A passive recording begins its step once the command has passed every
+    // gate, so a refused command never reaches a distilled flow.
+    if state.flow.defers_step(action) {
+        return;
+    }
     if state.flow.wants_context(action) {
         let from_url = match state.browser.as_ref() {
             Some(mgr) => mgr.get_url().await.ok(),
@@ -5134,9 +5332,16 @@ async fn execute_command_flow(cmd: &Value, state: &mut DaemonState) -> Value {
     flush_tab_notices(state, &mut resp);
     if let Some(seq) = state.flow.exit(outer) {
         let ok = resp.get("success") == Some(&json!(true));
-        let url = match state.browser.as_ref() {
-            Some(mgr) => mgr.get_url().await.ok(),
-            None => None,
+        let capturing = state.flow.active();
+        // Only a capture asks the page where it is: a passive step is recorded
+        // without a page read, so the command costs what it did before.
+        let url = if capturing {
+            match state.browser.as_ref() {
+                Some(mgr) => mgr.get_url().await.ok(),
+                None => None,
+            }
+        } else {
+            None
         };
         let (wants_value, wants_traits) = state.flow.after_reads(seq);
         let value = if wants_value {
@@ -5150,7 +5355,11 @@ async fn execute_command_flow(cmd: &Value, state: &mut DaemonState) -> Value {
             None
         };
         state.flow.end(seq, ok, url, value, traits);
-        resp["recorded"] = json!({ "seq": seq });
+        // A passive recording keeps its steps to itself: the reply of a
+        // command the agent did not ask to record says nothing extra.
+        if capturing {
+            resp["recorded"] = json!({ "seq": seq });
+        }
     }
     // After the flow closes, so the observation is not recorded as a step, and
     // before version warnings, so the reply keeps its own top-level warning.
@@ -5822,6 +6031,29 @@ async fn execute_command_inner(
     // tracked rather than lost.
     if state.flow.active() && state.flow.begun().is_none() {
         begin_flow_step(action, cmd, state).await;
+    }
+
+    // A command that hands the session a credential turns it into a browser
+    // that holds the user's account. Passive recording stops there unless the
+    // environment explicitly opts in, the same as a session that carries a
+    // profile or restored state.
+    note_credentials(action, cmd, state);
+
+    // Passive recording starts here too, once every gate of the command has
+    // passed, so a refused command is never recorded and no policy or
+    // confirmation is bypassed to read the traffic a flow is built from.
+    if !state.flow.active() && reconcile_passive_flow(state) && state.flow.begun().is_none() {
+        if action == "navigate" {
+            state.passive_page = cmd.get("url").and_then(Value::as_str).map(String::from);
+        }
+        state.flow.begin(
+            action,
+            cmd,
+            &state.ref_map,
+            None,
+            None,
+            state.mouse_state.modifiers,
+        );
     }
 
     let firefox_routed = state.protocol() == Some(Protocol::Bidi)
@@ -8755,6 +8987,239 @@ fn stop_flow_capture(state: &mut DaemonState) -> usize {
     state.flow.end_capture()
 }
 
+/// Whether this session may record flows passively, and how. A passive
+/// recording keeps a small slice of a session's traffic so a flow can be
+/// distilled when it closes, so it stays off a browser the user drives, a
+/// session that carries their profile or restored state, one already recording
+/// a flow by hand or into a HAR, and any session whose policy would refuse a
+/// HAR recording or ask a human first.
+pub(crate) fn should_enable_passive_flow(state: &DaemonState) -> Option<FlowAutoMode> {
+    let mode = FlowAutoMode::from_env()?;
+    let (policy_allows, confirmation_free) = passive_clearances(state);
+    let facts = PassiveFacts {
+        cdp_session: state.browser.is_some() && state.protocol() == Some(Protocol::Cdp),
+        local_connection: state.settings.connection() == Connection::Local,
+        // A profile, a storage state, or a restore key holds a user's sessions
+        // in the browser, so the session is not the anonymous throwaway a
+        // passive recording assumes. A session that logged in or set cookies
+        // holds one too.
+        carries_user_sessions: state.settings.restore().key.is_some()
+            || [Key::Profile, Key::StorageState]
+                .iter()
+                .any(|key| names_a_target(state.settings.get(*key)))
+            || state.session_touched_auth,
+        busy: state.flow.active() || state.har_recording,
+        policy_allows,
+        confirmation_free,
+    };
+    passive_gate(mode, facts)
+}
+
+/// The actions a passive recording stands in for: reading the network the way
+/// a HAR recording does, and writing a flow the way `flow save` does. Passive
+/// recording needs the clearances of both, so a policy that guards either one
+/// guards this too.
+const PASSIVE_POLICY_ACTIONS: &[&str] = &["har_start", "flow_save"];
+/// The confirmations that would put a human in the loop for either.
+const PASSIVE_CONFIRM_ACTIONS: &[&str] = &[
+    "har_start",
+    "har_stop",
+    "network",
+    "har",
+    "flow_save",
+    "flow",
+];
+
+/// Whether the session's policy and confirmations allow a passive recording:
+/// no action it stands in for is denied, and none asks a human first.
+pub(crate) fn passive_clearances(state: &DaemonState) -> (bool, bool) {
+    let policy_allows = state.policy.as_ref().is_none_or(|policy| {
+        PASSIVE_POLICY_ACTIONS
+            .iter()
+            .all(|action| matches!(policy.check(action), PolicyResult::Allow))
+    });
+    let confirmation_free = state.confirm_actions.as_ref().is_none_or(|confirm| {
+        !PASSIVE_CONFIRM_ACTIONS
+            .iter()
+            .any(|action| confirm.requires_confirmation(action))
+    });
+    (policy_allows, confirmation_free)
+}
+
+/// What a passive-recording decision is made from.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PassiveFacts {
+    /// The session drives a CDP browser.
+    pub cdp_session: bool,
+    /// The browser is one this session launched, not one it attached to.
+    pub local_connection: bool,
+    /// A profile, a storage state, or a restore key holds a user's sessions.
+    pub carries_user_sessions: bool,
+    /// A manual capture or the user's HAR recording owns the recorder.
+    pub busy: bool,
+    pub policy_allows: bool,
+    pub confirmation_free: bool,
+}
+
+/// The gate itself: passive recording needs a CDP browser the session launched,
+/// an anonymous session unless the environment says otherwise, a recorder
+/// nobody else holds, and the same policy and confirmation clearances a HAR
+/// recording needs.
+pub(crate) fn passive_gate(mode: FlowAutoMode, facts: PassiveFacts) -> Option<FlowAutoMode> {
+    if !facts.cdp_session || !facts.local_connection || facts.busy {
+        return None;
+    }
+    if facts.carries_user_sessions && mode != FlowAutoMode::Always {
+        return None;
+    }
+    if !facts.policy_allows || !facts.confirmation_free {
+        return None;
+    }
+    Some(mode)
+}
+
+/// Whether a setting names a target, as `-p ""` clearing it does not.
+fn names_a_target(value: Option<&Value>) -> bool {
+    value.and_then(Value::as_str).and_then(named).is_some()
+}
+
+/// Whether a command hands the session a credential of the user's: a login, a
+/// cookie or storage write, a vault entry, HTTP auth, or a header that carries
+/// one. The browser holds their account from then on, so it is no longer the
+/// anonymous throwaway a passive recording assumes.
+fn command_uses_credentials(action: &str, cmd: &Value) -> bool {
+    if matches!(
+        action,
+        "auth_login"
+            | "auth_save"
+            | "cookies_set"
+            | "storage_set"
+            | "credentials_set"
+            | "credentials"
+    ) {
+        return true;
+    }
+    if action != "headers" && action != "navigate" {
+        return false;
+    }
+    match cmd.get("headers") {
+        Some(Value::Object(headers)) => headers.keys().any(|name| is_credential_header(name)),
+        Some(Value::Array(pairs)) => pairs.iter().any(|pair| {
+            pair.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(is_credential_header)
+        }),
+        _ => false,
+    }
+}
+
+/// Marks the session as holding the user's account, and drops a passive
+/// recording that can no longer stand behind a flow. The explicit
+/// `AGENT_BROWSER_FLOW_AUTO=1` opt-in keeps recording a session the user chose
+/// to record anyway.
+fn note_credentials(action: &str, cmd: &Value, state: &mut DaemonState) {
+    if !command_uses_credentials(action, cmd) {
+        return;
+    }
+    state.session_touched_auth = true;
+    if state.flow_passive && FlowAutoMode::from_env() != Some(FlowAutoMode::Always) {
+        disable_passive_flow(state);
+    }
+}
+
+/// Whether a header name carries a credential rather than page metadata. A
+/// flow drops these from a saved request for the same reason.
+fn is_credential_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "authorization"
+        || lower == "proxy-authorization"
+        || lower == "cookie"
+        || lower.contains("token")
+        || lower.contains("csrf")
+        || lower.contains("api-key")
+        || lower.contains("apikey")
+}
+
+/// Start recording passively, from an empty recording.
+fn enable_passive_flow(state: &mut DaemonState) {
+    state.flow_passive = true;
+    state.passive_entries.clear();
+    state.passive_body_bytes = 0;
+    state.passive_overflow = false;
+    state.passive_page = None;
+    state.flow.begin_passive(None);
+}
+
+/// Stop recording passively and drop what only a distilled flow used.
+fn disable_passive_flow(state: &mut DaemonState) {
+    state.flow_passive = false;
+    state.passive_entries.clear();
+    state.passive_body_bytes = 0;
+    state.passive_overflow = false;
+    state.passive_page = None;
+    state.flow.end_passive();
+}
+
+/// Brings passive recording in line with a command that has passed every gate,
+/// and reports whether the session records passively now.
+fn reconcile_passive_flow(state: &mut DaemonState) -> bool {
+    if state.flow.active() {
+        if state.flow_passive {
+            disable_passive_flow(state);
+        }
+        return false;
+    }
+    match should_enable_passive_flow(state) {
+        Some(_) => {
+            if !state.flow_passive {
+                enable_passive_flow(state);
+            }
+            true
+        }
+        None => {
+            if state.flow_passive {
+                disable_passive_flow(state);
+            }
+            false
+        }
+    }
+}
+
+/// Records a request while passive recording is on: only a first-party
+/// `XHR`/`Fetch`, never before the user has acted on the page, and never more
+/// than [`PASSIVE_MAX_ENTRIES`]. Returns whether the entry was kept, so the
+/// caller can tag it to the step that made it, and flags the recording when
+/// the budget refused a request a flow could have replayed. The pieces are
+/// passed apart from the state so the CDP event loop can keep its receiver
+/// borrowed.
+fn keep_passive_request(
+    recording: bool,
+    interactive: bool,
+    page: Option<&str>,
+    entries: &mut Vec<HarEntry>,
+    overflow: &mut bool,
+    entry: HarEntry,
+) -> bool {
+    if !recording || !interactive {
+        return false;
+    }
+    if !matches!(entry.resource_type.as_str(), "XHR" | "Fetch") {
+        return false;
+    }
+    let Some(page) = page else {
+        return false;
+    };
+    if !super::flow::HostPolicy::from_start(page).allows_url(&entry.url) {
+        return false;
+    }
+    if entries.len() >= PASSIVE_MAX_ENTRIES {
+        *overflow = true;
+        return false;
+    }
+    entries.push(entry);
+    true
+}
+
 /// Why a non-CDP backend cannot record a flow.
 const FLOW_CAPTURE_PROTOCOL_ERROR: &str = "--capture flow requires a Chrome DevTools Protocol session; Firefox, Safari, Ladybird, iOS, and WebDriver sessions are not supported";
 
@@ -11190,6 +11655,17 @@ async fn close_session(state: &mut DaemonState, forget_settings: bool) -> Result
         Some(mgr) => mgr.thaw_frozen_tabs().await.err(),
         None => None,
     };
+    // A passive recording is distilled before the browser closes: it needs the
+    // JSON bodies still in flight and the page's login-wall probe.
+    let auto_saved = if state.flow_passive {
+        let _ = state.drain_cdp_events_background().await;
+        auto_compile_flow(state).await
+    } else {
+        None
+    };
+    if state.flow_passive {
+        disable_passive_flow(state);
+    }
     close_all_browser_backends(state).await?;
     *state.poppy_guard.write().await = None;
     state.attached_target = None;
@@ -11262,6 +11738,9 @@ async fn close_session(state: &mut DaemonState, forget_settings: bool) -> Result
     };
     if unsaved > 0 {
         reply["unsaved"] = json!({ "steps": unsaved });
+    }
+    if let Some(name) = auto_saved {
+        reply["autoSavedFlow"] = json!(name);
     }
     if let Some(err) = unfreeze_error {
         reply["unfreezeError"] = json!(err);
@@ -18168,6 +18647,12 @@ async fn handle_video_stop(state: &mut DaemonState) -> Result<Value, String> {
 
 /// Begin capturing network traffic for a later HAR export.
 async fn handle_har_start(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    // A passive recording is a convenience the session may drop: the user's
+    // HAR recording owns the network from here, so passive steps and entries
+    // go quietly instead of refusing a command the user asked for.
+    if state.flow_passive {
+        disable_passive_flow(state);
+    }
     if state.har_recording {
         // A recording this session owns belongs to flow capture; any other one
         // is the user's, and starting again would discard its entries.
@@ -18272,6 +18757,70 @@ fn handle_flow_steps(_cmd: &Value, state: &DaemonState) -> Result<Value, String>
 const NOT_CAPTURING: &str =
     "this session is not capturing flows; pass `--capture flow` on a command to start recording in the browser it already drives";
 
+/// Whether the page the session shows asks for a password, so the session
+/// touched an account and no flow should be distilled from it.
+async fn probe_login_wall(state: &DaemonState) -> bool {
+    match state.browser.as_ref() {
+        Some(mgr) => mgr
+            .evaluate(
+                "[...document.querySelectorAll('input[type=password]')].some(e => e.offsetParent !== null)",
+                None,
+            )
+            .await
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        None => false,
+    }
+}
+
+/// Distils a passive recording into a flow file before the browser closes, and
+/// returns the name it was saved under. Nothing is written when the session
+/// typed a secret, met a login wall, already saved a flow by hand, or has
+/// nothing a replay could use.
+async fn auto_compile_flow(state: &mut DaemonState) -> Option<String> {
+    let mode = FlowAutoMode::from_env()?;
+    if !state.flow_passive {
+        return None;
+    }
+    // A recording that dropped traffic the budget allows, or a session that
+    // holds the user's account, is not a whole anonymous task.
+    if state.passive_overflow || (state.session_touched_auth && mode != FlowAutoMode::Always) {
+        return None;
+    }
+    if !passive_recording_ready(&state.flow, probe_login_wall(state).await) {
+        return None;
+    }
+    // The last gate before the file: a policy or a confirmation that guards a
+    // HAR recording or `flow save` guards the flow this writes too.
+    let (policy_allows, confirmation_free) = passive_clearances(state);
+    if !policy_allows || !confirmation_free {
+        return None;
+    }
+    let (name, _path) = super::flow::auto_save(super::flow::AutoInput {
+        recorder: &state.flow,
+        entries: &state.passive_entries,
+        created_at: chrono::Utc::now().to_rfc3339(),
+        login_wall: false,
+        read_only: mode.read_only(),
+    })?;
+    Some(name)
+}
+
+/// Whether a passive recording is worth distilling at all: it is a passive
+/// one, the user acted on the page, the session typed no secret, no flow of
+/// the session was saved by hand, and the page does not ask for a password.
+pub(crate) fn passive_recording_ready(
+    recorder: &super::flow::FlowRecorder,
+    login_wall: bool,
+) -> bool {
+    recorder.passive()
+        && recorder.has_interactive_step()
+        && !recorder.touched_secret()
+        && !login_wall
+        && recorder.saved().is_empty()
+}
+
 async fn handle_flow_save(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     if !state.flow.active() {
         return Err(NOT_CAPTURING.to_string());
@@ -18283,18 +18832,7 @@ async fn handle_flow_save(cmd: &Value, state: &mut DaemonState) -> Result<Value,
         .to_string();
     super::flow::validate_name(&name)?;
     let params = super::flow::parse_params(cmd)?;
-    let login_wall = match state.browser.as_ref() {
-        Some(mgr) => mgr
-            .evaluate(
-                "[...document.querySelectorAll('input[type=password]')].some(e => e.offsetParent !== null)",
-                None,
-            )
-            .await
-            .ok()
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
-        None => false,
-    };
+    let login_wall = probe_login_wall(state).await;
     // A request the range started may still be loading; let it finish so its
     // body is on the entry. Bounded by the command timeout.
     let from = cmd.get("from").and_then(|v| v.as_u64());
@@ -19011,6 +19549,45 @@ fn har_entry_to_json(e: &HarEntry) -> Value {
 /// `Vec<(name, value)>` preserving insertion order.
 fn har_extract_headers(headers_val: Option<&Value>) -> Vec<(String, String)> {
     network::clip_cdp_headers(headers_val)
+}
+
+/// The entry a `Network.requestWillBeSent` event starts, for a HAR recording
+/// or a passive one. Both buffers hold the same shape; only the recording
+/// flags decide where it goes and how much of it is kept.
+fn har_entry_from_request(params: &Value, request: &Value, request_id: &str) -> HarEntry {
+    let post_data = request
+        .get("postData")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let request_body_size = post_data.as_ref().map(|s| s.len() as i64).unwrap_or(0);
+    HarEntry {
+        request_id: request_id.to_string(),
+        wall_time: params
+            .get("wallTime")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0),
+        method: request
+            .get("method")
+            .and_then(|v| v.as_str())
+            .unwrap_or("GET")
+            .to_string(),
+        url: request
+            .get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        request_headers: har_extract_headers(request.get("headers")),
+        post_data,
+        request_body_size,
+        resource_type: params
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Other")
+            .to_string(),
+        http_version: "HTTP/1.1".to_string(),
+        response_body_size: -1,
+        ..HarEntry::default()
+    }
 }
 
 /// Whether a MIME type is text-like enough to embed as HAR `content.text`
@@ -44080,5 +44657,625 @@ mod coded_launch_tests {
                 .is_some_and(|error| error.starts_with("unknown_engine: Auto-launch failed: ")),
             "{resp}"
         );
+    }
+}
+
+#[cfg(test)]
+mod passive_flow_tests {
+    use super::*;
+    use crate::native::flow::{FieldTraits, FlowRecorder};
+
+    fn facts() -> PassiveFacts {
+        PassiveFacts {
+            cdp_session: true,
+            local_connection: true,
+            carries_user_sessions: false,
+            busy: false,
+            policy_allows: true,
+            confirmation_free: true,
+        }
+    }
+
+    fn entry(id: &str, url: &str, rtype: &str) -> HarEntry {
+        HarEntry {
+            request_id: id.to_string(),
+            url: url.to_string(),
+            resource_type: rtype.to_string(),
+            status: Some(200),
+            mime_type: "application/json".to_string(),
+            ..HarEntry::default()
+        }
+    }
+
+    /// A passive recording that has run one fill and nothing else.
+    fn recording() -> FlowRecorder {
+        let mut flow = FlowRecorder::default();
+        flow.begin_passive(None);
+        flow.begin(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://shop.test/table/" }),
+            &RefMap::new(),
+            None,
+            None,
+            0,
+        );
+        flow
+    }
+
+    #[test]
+    fn the_mode_comes_from_the_environment() {
+        let guard = crate::test_utils::EnvGuard::new(&[FLOW_AUTO_ENV]);
+        for off in ["0", "false", "off", "OFF"] {
+            guard.set(FLOW_AUTO_ENV, off);
+            assert_eq!(FlowAutoMode::from_env(), None, "{off}");
+        }
+        guard.set(FLOW_AUTO_ENV, "1");
+        assert_eq!(FlowAutoMode::from_env(), Some(FlowAutoMode::Always));
+        guard.set(FLOW_AUTO_ENV, "read");
+        assert_eq!(FlowAutoMode::from_env(), Some(FlowAutoMode::Read));
+        assert!(FlowAutoMode::Read.read_only());
+        guard.remove(FLOW_AUTO_ENV);
+        assert_eq!(FlowAutoMode::from_env(), Some(FlowAutoMode::Default));
+    }
+
+    #[test]
+    fn the_gate_refuses_every_session_it_could_not_record_safely() {
+        let mode = FlowAutoMode::Default;
+        assert_eq!(passive_gate(mode, facts()), Some(mode));
+        for (label, facts) in [
+            (
+                "a browser the session did not launch",
+                PassiveFacts {
+                    local_connection: false,
+                    ..facts()
+                },
+            ),
+            (
+                "a backend that is not CDP",
+                PassiveFacts {
+                    cdp_session: false,
+                    ..facts()
+                },
+            ),
+            (
+                "a manual capture or the user's HAR recording",
+                PassiveFacts {
+                    busy: true,
+                    ..facts()
+                },
+            ),
+            (
+                "a policy that denies har_start",
+                PassiveFacts {
+                    policy_allows: false,
+                    ..facts()
+                },
+            ),
+            (
+                "a confirmation on the network",
+                PassiveFacts {
+                    confirmation_free: false,
+                    ..facts()
+                },
+            ),
+            (
+                "a profile, state, or restore key",
+                PassiveFacts {
+                    carries_user_sessions: true,
+                    ..facts()
+                },
+            ),
+        ] {
+            assert_eq!(passive_gate(mode, facts), None, "{label}");
+        }
+        // The explicit opt-in records a session that carries the user's state.
+        assert_eq!(
+            passive_gate(
+                FlowAutoMode::Always,
+                PassiveFacts {
+                    carries_user_sessions: true,
+                    ..facts()
+                }
+            ),
+            Some(FlowAutoMode::Always)
+        );
+    }
+
+    #[test]
+    fn a_policy_denying_the_network_keeps_passive_recording_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("policy.json");
+        std::fs::write(&policy_path, r#"{"deny":["network"]}"#).unwrap();
+        let mut state = DaemonState::new();
+        state.policy = Some(ActionPolicy::from_path(policy_path.to_str().unwrap()));
+        state.confirm_actions = None;
+        assert_eq!(
+            should_enable_passive_flow(&state),
+            None,
+            "no browser, so nothing is recorded anyway"
+        );
+        // The same policy read through the gate says why.
+        assert!(!matches!(
+            state.policy.as_ref().unwrap().check("har_start"),
+            PolicyResult::Allow
+        ));
+
+        let mut confirm = DaemonState::new();
+        confirm.policy = None;
+        confirm.confirm_actions = ConfirmActions::parse("network");
+        assert!(confirm
+            .confirm_actions
+            .as_ref()
+            .unwrap()
+            .requires_confirmation("har_start"));
+    }
+
+    #[test]
+    fn a_passive_recording_keeps_only_a_late_first_party_json_answer() {
+        let mut entries = Vec::new();
+        let mut overflow = false;
+        let page = Some("https://shop.test/table/");
+
+        // Nothing before the user acts on the page.
+        assert!(!keep_passive_request(
+            true,
+            false,
+            page,
+            &mut entries,
+            &mut overflow,
+            entry("early", "https://shop.test/table/api/rows", "Fetch")
+        ));
+
+        // Documents, scripts, and images never reach a flow.
+        for (id, rtype) in [
+            ("doc", "Document"),
+            ("js", "Script"),
+            ("css", "Stylesheet"),
+            ("img", "Image"),
+            ("font", "Font"),
+            ("other", "Other"),
+        ] {
+            assert!(
+                !keep_passive_request(
+                    true,
+                    true,
+                    page,
+                    &mut entries,
+                    &mut overflow,
+                    entry(id, "https://shop.test/table/x", rtype)
+                ),
+                "{rtype}"
+            );
+        }
+
+        // Third-party traffic is not first-party data.
+        assert!(!keep_passive_request(
+            true,
+            true,
+            page,
+            &mut entries,
+            &mut overflow,
+            entry("ga", "https://www.google-analytics.com/collect", "XHR")
+        ));
+
+        // Off, nothing is kept at all.
+        assert!(!keep_passive_request(
+            false,
+            true,
+            page,
+            &mut entries,
+            &mut overflow,
+            entry("rows", "https://shop.test/table/api/rows", "Fetch")
+        ));
+        assert!(!overflow, "a skipped request is not a budget overflow");
+
+        assert!(keep_passive_request(
+            true,
+            true,
+            page,
+            &mut entries,
+            &mut overflow,
+            entry("rows", "https://shop.test/table/api/rows", "Fetch")
+        ));
+        assert_eq!(entries.len(), 1);
+
+        // The buffer stops at its cap, and the recording says so.
+        let mut full: Vec<HarEntry> = (0..PASSIVE_MAX_ENTRIES)
+            .map(|i| entry(&format!("r{i}"), "https://shop.test/table/api/rows", "XHR"))
+            .collect();
+        let mut full_overflow = false;
+        assert!(!keep_passive_request(
+            true,
+            true,
+            page,
+            &mut full,
+            &mut full_overflow,
+            entry("extra", "https://shop.test/table/api/rows", "XHR")
+        ));
+        assert_eq!(full.len(), PASSIVE_MAX_ENTRIES);
+        assert!(full_overflow, "the cap is a budget overflow");
+    }
+
+    #[test]
+    fn a_secret_or_a_login_wall_keeps_the_session_out_of_a_flow() {
+        let flow = recording();
+        assert!(flow.passive());
+        assert!(!passive_recording_ready(&flow, false), "no user action yet");
+
+        let mut typed = recording();
+        let traits = FieldTraits {
+            input_type: "search".to_string(),
+            autocomplete: String::new(),
+            hint: "search items".to_string(),
+        };
+        typed.begin(
+            "fill",
+            &json!({ "action": "fill", "selector": "#search", "value": "Kettle" }),
+            &RefMap::new(),
+            None,
+            Some(&traits),
+            0,
+        );
+        assert!(!typed.touched_secret());
+        assert!(passive_recording_ready(&typed, false));
+        assert!(!passive_recording_ready(&typed, true), "a login wall");
+
+        let mut secret = recording();
+        let password = FieldTraits {
+            input_type: "password".to_string(),
+            autocomplete: "current-password".to_string(),
+            hint: "password".to_string(),
+        };
+        secret.begin(
+            "fill",
+            &json!({ "action": "fill", "selector": "#password", "value": "hunter2" }),
+            &RefMap::new(),
+            None,
+            Some(&password),
+            0,
+        );
+        assert!(secret.touched_secret());
+        assert!(!passive_recording_ready(&secret, false));
+
+        // A session that is not recording passively is never distilled.
+        let manual = FlowRecorder::default();
+        assert!(!passive_recording_ready(&manual, false));
+    }
+
+    #[tokio::test]
+    async fn a_har_recording_takes_the_recorder_without_refusing() {
+        let mut state = DaemonState::new();
+        state.flow_passive = true;
+        state.flow.begin_passive(None);
+        state
+            .passive_entries
+            .push(entry("rows", "https://shop.test/table/api/rows", "Fetch"));
+        state.passive_body_bytes = 4;
+        state.passive_page = Some("https://shop.test/table/".to_string());
+
+        // No browser is launched in a unit test, so the call stops there. What
+        // matters is that it never answers `har_in_use`: the passive recording
+        // yielded before the recording it stands in for was checked.
+        let refused = handle_har_start(&json!({}), &mut state).await.unwrap_err();
+        assert_eq!(refused, "Browser not launched", "{refused}");
+        assert!(!state.flow_passive);
+        assert!(state.passive_entries.is_empty());
+        assert_eq!(state.passive_body_bytes, 0);
+        assert!(state.passive_page.is_none());
+        assert!(!state.flow.passive());
+    }
+
+    /// A passive recording that would save, so a skipped save says which gate
+    /// stopped it.
+    fn ready_passive_session() -> DaemonState {
+        let mut state = DaemonState::new();
+        state.policy = None;
+        state.confirm_actions = None;
+        state.flow_passive = true;
+        state.flow.begin_passive(None);
+        state.flow.begin(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://shop.test/table/" }),
+            &RefMap::new(),
+            None,
+            None,
+            0,
+        );
+        let seq = state
+            .flow
+            .begin(
+                "fill",
+                &json!({ "action": "fill", "selector": "#search", "value": "Kettle" }),
+                &RefMap::new(),
+                None,
+                None,
+                0,
+            )
+            .expect("a passive step");
+        state.flow.tag("rows", 0.0);
+        // The field is read after the step, as a live session would: a search
+        // box is no secret, so the recording may become a flow.
+        state.flow.end(
+            seq,
+            true,
+            None,
+            None,
+            Some(FieldTraits {
+                input_type: "search".to_string(),
+                autocomplete: String::new(),
+                hint: "search items".to_string(),
+            }),
+        );
+        let mut rows = entry("rows", "https://shop.test/table/api/rows?q=Kettle", "Fetch");
+        rows.request_id = "rows".to_string();
+        rows.method = "GET".to_string();
+        rows.response_body = Some(r#"{"rows":[{"id":1,"name":"Kettle"}],"total":1}"#.to_string());
+        state.passive_entries.push(rows);
+        state.passive_page = Some("https://shop.test/table/".to_string());
+        state
+    }
+
+    fn watch_flows() -> (crate::test_utils::EnvGuard<'static>, tempfile::TempDir) {
+        let guard = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_FLOWS_DIR",
+            "AGENT_BROWSER_FLOW_AUTO",
+        ]);
+        guard.remove("AGENT_BROWSER_FLOW_AUTO");
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        (guard, dir)
+    }
+
+    fn files_under(dir: &std::path::Path) -> Vec<String> {
+        let mut out = Vec::new();
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                out.extend(files_under(&path));
+            } else {
+                out.push(path.to_string_lossy().to_string());
+            }
+        }
+        out
+    }
+
+    fn policy_denying(actions: &[&str]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("policy.json"),
+            json!({ "deny": actions }).to_string(),
+        )
+        .unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn a_policy_that_guards_flow_save_keeps_the_recording_out_of_a_file() {
+        let (_guard, flows) = watch_flows();
+        let policy = policy_denying(&["flow_save"]);
+        let mut state = ready_passive_session();
+        state.policy = Some(ActionPolicy::from_path(
+            policy.path().join("policy.json").to_str().unwrap(),
+        ));
+        let (policy_allows, confirmation_free) = passive_clearances(&state);
+        assert!(
+            !policy_allows,
+            "a policy on flow save covers the same write"
+        );
+        assert!(confirmation_free);
+        assert_eq!(should_enable_passive_flow(&state), None);
+        assert!(auto_compile_flow(&mut state).await.is_none());
+        assert!(files_under(flows.path()).is_empty());
+
+        // A confirmation on the flow commands stops it the same way.
+        let mut confirming = ready_passive_session();
+        confirming.confirm_actions = ConfirmActions::parse("flow_save");
+        let (policy_allows, confirmation_free) = passive_clearances(&confirming);
+        assert!(policy_allows);
+        assert!(!confirmation_free);
+        assert_eq!(should_enable_passive_flow(&confirming), None);
+        assert!(auto_compile_flow(&mut confirming).await.is_none());
+        assert!(files_under(flows.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_session_that_logged_in_saves_no_flow() {
+        let (guard, flows) = watch_flows();
+        for (action, cmd) in [
+            (
+                "cookies_set",
+                json!({ "action": "cookies_set", "cookies": [] }),
+            ),
+            (
+                "auth_login",
+                json!({ "action": "auth_login", "name": "shop", "url": "https://shop.test/" }),
+            ),
+            (
+                "headers",
+                json!({ "action": "headers", "headers": { "Authorization": "Bearer t" } }),
+            ),
+        ] {
+            assert!(command_uses_credentials(action, &cmd), "{action}");
+        }
+        for (action, cmd) in [
+            ("click", json!({ "action": "click", "selector": "#search" })),
+            (
+                "headers",
+                json!({ "action": "headers", "headers": { "Accept-Language": "en" } }),
+            ),
+        ] {
+            assert!(!command_uses_credentials(action, &cmd), "{action}");
+        }
+
+        let mut state = ready_passive_session();
+        assert!(passive_recording_ready(&state.flow, false));
+        note_credentials(
+            "cookies_set",
+            &json!({ "action": "cookies_set", "cookies": [] }),
+            &mut state,
+        );
+        assert!(state.session_touched_auth);
+        assert!(!state.flow_passive, "the recording stops at the login");
+        assert!(!state.flow.passive());
+        assert_eq!(should_enable_passive_flow(&state), None);
+        assert!(auto_compile_flow(&mut state).await.is_none());
+        assert!(files_under(flows.path()).is_empty());
+
+        // The explicit opt-in keeps recording a session the user chose.
+        guard.set("AGENT_BROWSER_FLOW_AUTO", "1");
+        let mut kept = ready_passive_session();
+        note_credentials(
+            "auth_login",
+            &json!({ "action": "auth_login", "name": "shop" }),
+            &mut kept,
+        );
+        assert!(
+            kept.flow_passive,
+            "AGENT_BROWSER_FLOW_AUTO=1 records anyway"
+        );
+        assert!(kept.session_touched_auth);
+    }
+
+    #[tokio::test]
+    async fn a_recording_that_hit_its_budget_saves_no_flow() {
+        let (_guard, flows) = watch_flows();
+        let mut state = ready_passive_session();
+        assert!(passive_recording_ready(&state.flow, false));
+        // Fill the buffer to the cap and let the recording see it overflow.
+        while state.passive_entries.len() < PASSIVE_MAX_ENTRIES {
+            state.passive_entries.push(entry(
+                "more",
+                "https://shop.test/table/api/rows?q=Kettle",
+                "Fetch",
+            ));
+        }
+        assert!(!keep_passive_request(
+            true,
+            true,
+            state.passive_page.as_deref(),
+            &mut state.passive_entries,
+            &mut state.passive_overflow,
+            entry(
+                "extra",
+                "https://shop.test/table/api/rows?q=Kettle",
+                "Fetch"
+            ),
+        ));
+        assert!(state.passive_overflow);
+        assert!(auto_compile_flow(&mut state).await.is_none());
+        assert!(files_under(flows.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_fill_and_a_submit_key_still_save_a_flow() {
+        let (_guard, flows) = watch_flows();
+        let mut state = ready_passive_session();
+        // The user searches and presses Enter: the key types nothing, so the
+        // step is no reason to drop the recording.
+        let seq = state
+            .flow
+            .begin(
+                "press",
+                &json!({ "action": "press", "key": "Enter" }),
+                &RefMap::new(),
+                None,
+                None,
+                0,
+            )
+            .expect("a passive step");
+        state.flow.end(seq, true, None, None, None);
+        assert!(!state.flow.touched_secret(), "Enter types nothing");
+        assert!(passive_recording_ready(&state.flow, false));
+        assert_eq!(
+            auto_compile_flow(&mut state).await.as_deref(),
+            Some("table-rows")
+        );
+        assert_eq!(
+            files_under(flows.path())
+                .iter()
+                .filter(|path| path.ends_with("table-rows.json"))
+                .count(),
+            1,
+            "{:?}",
+            files_under(flows.path())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_keystroke_or_a_paste_it_could_not_read_saves_no_flow() {
+        let (_guard, flows) = watch_flows();
+
+        // A printable key pressed into whatever has focus: a password field
+        // would look like any other field to a passive recording.
+        let mut pressed = ready_passive_session();
+        pressed.flow.begin(
+            "press",
+            &json!({ "action": "press", "key": "h" }),
+            &RefMap::new(),
+            None,
+            None,
+            0,
+        );
+        assert!(pressed.flow.touched_secret(), "an unread key fails closed");
+        assert!(!passive_recording_ready(&pressed.flow, false));
+        assert!(auto_compile_flow(&mut pressed).await.is_none());
+
+        // A chord that types no character is not a keystroke into the field.
+        for chord in [
+            "Control+a",
+            "Control+c",
+            "Enter",
+            "Tab",
+            "Escape",
+            "ArrowDown",
+        ] {
+            let mut chorded = ready_passive_session();
+            chorded.flow.begin(
+                "press",
+                &json!({ "action": "press", "key": chord }),
+                &RefMap::new(),
+                None,
+                None,
+                0,
+            );
+            assert!(!chorded.flow.touched_secret(), "{chord} types nothing");
+        }
+
+        // A paste whose field was never read.
+        let mut pasted = ready_passive_session();
+        pasted.flow.begin(
+            "clipboard",
+            &json!({ "action": "clipboard", "operation": "paste" }),
+            &RefMap::new(),
+            None,
+            None,
+            0,
+        );
+        assert!(pasted.flow.touched_secret(), "an unread paste fails closed");
+        assert!(!passive_recording_ready(&pasted.flow, false));
+        assert!(auto_compile_flow(&mut pasted).await.is_none());
+
+        // A fill whose field could not be read afterwards.
+        let mut unread = ready_passive_session();
+        let seq = unread
+            .flow
+            .begin(
+                "fill",
+                &json!({ "action": "fill", "selector": "#password", "value": "hunter2" }),
+                &RefMap::new(),
+                None,
+                None,
+                0,
+            )
+            .expect("a passive step");
+        unread.flow.end(seq, true, None, None, None);
+        assert!(unread.flow.touched_secret(), "an unread field fails closed");
+        assert!(!passive_recording_ready(&unread.flow, false));
+        assert!(auto_compile_flow(&mut unread).await.is_none());
+
+        assert!(files_under(flows.path()).is_empty());
     }
 }

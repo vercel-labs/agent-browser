@@ -10,6 +10,7 @@ use serde_json::{json, Map, Value};
 use super::actions::HarEntry;
 use slots::Field;
 
+mod auto;
 mod hint;
 mod hosts;
 pub mod http;
@@ -28,6 +29,7 @@ mod send;
 mod slots;
 mod template;
 
+pub use auto::{auto_save, AutoInput};
 pub use hint::*;
 pub use hosts::*;
 pub use http::*;
