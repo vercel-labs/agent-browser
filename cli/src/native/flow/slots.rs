@@ -26,10 +26,10 @@ fn contains_at_boundary(haystack: &str, needle: &str) -> bool {
     })
 }
 
-/// Headers whose value the browser or the client formats: a media type, an
-/// encoding or language list, a cache directive, a precondition. A param is
-/// never one of these as a whole, so a recorded value that reads as a token
-/// inside one is syntax, not a field.
+/// Headers whose value the browser formats: a media type, an encoding or
+/// language list, or a transport/cache directive. A param is never one of these
+/// as a whole, so a recorded value that reads as a token inside one is syntax,
+/// not a field.
 fn formatted(name: &str) -> bool {
     matches!(
         name,
@@ -43,15 +43,8 @@ fn formatted(name: &str) -> bool {
             | "content-language"
             | "content-type"
             | "dnt"
-            | "expect"
-            | "if-match"
-            | "if-modified-since"
-            | "if-none-match"
-            | "if-range"
-            | "if-unmodified-since"
             | "keep-alive"
             | "pragma"
-            | "prefer"
             | "priority"
             | "range"
             | "te"
@@ -96,13 +89,26 @@ fn drop_placeholders(text: &str) -> String {
     out
 }
 
-/// `text` without a URL's scheme and host: a host names a site, and a param
-/// never fills one, so `news` typed on `news.app.test` is not a literal value.
+/// When `text` is a single URL as a whole, return its path, query and fragment
+/// without its scheme and host: a host names a site, and a param never fills
+/// one, so `news` typed on `news.app.test` is not a literal value. Free text
+/// that merely mentions a URL keeps all surrounding text intact so typed data
+/// before an embedded URL is never hidden.
 fn drop_url_host(text: &str) -> String {
-    let Some(at) = text.find("://") else {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return text.to_string();
+    }
+    let Some(at) = trimmed.find("://") else {
         return text.to_string();
     };
-    let after = &text[at + 3..];
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return text.to_string();
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return text.to_string();
+    }
+    let after = &trimmed[at + 3..];
     after[after.find(['/', '?', '#']).unwrap_or(after.len())..].to_string()
 }
 
@@ -189,7 +195,9 @@ impl Field {
     /// `Field::holds_anywhere` is for.
     pub(super) fn holds_bounded(&self, value: &str) -> bool {
         match self {
-            Field::Header { name, value: text } => !formatted(name) && text.trim() == value,
+            Field::Header { name, value: text } => {
+                !formatted(name) && held_bounded(&drop_placeholders(text), value)
+            }
             Field::Url(text) | Field::Text(text) | Field::Page(text) => {
                 held_bounded(&carried(text), value)
             }
@@ -199,7 +207,9 @@ impl Field {
     /// Whether the value stayed literal here anywhere, inside a longer value too.
     pub(super) fn holds_loose(&self, value: &str) -> bool {
         match self {
-            Field::Header { name, value: text } => !formatted(name) && text.trim() == value,
+            Field::Header { name, value: text } => {
+                !formatted(name) && held_loose(&drop_placeholders(text), value)
+            }
             Field::Url(text) | Field::Text(text) | Field::Page(text) => {
                 held_loose(&carried(text), value)
             }
@@ -282,8 +292,13 @@ mod tests {
             "/api/search?="
         );
         assert_eq!(carried(r#"{"page":2,"note":"news"}"#), "news 2");
-        // A URL inside a body keeps its path and value, never its host.
-        assert_eq!(carried(r#"{"note":"see https://x.test/news"}"#), "/news");
+        // A whole URL inside a JSON value keeps its path and value, never its host.
+        assert_eq!(carried(r#"{"url":"https://x.test/news"}"#), "/news");
+        // Free text mentioning a URL preserves the text before the URL intact.
+        assert_eq!(
+            carried(r#"{"note":"call 555-0199 see https://x.test/help"}"#),
+            "call 555-0199 see https://x.test/help"
+        );
         // Text that is neither a URL nor JSON stands as it stands.
         assert_eq!(carried("application/json"), "application/json");
     }
@@ -474,5 +489,78 @@ mod tests {
         let err = save(&r, &[search, audit]).unwrap_err();
         assert!(err.contains("typed param news"), "{err}");
         assert!(err.contains("would remain literal"), "{err}");
+    }
+
+    #[test]
+    fn a_compound_custom_header_holding_a_typed_value_refuses_to_save() {
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://app.test/" }),
+            None,
+            None,
+        );
+        r.begin_command(
+            "fill",
+            &json!({ "action": "fill", "selector": "#q", "value": "555-0199" }),
+            None,
+            Some(&traits("text", "", "q")),
+        );
+        r.tag_now("search");
+        let mut search = entry(
+            "search",
+            "https://app.test/api/search?q=555-0199",
+            "Fetch",
+            "application/json",
+            r#"{"items":[]}"#,
+        );
+        search
+            .request_headers
+            .push(("X-Search".to_string(), "phone:555-0199".to_string()));
+        let err = save(&r, &[search]).unwrap_err();
+        assert!(err.contains("typed param q"), "{err}");
+        assert!(err.contains("would remain literal"), "{err}");
+        assert!(!err.contains("555-0199"), "{err}");
+    }
+
+    #[test]
+    fn a_typed_value_before_an_embedded_url_in_json_refuses_to_save() {
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://app.test/" }),
+            None,
+            None,
+        );
+        r.begin_command(
+            "fill",
+            &json!({ "action": "fill", "selector": "#q", "value": "555-0199" }),
+            None,
+            Some(&traits("text", "", "q")),
+        );
+        r.tag_now("search");
+        let search = entry(
+            "search",
+            "https://app.test/api/search?q=555-0199",
+            "Fetch",
+            "application/json",
+            r#"{"items":[]}"#,
+        );
+        r.tag_now("note");
+        let mut note = entry(
+            "note",
+            "https://app.test/api/note",
+            "Fetch",
+            "application/json",
+            r#"{"ok":true}"#,
+        );
+        note.method = "POST".to_string();
+        note.post_data = Some(r#"{"note":"call 555-0199 https://app.test/help"}"#.to_string());
+        let err = save(&r, &[search, note]).unwrap_err();
+        assert!(err.contains("typed param q"), "{err}");
+        assert!(err.contains("would remain literal"), "{err}");
+        assert!(!err.contains("555-0199"), "{err}");
     }
 }
