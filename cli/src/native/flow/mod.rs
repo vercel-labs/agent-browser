@@ -13,7 +13,6 @@ use slots::Field;
 mod hint;
 mod hosts;
 pub mod http;
-mod jar;
 #[cfg(test)]
 mod memory;
 mod model;
@@ -1237,48 +1236,6 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
         return Err(message);
     }
 
-    // A write the flow does not keep as a request (a form post, a non-JSON
-    // mutation) cannot be repeated over HTTP: its effect stays in the site's
-    // session, so every request a run sends starts on the replay tier, which
-    // repeats the recorded steps, and the report says why. A write to another
-    // site changes nothing the flow reads back, so it pins nothing.
-    let output_step = flow
-        .steps
-        .iter()
-        .position(|s| s.requests.iter().any(|r| r.id == output));
-    let unkept: Vec<(usize, String, String)> = flow
-        .writes
-        .iter()
-        .filter(|w| flow.request(&w.id).is_none() && policy.allows_url(&w.url))
-        .filter(|w| output_step.is_some_and(|at| w.step <= at + 1))
-        .map(|w| (w.step, w.method.clone(), w.url.clone()))
-        .collect();
-    if !unkept.is_empty() {
-        // Pinning only the output would leave an earlier kept write on HTTP,
-        // where it lands before the replay and makes the replay refuse.
-        let sent = dependencies(&flow, &output);
-        for req in flow.steps.iter_mut().flat_map(|s| s.requests.iter_mut()) {
-            if sent.contains(&req.id) {
-                req.tier = Some(Tier::Replay);
-            }
-        }
-        for (step, method, url) in &unkept {
-            let command = flow
-                .steps
-                .get(step.saturating_sub(1))
-                .map(|s| describe_command(&s.command))
-                .unwrap_or_default();
-            gaps.push(json!({
-                "step": step,
-                "command": command,
-                "reason": format!(
-                    "step {} sent {} {}, which a run cannot repeat over HTTP: the site kept it in the session, so the flow answers {} from the replay tier, which repeats the recorded steps",
-                    step, method, url, output
-                ),
-            }));
-        }
-    }
-
     let requests_report: Vec<Value> = flow
         .requests()
         .map(|r| {
@@ -1605,21 +1562,6 @@ pub fn dependencies(flow: &Flow, id: &str) -> Vec<String> {
             .unwrap_or_default()
     };
     let mut needed = vec![id.to_string()];
-    // A site keeps what a write changed in its session, not only in a value a
-    // later request reads back, so every kept write before the output request
-    // is a prerequisite the run sends first. When the output itself already
-    // starts at replay, the replay repeats every recorded step on its own, so
-    // an unpinned earlier kept write must not be sent over HTTP first.
-    let output_replays = send::starts_at_replay(flow, id);
-    if let Some(at) = flow.requests().position(|r| r.id == id) {
-        for req in flow.requests().take(at) {
-            if flow.write(&req.id).is_some()
-                && (!output_replays || send::starts_at_replay(flow, &req.id))
-            {
-                needed.push(req.id.clone());
-            }
-        }
-    }
     let mut i = 0;
     while i < needed.len() {
         for dep in refs_of(&needed[i].clone()) {
@@ -2841,8 +2783,7 @@ fn collect_writes(
 
 impl Flow {
     /// The writes a run sends over HTTP or from the page: the ones among the
-    /// requests the output needs, plus the kept writes before the output
-    /// request. Each must be allowed or confirmed first.
+    /// requests the output needs. Each must be allowed or confirmed first.
     pub fn run_writes(&self) -> Vec<&Write> {
         let needed = dependencies(self, &self.output);
         self.writes
@@ -4935,276 +4876,6 @@ mod tests {
     }
 
     #[test]
-    fn a_write_the_flow_does_not_keep_starts_the_output_on_the_replay_tier() {
-        let mut r = FlowRecorder::default();
-        r.begin_capture(None);
-        r.begin_command(
-            "navigate",
-            &json!({ "id": "1", "action": "navigate", "url": "https://www.example.com.ar/checkout" }),
-            None,
-            None,
-        );
-        r.tag_now("form");
-        r.begin_command(
-            "click",
-            &json!({ "id": "2", "action": "click", "selector": "@e9" }),
-            None,
-            None,
-        );
-        r.tag_now("order");
-        let form_post = |id: &str| {
-            let mut e = entry(
-                id,
-                "https://www.example.com.ar/checkout",
-                "XHR",
-                "text/plain",
-                "accepted",
-            );
-            e.method = "POST".to_string();
-            e.post_data = Some("card=abc".to_string());
-            e
-        };
-        let order = entry(
-            "order",
-            "https://api.example.com.ar/api/order",
-            "Fetch",
-            "application/json",
-            r#"{"order":7}"#,
-        );
-        let save = |r: &FlowRecorder, entries: &[HarEntry], output: &str| {
-            build_flow_value(SaveInput {
-                name: "buy",
-                recorder: r,
-                commands: &r.commands,
-                description: None,
-                entries,
-                params: &[],
-                output: Some(output),
-                created_at: String::new(),
-                login_wall: false,
-                local_names: &[],
-            })
-            .unwrap()
-        };
-        // The checkout form post stays a write the flow cannot send over HTTP,
-        // so the order starts on the replay tier and the report says why.
-        let (flow, report) = save(&r, &[form_post("form"), order], "s2r1");
-        assert_eq!(flow["writes"][0]["id"], "s1w1");
-        assert_eq!(flow["steps"][1]["requests"][0]["tier"], "replay");
-        let reasons: Vec<String> = report["gaps"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|g| Some(format!("{}: {}", g["step"], g["reason"].as_str()?)))
-            .collect();
-        assert!(
-            reasons
-                .iter()
-                .any(|r| r.starts_with("1: ") && r.contains("cannot repeat over HTTP")),
-            "{reasons:?}"
-        );
-        // A write after the output step leaves its tier alone.
-        let mut after = FlowRecorder::default();
-        after.begin_capture(None);
-        after.begin_command(
-            "navigate",
-            &json!({ "id": "1", "action": "navigate", "url": "https://www.example.com.ar/checkout" }),
-            None,
-            None,
-        );
-        after.tag_now("out");
-        after.begin_command(
-            "click",
-            &json!({ "id": "2", "action": "click", "selector": "@e9" }),
-            None,
-            None,
-        );
-        after.tag_now("late");
-        let output_only = entry(
-            "out",
-            "https://api.example.com.ar/api/order",
-            "Fetch",
-            "application/json",
-            r#"{"order":7}"#,
-        );
-        let (kept, _) = save(&after, &[output_only, form_post("late")], "s1r1");
-        assert_eq!(kept["steps"][0]["requests"][0]["tier"], Value::Null);
-    }
-
-    #[test]
-    fn a_third_party_write_does_not_pin_the_output_to_replay() {
-        use memory::{MemorySenders, Scripted};
-        let mut r = FlowRecorder::default();
-        r.begin_capture(None);
-        r.begin_command(
-            "navigate",
-            &json!({ "id": "1", "action": "navigate", "url": "https://www.example.com.ar/" }),
-            None,
-            None,
-        );
-        r.tag_now("beacon");
-        r.begin_command(
-            "click",
-            &json!({ "id": "2", "action": "click", "selector": "@e4" }),
-            None,
-            None,
-        );
-        r.tag_now("read");
-        let mut beacon = entry(
-            "beacon",
-            "https://analytics.other.test/v1/t",
-            "XHR",
-            "text/plain",
-            "ok",
-        );
-        beacon.method = "POST".to_string();
-        let read = entry(
-            "read",
-            "https://api.example.com.ar/api/search?page=1",
-            "Fetch",
-            "application/json",
-            r#"{"items":[]}"#,
-        );
-        let (flow, report) = build_flow_value(SaveInput {
-            name: "search",
-            recorder: &r,
-            commands: &r.commands,
-            description: None,
-            entries: &[beacon, read],
-            params: &[],
-            output: Some("s2r1"),
-            created_at: String::new(),
-            login_wall: false,
-            local_names: &[],
-        })
-        .unwrap();
-        assert_eq!(flow["writes"][0]["id"], "s1w1");
-        assert_eq!(flow["steps"][1]["requests"][0]["tier"], Value::Null);
-        assert!(
-            !report["gaps"].to_string().contains("replay tier"),
-            "{report}"
-        );
-        let flow = flow_of(flow);
-        assert!(flow.run_writes().is_empty(), "no --allow-write needed");
-        let requests = prepare(&flow, &[]).unwrap();
-        assert_eq!(requests.len(), 1);
-        let mut senders = MemorySenders::default().answer(
-            Tier::Http,
-            "s2r1",
-            Scripted::json(200, r#"{"items":[]}"#),
-        );
-        let results = block_on(run_requests(&flow, &requests, &mut senders, &|_| Ok(()))).unwrap();
-        assert!(
-            results.iter().all(|r| r.ok),
-            "{:?}",
-            results
-                .iter()
-                .map(|r| (r.id.as_str(), r.status))
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(senders.sent, vec![(Tier::Http, "s2r1".to_string())]);
-    }
-
-    #[test]
-    fn a_first_party_write_the_flow_cannot_send_pins_the_whole_run_to_the_replay_tier() {
-        use memory::{MemorySenders, Scripted};
-        let mut r = FlowRecorder::default();
-        r.begin_capture(None);
-        r.begin_command(
-            "navigate",
-            &json!({ "id": "1", "action": "navigate", "url": "https://www.example.com.ar/cart" }),
-            None,
-            None,
-        );
-        r.tag_now("cart");
-        r.begin_command(
-            "click",
-            &json!({ "id": "2", "action": "click", "selector": "#pay" }),
-            None,
-            None,
-        );
-        r.tag_now("form");
-        r.begin_command(
-            "click",
-            &json!({ "id": "3", "action": "click", "selector": "#done" }),
-            None,
-            None,
-        );
-        r.tag_now("order");
-        let mut cart = entry(
-            "cart",
-            "https://api.example.com.ar/api/cart",
-            "Fetch",
-            "application/json",
-            r#"{"cart":[7]}"#,
-        );
-        cart.method = "POST".to_string();
-        cart.post_data = Some(r#"{"id":7}"#.to_string());
-        let mut form = entry(
-            "form",
-            "https://www.example.com.ar/checkout",
-            "XHR",
-            "text/plain",
-            "accepted",
-        );
-        form.method = "POST".to_string();
-        form.post_data = Some("card=abc".to_string());
-        let order = entry(
-            "order",
-            "https://api.example.com.ar/api/order",
-            "Fetch",
-            "application/json",
-            r#"{"order":7}"#,
-        );
-        let (flow, _) = build_flow_value(SaveInput {
-            name: "buy",
-            recorder: &r,
-            commands: &r.commands,
-            description: None,
-            entries: &[cart, form, order],
-            params: &[],
-            output: Some("s3r1"),
-            created_at: String::new(),
-            login_wall: false,
-            local_names: &[],
-        })
-        .unwrap();
-        assert_eq!(flow["writes"][0]["id"], "s1r1");
-        assert_eq!(flow["writes"][1]["id"], "s2w1");
-        // The kept write before the unkept one starts on replay too, or it
-        // would land over HTTP first and the replay would refuse to repeat it.
-        assert_eq!(flow["steps"][0]["requests"][0]["tier"], "replay");
-        assert_eq!(flow["steps"][2]["requests"][0]["tier"], "replay");
-        let flow = flow_of(flow);
-        let requests = prepare(&flow, &[]).unwrap();
-        assert_eq!(
-            requests.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
-            vec!["s1r1", "s3r1"]
-        );
-        let mut senders = MemorySenders::default()
-            .answer(Tier::Replay, "s1r1", Scripted::json(200, r#"{"cart":[7]}"#))
-            .answer(Tier::Replay, "s3r1", Scripted::json(200, r#"{"order":7}"#));
-        let results = block_on(run_requests(&flow, &requests, &mut senders, &|_| Ok(()))).unwrap();
-        assert!(
-            results.iter().all(|r| r.ok),
-            "{:?}",
-            results
-                .iter()
-                .map(|r| (r.id.as_str(), r.status))
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            senders.sent,
-            vec![
-                (Tier::Replay, "s1r1".to_string()),
-                (Tier::Replay, "s3r1".to_string()),
-            ],
-            "no write goes out over HTTP before the replay"
-        );
-        assert_eq!(senders.times("s1r1"), 1);
-    }
-
-    #[test]
     fn the_same_write_in_two_steps_is_listed_for_each_saved_request() {
         let mut r = recorder();
         r.tag_now("add1");
@@ -6445,7 +6116,7 @@ mod tests {
     }
 
     #[test]
-    fn a_run_gates_every_kept_write_before_its_output() {
+    fn a_run_gates_only_the_writes_its_output_needs() {
         let request = |id: &str, url: &str, body: &str| json!({ "id": id, "method": "POST", "url": url, "body": body });
         let writes = json!([
             { "id": "s1r1", "method": "POST", "url": "https://a.test/session", "kind": "explicit" },
@@ -6460,7 +6131,6 @@ mod tests {
             ]
         }));
         assert_eq!(write_ids(&flow), vec!["s1r1", "s2r1"]);
-        // The session write is a prerequisite even when nothing reads it back.
         let only_output = flow_of(json!({
             "output": "s2r1", "writes": writes,
             "steps": [
@@ -6468,172 +6138,13 @@ mod tests {
                 { "command": {}, "requests": [request("s2r1", "https://a.test/cart", "{}")] }
             ]
         }));
-        assert_eq!(write_ids(&only_output), vec!["s1r1", "s2r1"]);
+        assert_eq!(write_ids(&only_output), vec!["s2r1"]);
         let replay: Vec<&str> = only_output
             .replay_only_writes()
             .iter()
             .map(|w| w.id.as_str())
             .collect();
-        assert_eq!(replay, vec!["s3w1"]);
-        // A write after the output step is not a prerequisite.
-        let after = flow_of(json!({
-            "output": "s1r1", "writes": writes,
-            "steps": [
-                { "command": {}, "requests": [request("s1r1", "https://a.test/cart", "{}")] },
-                { "command": {}, "requests": [request("s2r1", "https://a.test/session", "{}")] }
-            ]
-        }));
-        assert_eq!(write_ids(&after), vec!["s1r1"]);
-    }
-
-    #[test]
-    fn a_write_after_the_output_step_is_not_a_dependency() {
-        let flow = flow_of(json!({
-            "output": "s2r1",
-            "writes": [{ "id": "s3r1", "method": "POST", "kind": "explicit" }],
-            "steps": [
-                { "command": {}, "requests": [{ "id": "s1r1", "method": "GET", "url": "https://a.test/one" }] },
-                { "command": {}, "requests": [{ "id": "s2r1", "method": "GET", "url": "https://a.test/two" }] },
-                { "command": {}, "requests": [{ "id": "s3r1", "method": "POST", "url": "https://a.test/three" }] }
-            ]
-        }));
-        assert_eq!(dependencies(&flow, "s2r1"), vec!["s2r1"]);
-        assert!(write_ids(&flow).is_empty());
-        // A write on the output's own step before it still counts.
-        let same_step = flow_of(json!({
-            "output": "s2r2",
-            "writes": [{ "id": "s2r1", "method": "POST", "kind": "explicit" }],
-            "steps": [{ "command": {}, "requests": [
-                { "id": "s2r1", "method": "POST", "url": "https://a.test/cart" },
-                { "id": "s2r2", "method": "GET", "url": "https://a.test/order" }
-            ] }]
-        }));
-        assert_eq!(dependencies(&same_step, "s2r2"), vec!["s2r1", "s2r2"]);
-    }
-
-    #[test]
-    fn a_prerequisite_write_brings_the_reads_it_references() {
-        let (flow, requests) = run_flow(json!({
-            "output": "s3r1",
-            "writes": [
-                { "id": "s2r1", "method": "POST", "kind": "explicit" },
-                { "id": "s3r1", "method": "POST", "kind": "explicit" }
-            ],
-            "steps": [
-                { "command": {}, "requests": [
-                    { "id": "s1r1", "method": "GET", "url": "https://a.test/api/ads" },
-                    { "id": "s1r2", "method": "GET", "url": "https://a.test/api/session" }
-                ] },
-                { "command": {}, "requests": [{ "id": "s2r1", "method": "POST",
-                    "url": "https://a.test/api/cart", "body": "{\"token\":\"{{@s1r2.token}}\"}" }] },
-                { "command": {}, "requests": [{ "id": "s3r1", "method": "POST", "url": "https://a.test/api/order" }] }
-            ]
-        }));
-        let prepared: Vec<String> = requests.into_iter().map(|r| r.id).collect();
-        assert_eq!(prepared, vec!["s1r2", "s2r1", "s3r1"]);
-        assert_eq!(dependencies(&flow, "s3r1"), vec!["s1r2", "s2r1", "s3r1"]);
-    }
-
-    #[test]
-    fn an_earlier_kept_write_is_sent_before_the_output_without_a_reference() {
-        use memory::{MemorySenders, Scripted};
-        let (flow, requests) = run_flow(json!({
-            "output": "s2r1",
-            "writes": [
-                { "id": "s1r1", "method": "POST", "kind": "explicit" },
-                { "id": "s2r1", "method": "POST", "kind": "explicit" }
-            ],
-            "steps": [
-                { "command": {}, "requests": [{ "id": "s1r1", "method": "POST", "url": "https://a.test/api/cart", "expect": ok_expect() }] },
-                { "command": {}, "requests": [{ "id": "s2r1", "method": "POST", "url": "https://a.test/api/order", "expect": ok_expect() }] }
-            ]
-        }));
-        assert_eq!(
-            requests.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
-            vec!["s1r1", "s2r1"]
-        );
-        assert_eq!(write_ids(&flow), vec!["s1r1", "s2r1"]);
-        // The gate refuses the order alone, naming the cart it depends on.
-        let order_only = AllowWrite::parse(Some(&json!("s2r1"))).unwrap();
-        let uncovered: Vec<&str> = flow
-            .run_writes()
-            .iter()
-            .map(|w| w.id.as_str())
-            .filter(|id| !order_only.covers(id))
-            .collect();
-        assert_eq!(uncovered, vec!["s1r1"]);
-        let allow_all = AllowWrite::parse(Some(&json!("all"))).unwrap();
-        assert!(flow.run_writes().iter().all(|w| allow_all.covers(&w.id)));
-        let mut senders = MemorySenders::default()
-            .answer(Tier::Http, "s1r1", Scripted::json(200, OK_JSON))
-            .answer(Tier::Http, "s2r1", Scripted::json(200, OK_JSON));
-        let results = block_on(run_requests(&flow, &requests, &mut senders, &|_| Ok(()))).unwrap();
-        assert!(results.iter().all(|r| r.ok));
-        assert_eq!(
-            senders.sent,
-            vec![
-                (Tier::Http, "s1r1".to_string()),
-                (Tier::Http, "s2r1".to_string()),
-            ]
-        );
-    }
-
-    #[test]
-    fn an_unpinned_earlier_write_is_not_sent_over_http_before_a_replay_pinned_output() {
-        use memory::{MemorySenders, Scripted};
-        let (flow, requests) = run_flow(json!({
-            "output": "s2r1",
-            "writes": [{ "id": "s1r1", "method": "POST", "kind": "explicit" }],
-            "steps": [
-                { "command": {}, "requests": [{ "id": "s1r1", "method": "POST", "url": "https://a.test/api/cart", "expect": ok_expect() }] },
-                { "command": {}, "requests": [{ "id": "s2r1", "method": "GET", "url": "https://a.test/api/order", "tier": "replay", "expect": ok_expect() }] }
-            ]
-        }));
-        assert_eq!(
-            requests.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
-            vec!["s2r1"],
-            "replay already repeats step 1, so unpinned s1r1 must not be queued for HTTP first"
-        );
-        let mut senders =
-            MemorySenders::default().answer(Tier::Replay, "s2r1", Scripted::json(200, OK_JSON));
-        let results = block_on(run_requests(&flow, &requests, &mut senders, &|_| Ok(()))).unwrap();
-        assert!(results.iter().all(|r| r.ok));
-        assert_eq!(senders.sent, vec![(Tier::Replay, "s2r1".to_string())]);
-        assert_eq!(senders.times("s1r1"), 0);
-    }
-
-    #[test]
-    fn an_http_write_before_a_failing_output_is_never_sent_twice() {
-        use memory::{MemorySenders, Scripted};
-        let (flow, requests) = run_flow(json!({
-            "output": "s2r1",
-            "writes": [{ "id": "s1r1", "method": "POST", "kind": "explicit" }],
-            "steps": [
-                { "command": {}, "requests": [{ "id": "s1r1", "method": "POST", "url": "https://a.test/api/cart", "expect": ok_expect() }] },
-                { "command": {}, "requests": [{ "id": "s2r1", "method": "GET", "url": "https://a.test/api/order", "expect": ok_expect() }] }
-            ]
-        }));
-        let mut senders = MemorySenders::default()
-            .answer(Tier::Http, "s1r1", Scripted::json(200, OK_JSON))
-            .answer(Tier::Http, "s2r1", Scripted::json(400, "{}"));
-        let results = block_on(run_requests(&flow, &requests, &mut senders, &|_| Ok(()))).unwrap();
-        assert_eq!(senders.times("s1r1"), 1);
-        assert_eq!(senders.times("s2r1"), 1);
-        assert!(senders.sent.iter().all(|(tier, _)| *tier == Tier::Http));
-        assert_eq!(results.last().unwrap().status, Some(400));
-        // A replay would refuse the write that already landed, not send it again.
-        let mut ledger = WriteLedger::default();
-        let accepted = tier_result(
-            &requests[0],
-            Tier::Http,
-            Instant::now(),
-            Ok((200, OK_JSON.to_string())),
-        );
-        ledger.record(&requests[0], &accepted);
-        assert_eq!(
-            ledger.first_repeated_by_replay(&flow).as_deref(),
-            Some("s1r1")
-        );
+        assert_eq!(replay, vec!["s1r1", "s3w1"]);
     }
 
     fn denied(id: &str, tier: Tier, status: u16) -> TierResult {
