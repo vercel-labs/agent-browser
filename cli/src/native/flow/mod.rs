@@ -12012,27 +12012,14 @@ mod tests {
 
         #[test]
         fn fixed_request_inputs_skips_placeholders_and_pii() {
-            let mut req = Request {
-                id: "s1r1".to_string(),
-                method: "POST".to_string(),
-                url: "https://shop.test/api/order?limit=20&email=alice@example.com&q={{q}}"
-                    .to_string(),
-                headers: vec![],
-                repeated_headers: vec![],
-                body: Some(
-                    r#"{"id":"kettle","qty":1,"method":"standard","name":"{{name}}","email":"alice@example.com"}"#
-                        .to_string(),
-                ),
-                expect: Expect {
-                    status: 200,
-                    bytes: 40,
-                    signature: Value::Null,
-                    list: None,
-                    stripped_auth: false,
-                    ok_flags: vec![],
-                },
-                tier: None,
-            };
+            let mut req: Request = serde_json::from_value(json!({
+                "id": "s1r1",
+                "method": "POST",
+                "url": "https://shop.test/api/order?limit=20&email=alice@example.com&q={{q}}",
+                "body": r#"{"id":"kettle","qty":1,"method":"standard","name":"{{name}}","email":"alice@example.com"}"#,
+                "expect": { "status": 200, "bytes": 40, "signature": null }
+            }))
+            .unwrap();
             let fixed = fixed_request_inputs(&req);
             assert_eq!(fixed.get("id").and_then(Value::as_str), Some("kettle"));
             assert_eq!(fixed.get("qty").and_then(Value::as_str), Some("1"));
