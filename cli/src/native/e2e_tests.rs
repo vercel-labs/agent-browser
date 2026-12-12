@@ -41600,3 +41600,398 @@ async fn e2e_observe_frame_drops_tab_baseline_selector() {
 
     assert_success(&execute_command(&json!({ "id": "9", "action": "close" }), &mut state).await);
 }
+
+/// A page whose search box debounces a `fetch` of the rows it shows, so the
+/// request a flow records is made while the command after the `fill` runs.
+const PASSIVE_TABLE_PAGE: &str = r#"<!doctype html>
+<title>Rows</title>
+<input id="search" type="search" aria-label="Search rows">
+<ul id="rows"></ul>
+<script>
+let timer;
+document.getElementById('search').addEventListener('input', (event) => {
+  clearTimeout(timer);
+  timer = setTimeout(async () => {
+    const response = await fetch('/table/api/rows?q=' + encodeURIComponent(event.target.value));
+    const body = await response.json();
+    document.getElementById('rows').innerHTML = body.rows.map((row) => '<li>' + row.name + '</li>').join('');
+  }, 120);
+});
+</script>
+"#;
+
+struct PassiveFixture {
+    site: String,
+    log: Arc<Mutex<Vec<String>>>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl PassiveFixture {
+    fn hits(&self, needle: &str) -> usize {
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.contains(needle))
+            .count()
+    }
+
+    fn table_url(&self) -> String {
+        format!("{}/table/", self.site)
+    }
+}
+
+impl Drop for PassiveFixture {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+async fn passive_fixture() -> PassiveFixture {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let site_log = log.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut data = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&chunk[..n]);
+                if String::from_utf8_lossy(&data).contains("\r\n\r\n") {
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&data).to_string();
+            let first = text.lines().next().unwrap_or("").to_string();
+            let mut parts = first.split_whitespace();
+            let method = parts.next().unwrap_or("").to_string();
+            let path = parts.next().unwrap_or("").to_string();
+            site_log
+                .lock()
+                .unwrap()
+                .push(format!("site {} {}", method, path));
+            let route = path.split('?').next().unwrap_or("").to_string();
+            let (status, ctype, body) = match (method.as_str(), route.as_str()) {
+                ("GET", "/table/") => ("200 OK", "text/html", PASSIVE_TABLE_PAGE.to_string()),
+                ("GET", "/table/api/rows") => {
+                    let query = path.split_once("q=").map(|(_, q)| q).unwrap_or("");
+                    let query = urlencoding::decode(query).unwrap_or_default().to_string();
+                    let rows: Vec<String> = [("Kettle", 1), ("Crimson", 2)]
+                        .into_iter()
+                        .filter(|(name, _)| name.contains(&query))
+                        .map(|(name, id)| format!(r#"{{"id":{id},"name":"{name}"}}"#))
+                        .collect();
+                    (
+                        "200 OK",
+                        "application/json",
+                        format!(r#"{{"rows":[{}],"total":{}}}"#, rows.join(","), rows.len()),
+                    )
+                }
+                _ => ("404 Not Found", "application/json", "{}".to_string()),
+            };
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+                status,
+                ctype,
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+    PassiveFixture {
+        site: format!("http://127.0.0.1:{port}"),
+        log,
+        server,
+    }
+}
+
+fn files_under(dir: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(files_under(&path));
+        } else {
+            out.push(path.to_string_lossy().to_string());
+        }
+    }
+    out
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_flow_auto_record_distills_on_close_and_reuses_next_session() {
+    let fx = passive_fixture().await;
+    let guard = EnvGuard::new(&[
+        "AGENT_BROWSER_FLOWS_DIR",
+        "AGENT_BROWSER_FLOW_AUTO",
+        "AGENT_BROWSER_ACTION_POLICY",
+        "AGENT_BROWSER_CONFIRM_ACTIONS",
+    ]);
+    guard.remove("AGENT_BROWSER_FLOW_AUTO");
+    guard.remove("AGENT_BROWSER_ACTION_POLICY");
+    guard.remove("AGENT_BROWSER_CONFIRM_ACTIONS");
+    let dir = tempfile::tempdir().unwrap();
+    guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+
+    // Session 1 records passively: no `--capture flow` and no `flow save`.
+    let mut state = DaemonState::new();
+    state.policy = None;
+    state.confirm_actions = None;
+    let page = fx.table_url();
+    assert_success(
+        &exec(
+            &json!({ "id": "1", "action": "navigate", "url": page }),
+            &mut state,
+        )
+        .await,
+    );
+    assert!(state.flow_passive, "a local CDP session records passively");
+    assert!(!state.flow.active(), "nothing asked for a capture");
+    let filled = exec(
+        &json!({ "id": "2", "action": "fill", "selector": "#search", "value": "Kettle" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&filled);
+    assert!(
+        filled.get("recorded").is_none(),
+        "a passive step is not reported: {filled}"
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "3", "action": "wait", "timeout": 400 }),
+            &mut state,
+        )
+        .await,
+    );
+    // Submitting types nothing, so it is no reason to drop the recording.
+    assert_success(
+        &exec(
+            &json!({ "id": "4", "action": "press", "key": "Enter" }),
+            &mut state,
+        )
+        .await,
+    );
+    // The debounced fetch lands while the `wait` runs; its body has to be on
+    // the passive entry before the session closes.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !state
+        .passive_entries
+        .iter()
+        .any(|entry| entry.response_body.is_some())
+        && std::time::Instant::now() < deadline
+    {
+        let _ = state.drain_cdp_events_background().await;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        fx.hits("GET /table/api/rows?q=Kettle"),
+        1,
+        "the page fetched the rows once: {:#?}",
+        fx.log.lock().unwrap()
+    );
+    assert_eq!(state.passive_entries.len(), 1, "one request kept");
+    let closed = exec(&json!({ "id": "5", "action": "close" }), &mut state).await;
+    assert_success(&closed);
+    assert_eq!(closed["data"]["autoSavedFlow"], "table-rows", "{closed}");
+    let path = dir.path().join("127.0.0.1").join("table-rows.json");
+    let flow: Value = serde_json::from_str(
+        &std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())),
+    )
+    .unwrap();
+    assert_eq!(flow["provenance"], "auto");
+    assert_eq!(flow["startUrl"], page);
+    assert_eq!(flow["params"][0]["name"], "search");
+    let steps = flow["steps"].as_array().unwrap();
+    let (at, saved) = steps
+        .iter()
+        .enumerate()
+        .find_map(|(at, step)| {
+            let request = step["requests"].as_array()?.first()?;
+            Some((at, request.clone()))
+        })
+        .expect("the rows request is saved");
+    assert_eq!(
+        saved["url"],
+        format!("{}/table/api/rows?q={{{{search}}}}", fx.site)
+    );
+    assert_eq!(flow["output"], format!("s{}r1", at + 1));
+
+    // Session 2 is a fresh daemon: it announces the saved flow and runs it.
+    let mut second = DaemonState::new();
+    second.policy = None;
+    second.confirm_actions = None;
+    let reopened = exec(
+        &json!({ "id": "1", "action": "navigate", "url": page }),
+        &mut second,
+    )
+    .await;
+    assert_success(&reopened);
+    let announced = reopened["data"]["flows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the auto flow is announced: {reopened}"));
+    assert!(
+        announced
+            .iter()
+            .any(|flow| flow["name"] == "table-rows" && flow["provenance"] == "auto"),
+        "{reopened}"
+    );
+    let ran = exec(
+        &json!({
+            "id": "2",
+            "action": "flow_run",
+            "name": "table-rows",
+            "params": { "search": "Crimson" },
+        }),
+        &mut second,
+    )
+    .await;
+    assert_success(&ran);
+    assert_eq!(ran["data"]["ok"], true, "{ran}");
+    assert_eq!(ran["data"]["verified"], true, "{ran}");
+    assert_eq!(ran["data"]["steps"][0]["tier"], "http", "{ran}");
+    assert_eq!(
+        ran["data"]["data"]["rows"],
+        json!([{ "id": 2, "name": "Crimson" }]),
+        "{ran}"
+    );
+    let _ = exec(&json!({ "id": "3", "action": "close" }), &mut second).await;
+
+    // Opening and snapshotting is not a task: nothing is written.
+    let idle_dir = tempfile::tempdir().unwrap();
+    guard.set("AGENT_BROWSER_FLOWS_DIR", idle_dir.path().to_str().unwrap());
+    let mut idle = DaemonState::new();
+    idle.policy = None;
+    idle.confirm_actions = None;
+    assert_success(
+        &exec(
+            &json!({ "id": "1", "action": "navigate", "url": page }),
+            &mut idle,
+        )
+        .await,
+    );
+    assert_success(&exec(&json!({ "id": "2", "action": "snapshot" }), &mut idle).await);
+    let idle_closed = exec(&json!({ "id": "3", "action": "close" }), &mut idle).await;
+    assert_success(&idle_closed);
+    assert!(
+        idle_closed["data"].get("autoSavedFlow").is_none(),
+        "{idle_closed}"
+    );
+    assert!(
+        files_under(idle_dir.path()).is_empty(),
+        "{:?}",
+        files_under(idle_dir.path())
+    );
+
+    // The opt-out turns passive recording off entirely.
+    let off_dir = tempfile::tempdir().unwrap();
+    guard.set("AGENT_BROWSER_FLOWS_DIR", off_dir.path().to_str().unwrap());
+    guard.set("AGENT_BROWSER_FLOW_AUTO", "0");
+    let mut off = DaemonState::new();
+    off.policy = None;
+    off.confirm_actions = None;
+    assert_success(
+        &exec(
+            &json!({ "id": "1", "action": "navigate", "url": page }),
+            &mut off,
+        )
+        .await,
+    );
+    assert!(!off.flow_passive, "AGENT_BROWSER_FLOW_AUTO=0 opts out");
+    assert_success(
+        &exec(
+            &json!({ "id": "2", "action": "fill", "selector": "#search", "value": "Kettle" }),
+            &mut off,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "3", "action": "wait", "timeout": 300 }),
+            &mut off,
+        )
+        .await,
+    );
+    let off_closed = exec(&json!({ "id": "4", "action": "close" }), &mut off).await;
+    assert_success(&off_closed);
+    assert!(
+        files_under(off_dir.path()).is_empty(),
+        "the opt-out writes nothing: {:?}",
+        files_under(off_dir.path())
+    );
+    guard.remove("AGENT_BROWSER_FLOW_AUTO");
+
+    // The user's HAR recording takes the recorder without an `har_in_use`.
+    let har_dir = tempfile::tempdir().unwrap();
+    guard.set("AGENT_BROWSER_FLOWS_DIR", har_dir.path().to_str().unwrap());
+    let mut har = DaemonState::new();
+    har.policy = None;
+    har.confirm_actions = None;
+    assert_success(
+        &exec(
+            &json!({ "id": "1", "action": "navigate", "url": page }),
+            &mut har,
+        )
+        .await,
+    );
+    assert!(har.flow_passive);
+    assert_success(
+        &exec(
+            &json!({ "id": "2", "action": "fill", "selector": "#search", "value": "Kettle" }),
+            &mut har,
+        )
+        .await,
+    );
+    let started = exec(&json!({ "id": "3", "action": "har_start" }), &mut har).await;
+    assert_success(&started);
+    assert_eq!(started["data"]["started"], true, "{started}");
+    assert!(!har.flow_passive, "the user's recording wins");
+    assert!(har.passive_entries.is_empty());
+    assert!(har.har_recording);
+    // The recording the user started keeps the traffic a passive one would
+    // have kept, so `network har stop` still answers with it.
+    assert_success(
+        &exec(
+            &json!({ "id": "4", "action": "fill", "selector": "#search", "value": "Crimson" }),
+            &mut har,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "5", "action": "wait", "timeout": 400 }),
+            &mut har,
+        )
+        .await,
+    );
+    let har_path = har_dir.path().join("out.har");
+    let stopped = exec(
+        &json!({ "id": "6", "action": "har_stop", "path": har_path.to_str().unwrap() }),
+        &mut har,
+    )
+    .await;
+    assert_success(&stopped);
+    assert!(
+        stopped["data"]["requestCount"].as_u64().unwrap_or(0) > 0,
+        "{stopped}"
+    );
+    let har_text = std::fs::read_to_string(&har_path).unwrap();
+    assert!(har_text.contains("/table/api/rows"), "{har_text}");
+    let har_closed = exec(&json!({ "id": "7", "action": "close" }), &mut har).await;
+    assert_success(&har_closed);
+    assert!(
+        har_closed["data"].get("autoSavedFlow").is_none(),
+        "{har_closed}"
+    );
+}
