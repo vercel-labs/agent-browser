@@ -373,7 +373,19 @@ pub async fn send(
             Failure::unavailable("the run's time is up".to_string()),
         );
     };
-    run_http(client, req, cookie.as_deref(), routed, deadline).await
+    // A route mock answers for the page, not the session, so its answer says
+    // nothing about whether a signed-in session was open.
+    let routed_some = routed.is_some();
+    let result = run_http(client, req, cookie.as_deref(), routed, deadline).await;
+    if routed_some || !matches!(result.status, Some(401 | 403)) {
+        return result;
+    }
+    require_session(
+        result,
+        browser.session_kind(),
+        browser.launch_identity(),
+        false,
+    )
 }
 
 #[cfg(test)]

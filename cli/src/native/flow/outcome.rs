@@ -7,6 +7,9 @@ use super::*;
 pub enum Stop {
     /// A 401 or 403: the session is signed out or lacks access.
     AuthExpired,
+    /// A 401 or 403 with no signed-in session to blame: no browser was open,
+    /// the open one is not a CDP session, or this run launched a fresh one.
+    SessionRequired,
     /// A 401 or 403 for a request that needed a credential the file cannot hold.
     CredentialNotSendable,
     /// A 401 or 403 for a request that carries a recorded signature or timestamp.
@@ -29,6 +32,7 @@ impl Stop {
     pub fn code(self) -> &'static str {
         match self {
             Stop::AuthExpired => "auth_expired",
+            Stop::SessionRequired => "session_required",
             Stop::CredentialNotSendable => "credential_not_sendable",
             Stop::RequestSigned => "request_signed",
             Stop::RateLimited => "rate_limited",
@@ -42,6 +46,9 @@ impl Stop {
     fn advice(self) -> &'static str {
         match self {
             Stop::AuthExpired => "Sign in again in the browser, then rerun",
+            Stop::SessionRequired => {
+                "Open the site in a signed-in session (`agent-browser open <url>`, or `--profile`/`--state`), then rerun"
+            }
             Stop::CredentialNotSendable => {
                 "The flow cannot send the credential this request needs; use the page UI for this task"
             }
@@ -747,6 +754,66 @@ pub(crate) fn with_retry_after(mut result: TierResult, retry_after: Option<Strin
     if result.stop == Some(Stop::RateLimited) {
         result.retry_after = retry_after.filter(|v| !v.trim().is_empty());
     }
+    result
+}
+
+/// What a 401 or 403 says about the session that answered it. A denial with no
+/// signed-in session open is not an expired login, so the run asks for a
+/// session instead of sending the next tier after a login the user never had.
+/// A soft denial is left alone: the page or the replay may still supply the
+/// credential the file does not keep, and an anonymous guest token is a real
+/// way to get through.
+pub(crate) fn require_session(
+    result: TierResult,
+    session: SessionKind,
+    identity: Option<&'static str>,
+    launched_by_run: bool,
+) -> TierResult {
+    if !matches!(result.status, Some(401 | 403)) || result.stop != Some(Stop::AuthExpired) {
+        return result;
+    }
+    match result.tier {
+        // Replaying in a browser this run launched: it never had a session. A
+        // configured profile, state, restore or attach is the user's own
+        // session, so a denial there is a real expired login.
+        Tier::Replay => match launched_by_run && identity.is_none() {
+            true => stop_for_session(result, " (the browser this run launched has no session)"),
+            false => result,
+        },
+        // The cookies of a CDP session were read for the request, so a denial
+        // is about the session itself.
+        Tier::Http if session == SessionKind::Cdp => result,
+        // A session of another protocol holds its cookies where the run cannot
+        // read them, so the request went out without them.
+        Tier::Http if session == SessionKind::Other => stop_for_session(
+            result,
+            "; the open session is not a Chrome DevTools Protocol session, so its cookies are not sent",
+        ),
+        // No browser session was open at all.
+        Tier::Http => {
+            let hint = session_hint(identity);
+            stop_for_session(result, &hint)
+        }
+        Tier::Page => result,
+    }
+}
+
+/// What the run names about the session it did not have: the way the user
+/// configured one, since loading it is the fix.
+fn session_hint(identity: Option<&str>) -> String {
+    match identity {
+        Some("attach") => "; the configured browser connection is not open".to_string(),
+        Some(kind) => format!("; --{} is configured but not loaded", kind),
+        None => "; no browser session is open".to_string(),
+    }
+}
+
+fn stop_for_session(mut result: TierResult, hint: &str) -> TierResult {
+    let reason = result.reason.take().unwrap_or_default();
+    result.reason = Some(format!("{}{}", reason, hint));
+    result.stop = Some(Stop::SessionRequired);
+    result.soft_stop = None;
+    result.drift = false;
     result
 }
 
