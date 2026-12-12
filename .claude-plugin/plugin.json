@@ -1,0 +1,23 @@
+{
+  "name": "agent-browser",
+  "version": "0.45.0",
+  "description": "Browser automation CLI for AI agents: accessibility-tree snapshots with @eN refs, one-command actions, sessions, and an MCP server.",
+  "author": {
+    "name": "Vercel Labs",
+    "url": "https://github.com/vercel-labs"
+  },
+  "homepage": "https://agent-browser.dev",
+  "repository": "https://github.com/vercel-labs/agent-browser",
+  "license": "Apache-2.0",
+  "keywords": [
+    "agent-browser",
+    "browser",
+    "automation",
+    "cdp",
+    "accessibility",
+    "snapshots",
+    "mcp",
+    "cli",
+    "agent-skills"
+  ]
+}
