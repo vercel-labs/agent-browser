@@ -2,14 +2,11 @@
 //!
 //! A save puts a param's placeholder back where the recorded value stood whole,
 //! and then checks that the value did not stay literal anywhere a request would
-//! send it. Only fields carry data: a URL's scheme and host name a site, a query
-//! name names a field, an existing `{{...}}` placeholder stands for whatever the
-//! run binds there, and a header the client formats (a media type, a cache
-//! directive) holds syntax rather than a field. Reading any of those as data
-//! refuses a save that parameterized the value correctly, so they are blanked
-//! before the search.
-
-use serde_json::Value;
+//! send it. Structural syntax that a param never fills — a request URL's own
+//! scheme and host, an existing `{{...}}` placeholder, and browser-formatted
+//! protocol headers such as `Accept` — is excluded so a save that parameterized
+//! the value correctly is not falsely rejected. Request bodies, custom headers,
+//! query strings (including keys), and unreached URL paths are never exempt.
 
 use super::{decoded_forms, holds_secret};
 
@@ -89,11 +86,10 @@ fn drop_placeholders(text: &str) -> String {
     out
 }
 
-/// When `text` is a single URL as a whole, return its path, query and fragment
-/// without its scheme and host: a host names a site, and a param never fills
-/// one, so `news` typed on `news.app.test` is not a literal value. Free text
-/// that merely mentions a URL keeps all surrounding text intact so typed data
-/// before an embedded URL is never hidden.
+/// When `text` is a single `http`/`https` URL as a whole, return its path,
+/// query and fragment without its scheme and host: a host names a site, and a
+/// param never fills one, so `news` typed on `news.app.test` is not a literal
+/// value. Anything else stays intact.
 fn drop_url_host(text: &str) -> String {
     let trimmed = text.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
@@ -112,69 +108,14 @@ fn drop_url_host(text: &str) -> String {
     after[after.find(['/', '?', '#']).unwrap_or(after.len())..].to_string()
 }
 
-/// `text` without the names of its `k=v` fields, keeping each value and the
-/// path before it. A name names a field; only the value carries data, so a
-/// typed `page` is not a literal value in an unrelated `?page=2`.
-fn drop_field_names(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for (i, part) in text.split('&').enumerate() {
-        if i > 0 {
-            out.push('&');
-        }
-        // The first name starts after the `?` that opens the query, if any.
-        let start = if i == 0 {
-            part.rfind('?').map_or(0, |at| at + 1)
-        } else {
-            0
-        };
-        match part[start..].find('=') {
-            Some(eq) => {
-                out.push_str(&part[..start]);
-                out.push('=');
-                out.push_str(&part[start + eq + 1..]);
-            }
-            None => out.push_str(part),
-        }
-    }
-    out
-}
-
-/// Collect the strings and numbers of a JSON document, without its object keys:
-/// a key names a field, and a `{"page":2}` key is not a literal `page`.
-fn collect_data(value: &Value, out: &mut Vec<String>) {
-    match value {
-        Value::Object(map) => map.values().for_each(|v| collect_data(v, out)),
-        Value::Array(items) => items.iter().for_each(|v| collect_data(v, out)),
-        Value::String(s) => out.push(s.clone()),
-        Value::Number(n) => out.push(n.to_string()),
-        _ => {}
-    }
-}
-
-/// Recorded text reduced to what can carry a value: placeholders, a URL's host
-/// and field names are blanked, and a JSON document keeps only its values. Text
-/// that is neither stays as it stands.
-fn carried(text: &str) -> String {
-    let text = drop_placeholders(text);
-    if let Ok(value) = serde_json::from_str::<Value>(&text) {
-        let mut data = Vec::new();
-        collect_data(&value, &mut data);
-        return data
-            .iter()
-            .map(|value| drop_url_host(value))
-            .collect::<Vec<_>>()
-            .join(" ");
-    }
-    drop_field_names(&drop_url_host(&text))
-}
-
 /// One place a request sends or saves a recorded value.
 pub(super) enum Field {
-    /// A URL: its path and value, never its host or field names.
+    /// A request or write URL: its path, query and fragment, never its own host.
     Url(String),
-    /// A body, or any other text where the value stands as written.
+    /// A request body (JSON, form, multipart, or raw): checked verbatim after
+    /// removing existing `{{...}}` placeholders.
     Text(String),
-    /// A header value, carried only where the whole value is the param.
+    /// A header value; browser-formatted syntax headers are skipped.
     Header { name: String, value: String },
     /// The `Referer` or `Origin` header: a URL, never sent by an in-page fetch.
     Page(String),
@@ -189,21 +130,21 @@ impl Field {
         }
     }
 
-    /// Whether a typed value stayed literal here as a residual copy. Bodies,
-    /// custom headers, and URL query/fragment values always check loose
-    /// containment so alphanumeric prefixes or suffixes (such as `tel5550199`
-    /// or `5550199acct` in JSON) are never missed even after another request
-    /// parameterized the same input. Only URL path segments use a token
-    /// boundary for pure ASCII-alphabetic words so unrelated paths such as
-    /// `/api/team` do not collide with `tea`.
-    pub(super) fn holds_residual(&self, value: &str) -> bool {
+    /// Whether a typed value stayed literal here as a residual copy. Bodies
+    /// (including JSON keys, form keys, and strings mentioning URLs), custom
+    /// headers, and URL query/fragment strings (including query keys) always
+    /// check loose containment. URL path segments also check loose containment
+    /// unless `reached` is true and `value` is a pure ASCII-alphabetic word, in
+    /// which case a token boundary avoids colliding unrelated paths such as
+    /// `/api/team` with a parameterized `tea`.
+    pub(super) fn holds_residual(&self, value: &str, reached: bool) -> bool {
         match self {
             Field::Header { name, value: text } => {
                 !formatted(name) && held_loose(&drop_placeholders(text), value)
             }
-            Field::Text(text) => held_loose(&carried(text), value),
+            Field::Text(text) => held_loose(&drop_placeholders(text), value),
             Field::Url(text) | Field::Page(text) => {
-                let data = carried(text);
+                let data = drop_url_host(&drop_placeholders(text));
                 let (path, rest) = match data.find(['?', '#']) {
                     Some(at) => (&data[..at], &data[at..]),
                     None => (data.as_str(), ""),
@@ -211,7 +152,7 @@ impl Field {
                 if !rest.is_empty() && held_loose(rest, value) {
                     return true;
                 }
-                if value.chars().all(|c| c.is_ascii_alphabetic()) {
+                if reached && value.chars().all(|c| c.is_ascii_alphabetic()) {
                     held_bounded(path, value)
                 } else {
                     held_loose(path, value)
@@ -226,8 +167,9 @@ impl Field {
             Field::Header { name, value: text } => {
                 !formatted(name) && held_loose(&drop_placeholders(text), value)
             }
-            Field::Url(text) | Field::Text(text) | Field::Page(text) => {
-                held_loose(&carried(text), value)
+            Field::Text(text) => held_loose(&drop_placeholders(text), value),
+            Field::Url(text) | Field::Page(text) => {
+                held_loose(&drop_url_host(&drop_placeholders(text)), value)
             }
         }
     }
@@ -298,25 +240,23 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn a_host_a_field_name_a_placeholder_and_a_json_key_are_not_data() {
+    fn url_host_and_placeholders_are_excluded_without_hiding_free_text() {
         assert_eq!(
-            carried("https://news.app.test/api/items?page=2&q=kettle"),
-            "/api/items?=2&=kettle"
+            drop_url_host(&drop_placeholders(
+                "https://news.app.test/api/search?q={{news}}&page=2"
+            )),
+            "/api/search?q=&page=2"
         );
-        assert_eq!(
-            carried("https://app.test/api/search?q={{news}}"),
-            "/api/search?="
-        );
-        assert_eq!(carried(r#"{"page":2,"note":"news"}"#), "news 2");
-        // A whole URL inside a JSON value keeps its path and value, never its host.
-        assert_eq!(carried(r#"{"url":"https://x.test/news"}"#), "/news");
         // Free text mentioning a URL preserves the text before the URL intact.
         assert_eq!(
-            carried(r#"{"note":"call 555-0199 see https://x.test/help"}"#),
+            drop_url_host("call 555-0199 see https://x.test/help"),
             "call 555-0199 see https://x.test/help"
         );
-        // Text that is neither a URL nor JSON stands as it stands.
-        assert_eq!(carried("application/json"), "application/json");
+        // Non-http schemes never hide a prefix.
+        assert_eq!(
+            drop_url_host("5550199+https://x.test/help"),
+            "5550199+https://x.test/help"
+        );
     }
 
     #[test]
@@ -391,7 +331,7 @@ mod tests {
     }
 
     #[test]
-    fn a_typed_value_that_matches_a_host_label_or_a_query_name_saves() {
+    fn a_typed_value_that_matches_the_site_host_label_saves() {
         let mut r = FlowRecorder::default();
         r.begin_capture(None);
         r.begin_command(
@@ -407,13 +347,6 @@ mod tests {
             Some(&traits("text", "", "news")),
         );
         r.tag_now("search");
-        r.begin_command(
-            "fill",
-            &json!({ "action": "fill", "selector": "#term", "value": "page" }),
-            None,
-            Some(&traits("text", "", "term")),
-        );
-        r.tag_now("items");
         let search = entry(
             "search",
             "https://news.app.test/api/search?q=news&page=2",
@@ -421,15 +354,7 @@ mod tests {
             "application/json",
             r#"{"items":[]}"#,
         );
-        let items = entry(
-            "items",
-            "https://news.app.test/api/items?page=2",
-            "Fetch",
-            "application/json",
-            r#"{"items":[]}"#,
-        );
-        let flow = save(&r, &[search, items])
-            .expect("a host label and an unrelated field name are not data");
+        let flow = save(&r, &[search]).expect("the request host label is not residual data");
         assert!(flow.to_string().contains("?q={{news}}&page=2"), "{flow}");
     }
 
@@ -624,5 +549,100 @@ mod tests {
             assert!(err.contains("would remain literal"), "{body}: {err}");
             assert!(!err.contains("5550199"), "{body}: {err}");
         }
+    }
+
+    #[test]
+    fn a_typed_value_in_a_dynamic_form_or_query_key_refuses_to_save() {
+        // Dynamic form key (including percent-encoded form).
+        for form_body in ["filter[555-0199]=1", "filter%5B555%2D0199%5D=1"] {
+            let mut r = FlowRecorder::default();
+            r.begin_capture(None);
+            r.begin_command(
+                "navigate",
+                &json!({ "action": "navigate", "url": "https://app.test/" }),
+                None,
+                None,
+            );
+            r.begin_command(
+                "fill",
+                &json!({ "action": "fill", "selector": "#q", "value": "555-0199" }),
+                None,
+                Some(&traits("text", "", "q")),
+            );
+            r.tag_now("post");
+            let mut post = entry(
+                "post",
+                "https://app.test/api/submit",
+                "Fetch",
+                "application/json",
+                r#"{"ok":true}"#,
+            );
+            post.method = "POST".to_string();
+            post.request_headers.push((
+                "Content-Type".to_string(),
+                "application/x-www-form-urlencoded".to_string(),
+            ));
+            post.post_data = Some(form_body.to_string());
+            let err = save(&r, &[post]).unwrap_err();
+            assert!(err.contains("typed param q"), "{form_body}: {err}");
+            assert!(!err.contains("555-0199"), "{form_body}: {err}");
+        }
+
+        // Dynamic query key.
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://app.test/" }),
+            None,
+            None,
+        );
+        r.begin_command(
+            "fill",
+            &json!({ "action": "fill", "selector": "#q", "value": "555-0199" }),
+            None,
+            Some(&traits("text", "", "q")),
+        );
+        r.tag_now("get");
+        let get = entry(
+            "get",
+            "https://app.test/api/search?filter%5B555-0199%5D=1",
+            "Fetch",
+            "application/json",
+            r#"{"items":[]}"#,
+        );
+        let err = save(&r, &[get]).unwrap_err();
+        assert!(err.contains("typed param q"), "{err}");
+        assert!(!err.contains("555-0199"), "{err}");
+    }
+
+    #[test]
+    fn an_unreached_alphabetic_typed_value_in_an_affixed_url_path_refuses_to_save() {
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://app.test/" }),
+            None,
+            None,
+        );
+        r.begin_command(
+            "fill",
+            &json!({ "action": "fill", "selector": "#q", "value": "alice" }),
+            None,
+            Some(&traits("text", "", "q")),
+        );
+        r.tag_now("profile");
+        let profile = entry(
+            "profile",
+            "https://app.test/api/users/useralice/profile",
+            "Fetch",
+            "application/json",
+            r#"{"ok":true}"#,
+        );
+        let err = save(&r, &[profile]).unwrap_err();
+        assert!(err.contains("typed param q"), "{err}");
+        assert!(err.contains("would remain literal"), "{err}");
+        assert!(!err.contains("alice"), "{err}");
     }
 }

@@ -758,17 +758,22 @@ fn unreached_param(
         if value.chars().count() < 3 {
             continue;
         }
+        let placeholder = format!("{{{{{}}}}}", name);
+        let reached = sent.iter().any(|field| field.raw().contains(&placeholder));
         let personal = is_pii_param_name(name) || looks_like_email(value);
         // A typed value that still sits literally inside any saved request URL,
         // header, body, or write URL would be persisted and sent verbatim even
         // when another request parameterized it. Personal values fail on any
         // raw/encoded match; all other typed values fail on any residual match
-        // in carried data (keeping a path-segment word boundary only for pure
-        // ASCII-alphabetic words so `/api/team` does not collide with `tea`).
+        // (keeping a path-segment word boundary only for pure ASCII-alphabetic
+        // words that already reached a placeholder, so `/api/team` does not
+        // collide with a parameterized `tea`).
         let leaked = if personal {
             persisted.iter().any(|field| field.holds_anywhere(value))
         } else {
-            persisted.iter().any(|field| field.holds_residual(value))
+            persisted
+                .iter()
+                .any(|field| field.holds_residual(value, reached))
         };
         if leaked {
             return Some(format!(
