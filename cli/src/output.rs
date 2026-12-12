@@ -2005,6 +2005,129 @@ fn neutralize_boundary_markers(text: &str, nonce: &str) -> String {
         .join("\n")
 }
 
+/// Text for a `tab_switch` response. The response carries the tab's `url` and
+/// `title`, so the generic navigation branch would otherwise print only the
+/// page and drop the tab ID along with the revived and dialog warnings.
+fn format_tab_switch_text(action: Option<&str>, data: &serde_json::Value) -> Option<String> {
+    if action != Some("tab_switch") {
+        return None;
+    }
+    let tab_id = data.get("tabId").and_then(|v| v.as_str())?;
+    let note = if data.get("revived").and_then(|v| v.as_bool()) == Some(true) {
+        " (revived, page may have reloaded)"
+    } else if data.get("dialogBlocked").and_then(|v| v.as_bool()) == Some(true) {
+        " (dialog open, resolve it with `dialog accept`/`dialog dismiss`)"
+    } else {
+        ""
+    };
+    Some(match data.get("url").and_then(|v| v.as_str()) {
+        Some(url) => format!(
+            "{} Switched to tab [{}] ({}){}",
+            color::success_indicator(),
+            tab_id,
+            url,
+            note
+        ),
+        None => format!(
+            "{} Switched to tab [{}]{}",
+            color::success_indicator(),
+            tab_id,
+            note
+        ),
+    })
+}
+
+/// `tab_keep` reports the tab ID and the background state it keeps.
+fn format_tab_keep_text(action: Option<&str>, data: &serde_json::Value) -> Option<String> {
+    if action != Some("tab_keep") {
+        return None;
+    }
+    let tab_id = data.get("tabId").and_then(|v| v.as_str())?;
+    let state = match data.get("keep").and_then(|v| v.as_str()) {
+        Some("live") => "stays live in the background",
+        Some("frozen") => "is frozen until you switch to it",
+        _ => "is throttled in the background",
+    };
+    Some(format!(
+        "{} Tab [{}] {}",
+        color::success_indicator(),
+        tab_id,
+        state
+    ))
+}
+
+/// A new tab or window reports its ID, optional label, and the new tab count.
+fn format_tab_open_text(action: Option<&str>, data: &serde_json::Value) -> Option<String> {
+    let tab_id = data.get("tabId").and_then(|v| v.as_str())?;
+    let total = data.get("total").and_then(|v| v.as_i64())?;
+    let label_noun = match action {
+        Some("window_new") => "Window opened",
+        _ => "Tab opened",
+    };
+    let tab_label = data.get("label").and_then(|v| v.as_str());
+    Some(match tab_label {
+        Some(lbl) => format!(
+            "{} {} [{}] {} ({} total)",
+            color::success_indicator(),
+            label_noun,
+            tab_id,
+            lbl,
+            total
+        ),
+        None => format!(
+            "{} {} [{}] ({} total)",
+            color::success_indicator(),
+            label_noun,
+            tab_id,
+            total
+        ),
+    })
+}
+
+/// Tab responses carry a `url` too, so they are formatted before the generic
+/// navigation line, which returns early with only the page.
+fn format_tab_output(action: Option<&str>, data: &serde_json::Value) -> Option<String> {
+    format_tab_switch_text(action, data)
+        .or_else(|| format_tab_keep_text(action, data))
+        .or_else(|| format_tab_open_text(action, data))
+}
+
+/// The generic navigation line: a title above its URL, or just the URL.
+fn format_navigation_text(action: Option<&str>, data: &serde_json::Value) -> Option<String> {
+    let url = data.get("url").and_then(|v| v.as_str())?;
+    if let Some(title) = data.get("title").and_then(|v| v.as_str()) {
+        return Some(format!(
+            "{} {}\n  {}",
+            color::success_indicator(),
+            color::bold(title),
+            color::dim(url)
+        ));
+    }
+    if matches!(action, Some("back" | "forward"))
+        && data.get("refsValid").and_then(|value| value.as_bool()) == Some(true)
+    {
+        return Some(format!("{} (refs valid)", url));
+    }
+    Some(url.to_string())
+}
+
+/// Real devices first, then simulators. The daemon emits `isReal` for iOS
+/// devices, so a device without that field is treated as a simulator.
+fn split_ios_devices(
+    devices: &[serde_json::Value],
+) -> (Vec<&serde_json::Value>, Vec<&serde_json::Value>) {
+    let mut real_devices = Vec::new();
+    let mut simulators = Vec::new();
+    for device in devices {
+        if device.get("isReal").and_then(|v| v.as_bool()) == Some(true) {
+            real_devices.push(device);
+        } else {
+            simulators.push(device);
+        }
+    }
+    (real_devices, simulators)
+}
+
 fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOptions) {
     if opts.json {
         if opts.content_boundaries {
@@ -2171,20 +2294,17 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
                 return;
             }
         }
+        // Tab responses are checked before the generic navigation branch: they
+        // also carry a `url`, and that branch returns early with only the page,
+        // which would drop the tab ID, the new tab count, and the revived or
+        // dialog warnings.
+        if let Some(output) = format_tab_output(action, data) {
+            println!("{output}");
+            return;
+        }
         // Navigation response
-        if let Some(url) = data.get("url").and_then(|v| v.as_str()) {
-            if let Some(title) = data.get("title").and_then(|v| v.as_str()) {
-                println!("{} {}", color::success_indicator(), color::bold(title));
-                println!("  {}", color::dim(url));
-                return;
-            }
-            if matches!(action, Some("back" | "forward"))
-                && data.get("refsValid").and_then(|value| value.as_bool()) == Some(true)
-            {
-                println!("{} (refs valid)", url);
-            } else {
-                println!("{}", url);
-            }
+        if let Some(output) = format_navigation_text(action, data) {
+            println!("{output}");
             return;
         }
         if let Some(cdp_url) = data.get("cdpUrl").and_then(|v| v.as_str()) {
@@ -2334,22 +2454,7 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
             }
 
             // Separate real devices from simulators
-            let real_devices: Vec<_> = devices
-                .iter()
-                .filter(|d| {
-                    d.get("isRealDevice")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
-                })
-                .collect();
-            let simulators: Vec<_> = devices
-                .iter()
-                .filter(|d| {
-                    !d.get("isRealDevice")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
-                })
-                .collect();
+            let (real_devices, simulators) = split_ios_devices(devices);
 
             if !real_devices.is_empty() {
                 println!("Connected Devices:\n");
@@ -2422,75 +2527,8 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
             }
             return;
         }
-        // Tab switch
-        if action == Some("tab_switch") {
-            if let Some(tab_id) = data.get("tabId").and_then(|v| v.as_str()) {
-                let note = if data.get("revived").and_then(|v| v.as_bool()) == Some(true) {
-                    " (revived, page may have reloaded)"
-                } else if data.get("dialogBlocked").and_then(|v| v.as_bool()) == Some(true) {
-                    " (dialog open, resolve it with `dialog accept`/`dialog dismiss`)"
-                } else {
-                    ""
-                };
-                if let Some(url) = data.get("url").and_then(|v| v.as_str()) {
-                    println!(
-                        "{} Switched to tab [{}] ({}){}",
-                        color::success_indicator(),
-                        tab_id,
-                        url,
-                        note
-                    );
-                } else {
-                    println!(
-                        "{} Switched to tab [{}]{}",
-                        color::success_indicator(),
-                        tab_id,
-                        note
-                    );
-                }
-                return;
-            }
-        }
-        if action == Some("tab_keep") {
-            if let Some(tab_id) = data.get("tabId").and_then(|v| v.as_str()) {
-                let state = match data.get("keep").and_then(|v| v.as_str()) {
-                    Some("live") => "stays live in the background",
-                    Some("frozen") => "is frozen until you switch to it",
-                    _ => "is throttled in the background",
-                };
-                println!("{} Tab [{}] {}", color::success_indicator(), tab_id, state);
-                return;
-            }
-        }
-        // New tab/window
-        if let Some(tab_id) = data.get("tabId").and_then(|v| v.as_str()) {
-            if let Some(total) = data.get("total").and_then(|v| v.as_i64()) {
-                let label_noun = match action {
-                    Some("window_new") => "Window opened",
-                    _ => "Tab opened",
-                };
-                let tab_label = data.get("label").and_then(|v| v.as_str());
-                if let Some(lbl) = tab_label {
-                    println!(
-                        "{} {} [{}] {} ({} total)",
-                        color::success_indicator(),
-                        label_noun,
-                        tab_id,
-                        lbl,
-                        total
-                    );
-                } else {
-                    println!(
-                        "{} {} [{}] ({} total)",
-                        color::success_indicator(),
-                        label_noun,
-                        tab_id,
-                        total
-                    );
-                }
-                return;
-            }
-        }
+        // Tab switch, tab_keep, and new tab/window output are formatted above,
+        // before the generic navigation branch.
         // Console logs
         if let Some(logs) = data.get("messages").and_then(|v| v.as_array()) {
             if opts.content_boundaries {
@@ -6490,14 +6528,192 @@ mod tests {
     use super::{
         boundary_nonce, boundary_origin, boundary_origin_for_url, format_a11y_text,
         format_auth_result_text, format_diagnostic, format_get_attribute_text,
-        format_network_request_line, format_observation, format_observation_with_nonce,
-        format_react_tree_text, format_request_detail_text, format_snapshot_delta,
-        format_snapshot_delta_body, format_snapshot_delta_hunks, format_started_text,
-        format_storage_text, format_vitals_text, format_webmcp_context, format_webmcp_text,
-        format_webmcp_tool_text, format_with_boundaries, render_snapshot_diff, OutputOptions,
+        format_navigation_text, format_network_request_line, format_observation,
+        format_observation_with_nonce, format_react_tree_text, format_request_detail_text,
+        format_snapshot_delta, format_snapshot_delta_body, format_snapshot_delta_hunks,
+        format_started_text, format_storage_text, format_tab_keep_text, format_tab_open_text,
+        format_tab_output, format_tab_switch_text, format_vitals_text, format_webmcp_context,
+        format_webmcp_text, format_webmcp_tool_text, format_with_boundaries, render_snapshot_diff,
+        split_ios_devices, OutputOptions,
     };
     use crate::color;
     use serde_json::json;
+
+    #[test]
+    fn tab_switch_text_keeps_the_tab_id_and_url() {
+        let data = json!({
+            "tabId": "t2",
+            "title": "Docs",
+            "url": "https://example.com/docs",
+        });
+        let text = format_tab_switch_text(Some("tab_switch"), &data).unwrap();
+        assert!(
+            text.contains("Switched to tab [t2] (https://example.com/docs)"),
+            "{text}"
+        );
+        // The title the navigation branch would have printed must not replace
+        // the tab line.
+        assert!(!text.contains("Docs"), "{text}");
+    }
+
+    #[test]
+    fn tab_switch_text_keeps_the_revived_warning() {
+        let data = json!({
+            "tabId": "t4",
+            "url": "https://example.com/",
+            "revived": true,
+        });
+        let text = format_tab_switch_text(Some("tab_switch"), &data).unwrap();
+        assert!(
+            text.contains("Switched to tab [t4] (https://example.com/)"),
+            "{text}"
+        );
+        assert!(text.contains("(revived, page may have reloaded)"), "{text}");
+    }
+
+    #[test]
+    fn tab_switch_text_keeps_the_dialog_blocked_warning() {
+        let data = json!({
+            "tabId": "t5",
+            "url": "https://example.com/",
+            "dialogBlocked": true,
+        });
+        let text = format_tab_switch_text(Some("tab_switch"), &data).unwrap();
+        assert!(
+            text.contains("(dialog open, resolve it with `dialog accept`/`dialog dismiss`)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn tab_switch_text_works_without_a_url() {
+        let data = json!({ "tabId": "t1" });
+        assert_eq!(
+            format_tab_switch_text(Some("tab_switch"), &data),
+            Some(format!(
+                "{} Switched to tab [t1]",
+                color::success_indicator()
+            ))
+        );
+    }
+
+    #[test]
+    fn tab_switch_text_ignores_other_actions() {
+        let data = json!({ "tabId": "t1", "url": "https://example.com/" });
+        assert_eq!(format_tab_switch_text(Some("goto"), &data), None);
+        assert_eq!(format_tab_switch_text(None, &data), None);
+    }
+
+    #[test]
+    fn tab_open_text_keeps_the_tab_id_label_and_total() {
+        let data = json!({
+            "tabId": "t3",
+            "label": "docs",
+            "url": "https://example.com/docs",
+            "total": 2,
+        });
+        let text = format_tab_open_text(Some("tab_new"), &data).unwrap();
+        assert!(text.contains("Tab opened [t3] docs (2 total)"), "{text}");
+        let unlabeled = json!({ "tabId": "t6", "url": "about:blank", "total": 3 });
+        let text = format_tab_open_text(Some("tab_new"), &unlabeled).unwrap();
+        assert!(text.contains("Tab opened [t6] (3 total)"), "{text}");
+    }
+
+    #[test]
+    fn tab_open_text_names_a_new_window() {
+        let data = json!({ "tabId": "t7", "url": "about:blank", "total": 1 });
+        let text = format_tab_open_text(Some("window_new"), &data).unwrap();
+        assert!(text.contains("Window opened [t7] (1 total)"), "{text}");
+    }
+
+    #[test]
+    fn tab_keep_text_names_the_tab_and_its_state() {
+        let data = json!({ "tabId": "t2", "keep": "frozen" });
+        let text = format_tab_keep_text(Some("tab_keep"), &data).unwrap();
+        assert!(
+            text.contains("Tab [t2] is frozen until you switch to it"),
+            "{text}"
+        );
+        let throttled = json!({ "tabId": "t2" });
+        let text = format_tab_keep_text(Some("tab_keep"), &throttled).unwrap();
+        assert!(text.contains("is throttled in the background"), "{text}");
+    }
+
+    #[test]
+    fn tab_output_wins_over_the_generic_navigation_line() {
+        // `tab new` and `tab <id>` both answer with a `url`, so the tab line
+        // has to be chosen before the navigation line.
+        let switched = json!({
+            "tabId": "t2",
+            "title": "Docs",
+            "url": "https://example.com/docs",
+        });
+        assert!(format_tab_output(Some("tab_switch"), &switched)
+            .unwrap()
+            .contains("Switched to tab [t2]"));
+        let opened = json!({
+            "tabId": "t3",
+            "label": "docs",
+            "url": "https://example.com/docs",
+            "total": 2,
+        });
+        assert!(format_tab_output(Some("tab_new"), &opened)
+            .unwrap()
+            .contains("Tab opened [t3] docs (2 total)"));
+        // A page navigation still falls through to the navigation line.
+        let goto = json!({ "url": "https://example.com/docs", "title": "Docs" });
+        assert_eq!(format_tab_output(Some("goto"), &goto), None);
+        assert!(format_navigation_text(Some("goto"), &goto)
+            .unwrap()
+            .contains("https://example.com/docs"));
+    }
+
+    #[test]
+    fn navigation_text_formats_the_title_above_the_url() {
+        let data = json!({ "url": "https://example.com/docs", "title": "Docs" });
+        let text = format_navigation_text(Some("goto"), &data).unwrap();
+        assert!(text.contains("Docs"), "{text}");
+        assert!(text.contains("  https://example.com/docs"), "{text}");
+    }
+
+    #[test]
+    fn navigation_text_marks_valid_refs_for_back_and_forward() {
+        let data = json!({ "url": "https://example.com/a", "refsValid": true });
+        assert_eq!(
+            format_navigation_text(Some("back"), &data),
+            Some("https://example.com/a (refs valid)".to_string())
+        );
+        assert_eq!(
+            format_navigation_text(Some("goto"), &data),
+            Some("https://example.com/a".to_string())
+        );
+        assert_eq!(
+            format_navigation_text(Some("goto"), &json!({ "ok": true })),
+            None
+        );
+    }
+
+    #[test]
+    fn ios_devices_split_on_the_is_real_field_the_daemon_emits() {
+        let devices = vec![
+            json!({ "name": "iPhone 15", "udid": "A", "isReal": true }),
+            json!({ "name": "iPhone 15 Sim", "udid": "B", "isReal": false }),
+            json!({ "name": "iPhone 16 Sim", "udid": "C" }),
+        ];
+        let (real, simulators) = split_ios_devices(&devices);
+        assert_eq!(real.len(), 1);
+        assert_eq!(real[0].get("udid").and_then(|v| v.as_str()), Some("A"));
+        assert_eq!(simulators.len(), 2);
+    }
+
+    #[test]
+    fn ios_devices_ignore_a_misnamed_real_device_field() {
+        // The daemon emits `isReal`; `isRealDevice` never appears in the payload.
+        let devices = vec![json!({ "name": "iPhone 15", "udid": "A", "isRealDevice": true })];
+        let (real, simulators) = split_ios_devices(&devices);
+        assert!(real.is_empty());
+        assert_eq!(simulators.len(), 1);
+    }
 
     #[test]
     fn auth_result_text_keeps_native_string_names_and_boolean_responses() {
