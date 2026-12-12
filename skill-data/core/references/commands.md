@@ -2,7 +2,7 @@
 
 Complete reference for all agent-browser commands. For quick start and common patterns, see SKILL.md. Unknown commands exit with status 1, including when you request command help.
 
-These commands reject unknown flags and use the same `--` boundary. Navigation: `open`, `goto`, `navigate`, `back`, `forward`, `reload`, `pushstate`. Interaction: `click`, `dblclick`, `hover`, `focus`, `check`, `uncheck`, `drag`, `scroll`, `scrollintoview`, `tap`. Capture and files: `screenshot`, `pdf`, `download`, `record start|restart`. Inspection and state: `snapshot`, `frame`, `highlight`, `console`, `errors`, `trace start|stop`, `profiler start|stop`, `state save|load|list|clear|show|clean`, `network`, `flow steps|list`, `react`, `vitals`, `close`, `inspect`. Operands of `select`, `upload`, `press`, `keydown`, `keyup`, `keyboard`, `set`, `clipboard`, `auth`, `webmcp`, `dialog`, `tab`, `skills` and `plugin` also follow a leading `--`; a lone `--` stays an operand. Put flags before `--`; values after `--` are positional. Commands that accept negative numbers take them directly. Other commands may validate options differently.
+These commands reject unknown flags and use the same `--` boundary. Navigation: `open`, `goto`, `navigate`, `back`, `forward`, `reload`, `pushstate`. Interaction: `click`, `dblclick`, `hover`, `focus`, `check`, `uncheck`, `drag`, `scroll`, `scrollintoview`, `tap`. Capture and files: `screenshot`, `pdf`, `download`, `record start|restart`. Inspection and state: `snapshot`, `frame`, `highlight`, `console`, `errors`, `trace start|stop`, `profiler start|stop`, `state save|load|list|clear|show|clean`, `network`, `flow steps|list|delete|clear`, `react`, `vitals`, `close`, `inspect`. Operands of `select`, `upload`, `press`, `keydown`, `keyup`, `keyboard`, `set`, `clipboard`, `auth`, `webmcp`, `dialog`, `tab`, `skills` and `plugin` also follow a leading `--`; a lone `--` stays an operand. Put flags before `--`; values after `--` are positional. Commands that accept negative numbers take them directly. Other commands may validate options differently.
 
 ## Linux dependencies
 
@@ -325,7 +325,7 @@ If HAR export fails, recording and captured requests remain available. Fix the d
 
 ## Saved flows
 
-Experimental. A run can fail on a page that changed or answers differently each time; when it does, the flow is marked unverified and you continue with the UI.
+Experimental. A saved flow is a task recorded once that then runs without the page. Call it before driving the UI when `open` lists it or `flow list` shows it: a run checks the live response shape and common HTTP 200 soft errors instead of trusting the status code. If it fails or drifts, continue with the UI.
 
 ```bash
 agent-browser --capture flow open <url>               # Open a session that records its commands and requests
@@ -334,8 +334,15 @@ agent-browser flow save <name> [--param k=v]... [--output <id>] [--description <
 agent-browser flow save <name> --from <seq> --to <seq>  # Save a range of steps
 agent-browser flow run <name> [--param k=v]... [--timeout <ms>]  # Send over HTTP, falling back to the page and then a replay (in-page, replay, and session cookies need a CDP session); --timeout bounds the whole run
 agent-browser flow run <name> --where field=value --fields a,b.c --limit 5  # Return only matching items and fields
-agent-browser flow list [--origin <host>]             # Saved flows, with params and verified state
+agent-browser flow run <name> --allow-write <id,...>  # Send the listed writes; the hint names the ids a flow changes
+agent-browser flow list [--origin <host>]             # Saved flows, with params and run state
+agent-browser flow delete <name> [--origin <host>]    # Delete one saved flow
+agent-browser flow clear [--origin <host>] [--auto]   # Delete every saved flow, or only the auto-recorded ones
 ```
+
+A hint printed after `open` lists at most five flows for the site, manual flows before auto-recorded ones and the newest first. A flow that passed its last run carries no label; `(not run yet)` means it never ran, `(auto-recorded, not run yet)` says agent-browser recorded it and never ran it, and `(unverified: last run failed or drifted)` means the site changed since the recording: use the page and save it again. A flow that never ran says so instead of claiming a change.
+
+A hint that lists `changes data: POST <url> (s3r1)` is naming writes the run would send. Pass `--allow-write s3r1` (or several ids separated by commas) only when the task asks for those changes; a run refuses the ones it does not hold and names every uncovered write in one message, so one refusal covers a flow that changes several things.
 
 `flow save` waits for first-party requests the range's last step started that have no response yet, up to the command timeout (`--timeout` to wait less); a response whose body gets no bytes for 500 ms after its headers (a long poll) is not waited on. Requests left out are reported as `still loading at save`, also in the error when nothing else was recorded.
 

@@ -4652,9 +4652,8 @@ fn dispatch_cdp_action<'a>(
             "diff_screenshot" => handle_diff_screenshot(cmd, state).await,
             "video_start" => handle_video_start(cmd, state).await,
             "video_stop" => handle_video_stop(state).await,
-            "flow_steps" | "flow_save" | "flow_run" | "flow_list" => {
-                handle_flow_command(action, cmd, state, run_flow).await
-            }
+            "flow_steps" | "flow_save" | "flow_run" | "flow_list" | "flow_delete"
+            | "flow_clear" => handle_flow_command(action, cmd, state, run_flow).await,
             "har_start" => handle_har_start(cmd, state).await,
             "har_stop" => handle_har_stop(cmd, state).await,
             "route" => handle_route(cmd, state).await,
@@ -4702,6 +4701,8 @@ async fn run_flow_command(
             Some(flow) => handle_flow_run(cmd, state, *flow).await,
             None => Err("flow run requires a name".to_string()),
         },
+        "flow_delete" => handle_flow_delete(cmd),
+        "flow_clear" => handle_flow_clear(cmd),
         _ => handle_flow_list(cmd),
     }
 }
@@ -18374,16 +18375,34 @@ async fn handle_flow_save(cmd: &Value, state: &mut DaemonState) -> Result<Value,
     Ok(report)
 }
 
-/// The single write gate: the first write a run sends that `--allow-write`
-/// does not cover and no confirmation has approved.
-fn uncovered_flow_write<'a>(
+/// The write gate: every write a run would send that `--allow-write` does not
+/// cover and no confirmation has approved, in run order.
+fn uncovered_flow_writes<'a>(
     flow: &'a super::flow::Flow,
     allow: &super::flow::AllowWrite,
     confirmed: &HashSet<String>,
-) -> Option<&'a super::flow::Write> {
+) -> Vec<&'a super::flow::Write> {
     flow.run_writes()
         .into_iter()
-        .find(|w| !allow.covers(&w.id) && !confirmed.contains(&w.action()))
+        .filter(|w| !allow.covers(&w.id) && !confirmed.contains(&w.action()))
+        .collect()
+}
+
+/// The refusal a run with uncovered writes gets: one message naming every
+/// write it would send, so an agent does not discover them one run at a time.
+fn writes_refusal(name: &str, writes: &[&super::flow::Write]) -> String {
+    let listed: Vec<String> = writes
+        .iter()
+        .map(|w| format!("{} {} ({})", w.method, w.url, w.id))
+        .collect();
+    let ids: Vec<&str> = writes.iter().map(|w| w.id.as_str()).collect();
+    format!(
+        "flow '{}' sends {}; rerun with --allow-write {} to send {}",
+        name,
+        listed.join(", "),
+        ids.join(","),
+        if ids.len() == 1 { "it" } else { "them" }
+    )
 }
 
 /// The policy action to confirm before the run starts. An id the flow does
@@ -18395,7 +18414,8 @@ fn unconfirmed_flow_write(
 ) -> Option<String> {
     let allow = super::flow::AllowWrite::parse(cmd.get("allowWrite")).ok()?;
     allow.check(flow).ok()?;
-    uncovered_flow_write(flow, &allow, &state.confirmed_policy_actions).map(|w| w.action())
+    let uncovered = uncovered_flow_writes(flow, &allow, &state.confirmed_policy_actions);
+    uncovered.first().map(|w| w.action())
 }
 
 async fn handle_flow_run(
@@ -18423,18 +18443,9 @@ async fn handle_flow_run_inner(
     let requests = super::flow::prepare(&flow, &params)?;
     let allow = super::flow::AllowWrite::parse(cmd.get("allowWrite"))?;
     allow.check(&flow)?;
-    if let Some(w) = uncovered_flow_write(&flow, &allow, &state.confirmed_policy_actions) {
-        return Err(format!(
-            "flow '{}' sends {} {} ({}); rerun with --allow-write {} to send it",
-            name,
-            w.method,
-            w.url,
-            match w.kind {
-                super::flow::WriteKind::Explicit => "explicit",
-                super::flow::WriteKind::Suspected => "suspected",
-            },
-            w.id
-        ));
+    let uncovered = uncovered_flow_writes(&flow, &allow, &state.confirmed_policy_actions);
+    if !uncovered.is_empty() {
+        return Err(writes_refusal(name, &uncovered));
     }
 
     let filter = state.domain_filter.read().await.clone();
@@ -18665,33 +18676,42 @@ async fn flow_ensure_browser(state: &mut DaemonState) -> Result<(), String> {
 fn replay_write_approved(
     state: &DaemonState,
     allow: &super::flow::AllowWrite,
-    write: &super::flow::Write,
+    writes: &[&super::flow::Write],
 ) -> Result<(), String> {
-    let action = write.action();
-    let confirmed = state.confirmed_policy_actions.contains(&action);
-    if let Some(policy) = state.policy.as_ref() {
-        match policy.check(&action) {
-            PolicyResult::Allow => {}
-            PolicyResult::Deny(reason) => return Err(format!("denied by policy: {}", reason)),
-            PolicyResult::RequiresConfirmation if !confirmed => {
-                return Err("the policy requires confirmation".to_string())
+    let mut uncovered = Vec::new();
+    for write in writes {
+        let action = write.action();
+        let confirmed = state.confirmed_policy_actions.contains(&action);
+        if let Some(policy) = state.policy.as_ref() {
+            match policy.check(&action) {
+                PolicyResult::Allow => {}
+                PolicyResult::Deny(reason) => return Err(format!("denied by policy: {}", reason)),
+                PolicyResult::RequiresConfirmation if !confirmed => {
+                    return Err("the policy requires confirmation".to_string())
+                }
+                PolicyResult::RequiresConfirmation => {}
             }
-            PolicyResult::RequiresConfirmation => {}
+        }
+        if !confirmed
+            && state
+                .confirm_actions
+                .as_ref()
+                .is_some_and(|ca| ca.requires_confirmation(&action))
+        {
+            return Err("--confirm-actions requires confirmation".to_string());
+        }
+        if !(allow.covers(&write.id) || confirmed) {
+            uncovered.push(write.id.clone());
         }
     }
-    if !confirmed
-        && state
-            .confirm_actions
-            .as_ref()
-            .is_some_and(|ca| ca.requires_confirmation(&action))
-    {
-        return Err("--confirm-actions requires confirmation".to_string());
+    if uncovered.is_empty() {
+        return Ok(());
     }
-    if allow.covers(&write.id) || confirmed {
-        Ok(())
-    } else {
-        Err(format!("rerun with --allow-write {} to allow it", write.id))
-    }
+    Err(format!(
+        "rerun with --allow-write {} to allow {}",
+        uncovered.join(","),
+        if uncovered.len() == 1 { "it" } else { "them" }
+    ))
 }
 
 /// The daemon behind the flow ports: the browser session, its cookies and
@@ -18812,8 +18832,8 @@ impl super::flow::Browser for FlowWiring<'_> {
         }
     }
 
-    fn write_approved(&self, write: &super::flow::Write) -> Result<(), String> {
-        replay_write_approved(self.state, self.allow, write)
+    fn writes_approved(&self, writes: &[&super::flow::Write]) -> Result<(), String> {
+        replay_write_approved(self.state, self.allow, writes)
     }
 
     fn protocol(&self) -> Option<Protocol> {
@@ -18891,6 +18911,22 @@ async fn add_flow_availability(resp: &mut Value, action: &str, state: &mut Daemo
 fn handle_flow_list(cmd: &Value) -> Result<Value, String> {
     let origin = cmd.get("origin").and_then(|v| v.as_str());
     Ok(json!({ "flows": super::flow::list_flows(origin) }))
+}
+
+fn handle_flow_delete(cmd: &Value) -> Result<Value, String> {
+    let name = cmd
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| "flow delete requires a name".to_string())?;
+    let origin = cmd.get("origin").and_then(|v| v.as_str());
+    super::flow::delete_flow(name, origin)
+}
+
+fn handle_flow_clear(cmd: &Value) -> Result<Value, String> {
+    let origin = cmd.get("origin").and_then(|v| v.as_str());
+    let auto_only = cmd.get("auto") == Some(&json!(true));
+    super::flow::clear_flows(origin, auto_only)
 }
 
 // ---------------------------------------------------------------------------
@@ -36586,6 +36622,148 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             }
         });
         port
+    }
+
+    /// A checkout flow: two writes, in two steps, both needed by the output.
+    fn two_write_flow() -> Value {
+        let cart = "https://a.test/api/cart/add";
+        let order = "https://a.test/api/order";
+        json!({
+            "version": 1, "name": "checkout", "origin": "a.test",
+            "startUrl": "https://a.test/", "allowedHosts": ["a.test"],
+            "params": [], "output": "s2r1", "itemFields": [], "verifiedAt": null,
+            "writes": [
+                { "id": "s1r1", "method": "POST", "url": cart, "kind": "explicit", "step": 1 },
+                { "id": "s2r1", "method": "POST", "url": order, "kind": "explicit", "step": 2 },
+            ],
+            "steps": [
+                { "seq": 1, "ok": true, "command": { "action": "click" }, "requests": [{
+                    "id": "s1r1", "method": "POST", "url": cart, "headers": {}, "body": "{}",
+                    "expect": { "status": 200, "mime": "application/json",
+                        "signature": super::super::flow::signature(&json!({ "ok": true })),
+                        "bytes": 11, "itemFields": [], "extract": null }
+                }] },
+                { "seq": 2, "ok": true, "command": { "action": "click" }, "requests": [{
+                    "id": "s2r1", "method": "POST", "url": order, "headers": {}, "body": "{}",
+                    "expect": { "status": 200, "mime": "application/json",
+                        "signature": super::super::flow::signature(&json!({ "ok": true })),
+                        "bytes": 11, "itemFields": [], "extract": null }
+                }] },
+            ]
+        })
+    }
+
+    #[tokio::test]
+    async fn a_run_refusal_names_every_uncovered_write_in_one_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        save_flow_json(two_write_flow());
+        let flow = super::super::flow::load_flow("checkout", None).unwrap();
+        let mut state = DaemonState::new();
+        let err = handle_flow_run(
+            &json!({ "name": "checkout", "params": {} }),
+            &mut state,
+            flow,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("POST https://a.test/api/cart/add (s1r1)"),
+            "{err}"
+        );
+        assert!(
+            err.contains("POST https://a.test/api/order (s2r1)"),
+            "{err}"
+        );
+        assert!(err.contains("--allow-write s1r1,s2r1"), "{err}");
+        assert!(err.ends_with("to send them"), "{err}");
+        // One covered write still leaves a single refusal naming only the other.
+        let flow = super::super::flow::load_flow("checkout", None).unwrap();
+        let err = handle_flow_run(
+            &json!({ "name": "checkout", "params": {}, "allowWrite": "s1r1" }),
+            &mut state,
+            flow,
+        )
+        .await
+        .unwrap_err();
+        assert!(!err.contains("(s1r1)"), "{err}");
+        assert!(err.contains("--allow-write s2r1 to send it"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn flow_delete_and_flow_clear_run_without_a_browser() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        save_flow_json(json!({
+            "version": 1, "name": "keep", "origin": "a.test", "startUrl": "https://a.test/",
+            "params": [], "output": "s1r1", "itemFields": [], "verifiedAt": null,
+            "steps": [{ "seq": 1, "ok": true, "command": { "action": "navigate" }, "requests": [] }]
+        }));
+        save_flow_json(json!({
+            "version": 1, "name": "drop", "origin": "a.test", "startUrl": "https://a.test/",
+            "params": [], "output": "", "itemFields": [], "verifiedAt": null,
+            "provenance": "auto",
+            "steps": [{ "seq": 1, "ok": true, "command": { "action": "navigate" }, "requests": [] }]
+        }));
+        let mut state = DaemonState::new();
+
+        let cleared = execute_command(
+            &json!({ "id": "c1", "action": "flow_clear", "origin": "a.test", "auto": true }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(cleared["success"], true, "{cleared}");
+        assert_eq!(cleared["data"]["deleted"], 1, "{cleared}");
+        assert_eq!(cleared["data"]["names"], json!(["drop"]));
+
+        let deleted = execute_command(
+            &json!({ "id": "d1", "action": "flow_delete", "name": "keep" }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(deleted["success"], true, "{deleted}");
+        assert_eq!(deleted["data"]["deleted"], 1, "{deleted}");
+
+        let again = execute_command(
+            &json!({ "id": "d2", "action": "flow_delete", "name": "keep" }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(again["success"], false, "{again}");
+        assert!(state.browser.is_none() && state.webdriver.is_none() && state.bidi.is_none());
+    }
+
+    #[test]
+    fn a_replay_only_refusal_lists_every_write_it_needs() {
+        use super::super::flow::{AllowWrite, Write, WriteKind};
+        let state = DaemonState::new();
+        let writes: Vec<Write> = ["s1w1", "s2w1"]
+            .iter()
+            .map(|id| Write {
+                id: id.to_string(),
+                method: "POST".to_string(),
+                url: format!("https://a.test/api/{}", id),
+                kind: WriteKind::Explicit,
+                step: 1,
+            })
+            .collect();
+        let refs: Vec<&Write> = writes.iter().collect();
+        let err = replay_write_approved(&state, &AllowWrite::default(), &refs).unwrap_err();
+        assert_eq!(
+            err, "rerun with --allow-write s1w1,s2w1 to allow them",
+            "{err}"
+        );
+        let allow = AllowWrite::parse(Some(&json!("s1w1"))).unwrap();
+        let err = replay_write_approved(&state, &allow, &refs).unwrap_err();
+        assert_eq!(err, "rerun with --allow-write s2w1 to allow it", "{err}");
+        assert!(replay_write_approved(
+            &state,
+            &AllowWrite::parse(Some(&json!("all"))).unwrap(),
+            &refs
+        )
+        .is_ok());
     }
 
     #[tokio::test]

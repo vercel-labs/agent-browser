@@ -788,10 +788,12 @@ pub fn finish_run(
     if all_ok && shape_changed.is_none() && any_empty {
     } else if all_ok && shape_changed.is_none() {
         flow.verified_at = Some(now.to_string());
+        flow.last_failed_at = None;
     } else if shape_changed.is_some()
         || (!all_ok && attempts.iter().any(|r| !r.ok && r.drift && !r.skipped))
     {
         flow.verified_at = None;
+        flow.last_failed_at = Some(now.to_string());
     }
     // Remember the tier that worked, so the next run starts there. A transport
     // error or a skipped tier says nothing about its tier, so the next run
@@ -881,6 +883,7 @@ pub fn unverify_on_shape_change(flow: &mut Flow, attempts: &[TierResult]) -> boo
     let changed = attempts.iter().any(|a| a.shape_changed);
     if changed {
         flow.verified_at = None;
+        flow.last_failed_at = Some(chrono::Utc::now().to_rfc3339());
     }
     changed
 }
