@@ -8041,7 +8041,7 @@ async fn launch_browser_from_settings(
         load_storage_state_for_launch(state, &storage_state_path, strict_state).await?;
         if chrome_outlives_daemon {
             state.push_action_warning(
-                "Chrome launched without an idle CDP lifetime pipe because the browser executable closed file descriptors 3 and 4. Chrome may outlive the daemon if the daemon is killed unexpectedly; use the Chrome binary directly or preserve fds 3 and 4 in your wrapper.",
+                "Chrome launched without an idle CDP lifetime pipe because the executable closed file descriptors 3 and 4; Chrome may outlive the daemon if the daemon is killed unexpectedly.",
             );
         }
         Ok(with_session_setup_warning(state, json!({}), replay_warning))

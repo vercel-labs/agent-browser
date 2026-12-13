@@ -1172,62 +1172,43 @@ const REMOTE_DEBUGGING_PIPE_ARG: &str = "--remote-debugging-pipe";
 #[cfg(unix)]
 const PIPE_FDS_NOT_OPEN_ERROR: &str = "Remote debugging pipe file descriptors are not open";
 
-/// Adds the single `--remote-debugging-pipe` switch the idle pipe needs, right
-/// after the port switch so the DevTools switches stay together.
+/// Strips any user-supplied `--remote-debugging-pipe` switches and prepends the
+/// canonical switch when `enable` is true.
 #[cfg(unix)]
-fn attach_lifetime_pipe_arg(args: &mut Vec<String>) {
+fn set_lifetime_pipe_arg(args: &mut Vec<String>, enable: bool) {
     args.retain(|arg| {
         arg != REMOTE_DEBUGGING_PIPE_ARG && !arg.starts_with("--remote-debugging-pipe=")
     });
-    let index = args
-        .iter()
-        .position(|arg| arg == "--remote-debugging-port=0")
-        .map_or(0, |index| index + 1);
-    args.insert(index, REMOTE_DEBUGGING_PIPE_ARG.to_string());
-}
-
-/// Reports whether Chrome refused to start because its DevTools pipe
-/// descriptors were closed.
-#[cfg(unix)]
-fn pipe_fds_were_closed(stderr_lines: &[String]) -> bool {
-    stderr_lines
-        .iter()
-        .any(|line| line.contains(PIPE_FDS_NOT_OPEN_ERROR))
-}
-
-/// Moves a descriptor above stdio (0, 1, 2) so Rust's stdio setup cannot
-/// overwrite it before `pre_exec` wires descriptors 3 and 4.
-#[cfg(unix)]
-fn ensure_above_stdio(fd: OwnedFd) -> std::io::Result<OwnedFd> {
-    if fd.as_raw_fd() > libc::STDERR_FILENO {
-        return Ok(fd);
+    if enable {
+        args.insert(0, REMOTE_DEBUGGING_PIPE_ARG.to_string());
     }
-    let duplicated = unsafe {
-        libc::fcntl(
-            fd.as_raw_fd(),
-            libc::F_DUPFD_CLOEXEC,
-            libc::STDERR_FILENO + 1,
-        )
-    };
-    if duplicated == -1 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(unsafe { OwnedFd::from_raw_fd(duplicated) })
 }
 
-/// Creates the idle DevTools pipe that ties Chrome's lifetime to the daemon,
-/// returning the daemon end first and the end Chrome inherits second.
+/// Creates the idle DevTools socketpair `(daemon_end, chrome_end)`, relocating
+/// `chrome_end` above stdio (`0..=2`) so Rust's stdio setup cannot overwrite it
+/// before `pre_exec` wires descriptors 3 and 4.
 #[cfg(unix)]
 fn create_lifetime_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     let (daemon_end, chrome_end) = UnixStream::pair()?;
-    let chrome_end = ensure_above_stdio(OwnedFd::from(chrome_end))?;
+    let mut chrome_end = OwnedFd::from(chrome_end);
+    if chrome_end.as_raw_fd() <= libc::STDERR_FILENO {
+        let fd = unsafe {
+            libc::fcntl(
+                chrome_end.as_raw_fd(),
+                libc::F_DUPFD_CLOEXEC,
+                libc::STDERR_FILENO + 1,
+            )
+        };
+        if fd == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        chrome_end = unsafe { OwnedFd::from_raw_fd(fd) };
+    }
     Ok((OwnedFd::from(daemon_end), chrome_end))
 }
 
 /// Duplicates Chrome's pipe end onto descriptors 3 and 4 in the forked child
-/// and clears `FD_CLOEXEC` so the exec'd browser keeps them open. The clear is
-/// mandatory because `dup2(n, n)` keeps the flag; only call this between
-/// `fork` and `exec`, where `dup2` and `fcntl` are safe.
+/// and clears `FD_CLOEXEC` (required because `dup2(n, n)` preserves it).
 #[cfg(unix)]
 unsafe fn wire_lifetime_pipe_in_child(chrome_fd: libc::c_int) -> std::io::Result<()> {
     for target_fd in [3, 4] {
@@ -1247,8 +1228,6 @@ unsafe fn wire_lifetime_pipe_in_child(chrome_fd: libc::c_int) -> std::io::Result
     Ok(())
 }
 
-/// Why a single Chrome launch attempt failed, so a wrapper that closes the
-/// idle pipe descriptors can be retried without them.
 enum LaunchAttemptError {
     #[cfg(unix)]
     PipeFdsClosed(String),
@@ -1256,7 +1235,6 @@ enum LaunchAttemptError {
 }
 
 impl LaunchAttemptError {
-    /// The message reported to the caller for a failed attempt.
     fn into_message(self) -> String {
         match self {
             #[cfg(unix)]
@@ -1312,9 +1290,7 @@ fn try_launch_chrome_with_seed(
     } = build_chrome_args(options).map_err(LaunchAttemptError::Failed)?;
 
     #[cfg(unix)]
-    if use_lifetime_pipe {
-        attach_lifetime_pipe_arg(&mut args);
-    }
+    set_lifetime_pipe_arg(&mut args, use_lifetime_pipe);
 
     let cleanup_temp_dir = |dir: &Option<PathBuf>| {
         if let Some(ref d) = dir {
@@ -1357,23 +1333,19 @@ fn try_launch_chrome_with_seed(
     let xvfb = maybe_start_xvfb(options);
 
     #[cfg(unix)]
-    let (mut daemon_lifetime_pipe, chrome_lifetime_pipe): (Option<OwnedFd>, Option<OwnedFd>) =
-        if use_lifetime_pipe {
-            match create_lifetime_pipe() {
-                Ok((daemon_end, chrome_end)) => (Some(daemon_end), Some(chrome_end)),
-                Err(error) => {
-                    cleanup_temp_dir(&temp_user_data_dir);
-                    return Err(LaunchAttemptError::Failed(format!(
-                        "Failed to create the idle DevTools pipe: {error}"
-                    )));
-                }
+    let (mut daemon_lifetime_pipe, chrome_lifetime_pipe) = if use_lifetime_pipe {
+        match create_lifetime_pipe() {
+            Ok((daemon_end, chrome_end)) => (Some(daemon_end), Some(chrome_end)),
+            Err(error) => {
+                cleanup_temp_dir(&temp_user_data_dir);
+                return Err(LaunchAttemptError::Failed(format!(
+                    "Failed to create the idle DevTools pipe: {error}"
+                )));
             }
-        } else {
-            (None, None)
-        };
-
-    #[cfg(unix)]
-    let chrome_pipe_fd = chrome_lifetime_pipe.as_ref().map(AsRawFd::as_raw_fd);
+        }
+    } else {
+        (None, None)
+    };
 
     #[cfg(not(windows))]
     let mut cmd = Command::new(chrome_path);
@@ -1414,8 +1386,8 @@ fn try_launch_chrome_with_seed(
                 if libc::setpgid(0, 0) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
-                if let Some(chrome_fd) = chrome_pipe_fd {
-                    wire_lifetime_pipe_in_child(chrome_fd)?;
+                if let Some(chrome_fd) = chrome_lifetime_pipe.as_ref() {
+                    wire_lifetime_pipe_in_child(chrome_fd.as_raw_fd())?;
                 }
                 Ok(())
             });
@@ -1427,10 +1399,7 @@ fn try_launch_chrome_with_seed(
     #[cfg(windows)]
     let spawned = Child::spawn(chrome_path, &args, options.effectively_headless());
     #[cfg(unix)]
-    {
-        drop(cmd);
-        drop(chrome_lifetime_pipe);
-    }
+    drop(cmd);
     let mut child = spawned.map_err(|e| {
         cleanup_temp_dir(&temp_user_data_dir);
         LaunchAttemptError::Failed(if e.kind() == std::io::ErrorKind::NotFound {
@@ -1459,7 +1428,11 @@ fn try_launch_chrome_with_seed(
             cleanup_temp_dir(&temp_user_data_dir);
             let err_msg = chrome_launch_error(&error, &tail, sandboxed_chrome(chrome_path, &args));
             #[cfg(unix)]
-            if use_lifetime_pipe && pipe_fds_were_closed(&tail) {
+            if use_lifetime_pipe
+                && tail
+                    .iter()
+                    .any(|line| line.contains(PIPE_FDS_NOT_OPEN_ERROR))
+            {
                 return Err(LaunchAttemptError::PipeFdsClosed(err_msg));
             }
             return Err(LaunchAttemptError::Failed(err_msg));
@@ -2962,68 +2935,45 @@ exec sleep 60
         assert!(!alive, "a launch that timed out left Chrome {pid} running");
     }
 
-    /// Chrome must get descriptors 3 and 4 from the idle pipe and see EOF on
-    /// them when the daemon closes its end, so an orphaned browser exits alone.
     #[cfg(unix)]
     #[test]
     fn test_lifetime_pipe_wires_fds_3_and_4_cloexec_and_eof_on_close() {
         use std::os::unix::fs::PermissionsExt;
 
         let fixture = tempfile::tempdir().unwrap();
-        let markers = fixture.path().join("markers");
-        std::fs::create_dir(&markers).unwrap();
+        let eof_marker = fixture.path().join("eof");
         let executable = fixture.path().join("chrome");
         std::fs::write(
             &executable,
-            r#"#!/bin/sh
-set -eu
-for arg do
-    case "$arg" in
-        --user-data-dir=*) profile="${arg#*=}" ;;
-        --test-marker-dir=*) markers="${arg#*=}" ;;
-    esac
-done
-printf '' >&4
-printf 'open\n' > "$markers/open"
-printf '9222\n/devtools/browser/lifetime-pipe\n' > "$profile/DevToolsActivePort"
-cat <&3 > /dev/null
-printf 'eof\n' > "$markers/eof"
-"#,
+            format!(
+                "#!/bin/sh\nset -eu\nfor arg do\n  case \"$arg\" in --user-data-dir=*) profile=\"${{arg#*=}}\" ;; esac\ndone\nprintf '' >&4\nprintf '9222\\n/devtools/browser/pipe\\n' > \"$profile/DevToolsActivePort\"\ncat <&3 > /dev/null\nprintf 'eof\\n' > '{}'\n",
+                eof_marker.display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let options = LaunchOptions {
-            headless: true,
-            args: vec![format!("--test-marker-dir={}", markers.display())],
-            ..Default::default()
-        };
 
-        let mut chrome =
-            try_launch_chrome(&executable, &options, CHROME_STARTUP_ATTEMPTS[0]).unwrap();
+        let mut chrome = try_launch_chrome(
+            &executable,
+            &LaunchOptions {
+                headless: true,
+                ..Default::default()
+            },
+            CHROME_STARTUP_ATTEMPTS[0],
+        )
+        .unwrap();
 
-        assert!(chrome.is_lifetime_tied(), "the idle pipe was not held");
-        assert!(
-            markers.join("open").exists(),
-            "Chrome never had both pipe descriptors open"
-        );
+        assert!(chrome.is_lifetime_tied());
         let fd = chrome.lifetime_pipe.as_ref().unwrap().as_raw_fd();
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
         assert_ne!(
-            flags & libc::FD_CLOEXEC,
-            0,
-            "the daemon end must stay close-on-exec for Chrome children"
+            unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
+            0
         );
 
         chrome.wait_or_kill(Duration::from_secs(3));
-
-        assert!(
-            markers.join("eof").exists(),
-            "Chrome saw no EOF on the pipe and had to be killed"
-        );
+        assert!(eof_marker.exists(), "child did not see EOF on fd 3");
     }
 
-    /// A wrapper that closes descriptors 3 and 4 must not fail every launch:
-    /// the pipe is dropped and the launch is retried without it.
     #[cfg(unix)]
     #[test]
     fn test_lifetime_pipe_falls_back_when_wrapper_closes_fds() {
@@ -3033,75 +2983,23 @@ printf 'eof\n' > "$markers/eof"
         let executable = fixture.path().join("chrome");
         std::fs::write(
             &executable,
-            r#"#!/bin/sh
-set -eu
-for arg do
-    case "$arg" in --user-data-dir=*) profile="${arg#*=}" ;; esac
-done
-for arg do
-    if [ "$arg" = "--remote-debugging-pipe" ]; then
-        printf 'Remote debugging pipe file descriptors are not open.\n' >&2
-        exit 13
-    fi
-done
-printf '9222\n/devtools/browser/no-pipe\n' > "$profile/DevToolsActivePort"
-exec sleep 60
-"#,
+            "#!/bin/sh\nset -eu\npipe_count=0\nfor arg do\n  case \"$arg\" in\n    --user-data-dir=*) profile=\"${arg#*=}\" ;;\n    --remote-debugging-pipe|--remote-debugging-pipe=*) pipe_count=$((pipe_count + 1)) ;;\n  esac\ndone\nif [ \"$pipe_count\" -eq 1 ]; then\n  printf 'Remote debugging pipe file descriptors are not open.\\n' >&2\n  exit 13\nfi\n[ \"$pipe_count\" -eq 0 ] || exit 14\nprintf '9222\\n/devtools/browser/no-pipe\\n' > \"$profile/DevToolsActivePort\"\nexec sleep 60\n",
         )
         .unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let options = LaunchOptions {
-            headless: true,
-            ..Default::default()
-        };
 
-        let chrome = try_launch_chrome(&executable, &options, CHROME_STARTUP_ATTEMPTS[0])
-            .expect("a closed pipe must fall back to a launch without it");
+        let chrome = try_launch_chrome(
+            &executable,
+            &LaunchOptions {
+                headless: true,
+                args: vec!["--remote-debugging-pipe=cbor".to_string()],
+                ..Default::default()
+            },
+            CHROME_STARTUP_ATTEMPTS[0],
+        )
+        .expect("closed pipe fds must fall back to port-only launch");
 
-        assert!(!chrome.is_lifetime_tied(), "the retry kept the pipe");
-        assert!(
-            !chrome
-                .launch_args()
-                .iter()
-                .any(|a| a == "--remote-debugging-pipe"),
-            "the retry kept the pipe switch"
-        );
-        assert!(chrome.ws_url.ends_with("/devtools/browser/no-pipe"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_attach_lifetime_pipe_arg_places_and_deduplicates_switch() {
-        let mut args = vec![
-            "--remote-debugging-port=0".to_string(),
-            "--remote-debugging-pipe".to_string(),
-            "--no-first-run".to_string(),
-            "--remote-debugging-pipe=cbor".to_string(),
-        ];
-        attach_lifetime_pipe_arg(&mut args);
-        assert_eq!(
-            args,
-            vec![
-                "--remote-debugging-port=0".to_string(),
-                "--remote-debugging-pipe".to_string(),
-                "--no-first-run".to_string(),
-            ]
-        );
-
-        let mut without_port = vec!["--no-first-run".to_string()];
-        attach_lifetime_pipe_arg(&mut without_port);
-        assert_eq!(
-            without_port,
-            vec![
-                "--remote-debugging-pipe".to_string(),
-                "--no-first-run".to_string(),
-            ]
-        );
-        assert!(pipe_fds_were_closed(&[
-            "some warning".to_string(),
-            "Remote debugging pipe file descriptors are not open".to_string(),
-        ]));
-        assert!(!pipe_fds_were_closed(&["some warning".to_string()]));
+        assert!(!chrome.is_lifetime_tied());
     }
 
     /// Reporting a failed launch must not wait on a reader that never finishes.

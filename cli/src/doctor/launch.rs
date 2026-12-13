@@ -113,16 +113,15 @@ pub(super) fn check(checks: &mut Vec<Check>, opts: &DoctorOptions) {
         "headless": true,
     });
     match send_json(launch_cmd, &session) {
-        Ok(warning) => {
-            if let Some(warning) = warning {
-                checks.push(Check::new(
-                    "launch.warning",
-                    category,
-                    Status::Warn,
-                    warning,
-                ));
-            }
+        Ok(Some(warning)) => {
+            checks.push(Check::new(
+                "launch.warning",
+                category,
+                Status::Warn,
+                warning,
+            ));
         }
+        Ok(None) => {}
         Err(e) => {
             checks.push(
                 Check::new(

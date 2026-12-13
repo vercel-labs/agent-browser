@@ -71,9 +71,7 @@ Use `--headed` to show Chrome on the interactive desktop. Sessions with extensio
 
 ## Process lifetime
 
-Chrome that agent-browser launches exits when its daemon exits, flushing profile state such as cookies instead of leaving orphaned processes or stale profile locks.
-
-On Linux and macOS, agent-browser passes `--remote-debugging-pipe` alongside the WebSocket debugging port and holds that pipe open without sending CDP traffic over it, so the kernel closes the pipe and Chrome shuts down cleanly when the daemon exits or is killed. On Windows, Chrome runs inside a Job Object that terminates the browser tree when the daemon exits.
+On Linux and macOS, agent-browser passes `--remote-debugging-pipe` alongside the WebSocket debugging port and holds that pipe open without sending CDP traffic over it, so the kernel closes the pipe and Chrome shuts down cleanly (flushing profile state such as cookies) when the daemon exits or is killed. On Windows, Chrome runs inside a Job Object that terminates the browser tree when the daemon exits.
 
 Browsers attached with `--cdp` or `--auto-connect`, cloud providers, and non-Chrome engines are unaffected. If a custom `--executable-path` wrapper closes inherited file descriptors 3 and 4, launch falls back to port-only mode and reports a warning.
 
