@@ -2,8 +2,12 @@
 use super::windows_process::Child;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 #[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::{Child, Command, Stdio};
@@ -22,6 +26,10 @@ pub struct ChromeProcess {
     /// On Unix, the process group ID used to kill the entire Chrome process tree.
     #[cfg(unix)]
     pgid: Option<i32>,
+    /// Daemon end of the idle DevTools pipe (`--remote-debugging-pipe`), held
+    /// open with `FD_CLOEXEC` so Chrome exits cleanly if the daemon dies.
+    #[cfg(unix)]
+    lifetime_pipe: Option<OwnedFd>,
     /// Final argv passed to Chrome (including launch mutators), checked by
     /// `poppy join` so raw TLS/proxy switches cannot bypass its refusals.
     launch_args: Vec<String>,
@@ -134,6 +142,19 @@ impl ChromeProcess {
         self.child.id()
     }
 
+    /// Reports whether this Chrome process's lifetime is tied to the daemon
+    /// via an idle DevTools pipe (Unix) or Job Object (Windows).
+    pub fn is_lifetime_tied(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.lifetime_pipe.is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+
     #[cfg(all(test, not(unix)))]
     pub fn for_test(child: Child) -> Self {
         Self {
@@ -157,6 +178,7 @@ impl ChromeProcess {
             temp_user_data_dir: None,
             temp_nss_home: None,
             pgid,
+            lifetime_pipe: None,
             launch_args: Vec::new(),
             #[cfg(target_os = "linux")]
             xvfb: None,
@@ -169,6 +191,9 @@ impl ChromeProcess {
     /// and try again.
     pub fn kill_and_wait(&mut self) -> Result<(), String> {
         let mut errors: Vec<String> = Vec::new();
+
+        #[cfg(unix)]
+        drop(self.lifetime_pipe.take());
 
         // A child that already exited is reaped below. Its process group can
         // still hold helper processes, so the group checks run either way.
@@ -210,6 +235,8 @@ impl ChromeProcess {
     }
 
     pub fn kill(&mut self) {
+        #[cfg(unix)]
+        drop(self.lifetime_pipe.take());
         let _ = self.child.kill();
         // On Unix, kill the entire process group to ensure Chrome helper
         // processes (GPU, renderer, utility, crashpad) are also terminated.
@@ -239,6 +266,8 @@ impl ChromeProcess {
     /// falling back to kill() if it doesn't exit within the timeout.
     /// This allows Chrome to flush cookies and other state to the user-data-dir.
     pub fn wait_or_kill(&mut self, timeout: Duration) {
+        #[cfg(unix)]
+        drop(self.lifetime_pipe.take());
         let start = std::time::Instant::now();
         let poll_interval = Duration::from_millis(50);
 
@@ -1138,25 +1167,154 @@ pub fn launch_chrome(
     Err(error_code::ensure_code(last_err, "driver_failed_to_start"))
 }
 
+#[cfg(unix)]
+const REMOTE_DEBUGGING_PIPE_ARG: &str = "--remote-debugging-pipe";
+#[cfg(unix)]
+const PIPE_FDS_NOT_OPEN_ERROR: &str = "Remote debugging pipe file descriptors are not open";
+
+/// Adds the single `--remote-debugging-pipe` switch the idle pipe needs, right
+/// after the port switch so the DevTools switches stay together.
+#[cfg(unix)]
+fn attach_lifetime_pipe_arg(args: &mut Vec<String>) {
+    args.retain(|arg| {
+        arg != REMOTE_DEBUGGING_PIPE_ARG && !arg.starts_with("--remote-debugging-pipe=")
+    });
+    let index = args
+        .iter()
+        .position(|arg| arg == "--remote-debugging-port=0")
+        .map_or(0, |index| index + 1);
+    args.insert(index, REMOTE_DEBUGGING_PIPE_ARG.to_string());
+}
+
+/// Reports whether Chrome refused to start because its DevTools pipe
+/// descriptors were closed.
+#[cfg(unix)]
+fn pipe_fds_were_closed(stderr_lines: &[String]) -> bool {
+    stderr_lines
+        .iter()
+        .any(|line| line.contains(PIPE_FDS_NOT_OPEN_ERROR))
+}
+
+/// Moves a descriptor above stdio (0, 1, 2) so Rust's stdio setup cannot
+/// overwrite it before `pre_exec` wires descriptors 3 and 4.
+#[cfg(unix)]
+fn ensure_above_stdio(fd: OwnedFd) -> std::io::Result<OwnedFd> {
+    if fd.as_raw_fd() > libc::STDERR_FILENO {
+        return Ok(fd);
+    }
+    let duplicated = unsafe {
+        libc::fcntl(
+            fd.as_raw_fd(),
+            libc::F_DUPFD_CLOEXEC,
+            libc::STDERR_FILENO + 1,
+        )
+    };
+    if duplicated == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(duplicated) })
+}
+
+/// Creates the idle DevTools pipe that ties Chrome's lifetime to the daemon,
+/// returning the daemon end first and the end Chrome inherits second.
+#[cfg(unix)]
+fn create_lifetime_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let (daemon_end, chrome_end) = UnixStream::pair()?;
+    let chrome_end = ensure_above_stdio(OwnedFd::from(chrome_end))?;
+    Ok((OwnedFd::from(daemon_end), chrome_end))
+}
+
+/// Duplicates Chrome's pipe end onto descriptors 3 and 4 in the forked child
+/// and clears `FD_CLOEXEC` so the exec'd browser keeps them open. The clear is
+/// mandatory because `dup2(n, n)` keeps the flag; only call this between
+/// `fork` and `exec`, where `dup2` and `fcntl` are safe.
+#[cfg(unix)]
+unsafe fn wire_lifetime_pipe_in_child(chrome_fd: libc::c_int) -> std::io::Result<()> {
+    for target_fd in [3, 4] {
+        loop {
+            if libc::dup2(chrome_fd, target_fd) != -1 {
+                break;
+            }
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EINTR) {
+                return Err(error);
+            }
+        }
+        if libc::fcntl(target_fd, libc::F_SETFD, 0) == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Why a single Chrome launch attempt failed, so a wrapper that closes the
+/// idle pipe descriptors can be retried without them.
+enum LaunchAttemptError {
+    #[cfg(unix)]
+    PipeFdsClosed(String),
+    Failed(String),
+}
+
+impl LaunchAttemptError {
+    /// The message reported to the caller for a failed attempt.
+    fn into_message(self) -> String {
+        match self {
+            #[cfg(unix)]
+            Self::PipeFdsClosed(message) => message,
+            Self::Failed(message) => message,
+        }
+    }
+}
+
 fn try_launch_chrome(
     chrome_path: &Path,
     options: &LaunchOptions,
     startup_budget: Duration,
 ) -> Result<ChromeProcess, String> {
-    try_launch_chrome_with_seed(chrome_path, options, cfg!(windows), startup_budget)
+    #[cfg(unix)]
+    let started = std::time::Instant::now();
+    let attempt = try_launch_chrome_with_seed(
+        chrome_path,
+        options,
+        cfg!(windows),
+        cfg!(unix),
+        startup_budget,
+    );
+    match attempt {
+        Ok(process) => Ok(process),
+        #[cfg(unix)]
+        Err(LaunchAttemptError::PipeFdsClosed(first_err)) => {
+            let remaining = startup_budget.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(first_err);
+            }
+            try_launch_chrome_with_seed(chrome_path, options, false, false, remaining)
+                .map_err(LaunchAttemptError::into_message)
+        }
+        Err(error) => Err(error.into_message()),
+    }
 }
 
 fn try_launch_chrome_with_seed(
     chrome_path: &Path,
     options: &LaunchOptions,
     seed_local_state: bool,
+    use_lifetime_pipe: bool,
     startup_budget: Duration,
-) -> Result<ChromeProcess, String> {
+) -> Result<ChromeProcess, LaunchAttemptError> {
+    #[cfg(not(unix))]
+    let _ = use_lifetime_pipe;
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let ChromeArgs {
-        args,
+        mut args,
         user_data_dir,
         temp_user_data_dir,
-    } = build_chrome_args(options)?;
+    } = build_chrome_args(options).map_err(LaunchAttemptError::Failed)?;
+
+    #[cfg(unix)]
+    if use_lifetime_pipe {
+        attach_lifetime_pipe_arg(&mut args);
+    }
 
     let cleanup_temp_dir = |dir: &Option<PathBuf>| {
         if let Some(ref d) = dir {
@@ -1167,7 +1325,7 @@ fn try_launch_chrome_with_seed(
     if seed_local_state {
         if let Err(error) = prepare_profile_local_state(&user_data_dir) {
             cleanup_temp_dir(&temp_user_data_dir);
-            return Err(error);
+            return Err(LaunchAttemptError::Failed(error));
         }
     }
 
@@ -1189,7 +1347,7 @@ fn try_launch_chrome_with_seed(
         Ok(home) => home,
         Err(error) => {
             cleanup_temp_dir(&temp_user_data_dir);
-            return Err(error);
+            return Err(LaunchAttemptError::Failed(error));
         }
     };
     #[cfg(not(target_os = "linux"))]
@@ -1197,6 +1355,25 @@ fn try_launch_chrome_with_seed(
 
     #[cfg(target_os = "linux")]
     let xvfb = maybe_start_xvfb(options);
+
+    #[cfg(unix)]
+    let (mut daemon_lifetime_pipe, chrome_lifetime_pipe): (Option<OwnedFd>, Option<OwnedFd>) =
+        if use_lifetime_pipe {
+            match create_lifetime_pipe() {
+                Ok((daemon_end, chrome_end)) => (Some(daemon_end), Some(chrome_end)),
+                Err(error) => {
+                    cleanup_temp_dir(&temp_user_data_dir);
+                    return Err(LaunchAttemptError::Failed(format!(
+                        "Failed to create the idle DevTools pipe: {error}"
+                    )));
+                }
+            }
+        } else {
+            (None, None)
+        };
+
+    #[cfg(unix)]
+    let chrome_pipe_fd = chrome_lifetime_pipe.as_ref().map(AsRawFd::as_raw_fd);
 
     #[cfg(not(windows))]
     let mut cmd = Command::new(chrome_path);
@@ -1233,9 +1410,12 @@ fn try_launch_chrome_with_seed(
         // SAFETY: pre_exec runs between fork() and exec() in the child.
         // setpgid is async-signal-safe.
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 if libc::setpgid(0, 0) != 0 {
                     return Err(std::io::Error::last_os_error());
+                }
+                if let Some(chrome_fd) = chrome_pipe_fd {
+                    wire_lifetime_pipe_in_child(chrome_fd)?;
                 }
                 Ok(())
             });
@@ -1246,16 +1426,21 @@ fn try_launch_chrome_with_seed(
     let spawned = cmd.spawn();
     #[cfg(windows)]
     let spawned = Child::spawn(chrome_path, &args, options.effectively_headless());
+    #[cfg(unix)]
+    {
+        drop(cmd);
+        drop(chrome_lifetime_pipe);
+    }
     let mut child = spawned.map_err(|e| {
         cleanup_temp_dir(&temp_user_data_dir);
-        if e.kind() == std::io::ErrorKind::NotFound {
+        LaunchAttemptError::Failed(if e.kind() == std::io::ErrorKind::NotFound {
             format!(
                 "engine_not_installed: Chrome not found at {:?}: {}",
                 chrome_path, e
             )
         } else {
             format!("Failed to launch Chrome at {:?}: {}", chrome_path, e)
-        }
+        })
     })?;
 
     let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
@@ -1267,14 +1452,17 @@ fn try_launch_chrome_with_seed(
     let ws_url = match wait_for_devtools_endpoint(&mut child, &user_data_dir, &ws_rx, deadline) {
         Ok(url) => url,
         Err(error) => {
+            #[cfg(unix)]
+            drop(daemon_lifetime_pipe.take());
             terminate_launched_chrome(&mut child);
             let tail = collect_stderr_tail(&ws_rx, &stderr_tail, STDERR_DRAIN_GRACE);
             cleanup_temp_dir(&temp_user_data_dir);
-            return Err(chrome_launch_error(
-                &error,
-                &tail,
-                sandboxed_chrome(chrome_path, &args),
-            ));
+            let err_msg = chrome_launch_error(&error, &tail, sandboxed_chrome(chrome_path, &args));
+            #[cfg(unix)]
+            if use_lifetime_pipe && pipe_fds_were_closed(&tail) {
+                return Err(LaunchAttemptError::PipeFdsClosed(err_msg));
+            }
+            return Err(LaunchAttemptError::Failed(err_msg));
         }
     };
 
@@ -1293,6 +1481,8 @@ fn try_launch_chrome_with_seed(
         temp_nss_home,
         #[cfg(unix)]
         pgid,
+        #[cfg(unix)]
+        lifetime_pipe: daemon_lifetime_pipe,
         launch_args: args,
         #[cfg(target_os = "linux")]
         xvfb,
@@ -2772,6 +2962,148 @@ exec sleep 60
         assert!(!alive, "a launch that timed out left Chrome {pid} running");
     }
 
+    /// Chrome must get descriptors 3 and 4 from the idle pipe and see EOF on
+    /// them when the daemon closes its end, so an orphaned browser exits alone.
+    #[cfg(unix)]
+    #[test]
+    fn test_lifetime_pipe_wires_fds_3_and_4_cloexec_and_eof_on_close() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let markers = fixture.path().join("markers");
+        std::fs::create_dir(&markers).unwrap();
+        let executable = fixture.path().join("chrome");
+        std::fs::write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+for arg do
+    case "$arg" in
+        --user-data-dir=*) profile="${arg#*=}" ;;
+        --test-marker-dir=*) markers="${arg#*=}" ;;
+    esac
+done
+printf '' >&4
+printf 'open\n' > "$markers/open"
+printf '9222\n/devtools/browser/lifetime-pipe\n' > "$profile/DevToolsActivePort"
+cat <&3 > /dev/null
+printf 'eof\n' > "$markers/eof"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let options = LaunchOptions {
+            headless: true,
+            args: vec![format!("--test-marker-dir={}", markers.display())],
+            ..Default::default()
+        };
+
+        let mut chrome =
+            try_launch_chrome(&executable, &options, CHROME_STARTUP_ATTEMPTS[0]).unwrap();
+
+        assert!(chrome.is_lifetime_tied(), "the idle pipe was not held");
+        assert!(
+            markers.join("open").exists(),
+            "Chrome never had both pipe descriptors open"
+        );
+        let fd = chrome.lifetime_pipe.as_ref().unwrap().as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert_ne!(
+            flags & libc::FD_CLOEXEC,
+            0,
+            "the daemon end must stay close-on-exec for Chrome children"
+        );
+
+        chrome.wait_or_kill(Duration::from_secs(3));
+
+        assert!(
+            markers.join("eof").exists(),
+            "Chrome saw no EOF on the pipe and had to be killed"
+        );
+    }
+
+    /// A wrapper that closes descriptors 3 and 4 must not fail every launch:
+    /// the pipe is dropped and the launch is retried without it.
+    #[cfg(unix)]
+    #[test]
+    fn test_lifetime_pipe_falls_back_when_wrapper_closes_fds() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let executable = fixture.path().join("chrome");
+        std::fs::write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+for arg do
+    case "$arg" in --user-data-dir=*) profile="${arg#*=}" ;; esac
+done
+for arg do
+    if [ "$arg" = "--remote-debugging-pipe" ]; then
+        printf 'Remote debugging pipe file descriptors are not open.\n' >&2
+        exit 13
+    fi
+done
+printf '9222\n/devtools/browser/no-pipe\n' > "$profile/DevToolsActivePort"
+exec sleep 60
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let options = LaunchOptions {
+            headless: true,
+            ..Default::default()
+        };
+
+        let chrome = try_launch_chrome(&executable, &options, CHROME_STARTUP_ATTEMPTS[0])
+            .expect("a closed pipe must fall back to a launch without it");
+
+        assert!(!chrome.is_lifetime_tied(), "the retry kept the pipe");
+        assert!(
+            !chrome
+                .launch_args()
+                .iter()
+                .any(|a| a == "--remote-debugging-pipe"),
+            "the retry kept the pipe switch"
+        );
+        assert!(chrome.ws_url.ends_with("/devtools/browser/no-pipe"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_attach_lifetime_pipe_arg_places_and_deduplicates_switch() {
+        let mut args = vec![
+            "--remote-debugging-port=0".to_string(),
+            "--remote-debugging-pipe".to_string(),
+            "--no-first-run".to_string(),
+            "--remote-debugging-pipe=cbor".to_string(),
+        ];
+        attach_lifetime_pipe_arg(&mut args);
+        assert_eq!(
+            args,
+            vec![
+                "--remote-debugging-port=0".to_string(),
+                "--remote-debugging-pipe".to_string(),
+                "--no-first-run".to_string(),
+            ]
+        );
+
+        let mut without_port = vec!["--no-first-run".to_string()];
+        attach_lifetime_pipe_arg(&mut without_port);
+        assert_eq!(
+            without_port,
+            vec![
+                "--remote-debugging-pipe".to_string(),
+                "--no-first-run".to_string(),
+            ]
+        );
+        assert!(pipe_fds_were_closed(&[
+            "some warning".to_string(),
+            "Remote debugging pipe file descriptors are not open".to_string(),
+        ]));
+        assert!(!pipe_fds_were_closed(&["some warning".to_string()]));
+    }
+
     /// Reporting a failed launch must not wait on a reader that never finishes.
     #[test]
     fn stderr_tail_collection_is_bounded_without_a_reader() {
@@ -3289,6 +3621,7 @@ exec sleep 60
             &dir.path().join("unavailable-browser"),
             &options,
             true,
+            false,
             CHROME_STARTUP_ATTEMPTS[0],
         );
         assert!(result.is_err());
@@ -3310,10 +3643,12 @@ exec sleep 60
             &dir.path().join("unavailable-browser"),
             &options,
             true,
+            false,
             CHROME_STARTUP_ATTEMPTS[0],
         )
         .err()
-        .expect("profile initialization should fail before spawning");
+        .expect("profile initialization should fail before spawning")
+        .into_message();
         assert!(
             error.contains("Failed to initialize Windows Chrome profile"),
             "unexpected error: {error}"
@@ -3331,6 +3666,7 @@ exec sleep 60
         let result = try_launch_chrome_with_seed(
             &dir.path().join("unavailable-browser"),
             &options,
+            false,
             false,
             CHROME_STARTUP_ATTEMPTS[0],
         );
@@ -3856,6 +4192,8 @@ exec sleep 60
                 temp_nss_home: None,
                 #[cfg(unix)]
                 pgid: None,
+                #[cfg(unix)]
+                lifetime_pipe: None,
                 launch_args: Vec::new(),
                 #[cfg(target_os = "linux")]
                 xvfb: None,

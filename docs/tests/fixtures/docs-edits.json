@@ -636,6 +636,14 @@
       {
         "from": "pnpm install\npnpm build\npnpm build:native\n./bin/agent-browser install\npnpm link --global",
         "to": "pnpm install\npnpm build:source\npnpm link --global\nagent-browser install"
+      },
+      {
+        "from": "<tr><td>Chrome</td><td>Chrome install path and version, cache dir, Puppeteer fallback, user-data dir and profile count, optional <code>lightpanda</code> engine</td></tr>",
+        "to": "<tr><td>Chrome</td><td>Chrome install path and version, process lifetime binding, cache dir, Puppeteer fallback, user-data dir and profile count, optional <code>lightpanda</code> engine</td></tr>"
+      },
+      {
+        "from": "Chrome install path and version, cache dir, Puppeteer fallback, user-data dir and profile count, optional lightpanda engine",
+        "to": "Chrome install path and version, process lifetime binding, cache dir, Puppeteer fallback, user-data dir and profile count, optional lightpanda engine"
       }
     ],
     "/dashboard": [

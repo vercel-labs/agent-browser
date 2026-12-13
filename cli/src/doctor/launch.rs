@@ -112,17 +112,29 @@ pub(super) fn check(checks: &mut Vec<Check>, opts: &DoctorOptions) {
         "action": "launch",
         "headless": true,
     });
-    if let Err(e) = send_json(launch_cmd, &session) {
-        checks.push(
-            Check::new(
-                "launch.launch",
-                category,
-                Status::Fail,
-                format!("Browser launch failed: {}", e),
-            )
-            .with_fix("agent-browser install   # or check --debug output"),
-        );
-        return;
+    match send_json(launch_cmd, &session) {
+        Ok(warning) => {
+            if let Some(warning) = warning {
+                checks.push(Check::new(
+                    "launch.warning",
+                    category,
+                    Status::Warn,
+                    warning,
+                ));
+            }
+        }
+        Err(e) => {
+            checks.push(
+                Check::new(
+                    "launch.launch",
+                    category,
+                    Status::Fail,
+                    format!("Browser launch failed: {}", e),
+                )
+                .with_fix("agent-browser install   # or check --debug output"),
+            );
+            return;
+        }
     }
 
     let open_cmd = json!({
@@ -167,11 +179,11 @@ pub(super) fn check(checks: &mut Vec<Check>, opts: &DoctorOptions) {
     }
 }
 
-fn send_json(cmd: Value, session: &str) -> Result<(), String> {
+fn send_json(cmd: Value, session: &str) -> Result<Option<String>, String> {
     match send_command(cmd, session) {
         Ok(resp) => {
             if resp.success {
-                Ok(())
+                Ok(resp.warning)
             } else {
                 Err(resp.error.unwrap_or_else(|| "unknown error".to_string()))
             }

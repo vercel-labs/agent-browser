@@ -88,6 +88,10 @@ pub(super) fn check(checks: &mut Vec<Check>) {
         }
     }
 
+    if let Some(check) = chrome_lifetime_check(env::var("AGENT_BROWSER_ENGINE").ok().as_deref()) {
+        checks.push(check);
+    }
+
     if let Ok(engine) = env::var("AGENT_BROWSER_ENGINE") {
         if engine == "lightpanda" {
             // Best-effort PATH lookup; absence is FAIL only when the user
@@ -150,6 +154,38 @@ pub(super) fn check(checks: &mut Vec<Check>) {
                 );
             }
         }
+    }
+}
+
+/// Returns the informational check describing how daemon-launched Chrome's
+/// lifetime is tied to its daemon, omitted for non-Chrome engines.
+fn chrome_lifetime_check(engine: Option<&str>) -> Option<Check> {
+    if let Some(engine) = engine {
+        if !engine.is_empty() && engine != "chrome" {
+            return None;
+        }
+    }
+    #[cfg(unix)]
+    {
+        Some(Check::new(
+            "chrome.lifetime",
+            "Chrome",
+            Status::Info,
+            "Daemon-launched Chrome exits when its daemon dies (idle CDP pipe)",
+        ))
+    }
+    #[cfg(windows)]
+    {
+        Some(Check::new(
+            "chrome.lifetime",
+            "Chrome",
+            Status::Info,
+            "Daemon-launched Chrome exits when its daemon dies (Job Object)",
+        ))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
     }
 }
 
@@ -333,5 +369,28 @@ mod tests {
             run_version_command(cmd, std::time::Duration::from_secs(5)).as_deref(),
             Some("Google Chrome 150.0.0.0")
         );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn lifetime_check_reports_the_chrome_tie_for_chrome_engines() {
+        for engine in [None, Some(""), Some("chrome")] {
+            let check = chrome_lifetime_check(engine)
+                .unwrap_or_else(|| panic!("expected a lifetime check for {:?}", engine));
+            assert_eq!(check.id, "chrome.lifetime");
+            assert_eq!(check.category, "Chrome");
+            assert_eq!(check.status, Status::Info);
+        }
+    }
+
+    #[test]
+    fn lifetime_check_is_omitted_for_other_engines() {
+        for engine in ["lightpanda", "firefox", "obscura"] {
+            assert!(
+                chrome_lifetime_check(Some(engine)).is_none(),
+                "expected no lifetime check for {}",
+                engine
+            );
+        }
     }
 }

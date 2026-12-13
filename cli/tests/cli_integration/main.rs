@@ -1,6 +1,8 @@
 mod action_policy_cli;
 mod allowed_domains_cli;
 mod batch_cli;
+#[cfg(unix)]
+mod chrome_lifetime_cli;
 mod daemon_acquire_cli;
 mod dashboard_cli;
 mod doctor_cli;
