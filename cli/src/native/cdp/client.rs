@@ -20,6 +20,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::Connector;
 
+use super::stealth::{self, Route, StealthAttach};
 use super::types::{CdpCommand, CdpError, CdpEvent, CdpMessage};
 
 pub(crate) const DEFAULT_CDP_COMMAND_TIMEOUT_SECS: u64 = 30;
@@ -566,6 +567,9 @@ pub struct CdpClient {
     /// input dispatch, and device-metrics updates while screenshot-mode
     /// recording is active. `None` when no screenshot-mode recording is running.
     screenshot_gate: ScreenshotGateSlot,
+    /// Opt-in stealth attach: withholds `Runtime.enable` and evaluates in an
+    /// isolated world. Off unless [`CdpClient::set_stealth_attach`] turns it on.
+    stealth: StealthAttach,
 }
 
 struct ScreenshotGateState {
@@ -1102,6 +1106,7 @@ impl CdpClient {
             detached_sessions,
             crashed_sessions,
             screenshot_gate,
+            stealth: StealthAttach::default(),
         })
     }
 
@@ -1284,7 +1289,114 @@ impl CdpClient {
         self.close_complete.store(true, Ordering::SeqCst);
     }
 
+    /// Turns stealth attach on or off for this connection. While it is on,
+    /// `Runtime.enable` is answered locally instead of being sent, and
+    /// `Runtime.evaluate` and `DOM.resolveNode` calls that name no execution
+    /// context run in an isolated world of the target's main frame. Console
+    /// and exception events stay off as a result. See [`super::stealth`].
+    pub fn set_stealth_attach(&self, enabled: bool) {
+        self.stealth.set_enabled(enabled);
+    }
+
+    pub fn stealth_attach(&self) -> bool {
+        self.stealth.is_enabled()
+    }
+
     pub async fn send_command(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        session_id: Option<&str>,
+    ) -> Result<Value, String> {
+        if self.stealth.is_enabled() {
+            match stealth::route(method, params.as_ref()) {
+                Route::Suppress => return Ok(Value::Object(Default::default())),
+                Route::Isolate(field) => {
+                    // Boxed so the rarely used stealth path does not grow every
+                    // future that awaits a command.
+                    return Box::pin(
+                        self.send_in_isolated_world(method, params, session_id, field),
+                    )
+                    .await;
+                }
+                Route::Forward => {}
+            }
+        }
+        self.send_command_unrouted(method, params, session_id).await
+    }
+
+    /// Sends `method` with `field` naming the isolated world of the session's
+    /// main frame, creating the world when the frame's document has none yet.
+    /// A target without the Page domain (a worker) has no isolated worlds, so
+    /// the command goes out unchanged there. Any other failure to find the
+    /// frame is returned rather than falling back to the main world.
+    async fn send_in_isolated_world(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        session_id: Option<&str>,
+        field: &str,
+    ) -> Result<Value, String> {
+        let session = session_id.unwrap_or_default();
+        let mut retried = false;
+        loop {
+            let tree = match self
+                .send_command_unrouted("Page.getFrameTree", None, session_id)
+                .await
+            {
+                Ok(tree) => tree,
+                Err(error) if stealth::is_missing_method_error(&error) => {
+                    return self.send_command_unrouted(method, params, session_id).await
+                }
+                Err(error) => return Err(error),
+            };
+            let Some((frame_id, loader_id)) = stealth::main_frame(&tree) else {
+                return self.send_command_unrouted(method, params, session_id).await;
+            };
+            let context_id = match self.stealth.world_for(session, &frame_id, &loader_id) {
+                Some(id) => id,
+                None => {
+                    let world = self
+                        .send_command_unrouted(
+                            "Page.createIsolatedWorld",
+                            Some(stealth::create_world_params(&frame_id)),
+                            session_id,
+                        )
+                        .await?;
+                    let id = world
+                        .get("executionContextId")
+                        .and_then(Value::as_i64)
+                        .ok_or_else(|| {
+                            format!("Could not create an isolated world for frame {frame_id}")
+                        })?;
+                    self.stealth.remember(
+                        session,
+                        stealth::World {
+                            frame_id,
+                            loader_id,
+                            context_id: id,
+                        },
+                    );
+                    id
+                }
+            };
+            let routed = stealth::with_context(params.clone(), field, context_id);
+            match self
+                .send_command_unrouted(method, Some(routed), session_id)
+                .await
+            {
+                Err(error) if !retried && stealth::is_stale_context_error(&error) => {
+                    // The document changed between the frame tree read and the
+                    // call; look the frame up again and use a fresh world.
+                    self.stealth.forget(session);
+                    retried = true;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    async fn send_command_unrouted(
         &self,
         method: &str,
         params: Option<Value>,
@@ -4393,6 +4505,258 @@ mod tests {
             started.elapsed()
         );
 
+        server.abort();
+    }
+
+    /// A mock page target for stealth attach tests. It records every command
+    /// that reaches the socket, answers `Page.getFrameTree` with the loader id
+    /// the test sets, hands out a new isolated world id per
+    /// `Page.createIsolatedWorld`, and fails `Runtime.evaluate` on a context id
+    /// listed as destroyed.
+    async fn spawn_stealth_target(
+        loader: Arc<std::sync::Mutex<String>>,
+        destroyed: Arc<std::sync::Mutex<Vec<i64>>>,
+    ) -> (
+        String,
+        Arc<std::sync::Mutex<Vec<Value>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let seen: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+        let log = seen.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut next_world = 100;
+            while let Some(Ok(message)) = ws.next().await {
+                let Ok(text) = message.into_text() else {
+                    continue;
+                };
+                let Ok(command) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                log.lock().unwrap().push(command.clone());
+                let reply = match command["method"].as_str().unwrap_or_default() {
+                    "Page.getFrameTree" if command["sessionId"] == "WORKER" => {
+                        json!({ "id": command["id"], "error": {
+                            "code": -32601,
+                            "message": "'Page.getFrameTree' wasn't found"
+                        } })
+                    }
+                    "Page.getFrameTree" => json!({ "id": command["id"], "result": {
+                        "frameTree": { "frame": {
+                            "id": "MAIN",
+                            "loaderId": loader.lock().unwrap().clone(),
+                        } }
+                    } }),
+                    "Page.createIsolatedWorld" => {
+                        next_world += 1;
+                        json!({ "id": command["id"], "result": { "executionContextId": next_world } })
+                    }
+                    "Runtime.evaluate"
+                        if command["params"]["contextId"]
+                            .as_i64()
+                            .is_some_and(|id| destroyed.lock().unwrap().contains(&id)) =>
+                    {
+                        json!({ "id": command["id"], "error": {
+                            "code": -32000,
+                            "message": "Cannot find context with specified id"
+                        } })
+                    }
+                    "Runtime.evaluate" => json!({ "id": command["id"], "result": {
+                        "result": { "type": "number", "value": command["params"]["contextId"] }
+                    } }),
+                    _ => json!({ "id": command["id"], "result": {} }),
+                };
+                if ws.send(Message::Text(reply.to_string())).await.is_err() {
+                    break;
+                }
+            }
+        });
+        (url, seen, server)
+    }
+
+    fn methods(seen: &std::sync::Mutex<Vec<Value>>) -> Vec<String> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .map(|command| command["method"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn stealth_attach_never_sends_runtime_enable() {
+        let loader = Arc::new(std::sync::Mutex::new("L1".to_string()));
+        let (url, seen, server) = spawn_stealth_target(loader, Arc::default()).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        client.set_stealth_attach(true);
+
+        let result = client
+            .send_command_no_params("Runtime.enable", Some("S1"))
+            .await
+            .unwrap();
+        assert_eq!(result, json!({}));
+        client
+            .send_command_no_params("Page.enable", Some("S1"))
+            .await
+            .unwrap();
+        assert_eq!(methods(&seen), vec!["Page.enable"]);
+
+        client.close().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stealth_attach_evaluates_in_a_reused_isolated_world() {
+        let loader = Arc::new(std::sync::Mutex::new("L1".to_string()));
+        let (url, seen, server) = spawn_stealth_target(loader.clone(), Arc::default()).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        client.set_stealth_attach(true);
+
+        let eval = || {
+            client.send_command(
+                "Runtime.evaluate",
+                Some(json!({ "expression": "1", "returnByValue": true })),
+                Some("S1"),
+            )
+        };
+        assert_eq!(eval().await.unwrap()["result"]["value"], 101);
+        assert_eq!(eval().await.unwrap()["result"]["value"], 101);
+
+        // A new document has a new loader id and needs a new world.
+        *loader.lock().unwrap() = "L2".to_string();
+        assert_eq!(eval().await.unwrap()["result"]["value"], 102);
+
+        let created = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|command| command["method"] == "Page.createIsolatedWorld")
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(created.len(), 2);
+        assert_eq!(created[0]["params"]["frameId"], "MAIN");
+        assert_eq!(created[0]["sessionId"], "S1");
+
+        // An explicit context is the caller's choice and goes out unchanged.
+        let explicit = client
+            .send_command(
+                "Runtime.evaluate",
+                Some(json!({ "expression": "1", "contextId": 7 })),
+                Some("S1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(explicit["result"]["value"], 7);
+        assert!(!methods(&seen).contains(&"Runtime.enable".to_string()));
+
+        client.close().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stealth_attach_resolves_nodes_in_the_isolated_world() {
+        let loader = Arc::new(std::sync::Mutex::new("L1".to_string()));
+        let (url, seen, server) = spawn_stealth_target(loader, Arc::default()).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        client.set_stealth_attach(true);
+
+        client
+            .send_command(
+                "DOM.resolveNode",
+                Some(json!({ "backendNodeId": 5 })),
+                Some("S1"),
+            )
+            .await
+            .unwrap();
+        let resolve = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|command| command["method"] == "DOM.resolveNode")
+            .cloned()
+            .unwrap();
+        assert_eq!(resolve["params"]["backendNodeId"], 5);
+        assert_eq!(resolve["params"]["executionContextId"], 101);
+
+        client.close().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stealth_attach_replaces_a_destroyed_world_once() {
+        let loader = Arc::new(std::sync::Mutex::new("L1".to_string()));
+        let destroyed: Arc<std::sync::Mutex<Vec<i64>>> = Arc::default();
+        let (url, _seen, server) = spawn_stealth_target(loader, destroyed.clone()).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        client.set_stealth_attach(true);
+
+        let eval = || {
+            client.send_command(
+                "Runtime.evaluate",
+                Some(json!({ "expression": "1" })),
+                Some("S1"),
+            )
+        };
+        assert_eq!(eval().await.unwrap()["result"]["value"], 101);
+        destroyed.lock().unwrap().push(101);
+        assert_eq!(eval().await.unwrap()["result"]["value"], 102);
+
+        client.close().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stealth_attach_evaluates_in_a_worker_unchanged() {
+        let loader = Arc::new(std::sync::Mutex::new("L1".to_string()));
+        let (url, seen, server) = spawn_stealth_target(loader, Arc::default()).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        client.set_stealth_attach(true);
+
+        client
+            .send_command(
+                "Runtime.evaluate",
+                Some(json!({ "expression": "self.name" })),
+                Some("WORKER"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            methods(&seen),
+            vec!["Page.getFrameTree", "Runtime.evaluate"]
+        );
+        let evaluate = seen.lock().unwrap()[1].clone();
+        assert!(evaluate["params"].get("contextId").is_none());
+
+        client.close().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn without_stealth_attach_commands_go_out_unchanged() {
+        let loader = Arc::new(std::sync::Mutex::new("L1".to_string()));
+        let (url, seen, server) = spawn_stealth_target(loader, Arc::default()).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        assert!(!client.stealth_attach());
+
+        client
+            .send_command_no_params("Runtime.enable", Some("S1"))
+            .await
+            .unwrap();
+        client
+            .send_command(
+                "Runtime.evaluate",
+                Some(json!({ "expression": "1" })),
+                Some("S1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(methods(&seen), vec!["Runtime.enable", "Runtime.evaluate"]);
+        let evaluate = seen.lock().unwrap()[1].clone();
+        assert!(evaluate["params"].get("contextId").is_none());
+
+        client.close().await;
         server.abort();
     }
 }

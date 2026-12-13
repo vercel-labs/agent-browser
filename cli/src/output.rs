@@ -5164,6 +5164,10 @@ Options:
   --cdp-headers <json>   Headers for CDP discovery, BiDi handshake, and WebDriver requests
   --capabilities <json>  W3C WebDriver capabilities for a WebDriver server, such as
                          Selenium Grid or Appium (AGENT_BROWSER_CAPABILITIES applies only to the configured default --cdp/--provider endpoint)
+  --stealth-attach       For a CDP endpoint, never send Runtime.enable and evaluate in an
+                         isolated world, so the page cannot observe the attach through
+                         console serialization or main-world hooks. eval sees the DOM but
+                         not page-defined globals; console and errors stay empty.
 
 Global Options:
   --json               Output as JSON
@@ -5183,6 +5187,9 @@ Examples:
 
   # Connect using WebSocket URL from /json/version endpoint
   agent-browser connect "ws://localhost:9222/devtools/browser/abc123"
+
+  # Attach without enabling the Runtime domain
+  agent-browser connect 9222 --stealth-attach
 
   # Connect to remote browser service
   agent-browser connect "wss://browser-service.example.com/cdp?token=xyz"
@@ -6084,6 +6091,11 @@ Options:
                              to another tab when the bound tab is closed. JSON includes
                              data.targetId and optional sanitized data.lastUrl. Sticky per session.
   --no-pin-tab               Disable a sticky pin previously enabled with --pin-tab
+  --stealth-attach <bool>    Attach over CDP (--cdp, --auto-connect) without enabling the
+                             Runtime domain, and evaluate in an isolated world instead of the
+                             page's main world (or AGENT_BROWSER_STEALTH_ATTACH env)
+                             eval sees the DOM but not page-defined globals, and console
+                             and errors are not captured. Changing it re-attaches.
   --color-scheme <scheme>    Color scheme: dark, light, no-preference (or AGENT_BROWSER_COLOR_SCHEME)
   --download-path <path>     Default download directory (or AGENT_BROWSER_DOWNLOAD_PATH)
                              On an attached Firefox it applies to that browser and
@@ -6222,6 +6234,7 @@ Environment:
                                  stopped. After daemon exit, inspect and stop the browser in Cloud.
   AGENT_BROWSER_AUTO_CONNECT     Auto-discover and connect to running Chrome
   AGENT_BROWSER_PIN_TAB          Pin the session to its bound tab (strict tab binding)
+  AGENT_BROWSER_STEALTH_ATTACH   Attach over CDP without Runtime.enable and evaluate in an isolated world
   AGENT_BROWSER_CAPABILITIES     W3C WebDriver capabilities for the default --cdp or --provider endpoint; a connect <target> needs --capabilities
   AGENT_BROWSER_ALLOW_FILE_ACCESS Allow file:// URLs to access local files
   AGENT_BROWSER_HIDE_SCROLLBARS  Hide scrollbars in headless Chromium screenshots (default: true)
@@ -6290,6 +6303,7 @@ Examples:
   agent-browser wait 2000               # Wait for slow pages to settle
   agent-browser --cdp 9222 snapshot      # Connect via CDP port
   agent-browser --cdp 9222 --pin-tab open example.com  # Pin session to its own tab
+  agent-browser --cdp 9222 --stealth-attach snapshot   # Attach without Runtime.enable
   agent-browser --auto-connect snapshot  # Auto-discover running Chrome
   agent-browser stream enable            # Start runtime streaming on an auto-selected port
   agent-browser stream status            # Inspect runtime streaming state

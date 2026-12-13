@@ -29,7 +29,7 @@ macro_rules! keys {
 
 keys! {
     // Connection target.
-    Cdp, CdpHeaders, AutoConnect, Provider, Device,
+    Cdp, CdpHeaders, AutoConnect, Provider, Device, StealthAttach,
     // Launch-shaping.
     Engine, Headed, Profile, Args, ExecutablePath, Extensions, Proxy, ProxyBypass,
     ProxyUsername, ProxyPassword, UserAgent, IgnoreHttpsErrors, AllowFileAccess,
@@ -228,6 +228,11 @@ fn read_auto_connect(f: &Flags) -> Option<Requested> {
         return Some(Requested::Default);
     }
     on(f.auto_connect)
+}
+fn read_stealth_attach(f: &Flags) -> Option<Requested> {
+    // An explicit disable has to reach a session that attached with it on.
+    (f.stealth_attach || f.cli_stealth_attach)
+        .then_some(Requested::Set(Value::Bool(f.stealth_attach)))
 }
 fn read_provider(f: &Flags) -> Option<Requested> {
     string(&f.provider)
@@ -456,6 +461,16 @@ pub static SPECS: &[Spec] = &[
         false,
         Str,
         read_device
+    ),
+    row!(
+        StealthAttach,
+        "stealth-attach",
+        "--stealth-attach",
+        Launch,
+        Memory,
+        false,
+        Bool,
+        read_stealth_attach
     ),
     row!(
         Engine,
