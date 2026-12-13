@@ -3620,14 +3620,11 @@ impl DaemonState {
                                     }
                                 }
                                 if self.request_tracking {
-                                    if let Some(redirect) = event.params.get("redirectResponse") {
-                                        tracked_fill_response(
-                                            &mut self.tracked_requests,
-                                            &request_id,
-                                            redirect,
-                                        );
-                                        self.tracked_requests.mark_finished(&request_id);
-                                    }
+                                    finish_redirect_hop(
+                                        &mut self.tracked_requests,
+                                        &request_id,
+                                        &event.params,
+                                    );
                                     let headers =
                                         network::clip_cdp_header_object(request.get("headers"));
                                     let resource_type = event
@@ -18943,6 +18940,15 @@ fn har_parse_request_cookies(cookie_header: &str) -> Vec<Value> {
             Some(json!({ "name": name.trim(), "value": value.trim() }))
         })
         .collect()
+}
+
+// CDP reuses the request id. Finish the previous hop before recording the next one.
+fn finish_redirect_hop(tracker: &mut RequestTracker, request_id: &str, params: &Value) {
+    if let Some(response) = params.get("redirectResponse") {
+        tracked_fill_response(tracker, request_id, response);
+        let end = params.get("timestamp").and_then(Value::as_f64);
+        tracker.finish_request(request_id, end, None);
+    }
 }
 
 /// Copies a CDP `Response` (from `responseReceived` or a `redirectResponse`)
@@ -41685,8 +41691,17 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             "Fetch",
             None,
         );
-        tracked.attach_response("r1", Some(302), Some("text/html"), None);
-        tracked.mark_finished("r1");
+        tracked.set_start_time("r1", 10.0);
+        finish_redirect_hop(
+            &mut tracked,
+            "r1",
+            &json!({
+                "timestamp": 10.25,
+                "redirectResponse": {"status": 302, "mimeType": "text/html", "encodedDataLength": 96}
+            }),
+        );
+        assert_eq!(tracked.entries()[0].duration_ms, Some(250.0));
+        assert_eq!(tracked.entries()[0].encoded_data_length, Some(96));
         tracked.attach_failure("r1", "net::ERR_CONNECTION_REFUSED");
         assert!(tracked.entries()[0].error.is_none());
 
