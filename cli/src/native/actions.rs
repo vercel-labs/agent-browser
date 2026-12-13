@@ -7452,14 +7452,21 @@ async fn auto_launch_with(
 /// A local browser clears the record: that is the state the record exists to
 /// tell apart.
 fn record_attachment(state: &mut DaemonState) {
-    let connection = state.settings.connection();
-    if let Err(e) = attach_record::record_connection(&state.session_id, &connection) {
-        state.push_action_warning(&format!(
-            "Failed to record how the session attached to its browser: {}. After a daemon \
-             restart the session may start a local browser instead.",
-            e
-        ));
+    if let Err(e) = record_attachment_for(&state.session_id, &state.settings.connection()) {
+        state.push_action_warning(&e);
     }
+}
+
+/// Persists how the session is connected to `connection`, including a refused
+/// attach that must not fall back to a local browser. Returns why the record
+/// could not be written, for callers to surface to the user.
+fn record_attachment_for(session: &str, connection: &Connection) -> Result<(), String> {
+    attach_record::record_connection(session, connection).map_err(|e| {
+        format!(
+            "the attach could not be recorded: {e}; a later command may start a local browser \
+             instead"
+        )
+    })
 }
 
 /// Ends the attachment a switch back to a local browser stops driving. The
@@ -9189,8 +9196,8 @@ async fn launch_bidi_session(
             None => error,
         });
     }
-    let cdp = match connection {
-        Connection::Cdp(cdp) => Some(cdp),
+    let cdp = match &connection {
+        Connection::Cdp(cdp) => Some(cdp.clone()),
         _ => None,
     };
     let attached = cdp.is_some();
@@ -9218,17 +9225,28 @@ async fn launch_bidi_session(
     let require_firefox = state.settings.engine().as_deref() == Some("firefox");
     let mut session = match attach {
         Some(BidiAttach { link }) => {
-            match open_attached_bidi(link, &options, net, state.auto_dialog, require_firefox)
-                .await?
+            match open_attached_bidi(link, &options, net, state.auto_dialog, require_firefox).await
             {
-                AttachedWebDriver::Bidi(session) => *session,
-                AttachedWebDriver::Classic(classic) => {
+                Ok(AttachedWebDriver::Bidi(session)) => *session,
+                Ok(AttachedWebDriver::Classic(classic)) => {
                     let engine = state
                         .settings
                         .engine()
                         .unwrap_or_else(|| "webdriver".to_string());
                     adopt_webdriver_session(state, *classic, &engine, None).await?;
                     return Ok(json!({ "backend": "webdriver" }));
+                }
+                Err(error) => {
+                    // The caller named this browser and the endpoint answered, so
+                    // the session stays attached to it even when opening the
+                    // session fails. Without the record a later command would
+                    // silently launch a local browser the caller never asked for
+                    // (#2976).
+                    if let Err(record_error) = record_attachment_for(&state.session_id, &connection)
+                    {
+                        return Err(format!("{error}; {record_error}"));
+                    }
+                    return Err(error);
                 }
             }
         }
@@ -24940,6 +24958,74 @@ pub(crate) mod tests {
         state.settings = Running::defaults();
         super::record_attachment(&mut state);
         assert_eq!(super::attach_record::load(session), Ok(None));
+    }
+
+    /// A browser that refuses the only BiDi session must not leave the session
+    /// free to launch a different local browser on the next command (#2976).
+    #[tokio::test]
+    async fn a_refused_bidi_attach_keeps_the_session_stopped() {
+        use crate::native::bidi::session::tests::{fake_bidi_with_replies, FakeReply};
+
+        let (url, _tx, _calls, _messages) =
+            fake_bidi_with_replies(|v: &Value| match v["method"].as_str() {
+                Some("session.status") => FakeReply::Result(json!({})),
+                Some("browsingContext.getTree") => FakeReply::Error {
+                    error: "invalid session id",
+                    message: "no active session",
+                },
+                Some("session.new") => FakeReply::Error {
+                    error: "session not created",
+                    message: "Maximum number of active sessions",
+                },
+                _ => FakeReply::Result(json!({})),
+            })
+            .await;
+
+        let session = "refused-bidi-attach";
+        let guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+            "AGENT_BROWSER_SESSION",
+            "AGENT_BROWSER_CDP",
+            "AGENT_BROWSER_AUTO_CONNECT",
+            "AGENT_BROWSER_PROVIDER",
+            "AGENT_BROWSER_ENGINE",
+            "AGENT_BROWSER_EXECUTABLE_PATH",
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        guard.remove("XDG_RUNTIME_DIR");
+        guard.remove("AGENT_BROWSER_NAMESPACE");
+        guard.set("AGENT_BROWSER_SESSION", session);
+        guard.remove("AGENT_BROWSER_CDP");
+        guard.remove("AGENT_BROWSER_AUTO_CONNECT");
+        guard.remove("AGENT_BROWSER_PROVIDER");
+        guard.remove("AGENT_BROWSER_ENGINE");
+        // A refused attach must never be followed by a real local browser.
+        guard.set("AGENT_BROWSER_EXECUTABLE_PATH", "/nonexistent/chrome");
+
+        let mut state = DaemonState::new();
+
+        let connect = json!({ "id": "1", "action": "launch", "cdpUrl": url });
+        let refused = execute_command(&connect, &mut state).await;
+        assert_eq!(refused["success"], false, "{refused}");
+        let error = refused["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains("already has an active WebDriver BiDi session"),
+            "{error}"
+        );
+
+        assert_eq!(
+            super::attach_record::load(session),
+            Ok(Some(super::attach_record::AttachVia::Cdp)),
+            "a refused attach still records the browser the caller asked for"
+        );
+
+        let follow_up = json!({ "id": "2", "action": "url" });
+        let blocked = execute_command(&follow_up, &mut state).await;
+        assert_eq!(blocked["code"], json!("attach_required"), "{blocked}");
+        assert!(state.browser.is_none(), "no local browser may be launched");
     }
 
     /// A session recorded as attached fails its command after a restart
