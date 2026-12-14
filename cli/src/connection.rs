@@ -1,3 +1,4 @@
+use crate::native::cdp::client::REQUEST_TIMEOUT_FIELD;
 use crate::session_files::{remove_daemon_files, SessionFile};
 use crate::validation::sanitize_session_component;
 use serde::{Deserialize, Serialize};
@@ -1227,7 +1228,8 @@ fn is_read_only(cmd: &Value) -> bool {
         .is_some_and(|action| READ_ONLY_ACTIONS.contains(&action))
 }
 
-pub fn send_command(cmd: Value, session: &str) -> Result<Response, String> {
+pub fn send_command(mut cmd: Value, session: &str) -> Result<Response, String> {
+    stamp_cdp_timeout(&mut cmd);
     send_with_retry(is_read_only(&cmd), || send_command_once(&cmd, session))
 }
 
@@ -1326,17 +1328,37 @@ fn has_os_error(error: &str, code: u32) -> bool {
 /// parse_command stamps with AGENT_BROWSER_DEFAULT_TIMEOUT when no explicit
 /// --timeout is given) get that timeout plus margin, whichever is larger.
 ///
-/// `AGENT_BROWSER_CDP_TIMEOUT_MS` raises the daemon's CDP wait and the floor
-/// here follows it. It is not a blanket longer budget: a command that carries
-/// no `timeout` field is still bounded, so a genuinely hung daemon surfaces on
-/// the daemon's own timeout instead of waiting indefinitely.
+/// The CDP wait comes from [`REQUEST_TIMEOUT_FIELD`] in the request, which
+/// [`stamp_cdp_timeout`] fills from this process's environment before the
+/// request is written. The daemon then applies that same number, so the two
+/// processes cannot drift apart: reading `AGENT_BROWSER_CDP_TIMEOUT_MS` at
+/// each spawn let a daemon started with a longer budget keep waiting after
+/// the client had already given up on the socket.
 pub(crate) fn read_timeout_for(cmd: &Value) -> Duration {
     let mut op_ms = cmd.get("timeout").and_then(|v| v.as_u64()).unwrap_or(0);
     if cmd.get("action").and_then(Value::as_str) == Some("mousemove") {
-        op_ms = op_ms.max(cmd.get("duration").and_then(Value::as_u64).unwrap_or(0));
+        op_ms = op_ms.max(cmd.get("duration").and_then(|v| v.as_u64()).unwrap_or(0));
     }
-    let cdp_floor = crate::native::cdp::client::response_timeout() + Duration::from_secs(10);
+    let cdp_floor = Duration::from_millis(cdp_timeout_ms(cmd)) + Duration::from_secs(10);
     Duration::from_millis(op_ms.saturating_add(10_000)).max(cdp_floor)
+}
+
+/// The CDP budget this request carries. A request without the field predates
+/// the stamp, so fall back to this process's environment.
+fn cdp_timeout_ms(cmd: &Value) -> u64 {
+    cmd.get(REQUEST_TIMEOUT_FIELD)
+        .and_then(Value::as_u64)
+        .filter(|ms| *ms > 0)
+        .unwrap_or_else(crate::native::cdp::client::response_timeout_ms)
+}
+
+/// Record this process's CDP budget in the request, so the daemon waits with
+/// exactly the value the client waits with.
+fn stamp_cdp_timeout(cmd: &mut Value) {
+    let ms = crate::native::cdp::client::response_timeout_ms();
+    if let Some(object) = cmd.as_object_mut() {
+        object.insert(REQUEST_TIMEOUT_FIELD.to_string(), Value::from(ms));
+    }
 }
 
 fn send_command_once(cmd: &Value, session: &str) -> Result<Response, SendError> {
@@ -1595,7 +1617,26 @@ mod tests {
     }
 
     #[test]
-    fn the_daemon_cdp_wait_raises_the_client_read_floor() {
+    fn the_cdp_budget_travels_with_the_request() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_CDP_TIMEOUT_MS"]);
+
+        guard.remove("AGENT_BROWSER_CDP_TIMEOUT_MS");
+        let mut cmd = json!({"action": "evaluate"});
+        stamp_cdp_timeout(&mut cmd);
+        assert_eq!(cmd[REQUEST_TIMEOUT_FIELD], json!(30_000));
+        assert_eq!(read_timeout_for(&cmd), Duration::from_secs(40));
+
+        guard.set("AGENT_BROWSER_CDP_TIMEOUT_MS", "120000");
+        let mut cmd = json!({"action": "evaluate"});
+        stamp_cdp_timeout(&mut cmd);
+        assert_eq!(cmd[REQUEST_TIMEOUT_FIELD], json!(120_000));
+        assert_eq!(read_timeout_for(&cmd), Duration::from_secs(130));
+    }
+
+    /// A request that predates the stamp still gets the floor printed in the
+    /// docs, read from this process's environment.
+    #[test]
+    fn an_unstamped_request_still_follows_the_env_var() {
         let guard = EnvGuard::new(&["AGENT_BROWSER_CDP_TIMEOUT_MS"]);
 
         guard.remove("AGENT_BROWSER_CDP_TIMEOUT_MS");

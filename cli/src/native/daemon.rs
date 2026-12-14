@@ -15,7 +15,7 @@ use super::actions::{
     auto_save_restore_state, close_all_browser_backends, close_current_browser, execute_command,
     maybe_autosave_restore_state, DaemonState,
 };
-use super::cdp::client::CdpClient;
+use super::cdp::client::{self as cdp_client, CdpClient};
 use super::state;
 use super::stream::{IdleActivity, StreamServer};
 use crate::connection::INTERNAL_DAEMON_SHUTDOWN_ACTION;
@@ -623,7 +623,16 @@ async fn handle_connection<S>(
 
                 let response = {
                     let mut s = state.lock().await;
+                    // The CLI stamps its own CDP budget into the request, and
+                    // this command uses it so both processes wait the same
+                    // amount. The lock serializes commands, so the value cannot
+                    // belong to another request.
+                    cdp_client::set_request_timeout(
+                        cmd.get(cdp_client::REQUEST_TIMEOUT_FIELD)
+                            .and_then(Value::as_u64),
+                    );
                     let response = execute_command(&cmd, &mut s).await;
+                    cdp_client::clear_request_timeout();
                     // Refresh while the state lock is still held. An idle
                     // timer waiting on this command will observe the updated
                     // clock as soon as it acquires the lock.

@@ -17823,3 +17823,53 @@ async fn e2e_cdp_timeout_env_bounds_eval() {
     let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
     assert_success(&resp);
 }
+
+/// A budget installed for one request wins over the value the CDP client read
+/// from its environment when it connected, which is how the daemon applies the
+/// CLI's budget instead of keeping a value from its own spawn time.
+#[tokio::test]
+#[ignore]
+async fn e2e_request_budget_overrides_the_configured_wait() {
+    const SCRIPT: &str = "new Promise(r => setTimeout(() => r('done'), 3000))";
+
+    let env = EnvGuard::new(&["AGENT_BROWSER_CDP_TIMEOUT_MS"]);
+    env.set("AGENT_BROWSER_CDP_TIMEOUT_MS", "30000");
+
+    let mut state = DaemonState::new();
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    crate::native::cdp::client::set_request_timeout(Some(1500));
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "evaluate", "script": SCRIPT }),
+        &mut state,
+    )
+    .await;
+    crate::native::cdp::client::clear_request_timeout();
+    assert_eq!(resp.get("success").and_then(Value::as_bool), Some(false));
+    let error = resp
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        error.contains("CDP command timed out: Runtime.evaluate"),
+        "{error}"
+    );
+
+    // Without a request budget the daemon keeps the 30s its environment set.
+    let resp = execute_command(
+        &json!({ "id": "3", "action": "evaluate", "script": SCRIPT }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(get_data(&resp)["result"], "done");
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}

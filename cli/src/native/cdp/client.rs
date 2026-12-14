@@ -24,17 +24,54 @@ use super::types::{CdpCommand, CdpError, CdpEvent, CdpMessage};
 /// `CDP command timed out: <method>` and keeps running in the page (#2581).
 const DEFAULT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The environment variable that sets the wait for one CDP command answer.
+pub(crate) const RESPONSE_TIMEOUT_ENV: &str = "AGENT_BROWSER_CDP_TIMEOUT_MS";
+
+/// The request field carrying that budget to the daemon, in milliseconds.
+pub(crate) const REQUEST_TIMEOUT_FIELD: &str = "cdpTimeoutMs";
+
+/// Milliseconds in `RESPONSE_TIMEOUT_ENV`, or the default. Both processes use
+/// this parser, so a value means the same thing on either side.
+pub(crate) fn response_timeout_ms() -> u64 {
+    std::env::var(RESPONSE_TIMEOUT_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .unwrap_or(DEFAULT_RESPONSE_TIMEOUT.as_millis() as u64)
+}
+
 /// Wait for one CDP command answer. `AGENT_BROWSER_CDP_TIMEOUT_MS` raises it,
 /// so a slow page script can still answer instead of losing its result, and so
 /// can `close` on a browser whose shutdown takes longer than the default.
 pub(crate) fn response_timeout() -> Duration {
-    const ENV: &str = "AGENT_BROWSER_CDP_TIMEOUT_MS";
-    std::env::var(ENV)
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|ms| *ms > 0)
-        .map(Duration::from_millis)
-        .unwrap_or(DEFAULT_RESPONSE_TIMEOUT)
+    Duration::from_millis(response_timeout_ms())
+}
+
+/// The budget the current request set, in milliseconds; 0 means none.
+///
+/// The CLI reads `AGENT_BROWSER_CDP_TIMEOUT_MS` in its own process and stamps
+/// the result into the request, and the daemon installs it here for the length
+/// of that command. Reading the variable at two spawn times instead let the
+/// two processes drift: a daemon started with 120 s answered a client that had
+/// already given up on the socket at 40 s, so a mutating command failed with
+/// `outcome_unknown` while it was still running (#2581).
+static REQUEST_TIMEOUT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Use `ms` for every CDP answer awaited while one request runs.
+pub(crate) fn set_request_timeout(ms: Option<u64>) {
+    REQUEST_TIMEOUT_MS.store(ms.filter(|ms| *ms > 0).unwrap_or(0), Ordering::Relaxed);
+}
+
+/// Drop the request budget, so background work uses the daemon default again.
+pub(crate) fn clear_request_timeout() {
+    REQUEST_TIMEOUT_MS.store(0, Ordering::Relaxed);
+}
+
+fn request_timeout() -> Option<Duration> {
+    match REQUEST_TIMEOUT_MS.load(Ordering::Relaxed) {
+        0 => None,
+        ms => Some(Duration::from_millis(ms)),
+    }
 }
 
 /// A command awaiting its response, with the session it was sent to so the
@@ -355,7 +392,8 @@ async fn release_detached_session(
 
 pub struct CdpClient {
     ws_tx: WsTx,
-    /// How long a command may wait for its answer, from `response_timeout()`.
+    /// How long a command may wait for its answer when the request carries no
+    /// budget of its own, from `response_timeout()` at connect time.
     response_timeout: Duration,
     socket: socket2::Socket,
     closed: Arc<AtomicBool>,
@@ -819,7 +857,7 @@ impl CdpClient {
             }
         }
 
-        let response = match tokio::time::timeout(self.response_timeout, rx).await {
+        let response = match tokio::time::timeout(self.answer_timeout(), rx).await {
             Ok(Ok(resp)) => {
                 guard.done = true;
                 resp
@@ -840,6 +878,12 @@ impl CdpClient {
         }
 
         Ok(response.result.unwrap_or(Value::Null))
+    }
+
+    /// The wait this answer gets: the budget the daemon installed for the
+    /// request in flight, or the value read when this client connected.
+    fn answer_timeout(&self) -> Duration {
+        request_timeout().unwrap_or(self.response_timeout)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<CdpEvent> {
@@ -979,7 +1023,7 @@ impl CdpClient {
             }
         }
 
-        let text = match tokio::time::timeout(self.response_timeout, rx).await {
+        let text = match tokio::time::timeout(self.answer_timeout(), rx).await {
             Ok(Ok(text)) => {
                 guard.done = true;
                 text
@@ -1143,6 +1187,22 @@ mod tests {
 
     const TEST_CERT_DER: &str = "MIIBPDCB46ADAgECAgkA9xwXmIhbzQIwCgYIKoZIzj0EAwIwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MDgzMDA1NTU0NFoXDTM2MDgyNzA1NTU0NFowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEQdmPO0sXXFRmVn7+8MViXGom2rYy8aV3Oc0pNZhUmFGaPl4MRFzc1G0yaV/WRBPF/BUh2LGsXCvUsn7NqaYkFaMeMBwwGgYDVR0RBBMwEYIJbG9jYWxob3N0hwR/AAABMAoGCCqGSM49BAMCA0gAMEUCIQC32oureGNAupABEmonQPAQBD7OdJjXmUxoVQNr0UB+6AIgb23GMwxTjwHyLG4tZcJST7r3cCW8K/Y+1h618j2f+Uw=";
     const TEST_KEY_DER: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgIVZST8Vhc5f3OW+4kF78f8o1nQCRwjW/Yo8CXQ35Y9uhRANCAARB2Y87SxdcVGZWfv7wxWJcaibatjLxpXc5zSk1mFSYUZo+XgxEXNzUbTJpX9ZEE8X8FSHYsaxcK9Syfs2ppiQV";
+
+    #[test]
+    fn a_request_budget_overrides_the_value_read_at_connect() {
+        assert_eq!(request_timeout(), None);
+        set_request_timeout(Some(120_000));
+        assert_eq!(request_timeout(), Some(Duration::from_secs(120)));
+        set_request_timeout(Some(0));
+        assert_eq!(request_timeout(), None);
+        set_request_timeout(Some(5_000));
+        clear_request_timeout();
+        assert_eq!(
+            request_timeout(),
+            None,
+            "a finished request leaves no budget"
+        );
+    }
 
     #[test]
     fn response_timeout_follows_the_env_var() {

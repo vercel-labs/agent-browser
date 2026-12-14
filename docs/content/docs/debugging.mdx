@@ -77,9 +77,9 @@ Standard operations such as clicks, fills, and waits time out after 25 seconds b
 export AGENT_BROWSER_DEFAULT_TIMEOUT=45000
 ```
 
-Wait commands extend the CLI's read timeout to match their budget. Other commands keep the 40-second floor, so a value above 30000 can make a slow action outlive the CLI's read. Read-only commands such as `snapshot`, `url`, and `get text` are retried automatically. A command that changes the page or launches the browser is not re-sent after the daemon receives it, because it may already have run; it fails with code `outcome_unknown` instead.
+Wait commands extend the CLI's read timeout to match their budget. Other commands keep the 40-second floor, so a value above 40000 can make a slow action outlive the CLI's read. Read-only commands such as `snapshot`, `url`, and `get text` are retried automatically. A command that changes the page or launches the browser is not re-sent after the daemon receives it, because it may already have run; it fails with code `outcome_unknown` instead.
 
-`eval` and `close` wait up to 30 seconds for the browser to answer, which is not the same budget as the action timeout above. A page script that runs longer fails with `CDP command timed out: Runtime.evaluate` while the script keeps running in the page. Raise the wait with `AGENT_BROWSER_CDP_TIMEOUT_MS`, and the CLI waits longer with it:
+`eval` and `close` wait up to 30 seconds for the browser to answer, which is not the same budget as the action timeout above. A page script that runs longer fails with `CDP command timed out: Runtime.evaluate` while the script keeps running in the page. Raise the wait with `AGENT_BROWSER_CDP_TIMEOUT_MS`; the CLI reads it once, sends the value with the command, and the daemon uses that same value, so the two cannot end up with different budgets:
 
 ```bash
 export AGENT_BROWSER_CDP_TIMEOUT_MS=120000
