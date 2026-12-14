@@ -1583,13 +1583,15 @@ fn format_profile_list(profiles: &[&ChromeProfile]) -> String {
         .join("\n")
 }
 
-/// Directories to exclude when copying a Chrome profile. These are large
-/// non-auth directories that are not needed for reusing login state.
+/// Profile entries to exclude when copying a Chrome profile. These are large
+/// non-auth entries that are not needed for reusing login state. History and
+/// Favicons are SQLite files in a real profile, while Extensions is a
+/// directory, so the list matches entry names regardless of type.
 /// Extensions, IndexedDB, History and Favicons dominate a daily-driver
 /// profile by an order of magnitude over the cookies and preferences that
 /// carry a login, and copying them pushed the copy past the client read
 /// timeout before Chrome had even started (#2637).
-const PROFILE_COPY_EXCLUDE_DIRS: &[&str] = &[
+const PROFILE_COPY_EXCLUDE_NAMES: &[&str] = &[
     "Cache",
     "Code Cache",
     "GPUCache",
@@ -1671,8 +1673,9 @@ pub fn copy_chrome_profile(
     Ok(temp_dir)
 }
 
-/// Recursively copies a directory, skipping entries in [`PROFILE_COPY_EXCLUDE_DIRS`].
-/// Individual file copy failures are logged to stderr but do not fail the operation.
+/// Recursively copies a directory, skipping entries named in
+/// [`PROFILE_COPY_EXCLUDE_NAMES`]. Individual file copy failures are logged to
+/// stderr but do not fail the operation.
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dst)
         .map_err(|e| format!("Failed to create directory {}: {}", dst.display(), e))?;
@@ -1712,10 +1715,11 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
             }
         };
 
+        if PROFILE_COPY_EXCLUDE_NAMES.contains(&name_str.as_ref()) {
+            continue;
+        }
+
         if file_type.is_dir() {
-            if PROFILE_COPY_EXCLUDE_DIRS.contains(&name_str.as_ref()) {
-                continue;
-            }
             copy_dir_recursive(&src_path, &dst_path)?;
         } else if let Err(e) = std::fs::copy(&src_path, &dst_path) {
             let _ = writeln!(
@@ -3028,7 +3032,7 @@ exec sleep 60
         let dst = TempDir::new("copy-excludes-dst");
         std::fs::create_dir_all(src.join("keep")).unwrap();
         std::fs::write(src.join("keep/data"), "keep-data").unwrap();
-        for excluded in PROFILE_COPY_EXCLUDE_DIRS {
+        for excluded in PROFILE_COPY_EXCLUDE_NAMES {
             std::fs::create_dir_all(src.join(excluded)).unwrap();
             std::fs::write(src.join(excluded).join("file"), "excluded").unwrap();
         }
@@ -3036,10 +3040,35 @@ exec sleep 60
         copy_dir_recursive(&src, &dst).unwrap();
 
         assert!(dst.join("keep/data").is_file());
-        for excluded in PROFILE_COPY_EXCLUDE_DIRS {
+        for excluded in PROFILE_COPY_EXCLUDE_NAMES {
             assert!(
                 !dst.join(excluded).exists(),
                 "{} should be excluded",
+                excluded
+            );
+        }
+    }
+
+    /// Chrome stores History and Favicons as SQLite files next to directories
+    /// such as Extensions, so an exclusion that only runs in the directory
+    /// branch leaves both of them in the copy.
+    #[test]
+    fn test_copy_dir_recursive_excludes_excluded_names_that_are_files() {
+        let src = TempDir::new("copy-excludes-files-src");
+        let dst = TempDir::new("copy-excludes-files-dst");
+        std::fs::create_dir_all(&*src).unwrap();
+        std::fs::write(src.join("keep"), "keep-data").unwrap();
+        for excluded in PROFILE_COPY_EXCLUDE_NAMES {
+            std::fs::write(src.join(excluded), "excluded").unwrap();
+        }
+
+        copy_dir_recursive(&src, &dst).unwrap();
+
+        assert!(dst.join("keep").is_file());
+        for excluded in PROFILE_COPY_EXCLUDE_NAMES {
+            assert!(
+                !dst.join(excluded).exists(),
+                "{} should be excluded even as a file",
                 excluded
             );
         }
@@ -3051,14 +3080,31 @@ exec sleep 60
         let profile = src.join("Default");
         create_fake_local_state(&src, &[("Default", "Person 1")]);
         std::fs::create_dir_all(&profile).unwrap();
-        for file in ["Cookies", "Login Data", "Web Data", "Preferences"] {
-            std::fs::write(profile.join(file), "auth").unwrap();
+        // Auth state roughly the size of a light Chrome profile: a login
+        // database, cookies, web data and a few megabytes of local storage.
+        for (file, bytes) in [
+            ("Cookies", 512 * 1024),
+            ("Login Data", 64 * 1024),
+            ("Web Data", 1024 * 1024),
+            ("Preferences", 256 * 1024),
+        ] {
+            std::fs::write(profile.join(file), vec![0u8; bytes]).unwrap();
         }
         std::fs::create_dir_all(profile.join("Local Storage/leveldb")).unwrap();
-        std::fs::write(profile.join("Local Storage/leveldb/CURRENT"), "token").unwrap();
-        for dir in ["Extensions", "IndexedDB", "History", "Favicons"] {
+        std::fs::write(
+            profile.join("Local Storage/leveldb/CURRENT"),
+            vec![0u8; 2 * 1024 * 1024],
+        )
+        .unwrap();
+
+        // History and Favicons are SQLite files in a real profile, not
+        // directories. Size them so a copy that keeps them stands out.
+        for file in ["History", "Favicons"] {
+            std::fs::write(profile.join(file), vec![0u8; 4 * 1024 * 1024]).unwrap();
+        }
+        for dir in ["Extensions", "IndexedDB"] {
             std::fs::create_dir_all(profile.join(dir)).unwrap();
-            std::fs::write(profile.join(dir).join("bulk"), "bulk").unwrap();
+            std::fs::write(profile.join(dir).join("bulk"), vec![0u8; 4 * 1024 * 1024]).unwrap();
         }
 
         let temp = TempDir(copy_chrome_profile(&src, "Default").unwrap());
@@ -3068,9 +3114,35 @@ exec sleep 60
             assert!(copied.join(file).is_file(), "{} should be copied", file);
         }
         assert!(copied.join("Local Storage/leveldb/CURRENT").is_file());
-        for dir in ["Extensions", "IndexedDB", "History", "Favicons"] {
-            assert!(!copied.join(dir).exists(), "{} should be excluded", dir);
+        for excluded in ["Extensions", "IndexedDB", "History", "Favicons"] {
+            assert!(
+                !copied.join(excluded).exists(),
+                "{} should be excluded",
+                excluded
+            );
         }
+        let copied_bytes = tree_bytes(&copied);
+        assert!(
+            copied_bytes < 8 * 1024 * 1024,
+            "the copy should hold only auth state, got {copied_bytes} bytes"
+        );
+        assert!(
+            tree_bytes(&profile) > 16 * 1024 * 1024,
+            "the fixture should carry several megabytes of bulk to drop"
+        );
+    }
+
+    fn tree_bytes(path: &Path) -> u64 {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .map(|entry| match entry.file_type() {
+                Ok(kind) if kind.is_dir() => tree_bytes(&entry.path()),
+                _ => entry.metadata().map(|m| m.len()).unwrap_or(0),
+            })
+            .sum()
     }
 
     #[test]
