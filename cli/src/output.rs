@@ -5118,9 +5118,10 @@ Options:
                        AGENT_BROWSER_DASHBOARD_ALLOWED_ORIGINS.
 
 Ports must be integers from 0 to 65535. Start returns once the server is
-listening and prints the port it bound (data.port with --json). Every allowed
-origin must be valid. Unknown options, missing values, and malformed origins
-fail without starting the dashboard server.
+listening and prints the port it bound, which --json reports as data.port.
+With --port 0, a running dashboard with the same allowed origins is reused.
+Every allowed origin must be valid. Unknown options, missing values, and
+malformed origins fail without starting the dashboard server.
 
 Global Options:
   --json               Output as JSON
