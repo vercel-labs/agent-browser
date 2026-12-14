@@ -3338,6 +3338,9 @@ XPath, or an element reference from snapshot (e.g., @e1).
 Flags can go before or after the selector. Unknown flags are rejected.
 On WebDriver Classic, click is a plain left click; --button, --modifiers, and --new-tab do not apply.
 
+In Chrome, click a non-searchable React Select menu by its combobox ref.
+The click targets the visible control when the input is tiny or offset.
+
 If another element covers the click point, agent-browser reports the
 covering element instead of dispatching a click to the wrong target.
 

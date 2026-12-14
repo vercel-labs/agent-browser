@@ -11439,6 +11439,56 @@ async fn e2e_error_handling() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_click_non_searchable_combobox() {
+    let mut state = DaemonState::new();
+    assert_success(
+        &ref_cmd(
+            &mut state,
+            json!({"id":"l","action":"launch","headless":true}),
+        )
+        .await,
+    );
+    modal_scope_navigate(&mut state, "n", r#"
+        <div style="position:absolute;inset:0" onmousedown="document.title='miss'"></div>
+        <div class="css-demo-control" style="position:relative;margin-left:200px;width:180px;height:40px"
+             onmousedown="document.title='open'">
+            <div style="overflow:hidden">
+                <span style="position:absolute;inset:0">Feature Highlights</span>
+                <input id="dummy" role="combobox" aria-label="Features" aria-expanded="false"
+                       inputmode="none" style="position:relative;left:-100px;width:1px;transform:scale(.01);opacity:0">
+            </div>
+        </div>
+        <div id="cover" hidden style="position:fixed;inset:0" onmousedown="document.title='miss'"></div>
+    "#).await;
+    let snapshot = ref_cmd(
+        &mut state,
+        json!({"id":"s","action":"snapshot","interactive":true}),
+    )
+    .await;
+    let reference = snapshot_ref(&snapshot, "Features");
+    assert_success(&ref_click(&mut state, &reference).await);
+    assert_eq!(ref_title(&mut state).await, "open");
+    evaluate_value(
+        &mut state,
+        "document.title = 'idle'; document.querySelector('#cover').hidden = false",
+    )
+    .await;
+    for selector in [reference.as_str(), "#dummy"] {
+        let blocked = ref_click(&mut state, selector).await;
+        assert!(
+            blocked["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("covered by <div#cover>"),
+            "{blocked}"
+        );
+    }
+    assert_eq!(ref_title(&mut state).await, "idle");
+    assert_success(&ref_cmd(&mut state, json!({"id":"x","action":"close"})).await);
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_click_reports_covering_overlay() {
     let mut state = DaemonState::new();
 
