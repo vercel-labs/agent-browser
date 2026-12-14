@@ -1441,16 +1441,21 @@ fn create_cdp_pipe() -> std::io::Result<(UnixStream, OwnedFd)> {
         set_close_on_exec(child.as_raw_fd())?;
         return Ok((parent, child));
     }
+    // SAFETY: `child` is a live descriptor returned by `UnixStream::pair`,
+    // and F_DUPFD_CLOEXEC returns a new descriptor owned by the caller.
     let fd = unsafe { libc::fcntl(child.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 5) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: `fd` is the new owned descriptor returned above.
     Ok((parent, unsafe { OwnedFd::from_raw_fd(fd) }))
 }
 
 #[cfg(unix)]
 fn set_close_on_exec(fd: libc::c_int) -> std::io::Result<()> {
+    // SAFETY: callers pass an open descriptor owned by a live Unix handle.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    // SAFETY: `fd` remains open for this call; `flags` came from F_GETFD.
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -1459,6 +1464,12 @@ fn set_close_on_exec(fd: libc::c_int) -> std::io::Result<()> {
 
 /// Wires the active CDP channel to Chrome's reserved descriptors in the
 /// post-fork child. Both descriptors refer to the same full-duplex endpoint.
+///
+/// # Safety
+///
+/// Must run only in the `pre_exec` child with `fd` open and referring to the
+/// child endpoint. `fd` must be greater than 4 so duplicating it to 3 and 4
+/// cannot invalidate a source needed by the second `dup2` call.
 #[cfg(unix)]
 unsafe fn wire_cdp_pipe_in_child(fd: libc::c_int) -> std::io::Result<()> {
     for target in [3, 4] {
