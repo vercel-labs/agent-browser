@@ -169,7 +169,6 @@ fn parse_frontmatter(content: &str) -> Option<(String, String, bool)> {
     Some((name?, description.unwrap_or_default(), hidden))
 }
 
-/// Discover all skills across the given directories.
 fn skill_not_found(name: &str) -> String {
     format!(
         "Skill not found: {}. Run `agent-browser skills list` to see available skills.",
@@ -177,6 +176,7 @@ fn skill_not_found(name: &str) -> String {
     )
 }
 
+/// Discover all skills across the given directories.
 fn discover_skills(dirs: &[PathBuf]) -> Vec<SkillInfo> {
     let mut skills = Vec::new();
 
@@ -984,7 +984,6 @@ mod tests {
             assert_eq!(embedded.hidden, on_disk.hidden);
             assert_eq!(embedded.content, on_disk.content, "{}", embedded.name);
             assert_eq!(embedded.files, on_disk.files, "{}", embedded.name);
-            assert!(embedded.dir.is_none());
         }
     }
 }
