@@ -90,7 +90,7 @@ fn standalone_binary_serves_embedded_skills_through_cli_and_mcp() {
     fs::create_dir(&home).unwrap();
     copy_binary(&binary);
     let core = fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../skill-data/core/SKILL.md"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../skill-data/core/SKILL.md"),
     )
     .unwrap();
     let core_heading = core.lines().find(|line| line.starts_with("# ")).unwrap();
