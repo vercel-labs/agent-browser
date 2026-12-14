@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type SyntheticEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type SyntheticEvent } from "react";
 import { useAtom } from "jotai/react";
 import { useAtomValue, useSetAtom } from "jotai/react";
 import type { SessionInfo, TabInfo } from "@/types";
@@ -374,10 +374,13 @@ export function SessionTree() {
   const [createError, setCreateError] = useState("");
   const nameInputRef = useRef<HTMLInputElement>(null);
   const config = useAtomValue(dashboardConfigAtom);
-  const browserOptions: BrowserOption[] = [
-    ...(config?.engines ?? []).map((name) => ({ name, engine: name })),
-    ...(config?.providers ?? []).map((name) => ({ name, provider: name })),
-  ];
+  const browserOptions = useMemo<BrowserOption[]>(
+    () => [
+      ...(config?.engines ?? []).map((name) => ({ name, engine: name })),
+      ...(config?.providers ?? []).map((name) => ({ name, provider: name })),
+    ],
+    [config],
+  );
   const selectedBrowser =
     browserOptions.find((option) => option.name === newSessionBrowser) ?? browserOptions[0];
 

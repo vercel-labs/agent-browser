@@ -192,7 +192,7 @@ const DASHBOARD_PROVIDERS: &[&str] = &[
 static DASHBOARD_BROWSERS: OnceLock<DashboardBrowsers> = OnceLock::new();
 
 /// Engines and providers the New Session dialog offers. This only trims the
-/// UI: `/api/exec` still runs any CLI command.
+/// UI; `/api/exec` still runs any CLI command.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct DashboardBrowsers {
     pub engines: Vec<String>,
