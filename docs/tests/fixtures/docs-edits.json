@@ -644,6 +644,10 @@
     ],
     "/dashboard": [
       {
+        "from": "custom ports must be integers from 1 to 65535.",
+        "to": "custom ports must be integers from 0 to 65535."
+      },
+      {
         "from": "anthropic/claude-sonnet-4.6",
         "to": "openai/gpt-6-luna-fast"
       },
