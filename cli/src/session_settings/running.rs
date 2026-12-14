@@ -5,7 +5,7 @@ use std::fmt;
 
 use serde_json::Value;
 
-use crate::native::cdp::chrome::LaunchOptions;
+use crate::native::cdp::chrome::{CdpTransport, LaunchOptions};
 
 use super::spec::{redacted, spec, Key};
 
@@ -224,6 +224,13 @@ impl Running {
             Connection::Provider(provider.to_string())
         } else {
             Connection::Local
+        }
+    }
+
+    pub fn cdp_transport(&self) -> CdpTransport {
+        match self.str(Key::CdpTransport).as_deref() {
+            Some("pipe") => CdpTransport::Pipe,
+            _ => CdpTransport::WebSocket,
         }
     }
 

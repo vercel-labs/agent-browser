@@ -8011,7 +8011,12 @@ async fn launch_browser_from_settings(
         options.prepared_nss_home = Some(prepare_nss_home(&ca.bundle)?);
     }
     let launch_setup = SessionSetup::from_launch_options(&options);
-    let mgr = BrowserManager::launch(options, engine.as_deref()).await?;
+    let mgr = BrowserManager::launch_with_cdp_transport(
+        options,
+        engine.as_deref(),
+        state.settings.cdp_transport(),
+    )
+    .await?;
     let rollback_setup = state.session_setup.clone();
     let previous_setup = std::mem::take(&mut state.session_setup);
     state.session_setup = previous_setup.carried_into_relaunch(launch_setup);
@@ -8935,6 +8940,15 @@ async fn prepare_transition(
 ) -> Result<(Option<Probe>, Option<Engine>), String> {
     let provisional = state.settings.plan(patch);
     let connection = provisional.next.connection();
+    let cdp_transport = provisional.next.cdp_transport();
+    if cdp_transport == super::cdp::chrome::CdpTransport::Pipe
+        && !matches!(connection, Connection::Local)
+    {
+        return Err(
+            "CDP Pipe transport can only be used with a locally launched Chrome browser"
+                .to_string(),
+        );
+    }
     let contained = state.settings.security().allowed_domains.is_some()
         || provisional.next.security().allowed_domains.is_some()
         || state.domain_filter.read().await.is_some();
@@ -10992,6 +11006,9 @@ async fn handle_read(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
 
 async fn handle_cdp_url(state: &DaemonState) -> Result<Value, String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+    if mgr.uses_cdp_pipe() {
+        return Err("A WebSocket CDP URL is unavailable when using CDP Pipe transport".to_string());
+    }
     if !mgr.is_connection_alive().await {
         return Err("Browser not launched".to_string());
     }
@@ -11000,6 +11017,11 @@ async fn handle_cdp_url(state: &DaemonState) -> Result<Value, String> {
 
 async fn handle_inspect(state: &mut DaemonState) -> Result<Value, String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+    if mgr.uses_cdp_pipe() {
+        return Err(
+            "The inspect WebSocket proxy is unavailable when using CDP Pipe transport".to_string(),
+        );
+    }
 
     // Shut down any existing inspect server so we always target the current page
     if let Some(server) = state.inspect_server.take() {

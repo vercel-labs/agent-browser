@@ -2,8 +2,12 @@
 use super::windows_process::Child;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 #[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::{Child, Command, Stdio};
@@ -17,6 +21,9 @@ use crate::native::error_code;
 pub struct ChromeProcess {
     child: Child,
     pub ws_url: String,
+    /// Parent endpoint for Chrome's active `--remote-debugging-pipe` channel.
+    #[cfg(unix)]
+    pub cdp_pipe: Option<UnixStream>,
     temp_user_data_dir: Option<PathBuf>,
     temp_nss_home: Option<PreparedNssHome>,
     /// On Unix, the process group ID used to kill the entire Chrome process tree.
@@ -29,6 +36,13 @@ pub struct ChromeProcess {
     /// hosts. Dropped (and killed) after the Chrome tree is torn down.
     #[cfg(target_os = "linux")]
     xvfb: Option<XvfbServer>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CdpTransport {
+    #[default]
+    WebSocket,
+    Pipe,
 }
 
 struct PreparedNssHomeInner {
@@ -139,6 +153,8 @@ impl ChromeProcess {
         Self {
             child,
             ws_url: String::new(),
+            #[cfg(unix)]
+            cdp_pipe: None,
             temp_user_data_dir: None,
             temp_nss_home: None,
             launch_args: Vec::new(),
@@ -154,6 +170,8 @@ impl ChromeProcess {
         Self {
             child,
             ws_url: String::new(),
+            #[cfg(unix)]
+            cdp_pipe: None,
             temp_user_data_dir: None,
             temp_nss_home: None,
             pgid,
@@ -583,6 +601,13 @@ struct ChromeArgs {
 }
 
 fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
+    build_chrome_args_for_transport(options, CdpTransport::WebSocket)
+}
+
+fn build_chrome_args_for_transport(
+    options: &LaunchOptions,
+    transport: CdpTransport,
+) -> Result<ChromeArgs, String> {
     // Chrome only honors the last --enable-features switch on the command
     // line, so every feature must be collected into a single flag.
     let mut enable_features: Vec<String> = vec![
@@ -605,6 +630,15 @@ fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
     // resolves as disabled.
     let mut user_args: Vec<String> = Vec::new();
     for arg in &options.args {
+        if arg == "--remote-debugging-pipe"
+            || arg.starts_with("--remote-debugging-pipe=")
+            || arg == "--remote-debugging-port"
+            || arg.starts_with("--remote-debugging-port=")
+        {
+            return Err(
+                "--args cannot override the CDP transport; use --cdp-transport instead".to_string(),
+            );
+        }
         if let Some(values) = arg.strip_prefix("--enable-features=") {
             for feature in values.split(',').map(str::trim).filter(|f| !f.is_empty()) {
                 if !enable_features.iter().any(|f| f == feature) {
@@ -617,7 +651,11 @@ fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
     }
 
     let mut args = vec![
-        "--remote-debugging-port=0".to_string(),
+        match transport {
+            CdpTransport::WebSocket => "--remote-debugging-port=0",
+            CdpTransport::Pipe => "--remote-debugging-pipe",
+        }
+        .to_string(),
         "--no-first-run".to_string(),
         "--no-default-browser-check".to_string(),
         "--disable-background-networking".to_string(),
@@ -1036,6 +1074,18 @@ pub fn launch_chrome(
     options: &LaunchOptions,
     deadline: std::time::Instant,
 ) -> Result<ChromeProcess, String> {
+    launch_chrome_with_transport(options, deadline, CdpTransport::WebSocket)
+}
+
+pub fn launch_chrome_with_transport(
+    options: &LaunchOptions,
+    deadline: std::time::Instant,
+    transport: CdpTransport,
+) -> Result<ChromeProcess, String> {
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    if transport == CdpTransport::Pipe {
+        return Err("CDP Pipe transport is supported only on Unix".to_string());
+    }
     let chrome_path = match &options.executable_path {
         Some(p) => PathBuf::from(p),
         None => find_chrome().ok_or_else(|| {
@@ -1095,7 +1145,7 @@ pub fn launch_chrome(
         if budget.is_zero() {
             break;
         }
-        match try_launch_chrome(&chrome_path, effective_options, budget) {
+        match try_launch_chrome_with_transport(&chrome_path, effective_options, budget, transport) {
             Ok(mut process) => {
                 // Transfer profile temp dir ownership to ChromeProcess for cleanup on Drop.
                 // The try_launch_chrome temp_user_data_dir is None here because we set profile
@@ -1143,7 +1193,27 @@ fn try_launch_chrome(
     options: &LaunchOptions,
     startup_budget: Duration,
 ) -> Result<ChromeProcess, String> {
-    try_launch_chrome_with_seed(chrome_path, options, cfg!(windows), startup_budget)
+    try_launch_chrome_with_transport(
+        chrome_path,
+        options,
+        startup_budget,
+        CdpTransport::WebSocket,
+    )
+}
+
+fn try_launch_chrome_with_transport(
+    chrome_path: &Path,
+    options: &LaunchOptions,
+    startup_budget: Duration,
+    transport: CdpTransport,
+) -> Result<ChromeProcess, String> {
+    try_launch_chrome_with_seed_and_transport(
+        chrome_path,
+        options,
+        cfg!(windows),
+        startup_budget,
+        transport,
+    )
 }
 
 fn try_launch_chrome_with_seed(
@@ -1152,11 +1222,32 @@ fn try_launch_chrome_with_seed(
     seed_local_state: bool,
     startup_budget: Duration,
 ) -> Result<ChromeProcess, String> {
+    try_launch_chrome_with_seed_and_transport(
+        chrome_path,
+        options,
+        seed_local_state,
+        startup_budget,
+        CdpTransport::WebSocket,
+    )
+}
+
+fn try_launch_chrome_with_seed_and_transport(
+    chrome_path: &Path,
+    options: &LaunchOptions,
+    seed_local_state: bool,
+    startup_budget: Duration,
+    transport: CdpTransport,
+) -> Result<ChromeProcess, String> {
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    if transport == CdpTransport::Pipe {
+        return Err("CDP Pipe transport is supported only on Unix".to_string());
+    }
+
     let ChromeArgs {
         args,
         user_data_dir,
         temp_user_data_dir,
-    } = build_chrome_args(options)?;
+    } = build_chrome_args_for_transport(options, transport)?;
 
     let cleanup_temp_dir = |dir: &Option<PathBuf>| {
         if let Some(ref d) = dir {
@@ -1198,6 +1289,22 @@ fn try_launch_chrome_with_seed(
     #[cfg(target_os = "linux")]
     let xvfb = maybe_start_xvfb(options);
 
+    #[cfg(unix)]
+    let mut cdp_pipe_ends = if transport == CdpTransport::Pipe {
+        match create_cdp_pipe() {
+            Ok(ends) => Some(ends),
+            Err(error) => {
+                cleanup_temp_dir(&temp_user_data_dir);
+                return Err(format!("Failed to create CDP debugging pipe: {error}"));
+            }
+        }
+    } else {
+        None
+    };
+
+    #[cfg(unix)]
+    let cdp_pipe_child_fd = cdp_pipe_ends.as_ref().map(|(_, child)| child.as_raw_fd());
+
     #[cfg(not(windows))]
     let mut cmd = Command::new(chrome_path);
     #[cfg(not(windows))]
@@ -1231,11 +1338,14 @@ fn try_launch_chrome_with_seed(
     {
         use std::os::unix::process::CommandExt;
         // SAFETY: pre_exec runs between fork() and exec() in the child.
-        // setpgid is async-signal-safe.
+        // setpgid, dup2 and fcntl are async-signal-safe.
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 if libc::setpgid(0, 0) != 0 {
                     return Err(std::io::Error::last_os_error());
+                }
+                if let Some(fd) = cdp_pipe_child_fd {
+                    wire_cdp_pipe_in_child(fd)?;
                 }
                 Ok(())
             });
@@ -1263,6 +1373,24 @@ fn try_launch_chrome_with_seed(
     let stderr: Option<Box<dyn Read + Send>> = child.stderr.take().map(|s| Box::new(s) as _);
     spawn_chrome_stderr_reader(stderr, ws_tx, stderr_tail.clone());
 
+    #[cfg(unix)]
+    if let Some((parent, child_end)) = cdp_pipe_ends.take() {
+        drop(child_end);
+        #[cfg(unix)]
+        let pgid = Some(child.id() as i32);
+        return Ok(ChromeProcess {
+            child,
+            ws_url: String::new(),
+            cdp_pipe: Some(parent),
+            temp_user_data_dir,
+            temp_nss_home,
+            pgid,
+            launch_args: args,
+            #[cfg(target_os = "linux")]
+            xvfb,
+        });
+    }
+
     let deadline = std::time::Instant::now() + startup_budget;
     let ws_url = match wait_for_devtools_endpoint(&mut child, &user_data_dir, &ws_rx, deadline) {
         Ok(url) => url,
@@ -1289,6 +1417,8 @@ fn try_launch_chrome_with_seed(
     Ok(ChromeProcess {
         child,
         ws_url,
+        #[cfg(unix)]
+        cdp_pipe: None,
         temp_user_data_dir,
         temp_nss_home,
         #[cfg(unix)]
@@ -1297,6 +1427,55 @@ fn try_launch_chrome_with_seed(
         #[cfg(target_os = "linux")]
         xvfb,
     })
+}
+
+/// Creates a parent/child socket pair and relocates the child descriptor above
+/// fd 4 so stdio setup cannot collide with the descriptors Chrome inherits.
+#[cfg(unix)]
+fn create_cdp_pipe() -> std::io::Result<(UnixStream, OwnedFd)> {
+    let (parent, child) = UnixStream::pair()?;
+    set_close_on_exec(parent.as_raw_fd())?;
+    parent.set_nonblocking(true)?;
+    let child = OwnedFd::from(child);
+    if child.as_raw_fd() > 4 {
+        set_close_on_exec(child.as_raw_fd())?;
+        return Ok((parent, child));
+    }
+    let fd = unsafe { libc::fcntl(child.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 5) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((parent, unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+#[cfg(unix)]
+fn set_close_on_exec(fd: libc::c_int) -> std::io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Wires the active CDP channel to Chrome's reserved descriptors in the
+/// post-fork child. Both descriptors refer to the same full-duplex endpoint.
+#[cfg(unix)]
+unsafe fn wire_cdp_pipe_in_child(fd: libc::c_int) -> std::io::Result<()> {
+    for target in [3, 4] {
+        loop {
+            if libc::dup2(fd, target) != -1 {
+                break;
+            }
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EINTR) {
+                return Err(error);
+            }
+        }
+        if libc::fcntl(target, libc::F_SETFD, 0) == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 /// Reads Chrome stderr for the life of the process, so a full pipe can never
@@ -3819,6 +3998,44 @@ exec sleep 60
     }
 
     #[test]
+    fn cdp_pipe_launch_arguments_are_opt_in_and_exclusive() {
+        let options = LaunchOptions::default();
+        let pipe = build_chrome_args_for_transport(&options, CdpTransport::Pipe).unwrap();
+        assert!(pipe.args.iter().any(|arg| arg == "--remote-debugging-pipe"));
+        assert!(!pipe
+            .args
+            .iter()
+            .any(|arg| arg.starts_with("--remote-debugging-port")));
+        if let Some(dir) = pipe.temp_user_data_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        let websocket = build_chrome_args(&options).unwrap();
+        assert!(websocket
+            .args
+            .iter()
+            .any(|arg| arg == "--remote-debugging-port=0"));
+        assert!(!websocket
+            .args
+            .iter()
+            .any(|arg| arg == "--remote-debugging-pipe"));
+        if let Some(dir) = websocket.temp_user_data_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        let conflicting = LaunchOptions {
+            args: vec!["--remote-debugging-port=9222".to_string()],
+            ..Default::default()
+        };
+        assert!(
+            build_chrome_args_for_transport(&conflicting, CdpTransport::Pipe)
+                .err()
+                .unwrap()
+                .contains("cannot override the CDP transport")
+        );
+    }
+
+    #[test]
     fn test_build_args_disables_smooth_scrolling_headed_by_default() {
         let opts = LaunchOptions {
             headless: false,
@@ -3852,6 +4069,8 @@ exec sleep 60
             let _process = ChromeProcess {
                 child,
                 ws_url: String::new(),
+                #[cfg(unix)]
+                cdp_pipe: None,
                 temp_user_data_dir: Some(dir.clone()),
                 temp_nss_home: None,
                 #[cfg(unix)]

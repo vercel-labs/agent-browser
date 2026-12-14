@@ -869,6 +869,7 @@ fn tools() -> Vec<Value> {
                 "headed": { "type": "boolean", "description": "Show the browser window. Explicit true/false overrides AGENT_BROWSER_HEADED and config; omit to use those defaults." },
                 "webgpu": { "type": "boolean", "description": "Enable WebGPU (SwiftShader software Vulkan on Linux; no GPU required). Explicit true/false overrides AGENT_BROWSER_WEBGPU and config; omit to use those defaults." },
                 "webmcp": { "type": "boolean", "description": "Enable experimental WebMCP support. Defaults to true for locally launched Chrome; set false to pass --no-webmcp." },
+                "cdpTransport": { "type": "string", "enum": ["websocket", "pipe"], "description": "CDP transport for a locally launched Chrome. Pipe uses Chromium's inherited debugging channel on supported Unix systems; websocket is the default." },
                 "smoothScrolling": { "type": "boolean", "description": "Browsers launched by agent-browser disable smooth scrolling by default, so animated scrolls finish immediately. Set this to true to keep native smooth scrolling, so scroll and scrollintoview animate, which suits recordings that should show scroll animations. An attached browser takes it in place without reconnecting. Explicit true/false overrides AGENT_BROWSER_SMOOTH_SCROLLING and config; omit to use those defaults." }
             }),
             &[],
@@ -3053,7 +3054,13 @@ const MCP_EXTRA_ARGS_GLOBALS: &[&str] = &[
 
 /// Global flags that tools set from their own typed arguments (screenshot's
 /// screenshotDir, doctor's fix, chat's model, connect's headers).
-const MCP_TOOL_GLOBALS: &[&str] = &["--screenshot-dir", "--fix", "--model", "--cdp-headers"];
+const MCP_TOOL_GLOBALS: &[&str] = &[
+    "--screenshot-dir",
+    "--fix",
+    "--model",
+    "--cdp-headers",
+    "--cdp-transport",
+];
 
 #[cfg(test)]
 fn cli_tool_args(
@@ -3473,6 +3480,15 @@ fn open_args(arguments: &Value) -> Result<LiteralArgs, ProtocolError> {
     if let Some(smooth_scrolling) = optional_bool(arguments, "smoothScrolling")? {
         options.push("--smooth-scrolling".to_string());
         options.push(smooth_scrolling.to_string());
+    }
+    if let Some(transport) = optional_string(arguments, "cdpTransport")? {
+        if !matches!(transport.as_str(), "websocket" | "pipe") {
+            return Err(ProtocolError::invalid_params(
+                "cdpTransport must be websocket or pipe".to_string(),
+            ));
+        }
+        options.push("--cdp-transport".to_string());
+        options.push(transport);
     }
     options.push("open".to_string());
     let positionals: Vec<String> = optional_string(arguments, "url")?
@@ -7029,6 +7045,7 @@ mod tests {
         assert!(props.get("webgpu").is_some());
         assert!(props.get("webmcp").is_some());
         assert!(props.get("smoothScrolling").is_some());
+        assert!(props.get("cdpTransport").is_some());
     }
 
     #[test]
@@ -7062,6 +7079,11 @@ mod tests {
             open_args(&json!({ "webmcp": true })).unwrap().0,
             vec!["--no-webmcp", "false", "open"]
         );
+        assert_eq!(
+            open_args(&json!({ "cdpTransport": "pipe" })).unwrap().0,
+            vec!["--cdp-transport", "pipe", "open"]
+        );
+        assert!(open_args(&json!({ "cdpTransport": "tcp" })).is_err());
     }
 
     #[test]

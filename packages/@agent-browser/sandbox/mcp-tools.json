@@ -2543,6 +2543,14 @@
             },
             "type": "array"
           },
+          "cdpTransport": {
+            "description": "CDP transport for a locally launched Chrome. Pipe uses Chromium's inherited debugging channel on supported Unix systems; websocket is the default.",
+            "enum": [
+              "websocket",
+              "pipe"
+            ],
+            "type": "string"
+          },
           "extraArgs": {
             "description": "Extra CLI arguments for this command, such as --engine. Flags that change network, file, policy, or host access are rejected.",
             "items": {

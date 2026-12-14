@@ -2291,8 +2291,9 @@ fn main() {
         );
     }
 
-    let launch_flags =
-        validate_cdp_flags(&flags, &cmd).and_then(|()| validate_capabilities_flag(&flags, &cmd));
+    let launch_flags = validate_cdp_flags(&flags, &cmd)
+        .and_then(|()| validate_capabilities_flag(&flags, &cmd))
+        .and_then(|()| validate_cdp_transport_flag(&flags));
     if let Err(msg) = launch_flags {
         if flags.json {
             print_json_error(&msg);
@@ -2378,6 +2379,16 @@ fn main() {
             print_daemon_start_error(&flags, &e);
             exit(1);
         }
+    }
+}
+
+fn validate_cdp_transport_flag(flags: &Flags) -> Result<(), String> {
+    match flags.cdp_transport.as_deref() {
+        None | Some("websocket" | "pipe") => Ok(()),
+        Some(value) => Err(format!(
+            "Invalid --cdp-transport '{}'. Use websocket or pipe.",
+            value
+        )),
     }
 }
 

@@ -5,8 +5,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, Mutex};
 
+#[cfg(test)]
+use super::cdp::chrome::launch_chrome;
 use super::cdp::chrome::{
-    auto_connect_cdp, launch_chrome, ChromeProcess, LaunchOptions, CHROME_STARTUP_BUDGET,
+    auto_connect_cdp, launch_chrome_with_transport, CdpTransport, ChromeProcess, LaunchOptions,
+    CHROME_STARTUP_BUDGET,
 };
 use super::cdp::client::{
     is_session_detached_error, is_target_crashed_error, is_transport_failure_error, CdpClient,
@@ -927,6 +930,7 @@ pub struct BrowserManager {
     /// product. A reconnect builds a new manager, so even a reused CDP URL
     /// is checked again.
     product_checked: bool,
+    pipe_transport: bool,
 }
 
 /// Stable machine-readable prefix for "the bound tab no longer exists"
@@ -1075,8 +1079,24 @@ impl BrowserManager {
     }
 
     pub async fn launch(options: LaunchOptions, engine: Option<&str>) -> Result<Self, String> {
+        Self::launch_with_cdp_transport(options, engine, CdpTransport::WebSocket).await
+    }
+
+    pub async fn launch_with_cdp_transport(
+        options: LaunchOptions,
+        engine: Option<&str>,
+        transport: CdpTransport,
+    ) -> Result<Self, String> {
         let engine = engine.unwrap_or("chrome");
         let deadline = Instant::now() + CHROME_STARTUP_BUDGET;
+
+        if transport == CdpTransport::Pipe && engine != "chrome" {
+            return Err("CDP Pipe transport requires the native Chrome engine".to_string());
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        if transport == CdpTransport::Pipe {
+            return Err("CDP Pipe transport is supported only on Unix".to_string());
+        }
 
         match engine {
             "chrome" => {
@@ -1115,7 +1135,7 @@ impl BrowserManager {
         let download_path = options.download_path.clone();
         let headless = options.effectively_headless();
 
-        let (ws_url, process) = match engine {
+        let (ws_url, mut process) = match engine {
             "lightpanda" => {
                 let lp_options = LightpandaLaunchOptions {
                     executable_path: options.executable_path.clone(),
@@ -1138,8 +1158,9 @@ impl BrowserManager {
                 (url, BrowserProcess::Obscura(ob))
             }
             _ => {
-                let mut launch =
-                    tokio::task::spawn_blocking(move || launch_chrome(&options, deadline));
+                let mut launch = tokio::task::spawn_blocking(move || {
+                    launch_chrome_with_transport(&options, deadline, transport)
+                });
                 let chrome = match tokio::time::timeout_at(deadline.into(), &mut launch).await {
                     Ok(Ok(Ok(chrome))) => chrome,
                     Ok(Ok(Err(error))) => return Err(error),
@@ -1161,6 +1182,24 @@ impl BrowserManager {
         } else if engine == "obscura" {
             initialize_obscura_manager(ws_url, process).await?
         } else {
+            #[cfg(unix)]
+            let client = if transport == CdpTransport::Pipe {
+                let BrowserProcess::Chrome(chrome) = &mut process else {
+                    return Err(
+                        "CDP Pipe transport requires a locally launched Chrome process".to_string(),
+                    );
+                };
+                let pipe = chrome
+                    .cdp_pipe
+                    .take()
+                    .ok_or_else(|| "Chrome launch did not provide the CDP pipe".to_string())?;
+                let pipe = tokio::net::UnixStream::from_std(pipe)
+                    .map_err(|error| format!("Failed to adopt the CDP pipe: {error}"))?;
+                Arc::new(CdpClient::from_pipe(pipe)?)
+            } else {
+                Arc::new(within_launch_deadline(deadline, CdpClient::connect(&ws_url)).await?)
+            };
+            #[cfg(not(unix))]
             let client =
                 Arc::new(within_launch_deadline(deadline, CdpClient::connect(&ws_url)).await?);
             let mut manager = Self {
@@ -1182,6 +1221,7 @@ impl BrowserManager {
                 wedge_suspect: None,
                 headless,
                 product_checked: false,
+                pipe_transport: transport == CdpTransport::Pipe,
             };
             if let Err(error) =
                 within_launch_deadline(deadline, manager.discover_and_attach_targets()).await
@@ -1479,6 +1519,7 @@ impl BrowserManager {
             wedge_suspect: None,
             headless: true,
             product_checked: false,
+            pipe_transport: false,
         };
 
         let initialization = if direct_page {
@@ -2607,6 +2648,10 @@ impl BrowserManager {
         &self.ws_url
     }
 
+    pub fn uses_cdp_pipe(&self) -> bool {
+        self.pipe_transport
+    }
+
     /// A manager over an already connected client, for tests that serve CDP
     /// from a mock socket.
     #[cfg(test)]
@@ -2630,6 +2675,7 @@ impl BrowserManager {
             wedge_suspect: None,
             headless: true,
             product_checked: false,
+            pipe_transport: false,
         }
     }
 
@@ -4232,6 +4278,7 @@ async fn initialize_lightpanda_manager(
             wedge_suspect: None,
             headless: true,
             product_checked: false,
+            pipe_transport: false,
         };
 
         match discover_and_attach_lightpanda_targets(&mut manager, deadline).await {
@@ -4362,6 +4409,7 @@ async fn initialize_obscura_manager(
             wedge_suspect: None,
             headless: true,
             product_checked: false,
+            pipe_transport: false,
         };
 
         match run_with_obscura_deadline(
@@ -6241,6 +6289,7 @@ mod tests {
             wedge_suspect: None,
             headless: true,
             product_checked: false,
+            pipe_transport: false,
         }
     }
 
@@ -6304,6 +6353,7 @@ mod tests {
             wedge_suspect: None,
             headless: true,
             product_checked: false,
+            pipe_transport: false,
         };
         manager.close().await.unwrap();
 

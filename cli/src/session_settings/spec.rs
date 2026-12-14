@@ -29,7 +29,7 @@ macro_rules! keys {
 
 keys! {
     // Connection target.
-    Cdp, CdpHeaders, AutoConnect, Provider, Device,
+    Cdp, CdpHeaders, CdpTransport, AutoConnect, Provider, Device,
     // Launch-shaping.
     Engine, Headed, Profile, Args, ExecutablePath, Extensions, Proxy, ProxyBypass,
     ProxyUsername, ProxyPassword, UserAgent, IgnoreHttpsErrors, AllowFileAccess,
@@ -84,6 +84,8 @@ pub enum Shape {
     SessionName,
     /// One of `auto`, `always`, `never`.
     RestoreSavePolicy,
+    /// One of `websocket`, `pipe`.
+    CdpTransport,
 }
 
 /// How a validation failure is classed in `--json` output.
@@ -119,6 +121,16 @@ impl Shape {
                             "Invalid restore save policy '{}'. Use auto, always, or never.",
                             policy
                         ),
+                    ))
+                }
+                None => false,
+            },
+            Shape::CdpTransport => match value.as_str() {
+                Some("websocket" | "pipe") => true,
+                Some(value) => {
+                    return Err((
+                        ERROR_INVALID_VALUE,
+                        format!("Invalid CDP transport '{}'. Use websocket or pipe.", value),
                     ))
                 }
                 None => false,
@@ -222,6 +234,9 @@ fn read_cdp(f: &Flags) -> Option<Requested> {
 }
 fn read_cdp_headers(f: &Flags) -> Option<Requested> {
     string(&f.cdp_headers)
+}
+fn read_cdp_transport(f: &Flags) -> Option<Requested> {
+    string(&f.cdp_transport)
 }
 fn read_auto_connect(f: &Flags) -> Option<Requested> {
     if f.no_auto_connect {
@@ -426,6 +441,16 @@ pub static SPECS: &[Spec] = &[
         true,
         Str,
         read_cdp_headers
+    ),
+    row!(
+        CdpTransport,
+        "cdp-transport",
+        "--cdp-transport",
+        Launch,
+        Memory,
+        false,
+        CdpTransport,
+        read_cdp_transport
     ),
     row!(
         AutoConnect,

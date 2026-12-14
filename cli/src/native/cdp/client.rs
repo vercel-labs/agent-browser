@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::stream::BoxStream;
 use futures_util::{SinkExt, StreamExt};
 use serde::de::IgnoredAny;
 use serde::Deserialize;
@@ -248,16 +249,147 @@ pub fn is_session_detached_error(error: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest == ".")
 }
 
-type WsTx = Arc<
-    Mutex<
-        futures_util::stream::SplitSink<
-            tokio_tungstenite::WebSocketStream<
-                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-            >,
-            Message,
-        >,
-    >,
+type WsSink = futures_util::stream::SplitSink<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    Message,
 >;
+type WsTx = Arc<Mutex<TransportSink>>;
+
+enum PipeWrite {
+    Frame(Vec<u8>, oneshot::Sender<Result<(), String>>),
+    Close(oneshot::Sender<()>),
+}
+
+enum TransportSink {
+    WebSocket(WsSink),
+    #[cfg(unix)]
+    Pipe {
+        writer: mpsc::Sender<PipeWrite>,
+        stop: watch::Sender<bool>,
+        closed: Arc<AtomicBool>,
+    },
+}
+
+impl TransportSink {
+    async fn send_text(&mut self, text: String) -> Result<(), String> {
+        match self {
+            Self::WebSocket(sink) => sink
+                .send(Message::Text(text))
+                .await
+                .map_err(|error| format!("Failed to send CDP command: {error}")),
+            #[cfg(unix)]
+            Self::Pipe {
+                writer,
+                stop,
+                closed,
+            } => {
+                let mut frame = text.into_bytes();
+                frame.push(0);
+                let (ack, result) = oneshot::channel();
+                let deadline = tokio::time::Instant::now() + cdp_command_timeout();
+                let fail_closed = |message: String| {
+                    closed.store(true, Ordering::SeqCst);
+                    let _ = stop.send(true);
+                    message
+                };
+                if let Err(error) =
+                    tokio::time::timeout_at(deadline, writer.send(PipeWrite::Frame(frame, ack)))
+                        .await
+                {
+                    return Err(fail_closed(format!("CDP pipe write timed out: {error}")));
+                }
+                if closed.load(Ordering::SeqCst) {
+                    return Err(CONNECTION_CLOSED_ERROR.to_string());
+                }
+                match tokio::time::timeout_at(deadline, result).await {
+                    Ok(Ok(Ok(()))) => Ok(()),
+                    Ok(Ok(Err(error))) => Err(fail_closed(error)),
+                    Ok(Err(_)) => Err(fail_closed(CONNECTION_CLOSED_ERROR.to_string())),
+                    Err(error) => Err(fail_closed(format!("CDP pipe write timed out: {error}"))),
+                }
+            }
+        }
+    }
+
+    async fn close(&mut self) {
+        match self {
+            Self::WebSocket(sink) => {
+                let _ = sink.close().await;
+            }
+            #[cfg(unix)]
+            Self::Pipe { writer, .. } => {
+                let (ack, result) = oneshot::channel();
+                if writer.send(PipeWrite::Close(ack)).await.is_ok() {
+                    let _ = result.await;
+                }
+            }
+        }
+    }
+
+    async fn ping(&mut self, payload: Vec<u8>) -> Result<(), String> {
+        match self {
+            Self::WebSocket(sink) => sink
+                .send(Message::Ping(payload))
+                .await
+                .map_err(|error| error.to_string()),
+            #[cfg(unix)]
+            Self::Pipe { .. } => {
+                Err("CDP Pipe transport does not support WebSocket ping".to_string())
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+const MAX_PIPE_FRAME_SIZE: usize = 64 * 1024 * 1024;
+
+#[cfg(unix)]
+async fn next_pipe_message(
+    reader: &mut tokio::net::unix::OwnedReadHalf,
+    buffered: &mut Vec<u8>,
+) -> Option<Result<Message, String>> {
+    use tokio::io::AsyncReadExt;
+
+    let mut chunk = [0_u8; 16 * 1024];
+    let mut scan_from = 0;
+    loop {
+        if let Some(end) = buffered[scan_from..]
+            .iter()
+            .position(|byte| *byte == 0)
+            .map(|offset| scan_from + offset)
+        {
+            if end > MAX_PIPE_FRAME_SIZE {
+                return Some(Err(format!(
+                    "CDP pipe frame exceeded the {} byte limit",
+                    MAX_PIPE_FRAME_SIZE
+                )));
+            }
+            let bytes: Vec<u8> = buffered.drain(..=end).collect();
+            if end == 0 {
+                return Some(Err("CDP pipe received an empty frame".to_string()));
+            }
+            let text = match String::from_utf8(bytes[..end].to_vec()) {
+                Ok(text) => text,
+                Err(error) => return Some(Err(format!("CDP pipe frame is not UTF-8: {error}"))),
+            };
+            return Some(Ok(Message::Text(text)));
+        }
+        if buffered.len() > MAX_PIPE_FRAME_SIZE {
+            return Some(Err(format!(
+                "CDP pipe frame exceeded the {} byte limit",
+                MAX_PIPE_FRAME_SIZE
+            )));
+        }
+        scan_from = buffered.len();
+        match reader.read(&mut chunk).await {
+            Ok(0) if buffered.is_empty() => return None,
+            Ok(0) => return Some(Err("CDP pipe closed with an incomplete frame".to_string())),
+            Ok(read) => buffered.extend_from_slice(&chunk[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Some(Err(format!("CDP pipe read failed: {error}"))),
+        }
+    }
+}
 
 /// Sessions whose events go to one private receiver instead of the broadcast.
 type PrivateSessions = Arc<std::sync::Mutex<HashMap<String, mpsc::Sender<CdpEvent>>>>;
@@ -319,6 +451,7 @@ pub fn is_transport_failure_error(error: &str) -> bool {
     error == CONNECTION_CLOSED_ERROR
         || error == "CDP response channel closed"
         || error.starts_with("Failed to send CDP command: ")
+        || error.starts_with("CDP pipe ")
 }
 
 fn normalize_websocket_root_path(url: &str) -> String {
@@ -421,8 +554,10 @@ fn sanitize_lone_surrogates(msg: &str) -> Option<String> {
 }
 
 fn extract_command_id(msg: &str) -> Option<u64> {
-    let envelope: CdpIdEnvelope = serde_json::from_str(msg).ok()?;
-    envelope.id.filter(|id| *id > 0)
+    serde_json::from_str::<CdpIdEnvelope>(msg)
+        .ok()
+        .and_then(|envelope| envelope.id.filter(|id| *id > 0))
+        .or_else(|| leading_response_id(msg))
 }
 
 /// Response envelope for [`CdpClient::send_command_typed_raw`]. Unknown fields,
@@ -543,7 +678,7 @@ async fn release_crashed_session(
 
 pub struct CdpClient {
     ws_tx: WsTx,
-    socket: socket2::Socket,
+    socket: Option<socket2::Socket>,
     closed: Arc<AtomicBool>,
     close_complete: AtomicBool,
     close_lock: Mutex<()>,
@@ -558,6 +693,7 @@ pub struct CdpClient {
     pong_tx: broadcast::Sender<Vec<u8>>,
     reader_handle: Mutex<Option<JoinHandle<()>>>,
     keepalive_handle: Mutex<Option<JoinHandle<()>>>,
+    pipe_writer_handle: Mutex<Option<JoinHandle<()>>>,
     private_sessions: PrivateSessions,
     method_taps: MethodTaps,
     detached_sessions: DetachedSessionSet,
@@ -778,16 +914,129 @@ impl CdpClient {
             .try_clone()
             .map_err(|error| format!("Failed to duplicate CDP socket: {}", error))?;
 
-        let (ws_tx, mut ws_rx) = ws_stream.split();
-        let ws_tx = Arc::new(Mutex::new(ws_tx));
+        let (ws_tx, ws_rx) = ws_stream.split();
+        let reader = ws_rx
+            .map(|message| message.map_err(|error| error.to_string()))
+            .boxed();
+        Self::from_reader(
+            reader,
+            TransportSink::WebSocket(ws_tx),
+            Some(socket),
+            true,
+            None,
+        )
+    }
+
+    /// Creates a CDP client for the inherited Chromium debugging pipes.
+    /// Writes run in a dedicated task so cancelling a caller cannot interrupt
+    /// a partially written NUL-delimited frame.
+    #[cfg(unix)]
+    pub fn from_pipe(stream: tokio::net::UnixStream) -> Result<Self, String> {
+        let (reader, writer) = stream.into_split();
+        use tokio::io::AsyncWriteExt;
+
+        let (write_tx, mut write_rx) = mpsc::channel::<PipeWrite>(64);
+        let (stop_tx, _) = watch::channel(false);
+        let mut writer_stop_rx = stop_tx.subscribe();
+        let closed = Arc::new(AtomicBool::new(false));
+        let writer_closed = closed.clone();
+        let writer_stop_tx = stop_tx.clone();
+        let writer_handle = tokio::spawn(async move {
+            let mut writer = Some(writer);
+            loop {
+                let message = tokio::select! {
+                    changed = writer_stop_rx.changed() => {
+                        if changed.is_err() || *writer_stop_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    message = write_rx.recv() => message,
+                };
+                let Some(message) = message else {
+                    break;
+                };
+                match message {
+                    PipeWrite::Frame(frame, ack) => {
+                        let result = match writer.as_mut() {
+                            Some(writer) => tokio::select! {
+                                changed = writer_stop_rx.changed() => {
+                                    let _ = changed;
+                                    Err(CONNECTION_CLOSED_ERROR.to_string())
+                                }
+                                result = writer.write_all(&frame) => {
+                                    result.map_err(|error| format!("CDP pipe write failed: {error}"))
+                                }
+                            },
+                            None => Err(CONNECTION_CLOSED_ERROR.to_string()),
+                        };
+                        let failed = result.is_err();
+                        let _ = ack.send(result);
+                        if failed {
+                            writer_closed.store(true, Ordering::SeqCst);
+                            let _ = writer_stop_tx.send(true);
+                            break;
+                        }
+                    }
+                    PipeWrite::Close(ack) => {
+                        drop(writer.take());
+                        let _ = ack.send(());
+                        break;
+                    }
+                }
+            }
+        });
+
+        let reader_stop_rx = stop_tx.subscribe();
+        let reader = futures_util::stream::unfold(
+            (reader, Vec::<u8>::with_capacity(64 * 1024), reader_stop_rx),
+            |(mut reader, mut buffered, mut reader_stop_rx)| async move {
+                tokio::select! {
+                    biased;
+                    _ = reader_stop_rx.changed() => Some((
+                        Err(CONNECTION_CLOSED_ERROR.to_string()),
+                        (reader, buffered, reader_stop_rx),
+                    )),
+                    message = next_pipe_message(&mut reader, &mut buffered) => {
+                        message.map(|message| (message, (reader, buffered, reader_stop_rx)))
+                    }
+                }
+            },
+        )
+        .boxed();
+
+        Self::from_reader(
+            reader,
+            TransportSink::Pipe {
+                writer: write_tx,
+                stop: stop_tx,
+                closed,
+            },
+            None,
+            false,
+            Some(writer_handle),
+        )
+    }
+
+    fn from_reader(
+        mut ws_rx: BoxStream<'static, Result<Message, String>>,
+        sink: TransportSink,
+        socket: Option<socket2::Socket>,
+        websocket: bool,
+        pipe_writer_handle: Option<JoinHandle<()>>,
+    ) -> Result<Self, String> {
+        let closed = match &sink {
+            #[cfg(unix)]
+            TransportSink::Pipe { closed, .. } => closed.clone(),
+            _ => Arc::new(AtomicBool::new(false)),
+        };
+        let ws_tx = Arc::new(Mutex::new(sink));
 
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let raw_pending: RawPendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (event_tx, _) = broadcast::channel(4096);
         let (raw_tx, _) = broadcast::channel(4096);
         let (pong_tx, _) = broadcast::channel(16);
-        let closed = Arc::new(AtomicBool::new(false));
-
         let private_sessions: PrivateSessions = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let method_taps: MethodTaps = Arc::new(std::sync::Mutex::new(Vec::new()));
         let detached_sessions: DetachedSessionSet = Arc::default();
@@ -842,7 +1091,8 @@ impl CdpClient {
                     Ok(_) => continue,
                     Err(e) => {
                         if std::env::var("AGENT_BROWSER_DEBUG").is_ok() {
-                            let _ = writeln!(std::io::stderr(), "[cdp] WebSocket Error: {}", e);
+                            let _ =
+                                writeln!(std::io::stderr(), "[cdp] transport read error: {}", e);
                         }
                         break;
                     }
@@ -1062,24 +1312,26 @@ impl CdpClient {
         // cloud load balancers) from closing idle WebSocket connections. A failed
         // send means the socket is gone, so it is marked closed here instead of
         // waiting for the reader, which may never see the drop.
-        let keepalive_tx = ws_tx.clone();
-        let closed_keepalive = closed.clone();
-        let keepalive_handle = tokio::spawn(async move {
-            let interval = std::time::Duration::from_secs(WS_KEEPALIVE_INTERVAL_SECS);
-            loop {
-                tokio::select! {
-                    _ = tokio::time::sleep(interval) => {}
-                    _ = cancel_rx.changed() => break,
+        let keepalive_handle = websocket.then(|| {
+            let keepalive_tx = ws_tx.clone();
+            let closed_keepalive = closed.clone();
+            tokio::spawn(async move {
+                let interval = std::time::Duration::from_secs(WS_KEEPALIVE_INTERVAL_SECS);
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep(interval) => {}
+                        _ = cancel_rx.changed() => break,
+                    }
+                    let mut tx = keepalive_tx.lock().await;
+                    if closed_keepalive.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if tx.ping(Vec::new()).await.is_err() {
+                        closed_keepalive.store(true, Ordering::SeqCst);
+                        break;
+                    }
                 }
-                let mut tx = keepalive_tx.lock().await;
-                if closed_keepalive.load(Ordering::SeqCst) {
-                    break;
-                }
-                if tx.send(Message::Ping(Vec::new())).await.is_err() {
-                    closed_keepalive.store(true, Ordering::SeqCst);
-                    break;
-                }
-            }
+            })
         });
 
         Ok(Self {
@@ -1096,7 +1348,8 @@ impl CdpClient {
             raw_tx,
             pong_tx,
             reader_handle: Mutex::new(Some(reader_handle)),
-            keepalive_handle: Mutex::new(Some(keepalive_handle)),
+            keepalive_handle: Mutex::new(keepalive_handle),
+            pipe_writer_handle: Mutex::new(pipe_writer_handle),
             private_sessions,
             method_taps,
             detached_sessions,
@@ -1194,15 +1447,16 @@ impl CdpClient {
         }
     }
 
-    /// Whether the WebSocket transport is still open. A slow command reply or a
+    /// Whether the CDP transport is still open. A slow command reply or a
     /// protocol error does not close it: only an observed EOF/close, a failed
     /// keepalive Ping, or a failed probe Ping does.
     pub fn is_transport_open(&self) -> bool {
         !self.closed.load(Ordering::SeqCst)
     }
 
-    /// Proves the socket still round-trips by sending a WebSocket Ping with a
-    /// unique payload and waiting for the matching Pong.
+    /// Proves a WebSocket still round-trips by sending a Ping with a unique
+    /// payload and waiting for the matching Pong. A pipe has no heartbeat, so
+    /// its observed open state is the available liveness signal.
     ///
     /// A command reply can stall on a wedged renderer while the socket is fine,
     /// and a silently dropped socket leaves `closed` false until the reader
@@ -1212,6 +1466,11 @@ impl CdpClient {
     pub async fn probe_transport_ping(&self, timeout: Duration) -> bool {
         if !self.is_transport_open() {
             return false;
+        }
+        if self.socket.is_none() {
+            // Pipes have no protocol-level heartbeat. An observed EOF marks
+            // them closed, so an open pipe is the strongest available probe.
+            return true;
         }
         matches!(
             tokio::time::timeout(timeout, self.ping_round_trip()).await,
@@ -1231,7 +1490,7 @@ impl CdpClient {
             if self.closed.load(Ordering::SeqCst) {
                 return false;
             }
-            if ws_tx.send(Message::Ping(payload.clone())).await.is_err() {
+            if ws_tx.ping(payload.clone()).await.is_err() {
                 self.closed.store(true, Ordering::SeqCst);
                 return false;
             }
@@ -1266,12 +1525,15 @@ impl CdpClient {
         Self::abort_task(&self.keepalive_handle).await;
 
         let _ = tokio::time::timeout(TRANSPORT_CLOSE_TIMEOUT, async {
-            let mut ws_tx = self.ws_tx.lock().await;
-            let _ = ws_tx.close().await;
+            self.ws_tx.lock().await.close().await;
         })
         .await;
 
-        let _ = self.socket.shutdown(Shutdown::Both);
+        Self::abort_task(&self.pipe_writer_handle).await;
+
+        if let Some(socket) = &self.socket {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
         Self::abort_task(&self.reader_handle).await;
         // An aborted reader cannot run its own cleanup, so closing ends every tap
         // here too: a consumer waiting on one sees the end, not a full deadline.
@@ -1330,26 +1592,33 @@ impl CdpClient {
             pending.insert(id, PendingCommand { route, tx });
             drop(pending);
             if let ScreenshotGateGuard::Write(flight) = &mut screenshot_guard {
-                if let Err(error) = std::future::poll_fn(|cx| ws_tx.poll_ready_unpin(cx)).await {
-                    self.pending.lock().await.remove(&id);
-                    guard.done = true;
-                    return Err(format!("Failed to send CDP command: {error}"));
-                }
                 guard.done = true;
                 flight.id = id;
                 flight.deadline = tokio::time::Instant::now() + cdp_command_timeout();
                 flight.rx = command_rx.take();
-                if let Err(error) = ws_tx.start_send_unpin(Message::Text(json)) {
+                let sent = match &mut *ws_tx {
+                    TransportSink::WebSocket(sink) => {
+                        if let Err(error) =
+                            std::future::poll_fn(|cx| sink.poll_ready_unpin(cx)).await
+                        {
+                            Err(error.to_string())
+                        } else if let Err(error) = sink.start_send_unpin(Message::Text(json)) {
+                            Err(error.to_string())
+                        } else {
+                            std::future::poll_fn(|cx| sink.poll_flush_unpin(cx))
+                                .await
+                                .map_err(|error| error.to_string())
+                        }
+                    }
+                    #[cfg(unix)]
+                    TransportSink::Pipe { .. } => ws_tx.send_text(json).await,
+                };
+                if let Err(error) = sent {
                     self.pending.lock().await.remove(&id);
                     flight.settled = true;
                     return Err(format!("Failed to send CDP command: {error}"));
                 }
-                if let Err(error) = std::future::poll_fn(|cx| ws_tx.poll_flush_unpin(cx)).await {
-                    self.pending.lock().await.remove(&id);
-                    flight.settled = true;
-                    return Err(format!("Failed to send CDP command: {error}"));
-                }
-            } else if let Err(error) = ws_tx.send(Message::Text(json)).await {
+            } else if let Err(error) = ws_tx.send_text(json).await {
                 self.pending.lock().await.remove(&id);
                 guard.done = true;
                 return Err(format!("Failed to send CDP command: {error}"));
@@ -1575,7 +1844,7 @@ impl CdpClient {
             }
             raw_pending.insert(id, PendingCommand { route, tx });
             drop(raw_pending);
-            if let Err(error) = ws_tx.send(Message::Text(json)).await {
+            if let Err(error) = ws_tx.send_text(json).await {
                 self.raw_pending.lock().await.remove(&id);
                 guard.done = true;
                 return Err(format!("Failed to send CDP command: {}", error));
@@ -1645,10 +1914,7 @@ impl CdpClient {
 
         let mut ws_tx = self.ws_tx.lock().await;
         self.ensure_open()?;
-        ws_tx
-            .send(Message::Text(json))
-            .await
-            .map_err(|e| format!("Failed to send CDP command: {}", e))
+        ws_tx.send_text(json).await
     }
 
     /// Send raw JSON through the WebSocket without tracking a response.
@@ -1657,9 +1923,9 @@ impl CdpClient {
         let mut ws_tx = self.ws_tx.lock().await;
         self.ensure_open()?;
         ws_tx
-            .send(Message::Text(json))
+            .send_text(json)
             .await
-            .map_err(|e| format!("Failed to send raw CDP message: {}", e))
+            .map_err(|error| format!("Failed to send raw CDP message: {error}"))
     }
 
     /// Test-only: count of in-flight commands still awaiting a response, so a
@@ -1701,9 +1967,9 @@ impl InspectProxyHandle {
             return Err(CONNECTION_CLOSED_ERROR.to_string());
         }
         ws_tx
-            .send(Message::Text(json))
+            .send_text(json)
             .await
-            .map_err(|e| format!("Failed to send raw CDP message: {}", e))
+            .map_err(|error| format!("Failed to send raw CDP message: {error}"))
     }
 
     pub fn subscribe_raw(&self) -> broadcast::Receiver<RawCdpMessage> {
@@ -4394,5 +4660,326 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pipe_transport_handles_fragmented_and_coalesced_messages() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (stream, mut peer) = tokio::net::UnixStream::pair().unwrap();
+        let client = Arc::new(CdpClient::from_pipe(stream).unwrap());
+        let mut events = client.subscribe();
+        let command_client = client.clone();
+        let command = tokio::spawn(async move {
+            command_client
+                .send_command_no_params("Browser.getVersion", None)
+                .await
+        });
+
+        let mut outgoing = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        loop {
+            let read = peer.read(&mut chunk).await.unwrap();
+            assert_ne!(read, 0, "pipe closed before command was written");
+            outgoing.extend_from_slice(&chunk[..read]);
+            if outgoing.contains(&0) {
+                break;
+            }
+        }
+        assert_eq!(outgoing.last(), Some(&0));
+        let request: Value = serde_json::from_slice(&outgoing[..outgoing.len() - 1]).unwrap();
+        assert_eq!(request["method"], "Browser.getVersion");
+        let id = request["id"].as_u64().unwrap();
+
+        let response = format!("{{\"id\":{id},\"result\":{{\"product\":\"Chrome/Test\"}}}}");
+        let event =
+            r#"{"method":"Target.targetCreated","params":{"targetInfo":{"targetId":"T1"}}}"#;
+        let both = format!("{response}\0{event}\0");
+        peer.write_all(&both.as_bytes()[..5]).await.unwrap();
+        peer.write_all(&both.as_bytes()[5..]).await.unwrap();
+
+        let result = command.await.unwrap().unwrap();
+        assert_eq!(result["product"], "Chrome/Test");
+        let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.method, "Target.targetCreated");
+        assert_eq!(event.params["targetInfo"]["targetId"], "T1");
+        client.close().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pipe_transport_matches_concurrent_out_of_order_responses_with_sessions() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (stream, mut peer) = tokio::net::UnixStream::pair().unwrap();
+        let client = Arc::new(CdpClient::from_pipe(stream).unwrap());
+        let first_client = client.clone();
+        let first = tokio::spawn(async move {
+            first_client
+                .send_command_no_params("Runtime.enable", Some("session-a"))
+                .await
+        });
+        let second_client = client.clone();
+        let second = tokio::spawn(async move {
+            second_client
+                .send_command_no_params("Page.enable", Some("session-b"))
+                .await
+        });
+
+        let mut data = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        while data.iter().filter(|byte| **byte == 0).count() < 2 {
+            let read = peer.read(&mut chunk).await.unwrap();
+            assert_ne!(read, 0, "pipe closed before both commands were written");
+            data.extend_from_slice(&chunk[..read]);
+        }
+        let mut commands = data
+            .split(|byte| *byte == 0)
+            .filter(|frame| !frame.is_empty())
+            .map(|frame| serde_json::from_slice::<Value>(frame).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(commands.len(), 2);
+        assert!(commands.iter().any(|command| {
+            command["method"] == "Runtime.enable" && command["sessionId"] == "session-a"
+        }));
+        assert!(commands.iter().any(|command| {
+            command["method"] == "Page.enable" && command["sessionId"] == "session-b"
+        }));
+
+        commands.sort_by_key(|command| command["method"].as_str().unwrap().to_string());
+        let runtime_id = commands
+            .iter()
+            .find(|command| command["method"] == "Runtime.enable")
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let page_id = commands
+            .iter()
+            .find(|command| command["method"] == "Page.enable")
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let responses = format!(
+            "{{\"id\":{page_id},\"result\":{{\"for\":\"page\"}}}}\0{{\"id\":{runtime_id},\"result\":{{\"for\":\"runtime\"}}}}\0"
+        );
+        peer.write_all(responses.as_bytes()).await.unwrap();
+        assert_eq!(second.await.unwrap().unwrap()["for"], "page");
+        assert_eq!(first.await.unwrap().unwrap()["for"], "runtime");
+        client.close().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pipe_eof_fails_pending_commands_and_closes_transport() {
+        use tokio::io::AsyncReadExt;
+
+        let (stream, mut peer) = tokio::net::UnixStream::pair().unwrap();
+        let client = Arc::new(CdpClient::from_pipe(stream).unwrap());
+        let command_client = client.clone();
+        let command = tokio::spawn(async move {
+            command_client
+                .send_command_no_params("Browser.getVersion", None)
+                .await
+        });
+        let mut chunk = [0_u8; 256];
+        let mut command_frame = Vec::new();
+        while !command_frame.contains(&0) {
+            let read = peer.read(&mut chunk).await.unwrap();
+            assert_ne!(read, 0);
+            command_frame.extend_from_slice(&chunk[..read]);
+        }
+        drop(peer);
+
+        let result = tokio::time::timeout(Duration::from_secs(1), command)
+            .await
+            .expect("pending command must fail promptly on EOF")
+            .unwrap();
+        assert!(result.is_err());
+        assert!(!client.is_transport_open());
+        client.close().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pipe_reader_rejects_oversized_frames() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut peer, stream) = tokio::net::UnixStream::pair().unwrap();
+        let (mut reader, _writer) = stream.into_split();
+        let writer = tokio::spawn(async move {
+            let mut remaining = MAX_PIPE_FRAME_SIZE + 1;
+            let chunk = [b'x'; 16 * 1024];
+            while remaining > 0 {
+                let write = remaining.min(chunk.len());
+                if peer.write_all(&chunk[..write]).await.is_err() {
+                    break;
+                }
+                remaining -= write;
+            }
+        });
+        let oversized = next_pipe_message(&mut reader, &mut Vec::new())
+            .await
+            .unwrap();
+        assert!(oversized.unwrap_err().contains("exceeded"));
+        writer.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pipe_malformed_response_fails_only_its_pending_command() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (stream, mut peer) = tokio::net::UnixStream::pair().unwrap();
+        let client = Arc::new(CdpClient::from_pipe(stream).unwrap());
+        let command_client = client.clone();
+        let command = tokio::spawn(async move {
+            command_client
+                .send_command_no_params("Browser.getVersion", None)
+                .await
+        });
+        let mut chunk = [0_u8; 256];
+        let mut command_frame = Vec::new();
+        while !command_frame.contains(&0) {
+            let read = peer.read(&mut chunk).await.unwrap();
+            assert_ne!(read, 0);
+            command_frame.extend_from_slice(&chunk[..read]);
+        }
+        let request: Value = serde_json::from_slice(
+            &command_frame[..command_frame.iter().position(|byte| *byte == 0).unwrap()],
+        )
+        .unwrap();
+        peer.write_all(format!("{{\"id\":{},\"result\":oops}}\0", request["id"]).as_bytes())
+            .await
+            .unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(1), command)
+            .await
+            .expect("malformed response must fail promptly")
+            .unwrap()
+            .unwrap_err();
+        assert!(error.contains("Malformed CDP response"));
+        assert!(client.is_transport_open());
+        client.close().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pipe_stalled_writer_times_out_and_fails_closed() {
+        use tokio::io::AsyncReadExt;
+
+        let _env = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_TEST_CDP_TIMEOUT_MS"]);
+        _env.set("AGENT_BROWSER_TEST_CDP_TIMEOUT_MS", "1000");
+
+        let (stream, mut peer) = tokio::net::UnixStream::pair().unwrap();
+        let client = Arc::new(CdpClient::from_pipe(stream).unwrap());
+        let command_client = client.clone();
+        let command = tokio::spawn(async move {
+            command_client
+                .send_command_no_params("Browser.getVersion", None)
+                .await
+        });
+
+        let mut chunk = [0_u8; 256];
+        let mut command_frame = Vec::new();
+        while !command_frame.contains(&0) {
+            let read = peer.read(&mut chunk).await.unwrap();
+            assert_ne!(read, 0);
+            command_frame.extend_from_slice(&chunk[..read]);
+        }
+        assert_eq!(client.pending_len().await, 1);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(client.pending_len().await, 1);
+        _env.set("AGENT_BROWSER_TEST_CDP_TIMEOUT_MS", "50");
+
+        let error = client
+            .send_raw("x".repeat(4 * 1024 * 1024))
+            .await
+            .unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(!client.is_transport_open());
+
+        let pending_error = tokio::time::timeout(Duration::from_secs(1), command)
+            .await
+            .expect("a stalled pipe write must settle other pending commands")
+            .unwrap()
+            .unwrap_err();
+        assert!(pending_error.contains("closed"), "{pending_error}");
+        assert_eq!(client.pending_len().await, 0);
+
+        let second_error = tokio::time::timeout(
+            Duration::from_millis(100),
+            client.send_raw("{}".to_string()),
+        )
+        .await
+        .expect("a failed pipe must reject subsequent writes promptly")
+        .unwrap_err();
+        assert!(second_error.contains("closed"), "{second_error}");
+        client.close().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pipe_writer_finishes_a_frame_after_the_call_is_cancelled() {
+        use tokio::io::AsyncReadExt;
+
+        let (stream, mut peer) = tokio::net::UnixStream::pair().unwrap();
+        let client = Arc::new(CdpClient::from_pipe(stream).unwrap());
+        let payload_len = 2 * 1024 * 1024;
+        let large = format!("{{\"payload\":\"{}\"}}", "x".repeat(payload_len));
+        let first_client = client.clone();
+        let first = tokio::spawn(async move { first_client.send_raw(large).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        first.abort();
+        let _ = first.await;
+
+        let second_client = client.clone();
+        let second = tokio::spawn(async move { second_client.send_raw("{}".to_string()).await });
+        let mut data = Vec::new();
+        let mut chunk = [0_u8; 64 * 1024];
+        let mut frames = 0;
+        while frames < 2 {
+            let read = peer.read(&mut chunk).await.unwrap();
+            assert_ne!(read, 0, "pipe closed while draining queued frames");
+            frames += chunk[..read].iter().filter(|byte| **byte == 0).count();
+            data.extend_from_slice(&chunk[..read]);
+        }
+        second.await.unwrap().unwrap();
+
+        let first_end = data.iter().position(|byte| *byte == 0).unwrap();
+        let second_end = data[first_end + 1..]
+            .iter()
+            .position(|byte| *byte == 0)
+            .map(|offset| first_end + 1 + offset)
+            .unwrap();
+        let first_json: Value = serde_json::from_slice(&data[..first_end]).unwrap();
+        let second_json: Value = serde_json::from_slice(&data[first_end + 1..second_end]).unwrap();
+        assert_eq!(first_json["payload"].as_str().unwrap().len(), payload_len);
+        assert_eq!(second_json, json!({}));
+        client.close().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pipe_reader_rejects_invalid_utf8_and_incomplete_frames() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut peer, stream) = tokio::net::UnixStream::pair().unwrap();
+        let (mut reader, _writer) = stream.into_split();
+        peer.write_all(&[0xff, 0]).await.unwrap();
+        let mut buffered = Vec::new();
+        let invalid = next_pipe_message(&mut reader, &mut buffered).await.unwrap();
+        assert!(invalid.unwrap_err().contains("not UTF-8"));
+
+        let (mut peer, stream) = tokio::net::UnixStream::pair().unwrap();
+        let (mut reader, _writer) = stream.into_split();
+        peer.write_all(b"{\"id\":1}").await.unwrap();
+        drop(peer);
+        let incomplete = next_pipe_message(&mut reader, &mut Vec::new())
+            .await
+            .unwrap();
+        assert!(incomplete.unwrap_err().contains("incomplete frame"));
     }
 }

@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "Agent Browser Configuration",
-  "description": "Configuration for agent-browser. All fields are supported in ~/.agent-browser/config.json or a file explicitly selected with --config or AGENT_BROWSER_CONFIG. Automatically discovered ./agent-browser.json accepts only headed, json, debug, userAgent, hideScrollbars, annotate, colorScheme, maxOutput, screenshotQuality, screenshotFormat, and idleTimeout; other fields are ignored with a warning.",
+  "description": "Configuration for agent-browser. All fields are supported in ~/.agent-browser/config.json or a file explicitly selected with --config or AGENT_BROWSER_CONFIG. Automatically discovered ./agent-browser.json accepts only headed, json, debug, userAgent, hideScrollbars, annotate, colorScheme, maxOutput, screenshotQuality, screenshotFormat, idleTimeout, and cdpTransport; other fields are ignored with a warning.",
   "type": "object",
   "properties": {
     "headed": {
@@ -235,6 +235,11 @@
     "idleTimeout": {
       "type": "string",
       "description": "Auto-shutdown the daemon after inactivity (e.g., '30s', '5m', '1h', or raw milliseconds like '60000'). Defaults to '1h'; '0' disables idle shutdown. Dashboard input resets the timer. The default never closes headed browsers, including Safari and iOS WebDriver sessions, or attached browsers; an explicit value applies to all browsers."
+    },
+    "cdpTransport": {
+      "type": "string",
+      "enum": ["websocket", "pipe"],
+      "description": "CDP transport for a locally launched Chrome. Pipe is supported on Linux and macOS; websocket is the default."
     },
     "model": {
       "type": "string",

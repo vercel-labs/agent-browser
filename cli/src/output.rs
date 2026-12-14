@@ -6028,6 +6028,8 @@ Options:
   --args <args>              Browser launch args, newline separated, or comma separated before another flag
                              (or AGENT_BROWSER_ARGS). Commas inside a value are kept.
                              e.g., --args "--no-sandbox,--disable-features=Translate,HttpsUpgrades"
+  --cdp-transport <mode>     CDP channel for locally launched Chrome: websocket (default) or pipe
+                             (or AGENT_BROWSER_CDP_TRANSPORT; pipe is Unix-only)
   --user-agent <ua>          Custom User-Agent (or AGENT_BROWSER_USER_AGENT)
                              On an attached Firefox it applies in place and close
                              resets it; other attached browsers ignore it.
