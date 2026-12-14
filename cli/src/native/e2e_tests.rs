@@ -22876,6 +22876,7 @@ async fn e2e_react_suspense_collects_devtools_data() {
         .unwrap_or_else(|| panic!("Expected a root boundary: {:?}", boundaries));
 
     let quick = boundary_named(&boundaries, "quick-panel");
+    assert_eq!(root["loadOrder"], 0);
     assert_eq!(quick["parentID"], root["id"]);
     assert_eq!(quick["isSuspended"], false);
     assert_eq!(quick["hasUniqueSuspenders"], true);
@@ -22901,7 +22902,8 @@ async fn e2e_react_suspense_collects_devtools_data() {
         "Expected the I/O to take time: {:?}",
         suspender
     );
-    assert_eq!(quick["endTime"].as_f64(), Some(end));
+    assert_eq!(quick["loadOrder"], 1);
+    assert!(quick.get("endTime").is_none());
 
     let never = boundary_named(&boundaries, "never-panel");
     assert_eq!(never["isSuspended"], true);

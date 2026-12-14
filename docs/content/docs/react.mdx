@@ -44,7 +44,13 @@ agent-browser react renders stop
 agent-browser react suspense --only-dynamic
 ```
 
-The `react suspense` report ends with a `Boundaries` section that lists every boundary in tree order, including the root boundary that stands for the shell. Each entry shows the parent, whether the boundary is suspended, its environments, key, fallback, rects, the stack where it was created, and its owners. Under it, each suspender appears in order of completion with its status, start and end time, size, awaited value, the stacks where the I/O was started and awaited, and the components that started and awaited it. With `--only-dynamic`, the section lists only the dynamic holes.
+The `react suspense` report ends with a `Boundaries` section that lists every boundary in tree order, including the root boundary that stands for the shell. Each entry shows the parent, whether the boundary is suspended, its environments, key, fallback, rects, the stack where it was created, and its owners. With `--only-dynamic`, the section lists only the dynamic holes.
+
+React DevTools lists a suspender only at the first boundary that waits for it, not again under descendants. The report shows these suspenders in order of completion with start and end times, size, awaited value, and the stacks and components that started and awaited the I/O. Like DevTools, it treats a thenable as `pending` unless React marks it `fulfilled` or `rejected`.
+
+**DevTools timeline step** (`loadOrder` in structured output) shows where a boundary appears on the default React DevTools Suspense timeline. Step `0` is initial paint across all roots. A boundary gets its own step only if DevTools measures a nonzero rectangle and finds a suspender it doesn't share with an ancestor. Otherwise, the report omits the step and `loadOrder` is `null`. `--only-dynamic` keeps the original step numbers.
+
+Use the steps to compare load order, not elapsed time. For example, a child can't appear before its parent even if its I/O finishes first. For actual timing, use each suspender's `start` and `end` in milliseconds since the page started loading.
 
 Stack frames are printed as React reports them. For Server Components, a frame is an `about://React/<Env>/<file>` URL with a position in the server bundle, not in your source file.
 

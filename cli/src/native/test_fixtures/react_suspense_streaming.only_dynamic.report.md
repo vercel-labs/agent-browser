@@ -40,7 +40,7 @@ Dynamic holes in tree order. Times are milliseconds since the page started loadi
 - State: resolved
 - Environments: Server
 - Fallback: `<section />`
-- Last suspender finished: 455.7 ms
+- DevTools timeline step: 2
 - Suspenders not shared with an ancestor: yes
 - Rects: x=176 y=456.188 width=456 height=130
 - Created at:
@@ -88,7 +88,7 @@ Suspended by 3, in order of completion:
 - Environments: Server
 - Key: `d6e9646b-029f-4351-a811-0722fac9302c`
 - Fallback: `<section />`
-- Last suspender finished: 1859.8 ms
+- DevTools timeline step: 3
 - Suspenders not shared with an ancestor: yes
 - Rects: x=648 y=456.188 width=456 height=130
 - Created at:
@@ -132,7 +132,7 @@ Suspended by 3, in order of completion:
 - Parent: Initial Paint (id 57)
 - State: resolved
 - Fallback: `<section />`
-- Last suspender finished: 1594.9 ms
+- DevTools timeline step: 1
 - Suspenders not shared with an ancestor: yes
 - Rects: x=176 y=602.188 width=928 height=128
 - Created at:

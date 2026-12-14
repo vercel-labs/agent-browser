@@ -704,7 +704,9 @@ agent-browser vitals [url] [--json]                 # LCP/CLS/TTFB/FCP/INP + hyd
 agent-browser pushstate <url>                       # SPA client-side nav (auto-detects Next router)
 ```
 
-`react suspense` prints a summary, then a `Boundaries` section with one entry per boundary in tree order (root shell included; only dynamic holes with `--only-dynamic`): parent, state, environments, key, fallback, rects, creation stack, owners, and each suspender in order of completion with status, start and end time in ms, size, awaited value, the stacks where the I/O was started and awaited, and the owning components. Frames are as React reports them; Server Component frames are `about://React/<Env>/<file>` URLs with server bundle positions, not source positions.
+`react suspense` prints a summary, then a `Boundaries` section with one entry per boundary in tree order (root shell included; only dynamic holes with `--only-dynamic`): parent, state, environments, key, fallback, rects, creation stack, and owners. Each entry lists suspenders not shared with an ancestor in order of completion, with status, start and end time in ms, size, awaited value, the stacks where the I/O was started and awaited, and the owning components. Frames are as React reports them; Server Component frames are `about://React/<Env>/<file>` URLs with server bundle positions, not source positions.
+
+**DevTools timeline step** (`loadOrder` in structured output) starts at `0` for initial paint. Other boundaries get a step only if they have a nonzero rectangle and a suspender they don't share with an ancestor. Otherwise, `loadOrder` is `null`. `--only-dynamic` keeps the original step numbers. Use each suspender's `start` and `end` for timing. DevTools treats thenables without a fulfillment or rejection marker as `pending`.
 
 `react tree` prints the component tree when one is available. If the response contains only a header, no tree was collected. Confirm the page uses React and that a React root has mounted.
 

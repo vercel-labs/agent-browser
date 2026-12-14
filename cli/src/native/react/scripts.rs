@@ -491,9 +491,10 @@ pub const RENDERS_STOP: &str = r#"
 /// Suspense boundary collector. Returns every Suspense boundary the DevTools
 /// backend knows about as a JSON string, the root (shell) boundary included.
 ///
-/// The boundary tree, rects, suspended flag, end time, and environments come
-/// from the backend's operations. Suspenders, stacks, owners, and props come
-/// from `inspectElement`, which the backend computes on request. Frames are
+/// The backend's operations carry the boundary tree, rects, suspended flag,
+/// virtual sort key, and environments. `loadOrder` indexes the default
+/// DevTools timeline, not elapsed time. `inspectElement` supplies stacks,
+/// owners, props, and only the suspenders not shared with ancestors. Frames are
 /// reported as the backend has them: for Server Components that is a
 /// `about://React/<Env>/<file>?<n>` URL with the line and column of the
 /// server bundle, not of the source file.
@@ -522,6 +523,7 @@ pub const SUSPENSE_WALK: &str = r#"
 
   const boundaryMap = new Map();
   for (const ops of batches) decodeSuspenseOps(ops, boundaryMap);
+  assignLoadOrder(boundaryMap);
 
   const results = [];
   for (const b of boundaryMap.values()) {
@@ -533,7 +535,7 @@ pub const SUSPENSE_WALK: &str = r#"
       isSuspended: b.isSuspended,
       environments: b.environments,
       hasUniqueSuspenders: b.hasUniqueSuspenders,
-      endTime: b.endTime,
+      loadOrder: b.loadOrder,
       rects: b.rects,
       fallback: null,
       stack: null,
@@ -552,6 +554,33 @@ pub const SUSPENSE_WALK: &str = r#"
     results.push(boundary);
   }
   return JSON.stringify(results);
+
+  function assignLoadOrder(map) {
+    const steps = [];
+    const stack = [];
+    for (const root of map.values()) {
+      if (root.parentID !== 0) continue;
+      root.loadOrder = 0;
+      stack.push(root);
+      while (stack.length) {
+        const parent = stack.pop();
+        for (let index = parent.children.length - 1; index >= 0; index--) {
+          const child = map.get(parent.children[index]);
+          if (!child || child.parentID !== parent.id) continue;
+          if (parent.parentID !== 0) {
+            child.sortKey = Math.max(parent.sortKey, child.sortKey);
+          }
+          stack.push(child);
+        }
+        if (parent !== root && parent.hasUniqueSuspenders &&
+            parent.rects?.some(rect => rect.width > 0 || rect.height > 0 || rect.x > 0 || rect.y > 0)) {
+          steps.push(parent);
+        }
+      }
+    }
+    steps.sort((left, right) => left.sortKey - right.sortKey);
+    steps.forEach((step, index) => { step.loadOrder = index + 1; });
+  }
 
   function decodeSuspenseOps(ops, map) {
     let i = 2;
@@ -588,21 +617,31 @@ pub const SUSPENSE_WALK: &str = r#"
         i += 6;
         const rects = readRects(ops, i, numRects);
         if (numRects !== -1) i += numRects * 4;
+        map.get(parentID)?.children.push(id);
         map.set(id, {
           id,
           parentID,
+          children: [],
           name: strings[nameStrID] || null,
           isSuspended,
           environments: [],
           hasUniqueSuspenders: false,
-          endTime: null,
+          sortKey: 0,
+          loadOrder: null,
           rects,
         });
       } else if (op === 9) {
         const numIDs = ops[i + 1];
-        for (let r = 0; r < numIDs; r++) map.delete(ops[i + 2 + r]);
+        for (let r = 0; r < numIDs; r++) {
+          const id = ops[i + 2 + r];
+          const parent = map.get(map.get(id)?.parentID);
+          if (parent) parent.children = parent.children.filter(childID => childID !== id);
+          map.delete(id);
+        }
         i += 2 + numIDs;
       } else if (op === 10) {
+        const parent = map.get(ops[i + 1]);
+        if (parent) parent.children = ops.slice(i + 3, i + 3 + ops[i + 2]);
         i += 3 + ops[i + 2];
       } else if (op === 11) {
         const id = ops[i + 1];
@@ -617,7 +656,7 @@ pub const SUSPENSE_WALK: &str = r#"
         for (let c = 0; c < changeLen; c++) {
           const id = ops[i++];
           const hasUniqueSuspenders = ops[i++] === 1;
-          const endTime = ops[i++];
+          const sortKey = ops[i++];
           const isSuspended = ops[i++] === 1;
           const envLen = ops[i++];
           const envs = [];
@@ -629,7 +668,7 @@ pub const SUSPENSE_WALK: &str = r#"
           if (node) {
             node.isSuspended = isSuspended;
             node.hasUniqueSuspenders = hasUniqueSuspenders;
-            node.endTime = decodeEndTime(endTime);
+            node.sortKey = sortKey;
             for (const env of envs) {
               if (!node.environments.includes(env)) node.environments.push(env);
             }
@@ -660,16 +699,6 @@ pub const SUSPENSE_WALK: &str = r#"
     return rects;
   }
 
-  // The backend sends the end time in microseconds and adds 1,000,000 ms to
-  // I/O that has an environment so that it sorts after client I/O. Undo both
-  // to get milliseconds on the page's performance timeline. 0 means the
-  // boundary has no timed suspender.
-  function decodeEndTime(raw) {
-    if (!raw) return null;
-    const ms = raw / 1000;
-    return roundMs(ms >= 1000000 ? ms - 1000000 : ms);
-  }
-
   function roundMs(v) {
     return typeof v === "number" && isFinite(v) ? Math.round(v * 10) / 10 : null;
   }
@@ -680,13 +709,11 @@ pub const SUSPENSE_WALK: &str = r#"
       ? rawSuspendedBy
       : rawSuspendedBy && Array.isArray(rawSuspendedBy.data) ? rawSuspendedBy.data : null;
     if (rawSuspenders) {
-      let lastEnd = null;
       for (const entry of rawSuspenders) {
         const awaited = entry && entry.awaited;
         if (!awaited) continue;
         const start = roundMs(awaited.start);
         const end = roundMs(awaited.end);
-        if (end != null && (lastEnd == null || end > lastEnd)) lastEnd = end;
         boundary.suspendedBy.push({
           name: awaited.name || "unknown",
           description: typeof awaited.description === "string" ? awaited.description : "",
@@ -704,9 +731,6 @@ pub const SUSPENSE_WALK: &str = r#"
           awaitOwner: parseOwner(entry.owner),
         });
       }
-      // The inspected suspenders carry exact end times; prefer them over the
-      // decoded operation value.
-      if (lastEnd != null) boundary.endTime = lastEnd;
     }
     if (data.unknownSuspenders && data.unknownSuspenders !== 0) {
       const reasons = {
@@ -740,13 +764,11 @@ pub const SUSPENSE_WALK: &str = r#"
       .map((f) => ({ function: f[0] || "", file: f[1] || "", line: f[2] || 0, column: f[3] || 0 }));
   }
 
-  // DevTools names a dehydrated thenable "<status> Thenable".
   function thenableStatus(v) {
-    const name = v && typeof v === "object" && typeof v.name === "string" ? v.name : "";
-    for (const status of ["fulfilled", "rejected", "pending"]) {
-      if (name.startsWith(status + " ")) return status;
-    }
-    return null;
+    if (!v || v.type !== "thenable") return null;
+    if (v.name === "fulfilled Thenable") return "fulfilled";
+    if (v.name === "rejected Thenable") return "rejected";
+    return "pending";
   }
 
   function preview(v) {
@@ -891,6 +913,79 @@ pub const PUSHSTATE: &str = r#"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suspense_matches_devtools_load_order_and_thenable_status() {
+        let script = SUSPENSE_WALK.replace("{{PICK_RI}}", PICK_REACT_RENDERER);
+        let fixture = r#"
+          const values = [
+            {type: "thenable", name: "[object Promise]"},
+            {type: "thenable", name: "fulfilled Thenable"},
+            {type: "thenable", name: "rejected Thenable"},
+            {type: "object", name: "pending request"},
+            null,
+          ];
+          const renderer = {
+            flushInitialOperations() {
+              const add = (id, parent, width = 1000) => [8, id, parent, 0, 0, 1, 0, 0, width, 0];
+              const sharedEnd = 1000040123;
+              hook.emit("operations", [1, 1, 0,
+                ...add(1, 0), ...add(2, 1), ...add(3, 2), ...add(4, 1),
+                ...add(5, 1), ...add(6, 1), ...add(7, 1, 0), ...add(8, 6),
+                10, 1, 5, 5, 2, 4, 6, 7,
+                12, 8,
+                1, 1, sharedEnd, 0, 0,
+                2, 1, sharedEnd, 0, 0,
+                3, 1, 10000, 0, 0,
+                4, 1, 90000, 0, 0,
+                5, 1, sharedEnd, 0, 0,
+                6, 0, 1000060000, 0, 0,
+                7, 1, 20000, 0, 0,
+                8, 1, 30000, 0, 0,
+              ]);
+              hook.emit("operations", [1, 9, 0, ...add(9, 0)]);
+            },
+            hasElementWithId: id => id === 1 || id === 2,
+            getDisplayNameForElementID: () => null,
+            inspectElement(rendererID, id) {
+              const data = id === 1
+                ? [{awaited: {env: "Server", end: 40.123}}]
+                : values.map(value => ({awaited: {value, end: 10}}));
+              return {type: "full-data", value: {suspendedBy: {data}}};
+            },
+          };
+          const hook = {emit() {}, rendererInterfaces: new Map([[1, renderer]])};
+          const window = {__REACT_DEVTOOLS_GLOBAL_HOOK__: hook};
+        "#;
+        let output = std::process::Command::new("node")
+            .arg("-e")
+            .arg(format!("{fixture}({script}).then(console.log)"))
+            .output();
+        let output = match output {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            result => result.unwrap(),
+        };
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let boundaries: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(boundaries.iter().all(|item| item.get("endTime").is_none()));
+        let steps: Vec<_> = boundaries.iter().map(|item| &item["loadOrder"]).collect();
+        assert_eq!(
+            serde_json::json!(steps),
+            serde_json::json!([0, 3, 4, 1, 2, null, null, 5, 0])
+        );
+        let child = &boundaries[1];
+        let entries = child["suspendedBy"].as_array().unwrap();
+        assert_eq!(entries[0]["end"], 10);
+        assert_eq!(entries[0]["status"], "pending");
+        assert_eq!(entries[1]["status"], "fulfilled");
+        assert_eq!(entries[2]["status"], "rejected");
+        assert!(entries[3]["status"].is_null());
+        assert!(entries[4]["status"].is_null());
+    }
 
     /// Every renderer-reading script must select its renderer via the injected
     /// `__abPickReactRendererId` helper rather than the old hardcoded

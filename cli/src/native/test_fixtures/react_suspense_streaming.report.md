@@ -43,7 +43,7 @@ Every boundary in tree order. Times are milliseconds since the page started load
 ### Initial Paint (id 57)
 - Parent: none, this is the root boundary (the shell)
 - State: resolved
-- Last suspender finished: 90.8 ms
+- DevTools timeline step: 0
 - Suspenders not shared with an ancestor: yes
 - Rects: x=0 y=0 width=1280 height=802
 
@@ -84,19 +84,18 @@ Suspended by 4, in order of completion:
 ### Next.Metadata (id 92)
 - Parent: Initial Paint (id 57)
 - State: resolved
-- Last suspender finished: 90.8 ms
 - Suspenders not shared with an ancestor: no
 - Rects: none
 - Owners, nearest first:
   - MetadataWrapper (Prerender)
-- Suspended by: nothing recorded
+- Suspended by: no unshared I/O recorded
 
 ### StreamingPage (id 178)
 - Parent: Initial Paint (id 57)
 - State: resolved
 - Environments: Server
 - Fallback: `<section />`
-- Last suspender finished: 455.7 ms
+- DevTools timeline step: 2
 - Suspenders not shared with an ancestor: yes
 - Rects: x=176 y=456.188 width=456 height=130
 - Created at:
@@ -148,7 +147,7 @@ Suspended by 3, in order of completion:
   - `StreamingPage (about://React/Prerender/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?33:297:478)`
 - Owners, nearest first:
   - StreamingPage (Prerender)
-- Suspended by: nothing recorded
+- Suspended by: no unshared I/O recorded
 
 ### ResettableSample (id 187)
 - Parent: StreamingPage (id 179)
@@ -156,7 +155,7 @@ Suspended by 3, in order of completion:
 - Environments: Server
 - Key: `d6e9646b-029f-4351-a811-0722fac9302c`
 - Fallback: `<section />`
-- Last suspender finished: 1859.8 ms
+- DevTools timeline step: 3
 - Suspenders not shared with an ancestor: yes
 - Rects: x=648 y=456.188 width=456 height=130
 - Created at:
@@ -200,7 +199,7 @@ Suspended by 3, in order of completion:
 - Parent: Initial Paint (id 57)
 - State: resolved
 - Fallback: `<section />`
-- Last suspender finished: 1594.9 ms
+- DevTools timeline step: 1
 - Suspenders not shared with an ancestor: yes
 - Rects: x=176 y=602.188 width=928 height=128
 - Created at:
@@ -226,4 +225,4 @@ Suspended by 1, in order of completion:
 - Rects: not measured
 - Owners, nearest first:
   - Next.MetadataOutlet (Prerender)
-- Suspended by: nothing recorded
+- Suspended by: no unshared I/O recorded

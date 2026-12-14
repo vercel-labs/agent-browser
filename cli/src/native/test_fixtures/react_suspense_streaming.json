@@ -1,12 +1,12 @@
 [
   {
-    "endTime": 90.8,
     "environments": [],
     "fallback": null,
     "hasUniqueSuspenders": true,
     "id": 57,
     "isSuspended": false,
     "key": null,
+    "loadOrder": 0,
     "name": "Initial Paint",
     "owners": [],
     "parentID": 0,
@@ -136,13 +136,13 @@
     "unknownSuspenders": null
   },
   {
-    "endTime": 90.8,
     "environments": [],
     "fallback": null,
     "hasUniqueSuspenders": false,
     "id": 92,
     "isSuspended": false,
     "key": null,
+    "loadOrder": null,
     "name": "Next.Metadata",
     "owners": [
       {
@@ -158,7 +158,6 @@
     "unknownSuspenders": null
   },
   {
-    "endTime": 455.7,
     "environments": [
       "Server"
     ],
@@ -167,6 +166,7 @@
     "id": 178,
     "isSuspended": false,
     "key": null,
+    "loadOrder": 2,
     "name": "StreamingPage",
     "owners": [
       {
@@ -334,13 +334,13 @@
     "unknownSuspenders": null
   },
   {
-    "endTime": null,
     "environments": [],
     "fallback": "<section />",
     "hasUniqueSuspenders": false,
     "id": 179,
     "isSuspended": false,
     "key": null,
+    "loadOrder": null,
     "name": "StreamingPage",
     "owners": [
       {
@@ -370,13 +370,13 @@
     "unknownSuspenders": null
   },
   {
-    "endTime": 1594.9,
     "environments": [],
     "fallback": "<section />",
     "hasUniqueSuspenders": true,
     "id": 180,
     "isSuspended": false,
     "key": null,
+    "loadOrder": 1,
     "name": "StreamingPage",
     "owners": [
       {
@@ -441,13 +441,13 @@
     "unknownSuspenders": null
   },
   {
-    "endTime": null,
     "environments": [],
     "fallback": null,
     "hasUniqueSuspenders": false,
     "id": 184,
     "isSuspended": false,
     "key": null,
+    "loadOrder": null,
     "name": "Next.MetadataOutlet",
     "owners": [
       {
@@ -463,7 +463,6 @@
     "unknownSuspenders": null
   },
   {
-    "endTime": 1859.8,
     "environments": [
       "Server"
     ],
@@ -472,6 +471,7 @@
     "id": 187,
     "isSuspended": false,
     "key": "d6e9646b-029f-4351-a811-0722fac9302c",
+    "loadOrder": 3,
     "name": "ResettableSample",
     "owners": [],
     "parentID": 179,

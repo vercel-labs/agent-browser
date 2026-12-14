@@ -45,14 +45,13 @@ pub struct Boundary {
     pub key: Option<String>,
     pub is_suspended: bool,
     pub environments: Vec<String>,
-    /// Whether any suspender is not already a suspender of an ancestor
-    /// boundary. Only such boundaries add a step to the loading sequence.
+    /// Whether any suspender is not already a suspender of an ancestor.
     #[serde(default)]
     pub has_unique_suspenders: bool,
-    /// When the last suspender finished, in milliseconds on the page's
-    /// performance timeline.
+    /// Zero-based step in the default DevTools Suspense timeline. All roots
+    /// share step 0. Boundaries without a step have no index.
     #[serde(default)]
-    pub end_time: Option<f64>,
+    pub load_order: Option<usize>,
     /// `None` when the backend did not measure the boundary.
     #[serde(default)]
     pub rects: Option<Vec<Rect>>,
@@ -111,7 +110,8 @@ pub struct Suspender {
     /// Preview of the awaited value.
     #[serde(default)]
     pub value: String,
-    /// `fulfilled`, `rejected`, or `pending`.
+    /// DevTools treats thenables without a fulfillment or rejection marker as
+    /// `pending`. Non-thenable values have no status.
     #[serde(default)]
     pub status: Option<String>,
     /// Start and end of the I/O in milliseconds on the page's performance
@@ -885,8 +885,8 @@ fn push_boundary_block(lines: &mut Vec<String>, b: &Boundary, labels: &HashMap<i
     if let Some(fallback) = &b.fallback {
         lines.push(format!("- Fallback: {}", code(fallback)));
     }
-    if let Some(end) = b.end_time {
-        lines.push(format!("- Last suspender finished: {} ms", number(end)));
+    if let Some(step) = b.load_order {
+        lines.push(format!("- DevTools timeline step: {step}"));
     }
     lines.push(format!(
         "- Suspenders not shared with an ancestor: {}",
@@ -925,7 +925,7 @@ fn push_boundary_block(lines: &mut Vec<String>, b: &Boundary, labels: &HashMap<i
     }
 
     if b.suspended_by.is_empty() {
-        lines.push("- Suspended by: nothing recorded".to_string());
+        lines.push("- Suspended by: no unshared I/O recorded".to_string());
         return;
     }
     // Stable sort: suspenders without an end time keep their place at the end.
@@ -1121,7 +1121,7 @@ mod tests {
             is_suspended: false,
             environments: Vec::new(),
             has_unique_suspenders: false,
-            end_time: None,
+            load_order: None,
             rects: None,
             fallback: None,
             stack: None,
@@ -1181,6 +1181,10 @@ mod tests {
             ]
         );
         assert_eq!(boundaries[0].parent_id, 0);
+        assert_eq!(
+            boundaries.iter().map(|b| b.load_order).collect::<Vec<_>>(),
+            [Some(0), None, Some(2), None, Some(1), None, Some(3)]
+        );
         assert_eq!(boundaries[6].parent_id, boundaries[3].id);
         assert!(boundaries[6].key.is_some());
     }
@@ -1210,12 +1214,7 @@ mod tests {
             .map(|s| (s.name.as_str(), s.duration))
             .collect();
         assert_eq!(suspenders, [("io", 34), ("wait", 401), ("rsc stream", 0)]);
-        let last_end = fast
-            .suspended_by
-            .iter()
-            .filter_map(|s| s.end)
-            .fold(f64::MIN, f64::max);
-        assert_eq!(fast.end_time, Some(last_end));
+        assert_eq!(fast.suspended_by[2].end, Some(455.7));
     }
 
     /// The stacks of a suspender answer different questions, so the collector
