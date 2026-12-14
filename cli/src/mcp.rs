@@ -2051,7 +2051,7 @@ fn parity_tools() -> Vec<Value> {
                 "engines": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "Comma-separated engines the New Session dialog offers: chrome, lightpanda. Default: all."
+                    "description": "Comma-separated engines the New Session dialog offers: chrome, lightpanda, firefox. Default: all."
                 },
                 "providers": {
                     "type": "string",

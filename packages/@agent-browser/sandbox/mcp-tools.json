@@ -750,7 +750,7 @@
             "type": "string"
           },
           "engines": {
-            "description": "Comma-separated engines the New Session dialog offers: chrome, lightpanda. Default: all.",
+            "description": "Comma-separated engines the New Session dialog offers: chrome, lightpanda, firefox. Default: all.",
             "minLength": 1,
             "type": "string"
           },
