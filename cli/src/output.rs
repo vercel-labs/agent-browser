@@ -5117,8 +5117,8 @@ Options:
                        origins are allowed by default. Can also be set with
                        AGENT_BROWSER_DASHBOARD_ALLOWED_ORIGINS.
   --engines <list>     Comma-separated engines the New Session dialog offers:
-                       chrome, lightpanda (default: all). Can also be set with
-                       AGENT_BROWSER_DASHBOARD_ENGINES.
+                       chrome, lightpanda, firefox (default: all). Can also be
+                       set with AGENT_BROWSER_DASHBOARD_ENGINES.
   --providers <list|none>
                        Comma-separated providers the New Session dialog
                        offers: agentcore, browserbase, browserless,

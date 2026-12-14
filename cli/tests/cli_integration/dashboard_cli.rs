@@ -265,7 +265,7 @@ fn invalid_dashboard_options_fail_without_starting_a_server() {
             "https://dashboard.example.com,invalid",
             "--json",
         ],
-        &["dashboard", "start", "--engines", "firefox", "--json"],
+        &["dashboard", "start", "--engines", "webkit", "--json"],
         &["dashboard", "start", "--providers", "kernel,ios", "--json"],
     ];
 

@@ -180,7 +180,7 @@ fn allowed_dashboard_origins() -> Result<Vec<String>, String> {
     normalize_dashboard_allowed_origins(configured.as_deref())
 }
 
-const DASHBOARD_ENGINES: &[&str] = &["chrome", "lightpanda"];
+const DASHBOARD_ENGINES: &[&str] = &["chrome", "lightpanda", "firefox"];
 const DASHBOARD_PROVIDERS: &[&str] = &[
     "agentcore",
     "browserbase",
@@ -1486,7 +1486,7 @@ mod tests {
         );
         for (engines, providers) in [
             (Some(""), None),
-            (Some("chrome,firefox"), None),
+            (Some("chrome,webkit"), None),
             (Some("none"), None),
             (None, Some("")),
             (None, Some("kernel,ios")),

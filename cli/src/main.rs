@@ -3117,7 +3117,8 @@ mod tests {
                 "https://dashboard.example.com,https://second.example.com",
             ))
             .unwrap(),
-            native::stream::DashboardBrowsers::parse(Some("lightpanda,chrome"), None).unwrap(),
+            native::stream::DashboardBrowsers::parse(Some("firefox,lightpanda,chrome"), None)
+                .unwrap(),
         )
         .unwrap();
         let changed = DashboardConfig::new(
