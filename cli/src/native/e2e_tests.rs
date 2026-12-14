@@ -41600,3 +41600,173 @@ async fn e2e_observe_frame_drops_tab_baseline_selector() {
 
     assert_success(&execute_command(&json!({ "id": "9", "action": "close" }), &mut state).await);
 }
+
+/// Starts a Chrome the test owns on a fixed debug port, standing in for a
+/// browser someone else manages (systemd, a script) and restarts.
+#[cfg(unix)]
+async fn start_external_chrome_on_port(port: u16, page: &str) -> std::process::Child {
+    use std::os::unix::process::CommandExt;
+    let chrome = super::cdp::chrome::find_chrome().expect("Chrome must be installed");
+    let profile = tempfile::tempdir().unwrap().keep();
+    let child = std::process::Command::new(chrome)
+        .args([
+            "--headless=new",
+            &format!("--remote-debugging-port={port}"),
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--no-first-run",
+            "--no-default-browser-check",
+            &format!("--user-data-dir={}", profile.display()),
+            page,
+        ])
+        .process_group(0)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("external Chrome must start");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "external Chrome never opened its debug port"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    child
+}
+
+#[cfg(unix)]
+fn kill_external_chrome(child: &mut std::process::Child) {
+    let pid = child.id() as i32;
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL);
+    }
+    let _ = child.wait();
+}
+
+#[cfg(unix)]
+async fn run_agent_browser_cli(
+    socket_dir: &std::path::Path,
+    session: &str,
+    args: &[&str],
+) -> String {
+    let output = tokio::process::Command::new({
+        // Unit tests run from target/<profile>/deps; the CLI binary sits one level up.
+        let exe = std::env::current_exe().expect("test executable path");
+        let name = format!("agent-browser{}", std::env::consts::EXE_SUFFIX);
+        exe.ancestors()
+            .skip(1)
+            .map(|dir| dir.join(&name))
+            .find(|candidate| candidate.is_file())
+            .expect("agent-browser binary must be built (cargo build)")
+    })
+    .args(args)
+    .args(["--session", session])
+    .env("AGENT_BROWSER_SOCKET_DIR", socket_dir)
+    .env_remove("AGENT_BROWSER_CDP")
+    .env_remove("AGENT_BROWSER_AUTO_CONNECT")
+    .output()
+    .await
+    .expect("agent-browser CLI must run");
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+#[cfg(unix)]
+async fn stream_tab_titles(port: u64) -> Vec<String> {
+    let request =
+        format!("GET /api/tabs HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n");
+    let response = send_raw_http_request(port, &request).await;
+    let body = response
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body)
+        .unwrap_or_default();
+    let tabs: Vec<Value> = serde_json::from_str(body.trim()).unwrap_or_default();
+    tabs.iter()
+        .map(|tab| tab["title"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+/// Issue #1847: a session attached to an external browser kept showing the
+/// tabs of the dead browser in the stream and dashboard after that browser
+/// restarted, until a command ran. The daemon's background tick now
+/// re-attaches on its own, so the stream tab list follows the restarted
+/// browser without any command.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore]
+async fn e2e_attach_browser_restart_resyncs_stream_tabs_without_command() {
+    let socket_dir = tempfile::tempdir().unwrap();
+    let session = "e2e-attach-restart-resync";
+    let port = available_port(None);
+    let mut chrome =
+        start_external_chrome_on_port(port, "data:text/html,<title>BeforeRestart</title>").await;
+    let port_arg = port.to_string();
+
+    let connected =
+        run_agent_browser_cli(socket_dir.path(), session, &["connect", &port_arg]).await;
+    let opened = run_agent_browser_cli(
+        socket_dir.path(),
+        session,
+        &["tab", "new", "data:text/html,<title>Second</title>"],
+    )
+    .await;
+    let stream =
+        run_agent_browser_cli(socket_dir.path(), session, &["stream", "enable", "--json"]).await;
+    let stream_port = serde_json::from_str::<Value>(stream.trim())
+        .ok()
+        .and_then(|v| v["data"]["port"].as_u64().or_else(|| v["port"].as_u64()));
+
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    let mut listed = String::new();
+    if let Some(stream_port) = stream_port {
+        before = stream_tab_titles(stream_port).await;
+        kill_external_chrome(&mut chrome);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        chrome =
+            start_external_chrome_on_port(port, "data:text/html,<title>AfterRestart</title>").await;
+
+        // No command is sent while waiting: only the daemon's background tick runs.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            after = stream_tab_titles(stream_port).await;
+            if after.iter().any(|t| t == "AfterRestart") || std::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        listed = run_agent_browser_cli(socket_dir.path(), session, &["tab", "list"]).await;
+    } else {
+        kill_external_chrome(&mut chrome);
+    }
+    let _ = run_agent_browser_cli(socket_dir.path(), session, &["close"]).await;
+    kill_external_chrome(&mut chrome);
+
+    assert!(
+        stream_port.is_some(),
+        "stream enable should report its port: {stream}"
+    );
+    assert!(
+        before.iter().any(|t| t == "BeforeRestart") && before.len() == 2,
+        "stream should list the attached browser's tabs before the restart: {before:?}\n{connected}\n{opened}"
+    );
+    assert_eq!(
+        after,
+        vec!["AfterRestart".to_string()],
+        "stream tabs should follow the restarted browser without a command"
+    );
+    assert!(
+        listed.contains("AfterRestart") && !listed.contains("BeforeRestart"),
+        "tab list after the background re-attach: {listed}"
+    );
+}
