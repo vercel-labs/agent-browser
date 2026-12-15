@@ -300,14 +300,24 @@ fn claim_name(flow: &Flow, base: &str) -> Option<(String, Option<(PathBuf, Flow)
 /// written, and the stale stamp goes with it.
 fn same_shape(a: &Flow, b: &Flow) -> bool {
     let shape = |flow: &Flow| {
+        // A run sends the headers the file records, so a request whose headers
+        // changed is not the same request. Without them, a session whose
+        // traffic changed only in a header would keep the old file and replay
+        // the header values it holds.
         let requests: Vec<String> = flow
             .requests()
             .map(|req| {
+                let headers: Vec<String> = req
+                    .headers
+                    .iter()
+                    .map(|(name, value)| format!("{name}: {value}"))
+                    .collect();
                 format!(
-                    "{} {} {}",
+                    "{} {} {} {}",
                     req.method,
                     req.url,
-                    req.body.as_deref().unwrap_or("")
+                    req.body.as_deref().unwrap_or(""),
+                    headers.join("\n")
                 )
             })
             .collect();
@@ -735,6 +745,34 @@ mod tests {
         let flow: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(flow["verifiedAt"], "2026-12-12T01:00:00Z");
         assert!(std::fs::metadata(&path).unwrap().modified().unwrap() > before);
+    }
+
+    #[test]
+    fn a_session_whose_request_headers_drifted_replaces_the_stale_flow() {
+        let (_guard, dir) = watch_flows();
+        table_session().save().expect("a flow");
+        let path = dir.path().join("shop.test").join("table-rows.json");
+        let mut flow: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        flow["verifiedAt"] = json!("2026-12-12T01:00:00Z");
+        std::fs::write(&path, flow.to_string()).unwrap();
+
+        // The same page and the same request, now sent with another version
+        // header: a run has to send the new value, not the one the old file
+        // holds.
+        let mut s = table_session();
+        s.entries[1]
+            .request_headers
+            .push(("X-Api-Version".to_string(), "2026-02-01".to_string()));
+        let (name, saved) = s.save().expect("a flow");
+        assert_eq!(name, "table-rows");
+        assert_eq!(saved, path);
+        let flow: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            flow["steps"][1]["requests"][0]["headers"]["X-Api-Version"],
+            "2026-02-01"
+        );
+        assert_eq!(flow["verifiedAt"], Value::Null);
     }
 
     #[test]
