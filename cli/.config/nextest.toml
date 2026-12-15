@@ -1,0 +1,7 @@
+[[profile.default.overrides]]
+filter = 'test(e2e_recording)'
+threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
+filter = 'test(e2e_firefox)'
+threads-required = "num-test-threads"
