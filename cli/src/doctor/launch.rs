@@ -67,9 +67,9 @@ pub(super) fn check(checks: &mut Vec<Check>, opts: &DoctorOptions) {
         allow_file_access: false,
         hide_scrollbars: true,
         webgpu: false,
+        smooth_scrolling: false,
         profile: None,
         state: None,
-        provider: None,
         device: None,
         session_name: None,
         restore_save: None,
@@ -81,14 +81,13 @@ pub(super) fn check(checks: &mut Vec<Check>, opts: &DoctorOptions) {
         action_policy: None,
         confirm_actions: None,
         engine: None,
-        auto_connect: false,
         pin_tab: false,
         idle_timeout: None,
         default_timeout: None,
-        cdp: None,
-        cdp_headers: None,
         no_auto_dialog: false,
         plugins: None,
+        max_sessions: None,
+        close_exempt: false,
     };
 
     let started = Instant::now();

@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useAtomValue } from "jotai/react";
 import { activeSessionNameAtom } from "@/store/sessions";
-import { execCommand, sessionArgs } from "@/lib/exec";
+import { execCommand, sessionArgs, type ExecResult } from "@/lib/exec";
 import { cn } from "@/lib/utils";
 import { createLatestRequest } from "@/lib/latest-request";
 import { Badge } from "@/components/ui/badge";
@@ -25,6 +25,7 @@ interface NetworkRequest {
   resourceType: string;
   requestId: string;
   mimeType?: string;
+  error?: string;
   timestamp: number;
 }
 
@@ -64,6 +65,15 @@ function truncateUrl(url: string, max: number): string {
   }
 }
 
+function failureText(res: ExecResult): string {
+  let message = res.stderr.trim();
+  try {
+    const parsed = JSON.parse(res.stdout);
+    if (typeof parsed?.error === "string") message = parsed.error;
+  } catch {}
+  return message || "command failed";
+}
+
 function urlHost(url: string): string {
   try {
     return new URL(url).host;
@@ -77,6 +87,7 @@ export function NetworkPanel() {
 
   const [requests, setRequests] = useState<NetworkRequest[]>([]);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [typeFilter, setTypeFilter] = useState<TypeFilter>("all");
   const [expanded, setExpanded] = useState<string | null>(null);
   const [detail, setDetail] = useState<Record<string, unknown> | null>(null);
@@ -104,7 +115,12 @@ export function NetworkPanel() {
     await listRequests.current.run(
       () => execCommand(args),
       (res) => {
-        if (res.success && res.stdout) {
+        if (!res.success) {
+          setError(failureText(res));
+          return;
+        }
+        setError(null);
+        if (res.stdout) {
           try {
             const parsed = JSON.parse(res.stdout);
             const data = parsed.data ?? parsed;
@@ -158,7 +174,14 @@ export function NetworkPanel() {
     setDetailLoading(false);
     await listRequests.current.run(
       () => execCommand(sessionArgs(sessionName, "network", "requests", "--clear")),
-      () => {
+      (res) => {
+        if (!res.success) {
+          setError(failureText(res));
+          return;
+        }
+        detailRequests.current.invalidate();
+        setDetailLoading(false);
+        setError(null);
         setRequests([]);
         setExpanded(null);
         setDetail(null);
@@ -167,15 +190,15 @@ export function NetworkPanel() {
     );
   }, [sessionName]);
 
-  const handleExpand = useCallback(async (requestId: string) => {
+  const handleExpand = useCallback(async (rowKey: string, requestId: string) => {
     detailRequests.current.invalidate();
-    if (expanded === requestId) {
+    if (expanded === rowKey) {
       setExpanded(null);
       setDetail(null);
       setDetailLoading(false);
       return;
     }
-    setExpanded(requestId);
+    setExpanded(rowKey);
     setDetail(null);
     setDetailLoading(true);
     await detailRequests.current.run(
@@ -196,7 +219,12 @@ export function NetworkPanel() {
 
   const handleHarStart = useCallback(async () => {
     if (!sessionName) return;
-    await execCommand(sessionArgs(sessionName, "network", "har", "start"));
+    const res = await execCommand(sessionArgs(sessionName, "network", "har", "start"));
+    if (!res.success) {
+      setError(failureText(res));
+      return;
+    }
+    setError(null);
     setHarRecording(true);
   }, [sessionName]);
 
@@ -204,7 +232,12 @@ export function NetworkPanel() {
     if (!sessionName) return;
     const path = harPath.trim() || "capture.har";
     setHarDialogOpen(false);
-    await execCommand(sessionArgs(sessionName, "network", "har", "stop", path));
+    const res = await execCommand(sessionArgs(sessionName, "network", "har", "stop", path));
+    if (!res.success) {
+      setError(failureText(res));
+      return;
+    }
+    setError(null);
     setHarRecording(false);
   }, [sessionName, harPath]);
 
@@ -284,6 +317,12 @@ export function NetworkPanel() {
       </div>
       <Separator />
 
+      {error && (
+        <div className="shrink-0 truncate px-3 py-1.5 text-[10px] text-destructive" title={error}>
+          {error}
+        </div>
+      )}
+
       <div className="min-h-0 flex-1 overflow-y-auto font-mono">
         {!sessionName ? (
           <div className="py-8 text-center text-xs text-muted-foreground">
@@ -298,17 +337,24 @@ export function NetworkPanel() {
             )}
           </div>
         ) : (
-          requests.map((r) => {
-            const isExpanded = expanded === r.requestId;
+          requests.map((r, index) => {
+            const rowKey = `${r.requestId}-${index}`;
+            const isExpanded = expanded === rowKey;
             return (
-              <div key={r.requestId} className="border-b border-border/50">
+              <div key={rowKey} className="border-b border-border/50">
                 <button
                   type="button"
-                  onClick={() => handleExpand(r.requestId)}
+                  onClick={() => handleExpand(rowKey, r.requestId)}
                   className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[11px] hover:bg-muted/50"
                 >
-                  <span className={cn("w-7 shrink-0 text-right tabular-nums", statusColor(r.status))}>
-                    {r.status ?? "..."}
+                  <span
+                    className={cn(
+                      "w-7 shrink-0 text-right tabular-nums",
+                      r.error ? "text-destructive" : statusColor(r.status),
+                    )}
+                    title={r.error}
+                  >
+                    {r.status ?? (r.error ? "ERR" : "...")}
                   </span>
                   <span className="w-8 shrink-0 text-muted-foreground">{r.method}</span>
                   <span className="min-w-0 flex-1 truncate text-foreground" title={r.url}>
@@ -385,6 +431,7 @@ function RequestDetail({ detail, url }: { detail: Record<string, unknown>; url: 
       {host && <DetailRow label="Host" value={host} />}
       {detail.method && <DetailRow label="Method" value={String(detail.method)} />}
       {detail.status != null && <DetailRow label="Status" value={String(detail.status)} />}
+      {detail.error != null && <DetailRow label="Error" value={String(detail.error)} wrap />}
       {detail.mimeType && <DetailRow label="Type" value={String(detail.mimeType)} />}
 
       {headers && Object.keys(headers).length > 0 && (
