@@ -1605,30 +1605,50 @@ pub fn dependencies(flow: &Flow, id: &str) -> Vec<String> {
             })
             .unwrap_or_default()
     };
+    let expand = |needed: &mut Vec<String>| {
+        let mut i = 0;
+        while i < needed.len() {
+            for dep in refs_of(&needed[i].clone()) {
+                if !needed.contains(&dep) {
+                    needed.push(dep);
+                }
+            }
+            i += 1;
+        }
+    };
     let mut needed = vec![id.to_string()];
     // A site keeps what a write changed in its session, not only in a value a
     // later request reads back, so every kept write before the output request
-    // is a prerequisite the run sends first. When the output itself already
+    // is a prerequisite the run sends first. When a request the output needs
     // starts at replay, the replay repeats every recorded step on its own, so
     // an unpinned earlier kept write must not be sent over HTTP first.
-    let output_replays = send::starts_at_replay(flow, id);
     if let Some(at) = flow.requests().position(|r| r.id == id) {
-        for req in flow.requests().take(at) {
-            if flow.write(&req.id).is_some()
-                && (!output_replays || send::starts_at_replay(flow, &req.id))
-            {
-                needed.push(req.id.clone());
+        let mut prereqs: Vec<String> = flow
+            .requests()
+            .take(at)
+            .filter(|r| flow.write(&r.id).is_some())
+            .map(|r| r.id.clone())
+            .collect();
+        loop {
+            let mut candidate = needed.clone();
+            candidate.extend(prereqs.iter().cloned());
+            expand(&mut candidate);
+            let replay_runs = candidate
+                .iter()
+                .any(|req| send::starts_at_replay(flow, req));
+            let kept: Vec<String> = prereqs
+                .iter()
+                .filter(|req| !replay_runs || send::starts_at_replay(flow, req))
+                .cloned()
+                .collect();
+            if kept.len() == prereqs.len() {
+                needed = candidate;
+                break;
             }
+            prereqs = kept;
         }
-    }
-    let mut i = 0;
-    while i < needed.len() {
-        for dep in refs_of(&needed[i].clone()) {
-            if !needed.contains(&dep) {
-                needed.push(dep);
-            }
-        }
-        i += 1;
+    } else {
+        expand(&mut needed);
     }
     flow.requests()
         .map(|r| r.id.clone())
