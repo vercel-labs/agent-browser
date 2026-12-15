@@ -9,6 +9,10 @@ const LIGHTPANDA_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const LIGHTPANDA_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const LIGHTPANDA_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Oldest Lightpanda release agent-browser supports.
+const LIGHTPANDA_MIN_VERSION: &str = "1.0.9";
+const LIGHTPANDA_INSTALL_COMMAND: &str = "curl -fsSL https://pkg.lightpanda.io/install.sh | bash";
+
 pub struct LightpandaProcess {
     child: Child,
     pub ws_url: String,
@@ -34,6 +38,11 @@ pub struct LightpandaLaunchOptions {
     pub port: Option<u16>,
 }
 
+/// Sub-resources Lightpanda skips unless asked. Chrome loads iframes and
+/// external stylesheets and runs workers by default, so request all three to
+/// match its behavior. Requires `LIGHTPANDA_MIN_VERSION` or newer.
+const LIGHTPANDA_LOAD_RESOURCES: [&str; 3] = ["iframe", "stylesheet", "worker"];
+
 fn build_lightpanda_serve_args(port: u16, proxy: Option<&str>) -> Vec<String> {
     let mut args = vec![
         "serve".to_string(),
@@ -42,6 +51,11 @@ fn build_lightpanda_serve_args(port: u16, proxy: Option<&str>) -> Vec<String> {
         "--port".to_string(),
         port.to_string(),
     ];
+
+    for resource in LIGHTPANDA_LOAD_RESOURCES {
+        args.push("--load-resources".to_string());
+        args.push(resource.to_string());
+    }
 
     if let Some(proxy) = proxy {
         args.push("--http_proxy".to_string());
@@ -101,9 +115,11 @@ pub async fn launch_lightpanda(
 ) -> Result<LightpandaProcess, String> {
     let binary_path = match &options.executable_path {
         Some(p) => PathBuf::from(p),
-        None => find_lightpanda().ok_or(
-            "engine_not_installed: Lightpanda not found. Install it from https://lightpanda.io/docs/open-source/installation or use --executable-path.",
-        )?,
+        None => find_lightpanda().ok_or_else(|| {
+            format!(
+                "engine_not_installed: Lightpanda not found. Install it with `{LIGHTPANDA_INSTALL_COMMAND}` or use --executable-path."
+            )
+        })?,
     };
 
     let (process, _) = browser_process::launch_with_fresh_port(options.port, |port| {
@@ -144,8 +160,26 @@ async fn launch_on_port(
         LIGHTPANDA_POLL_INTERVAL,
         LIGHTPANDA_DISCOVERY_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|failure| unsupported_version(failure, binary_path))?;
     Ok(process)
+}
+
+/// Lightpanda releases before 0.4.0 exit at startup with `unknown argument`
+/// when they see `--load-resources`. Name the minimum version and how to
+/// update instead of showing the raw log.
+fn unsupported_version(failure: LaunchFailure, binary_path: &Path) -> LaunchFailure {
+    if failure.is_bind_conflict() {
+        return failure;
+    }
+    let message = failure.into_message();
+    if !message.contains("unknown argument") {
+        return LaunchFailure::fatal(message);
+    }
+    LaunchFailure::fatal(format!(
+        "engine_unsupported_version: Lightpanda at {} is too old, need {LIGHTPANDA_MIN_VERSION} or newer. Update it with `{LIGHTPANDA_INSTALL_COMMAND}`.",
+        binary_path.display()
+    ))
 }
 
 #[cfg(test)]
@@ -209,6 +243,59 @@ mod tests {
         .unwrap_err();
 
         assert!(failure.is_bind_conflict(), "{}", failure.into_message());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unknown_argument_names_the_minimum_version() {
+        let port = unused_port();
+        let mut child = stub_child(
+            "echo 'FATAL app : unknown argument . . . mode = serve arg = --load-resources' >&2; exit 1",
+        );
+        let output = ChildOutput::capture(&mut child);
+        let failure = wait_for_cdp(
+            "Lightpanda",
+            &mut child,
+            port,
+            &output,
+            LIGHTPANDA_STARTUP_TIMEOUT,
+            LIGHTPANDA_POLL_INTERVAL,
+            LIGHTPANDA_DISCOVERY_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
+
+        let message = unsupported_version(failure, Path::new("/opt/lightpanda")).into_message();
+        assert_eq!(
+            message,
+            "engine_unsupported_version: Lightpanda at /opt/lightpanda is too old, need 1.0.9 or newer. Update it with `curl -fsSL https://pkg.lightpanda.io/install.sh | bash`."
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn other_startup_failures_keep_their_output() {
+        let port = unused_port();
+        let mut child = stub_child("echo 'FATAL app : out of memory' >&2; exit 1");
+        let output = ChildOutput::capture(&mut child);
+        let failure = wait_for_cdp(
+            "Lightpanda",
+            &mut child,
+            port,
+            &output,
+            LIGHTPANDA_STARTUP_TIMEOUT,
+            LIGHTPANDA_POLL_INTERVAL,
+            LIGHTPANDA_DISCOVERY_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
+
+        let message = unsupported_version(failure, Path::new("/opt/lightpanda")).into_message();
+        assert!(message.contains("out of memory"), "{message}");
+        assert!(
+            !message.starts_with("engine_unsupported_version"),
+            "{message}"
+        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -310,6 +397,12 @@ mod tests {
                 "127.0.0.1".to_string(),
                 "--port".to_string(),
                 "9222".to_string(),
+                "--load-resources".to_string(),
+                "iframe".to_string(),
+                "--load-resources".to_string(),
+                "stylesheet".to_string(),
+                "--load-resources".to_string(),
+                "worker".to_string(),
             ]
         );
     }
@@ -326,6 +419,12 @@ mod tests {
                 "127.0.0.1".to_string(),
                 "--port".to_string(),
                 "9333".to_string(),
+                "--load-resources".to_string(),
+                "iframe".to_string(),
+                "--load-resources".to_string(),
+                "stylesheet".to_string(),
+                "--load-resources".to_string(),
+                "worker".to_string(),
                 "--http_proxy".to_string(),
                 "http://127.0.0.1:8080".to_string(),
             ]
