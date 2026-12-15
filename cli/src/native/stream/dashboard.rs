@@ -922,23 +922,58 @@ mod tests {
     }
 
     async fn send_request_to_dashboard_handler(request: &str) -> String {
+        send_dashboard_chunks(request, "").await
+    }
+
+    async fn send_dashboard_chunks(first: &str, rest: &str) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            handle_dashboard_connection(stream).await;
-        });
-
-        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
-        client.write_all(request.as_bytes()).await.unwrap();
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        client.write_all(first.as_bytes()).await.unwrap();
+        stream.readable().await.unwrap();
+        let handler = handle_dashboard_connection(stream);
+        tokio::pin!(handler);
+        if !rest.is_empty() {
+            assert!(futures_util::poll!(&mut handler).is_pending());
+            client.write_all(rest.as_bytes()).await.unwrap();
+        }
         client.shutdown().await.unwrap();
-
         let mut response = Vec::new();
-        client.read_to_end(&mut response).await.unwrap();
-        server.await.unwrap();
-
+        let (_, read) = tokio::join!(handler, client.read_to_end(&mut response));
+        read.unwrap();
         String::from_utf8(response).unwrap()
+    }
+
+    #[tokio::test]
+    async fn dashboard_waits_for_delayed_origin() {
+        let response = send_dashboard_chunks(
+            "GET /api/session/9222/stream HTTP/1.1\r\nHost: localhost:4848\r\nUpgrade: websocket\r\n",
+            "Origin: https://example.invalid\r\n\r\n",
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 403"));
+    }
+
+    #[tokio::test]
+    async fn dashboard_waits_for_split_terminator() {
+        let request = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        for trailing in 1..=3 {
+            let (first, rest) = request.split_at(request.len() - trailing);
+            let response = send_dashboard_chunks(first, rest).await;
+            assert!(response.starts_with("HTTP/1.1 200"));
+        }
+    }
+
+    #[tokio::test]
+    async fn dashboard_rejects_oversized_websocket_upgrade() {
+        let mut request = String::from(
+            "GET /api/session/9222/stream HTTP/1.1\r\nHost: localhost:4848\r\nUpgrade: websocket\r\nX-Test: ",
+        );
+        request.push_str(&"a".repeat(8192 - request.len()));
+        let response = send_request_to_dashboard_handler(&request).await;
+        assert!(response.starts_with("HTTP/1.1 431"));
     }
 
     #[tokio::test]
