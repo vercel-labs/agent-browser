@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
@@ -76,7 +76,12 @@ fn full_context_from_tools(ordered: &[&ToolRecord]) -> Option<Value> {
         });
         bytes += entry.to_string().len() + 1;
         // Escapes expand the rendered text well past the JSON size.
-        rendered += crate::output::webmcp_record_len(&tool.name, &tool.frame_id, &tool.description);
+        rendered += crate::output::webmcp_record_len(
+            &tool.origin,
+            &tool.name,
+            &tool.frame_id,
+            &tool.description,
+        );
         catalog.push(entry);
     }
     if bytes > MAX_CONTEXT_BYTES || rendered > MAX_CONTEXT_BYTES {
@@ -121,8 +126,12 @@ pub fn context_from_tools(tools: &[ToolRecord]) -> Value {
         });
         truncated |= tool.description.len() > MAX_CONTEXT_DESCRIPTION_BYTES;
         let entry_bytes = entry.to_string().len() + 1;
-        let record_bytes =
-            crate::output::webmcp_record_len(&tool.name, &tool.frame_id, &description) + 1;
+        let record_bytes = crate::output::webmcp_record_len(
+            &tool.origin,
+            &tool.name,
+            &tool.frame_id,
+            &description,
+        ) + 1;
         if bytes + entry_bytes > MAX_CONTEXT_BYTES || rendered + record_bytes > MAX_CONTEXT_BYTES {
             truncated = true;
             continue;
@@ -302,10 +311,15 @@ pub struct RuntimeState {
     early_order: VecDeque<String>,
     tools: HashMap<String, HashMap<(String, String), ToolRecord>>,
     frame_origins: HashMap<String, HashMap<String, String>>,
+    page_origins: HashMap<String, String>,
+    main_frames: HashMap<String, String>,
+    /// Tools whose frame origin no frame tree confirmed. Under an allowlist they
+    /// are excluded: a child frame must not pass as the top document.
+    unverified_tools: HashMap<String, HashSet<(String, String)>>,
     tool_errors: HashMap<String, String>,
     // Subscription survives document navigation, but not CDP session disposal.
     pub observations: HashMap<String, Result<(), String>>,
-    advertised: Option<(String, Vec<ToolRecord>)>,
+    advertised: Option<(String, Option<String>, Vec<ToolRecord>)>,
 }
 
 impl RuntimeState {
@@ -316,15 +330,32 @@ impl RuntimeState {
         if tools.is_empty() {
             return self.advertised.take().map(|_| context_from_tools(&[]));
         }
+        let page_origin = self.page_origins.get(session).cloned();
         if self
             .advertised
             .as_ref()
-            .is_some_and(|(previous, records)| previous == session && records == tools)
+            .is_some_and(|(previous, origin, records)| {
+                previous == session && *origin == page_origin && records == tools
+            })
         {
             return None;
         }
-        self.advertised = Some((session.to_string(), tools.to_vec()));
-        Some(context_from_tools(tools))
+        self.advertised = Some((session.to_string(), page_origin.clone(), tools.to_vec()));
+        let mut context = context_from_tools(tools);
+        if let Some(origin) = page_origin {
+            context["pageOrigin"] = json!(origin);
+        }
+        Some(context)
+    }
+
+    /// Records the page's own frame and its document origin. Only this frame
+    /// may inherit the page origin for a tool whose frame origin is unknown.
+    pub fn update_main_frame(&mut self, session_id: &str, frame_id: &str, origin: &str) {
+        self.page_origins
+            .insert(session_id.to_string(), origin.to_string());
+        self.main_frames
+            .insert(session_id.to_string(), frame_id.to_string());
+        self.verify_frame(session_id, frame_id);
     }
 
     pub fn context_unavailable(&mut self) -> Option<Value> {
@@ -406,6 +437,71 @@ impl RuntimeState {
                 tool.origin = origin.to_string();
             }
         }
+        self.verify_frame(session_id, frame_id);
+    }
+
+    /// A confirmed frame origin clears the unverified mark for its tools.
+    fn verify_frame(&mut self, session_id: &str, frame_id: &str) {
+        if let Some(unverified) = self.unverified_tools.get_mut(session_id) {
+            unverified.retain(|(frame, _)| frame != frame_id);
+        }
+    }
+
+    /// Replaces the session's frame origins with a fresh frame tree.
+    ///
+    /// Frames the tree no longer lists lose their verified origin, and any tool
+    /// still registered in one of them becomes unverified: a cached origin from
+    /// an earlier tree must never vouch for a tool.
+    pub fn replace_frame_origins(&mut self, session_id: &str, origins: HashMap<String, String>) {
+        let mut gone: Vec<(String, String)> = Vec::new();
+        if let Some(tools) = self.tools.get_mut(session_id) {
+            for tool in tools.values_mut() {
+                match origins.get(&tool.frame_id) {
+                    Some(origin) => tool.origin = origin.clone(),
+                    None => gone.push((tool.frame_id.clone(), tool.name.clone())),
+                }
+            }
+        }
+        let unverified = self
+            .unverified_tools
+            .entry(session_id.to_string())
+            .or_default();
+        unverified.retain(|(frame, _)| !origins.contains_key(frame));
+        unverified.extend(gone);
+        self.frame_origins.insert(session_id.to_string(), origins);
+    }
+
+    /// Whether a tool's frame origin was confirmed by a frame tree, which an
+    /// allowlist needs before it can trust the tool's origin.
+    pub fn has_verified_origin(&self, session_id: &str, frame_id: &str, name: &str) -> bool {
+        !self
+            .unverified_tools
+            .get(session_id)
+            .is_some_and(|tools| tools.contains(&(frame_id.to_string(), name.to_string())))
+    }
+
+    /// The origin a tool's frame is reported with, and whether that origin is
+    /// confirmed. The page origin is evidence only for the page's own frame; a
+    /// child frame without a frame-tree entry keeps it for display but stays
+    /// unverified, so it cannot pass an allowlist as the top document.
+    fn tool_origin<'a>(
+        &'a self,
+        session_id: &str,
+        frame_id: &str,
+        page_origin: &'a str,
+    ) -> (&'a str, bool) {
+        if let Some(origin) = self
+            .frame_origins
+            .get(session_id)
+            .and_then(|origins| origins.get(frame_id))
+        {
+            return (origin, true);
+        }
+        let is_main_frame = self
+            .main_frames
+            .get(session_id)
+            .is_some_and(|id| id == frame_id);
+        (page_origin, is_main_frame)
     }
 
     pub fn apply_tools_added(&mut self, session_id: &str, params: &Value, fallback_origin: &str) {
@@ -415,16 +511,11 @@ impl RuntimeState {
             .cloned()
             .unwrap_or_default();
         for raw in records {
-            let origin = raw
+            let frame_id = raw
                 .get("frameId")
                 .and_then(Value::as_str)
-                .and_then(|frame_id| {
-                    self.frame_origins
-                        .get(session_id)
-                        .and_then(|origins| origins.get(frame_id))
-                })
-                .map(String::as_str)
-                .unwrap_or(fallback_origin);
+                .unwrap_or_default();
+            let (origin, verified) = self.tool_origin(session_id, frame_id, fallback_origin);
             let tool = match normalize_tool(&raw, origin) {
                 Ok(tool) => tool,
                 Err(error) => {
@@ -432,10 +523,22 @@ impl RuntimeState {
                     continue;
                 }
             };
+            let key = (tool.frame_id.clone(), tool.name.clone());
+            {
+                let unverified = self
+                    .unverified_tools
+                    .entry(session_id.to_string())
+                    .or_default();
+                if verified {
+                    unverified.remove(&key);
+                } else {
+                    unverified.insert(key.clone());
+                }
+            }
             self.tools
                 .entry(session_id.to_string())
                 .or_default()
-                .insert((tool.frame_id.clone(), tool.name.clone()), tool);
+                .insert(key, tool);
         }
         self.validate_tool_bounds(session_id);
     }
@@ -453,6 +556,9 @@ impl RuntimeState {
             ) {
                 if let Some(tools) = self.tools.get_mut(session_id) {
                     tools.remove(&(frame_id.to_string(), name.to_string()));
+                }
+                if let Some(unverified) = self.unverified_tools.get_mut(session_id) {
+                    unverified.remove(&(frame_id.to_string(), name.to_string()));
                 }
             }
         }
@@ -524,13 +630,16 @@ impl RuntimeState {
     }
 
     pub fn clear_page_tools(&mut self, session_id: &str) {
-        if let Some((previous, _)) = self.advertised.as_mut() {
+        if let Some((previous, _, _)) = self.advertised.as_mut() {
             if previous == session_id {
                 previous.clear(); // Reannounce identical tools in a new document.
             }
         }
         self.tools.remove(session_id);
         self.frame_origins.remove(session_id);
+        self.page_origins.remove(session_id);
+        self.main_frames.remove(session_id);
+        self.unverified_tools.remove(session_id);
         self.tool_errors.remove(session_id);
     }
 
@@ -546,6 +655,16 @@ impl RuntimeState {
         if let Some(origins) = self.frame_origins.get_mut(session_id) {
             origins.remove(frame_id);
         }
+        if let Some(unverified) = self.unverified_tools.get_mut(session_id) {
+            unverified.retain(|(frame, _)| frame != frame_id);
+        }
+        if self
+            .main_frames
+            .get(session_id)
+            .is_some_and(|id| id == frame_id)
+        {
+            self.main_frames.remove(session_id);
+        }
         self.validate_tool_bounds(session_id);
     }
 
@@ -556,6 +675,9 @@ impl RuntimeState {
         self.early_order.clear();
         self.tools.clear();
         self.frame_origins.clear();
+        self.page_origins.clear();
+        self.main_frames.clear();
+        self.unverified_tools.clear();
         self.tool_errors.clear();
         self.observations.clear();
         self.advertised = None;
@@ -698,6 +820,83 @@ pub fn timeout_duration(timeout_ms: u64) -> Duration {
     Duration::from_millis(timeout_ms.max(1))
 }
 
+/// Window for the optional WebMCP handshake at browser init. A backend without
+/// the experimental `WebMCP` domain never answers `WebMCP.enable`, so optional
+/// setup must not inherit the renderer command ceiling (#2071). Explicit
+/// `webmcp list` and `webmcp invoke` use [`DISCOVERY_PROBE_WINDOW_MS`] instead.
+pub const PROBE_WINDOW_MS: u64 = 1_000;
+
+/// What an optional WebMCP probe saw. `frame_tree` is `None` when the page did
+/// not answer in time, and `enabled` carries the domain handshake result.
+pub struct ProbeReport {
+    pub frame_tree: Option<Value>,
+    pub enabled: Result<(), String>,
+}
+
+pub fn probe_window() -> Duration {
+    Duration::from_millis(PROBE_WINDOW_MS)
+}
+
+/// Window for the WebMCP handshake a user asked for with `webmcp list` or
+/// `webmcp invoke`. The renderer answers `WebMCP.enable` on its own thread, so a
+/// page that is busy for longer than the optional probe window still exposes the
+/// domain; capping this at [`PROBE_WINDOW_MS`] reported such pages as
+/// unsupported.
+pub const DISCOVERY_PROBE_WINDOW_MS: u64 = 10_000;
+
+pub fn discovery_probe_window() -> Duration {
+    Duration::from_millis(DISCOVERY_PROBE_WINDOW_MS)
+}
+
+/// Runs the WebMCP handshake for one page under a single deadline.
+///
+/// `WebMCP.enable` and, when asked, `Page.getFrameTree` share one window and run
+/// concurrently, so a slow frame tree cannot eat the budget the handshake needs
+/// and a browser without WebMCP cannot hang browser init or bare discovery. Only
+/// optional setup is bounded here: tool invocations keep their own budget, and
+/// required `Page`/`Network` commands stay outside.
+pub async fn probe_page(
+    client: &crate::native::cdp::client::CdpClient,
+    session_id: Option<&str>,
+    with_frame_tree: bool,
+    window: Duration,
+) -> ProbeReport {
+    let deadline = tokio::time::Instant::now() + window;
+    let frame_tree = async {
+        if !with_frame_tree {
+            return None;
+        }
+        match tokio::time::timeout_at(
+            deadline,
+            client.send_command_no_params("Page.getFrameTree", session_id),
+        )
+        .await
+        {
+            Ok(Ok(tree)) => Some(tree),
+            Ok(Err(_)) | Err(_) => None,
+        }
+    };
+    let enabled = async {
+        match tokio::time::timeout_at(
+            deadline,
+            client.send_command_no_params("WebMCP.enable", session_id),
+        )
+        .await
+        {
+            Ok(result) => result.map(|_| ()),
+            Err(_) => Err(format!(
+                "WebMCP.enable did not answer within {}ms",
+                window.as_millis()
+            )),
+        }
+    };
+    let (frame_tree, enabled) = tokio::join!(frame_tree, enabled);
+    ProbeReport {
+        frame_tree,
+        enabled,
+    }
+}
+
 fn bounded_string(value: &str, cap: usize) -> String {
     if value.len() <= cap {
         return value.to_string();
@@ -810,6 +1009,27 @@ mod tests {
     }
 
     #[test]
+    fn context_update_reports_the_top_level_page_origin() {
+        let mut state = super::RuntimeState::default();
+        let tools = vec![sample_tool("a", "d", "f")];
+        assert!(state
+            .context_update("s", &tools)
+            .unwrap()
+            .get("pageOrigin")
+            .is_none());
+        state.update_main_frame("s", "f", "https://shop.example");
+        let context = state.context_update("s", &tools).unwrap();
+        assert_eq!(context["pageOrigin"], "https://shop.example");
+        assert!(state.context_update("s", &tools).is_none());
+        state.clear_page_tools("s");
+        assert!(state
+            .context_update("s", &tools)
+            .unwrap()
+            .get("pageOrigin")
+            .is_none());
+    }
+
+    #[test]
     fn small_catalog_lists_full_descriptions() {
         let long = "x".repeat(super::MAX_CONTEXT_DESCRIPTION_BYTES * 3);
         let tools = vec![sample_tool("a", &long, "f"), sample_tool("b", "short", "f")];
@@ -833,6 +1053,7 @@ mod tests {
         assert_eq!(context["truncated"], true);
         let tool = &context["tools"][0];
         let rendered = crate::output::webmcp_record_len(
+            tool["origin"].as_str().unwrap(),
             tool["name"].as_str().unwrap(),
             tool["frameId"].as_str().unwrap(),
             tool["description"].as_str().unwrap(),
@@ -858,6 +1079,7 @@ mod tests {
             .iter()
             .map(|tool| {
                 crate::output::webmcp_record_len(
+                    tool["origin"].as_str().unwrap(),
                     tool["name"].as_str().unwrap(),
                     tool["frameId"].as_str().unwrap(),
                     tool["description"].as_str().unwrap(),
@@ -919,6 +1141,124 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn webmcp_probe_bounds_silent_enable_and_frame_tree() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            // A slow frame tree (100ms) and a WebMCP domain that never answers:
+            // both must share the one short deadline the caller passed.
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            let (mut tx, mut rx) = ws.split();
+            while let Some(Ok(Message::Text(text))) = rx.next().await {
+                let Ok(command) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                if command["method"].as_str() != Some("Page.getFrameTree") {
+                    continue;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let reply = serde_json::json!({
+                    "id": command["id"],
+                    "result": { "frameTree": { "frame": { "id": "root", "url": "https://a.test/" } } }
+                });
+                let _ = tx.send(Message::Text(reply.to_string())).await;
+            }
+        });
+
+        let client = crate::native::cdp::client::CdpClient::connect(&url)
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let report = probe_page(&client, Some("session-1"), true, Duration::from_millis(150)).await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            report.frame_tree.is_some(),
+            "the slow frame tree did answer inside the window"
+        );
+        let error = report
+            .enabled
+            .expect_err("a silent WebMCP.enable must not hang");
+        assert!(error.contains("did not answer"), "{error}");
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "one shared 150ms deadline, not 100ms + 150ms: took {elapsed:?}"
+        );
+
+        client.close().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn webmcp_probe_enables_while_a_frame_tree_stalls() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            let (mut tx, mut rx) = ws.split();
+            while let Some(message) = rx.next().await {
+                let text = match message {
+                    Ok(Message::Text(text)) => text,
+                    Ok(Message::Ping(payload)) => {
+                        let _ = tx.send(Message::Pong(payload)).await;
+                        continue;
+                    }
+                    _ => continue,
+                };
+                let Ok(command) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                // A stalled frame tree must not spend the handshake's budget.
+                if command["method"].as_str() == Some("Page.getFrameTree") {
+                    continue;
+                }
+                let reply = serde_json::json!({ "id": command["id"], "result": {} });
+                let _ = tx.send(Message::Text(reply.to_string())).await;
+            }
+        });
+
+        let client = crate::native::cdp::client::CdpClient::connect(&url)
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let report = probe_page(&client, Some("session-1"), true, probe_window()).await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            report.enabled.is_ok(),
+            "a fast WebMCP.enable still answers behind a stalled frame tree: {:?}",
+            report.enabled
+        );
+        assert!(
+            report.frame_tree.is_none(),
+            "the stalled frame tree stays bounded by the shared window"
+        );
+        assert!(
+            elapsed < probe_window() * 2,
+            "one shared window: took {elapsed:?}"
+        );
+
+        client.close().await;
+        server.abort();
+    }
 
     #[test]
     fn resolves_duplicate_names_with_frame() {
@@ -1131,6 +1471,74 @@ mod tests {
         assert_eq!(
             frame_origin(&json!({ "url": "https://example.test/path" })),
             Some("https://example.test".to_string())
+        );
+    }
+
+    #[test]
+    fn child_frame_tool_without_a_frame_tree_entry_is_unverified() {
+        let mut state = RuntimeState::default();
+        state.update_main_frame("session", "root", "https://a.test");
+        state.apply_tools_added(
+            "session",
+            &json!({"tools": [
+                {"name": "top", "frameId": "root"},
+                {"name": "child", "frameId": "child"},
+            ]}),
+            "https://a.test",
+        );
+
+        assert!(
+            state.has_verified_origin("session", "root", "top"),
+            "the page's own frame is verified by the page origin"
+        );
+        assert!(
+            !state.has_verified_origin("session", "child", "child"),
+            "a child frame must not inherit the page origin"
+        );
+        assert_eq!(
+            state
+                .tools("session")
+                .unwrap()
+                .iter()
+                .find(|tool| tool.name == "child")
+                .unwrap()
+                .origin,
+            "https://a.test",
+            "the page origin stays as display text only"
+        );
+
+        // A frame tree that confirms the frame makes it trustworthy.
+        state.update_frame_origin("session", "child", "https://b.test");
+        assert!(state.has_verified_origin("session", "child", "child"));
+    }
+
+    #[test]
+    fn fresh_frame_tree_drops_verified_frames_it_no_longer_lists() {
+        let mut state = RuntimeState::default();
+        state.update_main_frame("session", "root", "https://a.test");
+        state.update_frame_origin("session", "child", "https://b.test");
+        state.apply_tools_added(
+            "session",
+            &json!({"tools": [
+                {"name": "top", "frameId": "root"},
+                {"name": "child", "frameId": "child"},
+            ]}),
+            "https://a.test",
+        );
+        assert!(state.has_verified_origin("session", "child", "child"));
+
+        // The next frame tree no longer lists the child frame.
+        let mut fresh = HashMap::new();
+        fresh.insert("root".to_string(), "https://a.test".to_string());
+        state.replace_frame_origins("session", fresh);
+
+        assert!(
+            state.has_verified_origin("session", "root", "top"),
+            "a frame still in the tree stays verified"
+        );
+        assert!(
+            !state.has_verified_origin("session", "child", "child"),
+            "a frame the fresh tree dropped must not keep a stale origin"
         );
     }
 

@@ -129,6 +129,8 @@ pub trait Browser: Send {
     async fn end_capture(&mut self);
     /// Whether a write only the replay sends may go out.
     fn write_approved(&self, write: &Write) -> Result<(), String>;
+    /// The protocol of the session the replay runs in, when one is attached.
+    fn protocol(&self) -> Option<crate::native::command_spec::Protocol>;
 }
 
 /// Send each request through its tiers. `check` runs on every request after
