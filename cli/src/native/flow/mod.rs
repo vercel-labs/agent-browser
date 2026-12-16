@@ -2775,6 +2775,36 @@ fn has_mutating_segment(url: &str) -> bool {
     })
 }
 
+/// Whether a request is a write even though a passive recording keeps no
+/// entry for it. Passive recording keeps only the first-party JSON calls a
+/// flow replays, so a native form POST (a `Document` navigation), a beacon, or
+/// a request to another origin leaves no entry and no request behind. A flow
+/// built from the session still has to list each one: replaying the recorded
+/// step sends it again, and nothing else would ask for approval.
+///
+/// A non-GET document navigation counts whichever origin it goes to, because a
+/// form posted to another host is still the write the step sends. Any other
+/// request counts when the flow may reach it, the same limit `collect_writes`
+/// puts on the writes it only suspects: a request to another origin that is not
+/// a navigation is usually a page's own analytics, and a flow that listed each
+/// one would ask for approval of traffic that is not the task. A `--capture
+/// flow` recording keeps every request, so it lists those too.
+pub(crate) fn is_unkept_write(
+    page: Option<&str>,
+    method: &str,
+    url: &str,
+    resource_type: &str,
+) -> bool {
+    if is_telemetry(url) {
+        return false;
+    }
+    let first_party = page.is_some_and(|page| HostPolicy::from_start(page).allows_url(url));
+    if is_write(method, None) {
+        return resource_type == "Document" || first_party;
+    }
+    method == "GET" && first_party && has_mutating_segment(url)
+}
+
 /// The writes a recording caused, kept as requests or not: each one is
 /// sent again by a run (or by the command replay) and must be allowed.
 /// `suspected` marks a GET whose path has a whole mutating segment.
@@ -2830,6 +2860,39 @@ fn collect_writes(
                 id,
                 method: e.method.clone(),
                 url: template::templatize(&e.url, given, Slot::Url),
+                kind: if explicit {
+                    WriteKind::Explicit
+                } else {
+                    WriteKind::Suspected
+                },
+                step: index + 1,
+            });
+        }
+        // A write the recording kept no request for has no entry of its own:
+        // a form the step submitted, a beacon, a request to another origin.
+        // Replaying the step sends it again, so the flow lists it too.
+        for (_, method, url) in input
+            .recorder
+            .unkept_writes
+            .iter()
+            .filter(|(s, _, _)| s == seq)
+        {
+            let explicit = is_write(method, None);
+            let suspected =
+                !explicit && method == "GET" && policy.allows_url(url) && has_mutating_segment(url);
+            if !explicit && !suspected {
+                continue;
+            }
+            let key = format!("{method} {url} ");
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            extra += 1;
+            writes.push(Write {
+                id: format!("s{}w{}", index + 1, extra),
+                method: method.clone(),
+                url: template::templatize(url, given, Slot::Url),
                 kind: if explicit {
                     WriteKind::Explicit
                 } else {
@@ -6198,6 +6261,113 @@ mod tests {
                 assert_eq!(writes[0]["method"], "GET");
             }
         }
+    }
+
+    /// A write a passive recording keeps no request for. The entry list holds
+    /// only the JSON calls a flow replays, so a native form POST, a beacon, or a
+    /// write to another origin is in none of them, and replaying the recorded
+    /// step sends it again.
+    #[test]
+    fn a_write_no_kept_request_stands_for_is_still_a_write() {
+        let page = Some("https://www.example.com.ar/checkout/");
+        for (method, url, rtype) in [
+            // A native form POST is a document navigation, in this origin or
+            // the one the form pays.
+            ("POST", "https://www.example.com.ar/orders", "Document"),
+            ("POST", "https://pay.example.net/charge", "Document"),
+            // A beacon, and a write to a host the flow may reach.
+            ("POST", "https://www.example.com.ar/api/orders", "Ping"),
+            ("PUT", "https://api.example.com.ar/cart/1", "Other"),
+            // A GET whose path names a state change, which is the one write a
+            // read can be.
+            (
+                "GET",
+                "https://www.example.com.ar/account/logout",
+                "Document",
+            ),
+            ("GET", "https://www.example.com.ar/api/cart/remove", "Image"),
+        ] {
+            assert!(is_unkept_write(page, method, url, rtype), "{method} {url}");
+        }
+        for (method, url, rtype) in [
+            // Telemetry is not the task the session ran.
+            (
+                "POST",
+                "https://www.example.com.ar/analytics/pageview",
+                "Ping",
+            ),
+            ("POST", "https://stats.example.net/collect", "Ping"),
+            // Reads, and a mutating segment that is only part of one.
+            ("GET", "https://www.example.com.ar/address/list", "Document"),
+            (
+                "GET",
+                "https://www.example.com.ar/product/remove.html",
+                "Document",
+            ),
+            ("OPTIONS", "https://www.example.com.ar/orders", "Other"),
+            ("HEAD", "https://www.example.com.ar/orders", "Other"),
+            // Another origin's request is not this flow's to send.
+            ("GET", "https://api.example.net/account/delete", "Fetch"),
+            ("POST", "https://api.example.net/orders", "Fetch"),
+        ] {
+            assert!(!is_unkept_write(page, method, url, rtype), "{method} {url}");
+        }
+    }
+
+    #[test]
+    fn a_form_post_kept_as_no_request_is_listed_as_a_write() {
+        let mut r = FlowRecorder::default();
+        r.begin_passive(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://www.example.com.ar/checkout/" }),
+            None,
+            None,
+        );
+        r.begin_command(
+            "click",
+            &json!({ "action": "click", "selector": "#place-order" }),
+            None,
+            None,
+        );
+        // The click submits a native form: no entry is kept for it.
+        r.note_unkept_write(0.0, "POST", "https://www.example.com.ar/orders");
+        let entries = vec![entry(
+            "total",
+            "https://www.example.com.ar/api/cart/total",
+            "Fetch",
+            "application/json",
+            r#"{"total":42}"#,
+        )];
+        r.tag_now("total");
+        let (value, _) = build_flow_value(SaveInput {
+            name: "w",
+            recorder: &r,
+            commands: &r.commands,
+            description: None,
+            entries: &entries,
+            params: &[],
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap();
+        let writes = value["writes"].as_array().unwrap();
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert_eq!(writes[0]["id"], "s2w1");
+        assert_eq!(writes[0]["method"], "POST");
+        assert_eq!(writes[0]["url"], "https://www.example.com.ar/orders");
+        assert_eq!(writes[0]["kind"], "explicit");
+        assert_eq!(writes[0]["step"], 2);
+        // The flow sends it by replaying the click, and says so: a run has to
+        // be allowed to send it.
+        let flow = flow_of(value);
+        assert!(flow.run_writes().is_empty());
+        let replay_only = flow.replay_only_writes();
+        assert_eq!(replay_only.len(), 1);
+        assert_eq!(replay_only[0].id, "s2w1");
+        assert_eq!(replay_only[0].action(), "flow_write:s2w1");
     }
 
     #[test]

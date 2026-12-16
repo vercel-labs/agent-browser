@@ -98,6 +98,12 @@ pub struct FlowRecorder {
     pub(super) page_url: Option<String>,
     /// Values typed into fields that are not secrets, as (param name, value, seq).
     pub(super) typed: Vec<(String, String, u64)>,
+    /// Writes a passive recording keeps no request for, as (seq, method, url):
+    /// a native form POST, a beacon, a request to another origin. A passive
+    /// recording keeps only the first-party JSON calls a flow replays, so
+    /// without these a flow distilled from the session would replay the step
+    /// that sends the write without listing it, and no approval would cover it.
+    pub(super) unkept_writes: Vec<(u64, String, String)>,
     /// Sequence number of the last step covered by a save.
     pub(super) last_save_seq: u64,
     /// Flows saved during this session, as (origin, name).
@@ -495,16 +501,41 @@ impl FlowRecorder {
     /// command that was running then, not the one running when the event
     /// was read, so a response that lands late keeps its step.
     pub fn tag(&mut self, request_id: &str, started_at: f64) {
+        if let Some(seq) = self.window_seq(started_at) {
+            self.request_tags.insert(request_id.to_string(), seq);
+        }
+    }
+
+    /// The step whose window was running at `started_at` (epoch seconds), or
+    /// none for a request a command that is not recorded started.
+    fn window_seq(&self, started_at: f64) -> Option<u64> {
         let started_at = if started_at > 0.0 { started_at } else { now() };
-        let seq = self
-            .windows
+        self.windows
             .iter()
             .rev()
             .find(|(begin, _)| *begin <= started_at)
-            .and_then(|(_, seq)| *seq);
-        if let Some(seq) = seq {
-            self.request_tags.insert(request_id.to_string(), seq);
+            .and_then(|(_, seq)| *seq)
+    }
+
+    /// Note a write a passive recording keeps no request for, under the step
+    /// that sent it, so the flow built from the session lists it as a write.
+    /// A form a click submits, a beacon, or a write to another origin leaves no
+    /// entry of its own, and replaying the recorded command sends it again: the
+    /// flow has to carry the write, or the step goes out unapproved.
+    pub fn note_unkept_write(&mut self, started_at: f64, method: &str, url: &str) {
+        if !(self.active() || self.passive) || self.suspended {
+            return;
         }
+        let Some(seq) = self.window_seq(started_at) else {
+            return;
+        };
+        self.unkept_writes
+            .push((seq, method.to_string(), url.to_string()));
+    }
+
+    /// The writes this recording keeps no request for, as (seq, method, url).
+    pub fn unkept_writes(&self) -> &[(u64, String, String)] {
+        &self.unkept_writes
     }
 
     #[cfg(test)]
