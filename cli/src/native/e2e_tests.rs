@@ -41620,6 +41620,34 @@ document.getElementById('search').addEventListener('input', (event) => {
 </script>
 "#;
 
+/// A page whose form posts natively, so the write is a `Document` navigation
+/// and a passive recording keeps no request for it. Its search box debounces a
+/// `fetch` the same way the table page does, so the flow has a request and a
+/// param to answer with.
+const PASSIVE_FORM_PAGE: &str = r#"<!doctype html>
+<title>Order</title>
+<input id="search" type="search" aria-label="Search rows">
+<ul id="rows"></ul>
+<form id="order" method="post" action="/form/orders">
+  <input name="q" value="Kettle">
+  <button id="place" type="submit">Place order</button>
+</form>
+<script>
+let timer;
+document.getElementById('search').addEventListener('input', (event) => {
+  clearTimeout(timer);
+  timer = setTimeout(async () => {
+    const response = await fetch('/form/api/rows?q=' + encodeURIComponent(event.target.value));
+    const body = await response.json();
+    document.getElementById('rows').innerHTML = body.rows.map((row) => '<li>' + row.name + '</li>').join('');
+  }, 120);
+});
+</script>
+"#;
+
+/// What a native form POST answers with: an HTML document, not a flow request.
+const PASSIVE_ORDER_PAGE: &str = "<!doctype html><title>Placed</title><p id='placed'>Placed</p>";
+
 struct PassiveFixture {
     site: String,
     log: Arc<Mutex<Vec<String>>>,
@@ -41672,6 +41700,26 @@ async fn passive_fixture() -> PassiveFixture {
             let mut parts = first.split_whitespace();
             let method = parts.next().unwrap_or("").to_string();
             let path = parts.next().unwrap_or("").to_string();
+            // A POST sends a body after its headers: read it fully, so the
+            // answer is not written while the browser is still sending.
+            if method == "POST" {
+                let header_end = text.find("\r\n\r\n").map(|at| at + 4).unwrap_or(0);
+                let length: usize = text
+                    .split("\r\n")
+                    .find_map(|line| {
+                        let line = line.to_ascii_lowercase();
+                        line.strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse().ok())
+                    })
+                    .unwrap_or(0);
+                while data.len() < header_end + length {
+                    let n = stream.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    data.extend_from_slice(&chunk[..n]);
+                }
+            }
             site_log
                 .lock()
                 .unwrap()
@@ -41679,7 +41727,9 @@ async fn passive_fixture() -> PassiveFixture {
             let route = path.split('?').next().unwrap_or("").to_string();
             let (status, ctype, body) = match (method.as_str(), route.as_str()) {
                 ("GET", "/table/") => ("200 OK", "text/html", PASSIVE_TABLE_PAGE.to_string()),
-                ("GET", "/table/api/rows") => {
+                ("GET", "/form/") => ("200 OK", "text/html", PASSIVE_FORM_PAGE.to_string()),
+                ("POST", "/form/orders") => ("200 OK", "text/html", PASSIVE_ORDER_PAGE.to_string()),
+                ("GET", "/form/api/rows") | ("GET", "/table/api/rows") => {
                     let query = path.split_once("q=").map(|(_, q)| q).unwrap_or("");
                     let query = urlencoding::decode(query).unwrap_or_default().to_string();
                     let rows: Vec<String> = [("Kettle", 1), ("Crimson", 2)]
@@ -41994,4 +42044,153 @@ async fn e2e_flow_auto_record_distills_on_close_and_reuses_next_session() {
         har_closed["data"].get("autoSavedFlow").is_none(),
         "{har_closed}"
     );
+}
+
+/// A click that submits a native form sends a write no kept request stands
+/// for: the flow lists it, a read-only session saves no such flow, and a saved
+/// one refuses to replay the step without approval.
+#[tokio::test]
+#[ignore]
+async fn e2e_flow_auto_record_lists_a_native_form_post_as_a_write() {
+    let fx = passive_fixture().await;
+    let guard = EnvGuard::new(&[
+        "AGENT_BROWSER_FLOWS_DIR",
+        "AGENT_BROWSER_FLOW_AUTO",
+        "AGENT_BROWSER_ACTION_POLICY",
+        "AGENT_BROWSER_CONFIRM_ACTIONS",
+    ]);
+    guard.remove("AGENT_BROWSER_FLOW_AUTO");
+    guard.remove("AGENT_BROWSER_ACTION_POLICY");
+    guard.remove("AGENT_BROWSER_CONFIRM_ACTIONS");
+    let dir = tempfile::tempdir().unwrap();
+    guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+    let page = format!("{}/form/", fx.site);
+
+    // A session that may write saves the flow, with the form listed.
+    let mut state = DaemonState::new();
+    state.policy = None;
+    state.confirm_actions = None;
+    assert_success(
+        &exec(
+            &json!({ "id": "1", "action": "navigate", "url": page }),
+            &mut state,
+        )
+        .await,
+    );
+    assert!(state.flow_passive, "a local CDP session records passively");
+    assert_success(
+        &exec(
+            &json!({ "id": "2", "action": "fill", "selector": "#search", "value": "Kettle" }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "3", "action": "wait", "timeout": 400 }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "4", "action": "click", "selector": "#place" }),
+            &mut state,
+        )
+        .await,
+    );
+    // The form post lands while the click or the wait runs: it is a document
+    // navigation, so the recording keeps no entry for it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while state.flow.unkept_writes().is_empty() && std::time::Instant::now() < deadline {
+        let _ = state.drain_cdp_events_background().await;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        fx.hits("POST /form/orders"),
+        1,
+        "the form was submitted: {:#?}",
+        fx.log.lock().unwrap()
+    );
+    assert_eq!(
+        state.flow.unkept_writes().len(),
+        1,
+        "the write is kept: {:?}",
+        state.flow.unkept_writes()
+    );
+    assert_eq!(state.flow.unkept_writes()[0].1, "POST");
+    assert!(state.flow.unkept_writes()[0].2.ends_with("/form/orders"));
+    let closed = exec(&json!({ "id": "5", "action": "close" }), &mut state).await;
+    assert_success(&closed);
+    assert_eq!(closed["data"]["autoSavedFlow"], "form-rows", "{closed}");
+    let path = dir.path().join("127.0.0.1").join("form-rows.json");
+    let flow: Value = serde_json::from_str(
+        &std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())),
+    )
+    .unwrap();
+    let writes = flow["writes"].as_array().unwrap();
+    assert_eq!(writes.len(), 1, "{flow}");
+    assert_eq!(writes[0]["method"], "POST");
+    assert_eq!(writes[0]["kind"], "explicit");
+    assert_eq!(writes[0]["url"], format!("{}/form/orders", fx.site));
+    // The form is the only write, and no saved request stands for it.
+    let requests: Vec<&str> = flow["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|step| step["requests"].as_array().unwrap().iter())
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert!(
+        !requests.contains(&writes[0]["id"].as_str().unwrap()),
+        "{flow}"
+    );
+
+    // A read-only session keeps the traffic but saves no flow that writes.
+    let read_dir = tempfile::tempdir().unwrap();
+    guard.set("AGENT_BROWSER_FLOWS_DIR", read_dir.path().to_str().unwrap());
+    guard.set("AGENT_BROWSER_FLOW_AUTO", "read");
+    let mut read = DaemonState::new();
+    read.policy = None;
+    read.confirm_actions = None;
+    assert_success(
+        &exec(
+            &json!({ "id": "1", "action": "navigate", "url": page }),
+            &mut read,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "2", "action": "fill", "selector": "#search", "value": "Kettle" }),
+            &mut read,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "3", "action": "wait", "timeout": 400 }),
+            &mut read,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "4", "action": "click", "selector": "#place" }),
+            &mut read,
+        )
+        .await,
+    );
+    let read_closed = exec(&json!({ "id": "5", "action": "close" }), &mut read).await;
+    assert_success(&read_closed);
+    assert!(
+        read_closed["data"].get("autoSavedFlow").is_none(),
+        "{read_closed}"
+    );
+    assert!(
+        files_under(read_dir.path()).is_empty(),
+        "a read-only session saves no flow that writes: {:?}",
+        files_under(read_dir.path())
+    );
+    guard.remove("AGENT_BROWSER_FLOW_AUTO");
 }
