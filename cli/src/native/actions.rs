@@ -3742,18 +3742,16 @@ impl DaemonState {
                                     // entries and memory stay untouched.
                                     let entry =
                                         har_entry_from_request(&event.params, request, &request_id);
-                                    let wall_time = entry.wall_time;
-                                    let kept = keep_passive_request(
-                                        self.flow_passive,
-                                        self.flow.has_interactive_step(),
+                                    let interactive = self.flow.has_interactive_step();
+                                    record_passive_request(
+                                        &mut self.flow,
+                                        interactive,
                                         self.passive_page.as_deref(),
                                         &mut self.passive_entries,
                                         &mut self.passive_overflow,
+                                        &request_id,
                                         entry,
                                     );
-                                    if kept {
-                                        self.flow.tag(&request_id, wall_time);
-                                    }
                                 }
                                 if self.request_tracking {
                                     if let Some(redirect) = event.params.get("redirectResponse") {
@@ -9084,15 +9082,22 @@ fn names_a_target(value: Option<&Value>) -> bool {
 }
 
 /// Whether a command hands the session a credential of the user's: a login, a
-/// cookie or storage write, a vault entry, HTTP auth, or a header that carries
-/// one. The browser holds their account from then on, so it is no longer the
-/// anonymous throwaway a passive recording assumes.
+/// cookie or storage write, a saved state file, a vault entry, HTTP auth, or a
+/// header that carries one. The browser holds their account from then on, so it
+/// is no longer the anonymous throwaway a passive recording assumes.
+///
+/// Every way a session becomes authenticated belongs here. The launch flags
+/// (`--profile`, `--state`, `--restore`) are read by `should_enable_passive_flow`
+/// instead; this list is what a command can do once the session is open.
 fn command_uses_credentials(action: &str, cmd: &Value) -> bool {
     if matches!(
         action,
         "auth_login"
             | "auth_save"
             | "cookies_set"
+            // A saved state file carries the cookies and storage of a signed-in
+            // session, so loading one signs this session in.
+            | "state_load"
             | "storage_set"
             | "credentials_set"
             | "credentials"
@@ -9218,6 +9223,36 @@ fn keep_passive_request(
     }
     entries.push(entry);
     true
+}
+
+/// Records one request of a passive session: the entry when a flow can replay
+/// it, and the write when the request sends one no entry will stand for. A
+/// native form POST is a `Document` navigation, a beacon is a `Ping`, and an
+/// action on another origin is outside the flow's host policy: none of them is
+/// kept, yet replaying the recorded step sends each one again. Noting the write
+/// makes the flow list it, so a run has to be allowed to send it, and a
+/// read-only session saves no such flow at all. Returns whether the request was
+/// kept as an entry.
+fn record_passive_request(
+    recorder: &mut super::flow::FlowRecorder,
+    interactive: bool,
+    page: Option<&str>,
+    entries: &mut Vec<HarEntry>,
+    overflow: &mut bool,
+    request_id: &str,
+    entry: HarEntry,
+) -> bool {
+    let wall_time = entry.wall_time;
+    let method = entry.method.clone();
+    let url = entry.url.clone();
+    let unkept_write = super::flow::is_unkept_write(page, &method, &url, &entry.resource_type);
+    let kept = keep_passive_request(true, interactive, page, entries, overflow, entry);
+    if kept {
+        recorder.tag(request_id, wall_time);
+    } else if unkept_write {
+        recorder.note_unkept_write(wall_time, &method, &url);
+    }
+    kept
 }
 
 /// Why a non-CDP backend cannot record a flow.
@@ -45137,6 +45172,117 @@ mod passive_flow_tests {
             "AGENT_BROWSER_FLOW_AUTO=1 records anyway"
         );
         assert!(kept.session_touched_auth);
+    }
+
+    /// A session that loaded a saved state file holds the account the file was
+    /// written for: its cookies and storage are the ones a signed-in session
+    /// keeps, so it is no longer the anonymous throwaway a passive recording
+    /// stands behind.
+    #[tokio::test]
+    async fn a_session_that_loaded_a_saved_state_saves_no_flow() {
+        let (guard, flows) = watch_flows();
+        let load = json!({ "action": "state_load", "path": "/tmp/auth.json" });
+        assert!(
+            command_uses_credentials("state_load", &load),
+            "loading a state file signs the session in"
+        );
+
+        let mut state = ready_passive_session();
+        assert!(passive_recording_ready(&state.flow, false));
+        assert!(!state.passive_entries.is_empty());
+        note_credentials("state_load", &load, &mut state);
+        assert!(state.session_touched_auth);
+        assert!(
+            !state.flow_passive,
+            "the recording ends at the load, and what it kept goes with it"
+        );
+        assert!(!state.flow.passive());
+        assert!(state.passive_entries.is_empty());
+        assert_eq!(should_enable_passive_flow(&state), None);
+        assert!(auto_compile_flow(&mut state).await.is_none());
+        assert!(
+            files_under(flows.path()).is_empty(),
+            "no flow of a signed-in session is written without the opt-in"
+        );
+
+        // Read mode speaks for a session with no account at all, so it refuses
+        // as well.
+        guard.set(FLOW_AUTO_ENV, "read");
+        let mut read = ready_passive_session();
+        note_credentials("state_load", &load, &mut read);
+        assert!(auto_compile_flow(&mut read).await.is_none());
+        assert!(files_under(flows.path()).is_empty());
+    }
+
+    /// A native form POST is a `Document` navigation, which a passive recording
+    /// keeps no request for. Replaying the click that submitted it sends the
+    /// form again, so the flow has to list the write: a read-only session saves
+    /// no such flow, and a saved one demands approval for the step.
+    #[tokio::test]
+    async fn a_form_a_click_submits_makes_the_flow_a_write() {
+        let (guard, flows) = watch_flows();
+        let mut state = ready_passive_session();
+        let seq = state
+            .flow
+            .begin(
+                "click",
+                &json!({ "action": "click", "selector": "#place-order" }),
+                &RefMap::new(),
+                None,
+                None,
+                0,
+            )
+            .expect("a passive step");
+        state.flow.end(seq, true, None, None, None);
+        let form = HarEntry {
+            request_id: "order".to_string(),
+            method: "POST".to_string(),
+            url: "https://shop.test/orders".to_string(),
+            resource_type: "Document".to_string(),
+            post_data: Some("q=Kettle".to_string()),
+            ..HarEntry::default()
+        };
+        let interactive = state.flow.has_interactive_step();
+        let kept = record_passive_request(
+            &mut state.flow,
+            interactive,
+            state.passive_page.as_deref(),
+            &mut state.passive_entries,
+            &mut state.passive_overflow,
+            "order",
+            form,
+        );
+        assert!(!kept, "a form post is not a request a flow replays");
+        assert_eq!(
+            state.flow.unkept_writes().len(),
+            1,
+            "the write is kept even though no entry stands for it"
+        );
+        assert_eq!(state.flow.unkept_writes()[0].1, "POST");
+        assert_eq!(state.flow.unkept_writes()[0].2, "https://shop.test/orders");
+
+        // Read mode saves no flow that writes.
+        guard.set(FLOW_AUTO_ENV, "read");
+        assert!(auto_compile_flow(&mut state).await.is_none());
+        assert!(files_under(flows.path()).is_empty());
+
+        // A session that allows writes keeps it, with the form listed.
+        guard.remove(FLOW_AUTO_ENV);
+        assert_eq!(
+            auto_compile_flow(&mut state).await,
+            Some("table-rows".to_string())
+        );
+        let written: Vec<String> = files_under(flows.path());
+        assert_eq!(written.len(), 1, "{written:?}");
+        let flow: Value =
+            serde_json::from_str(&std::fs::read_to_string(&written[0]).unwrap()).unwrap();
+        let writes = flow["writes"].as_array().unwrap();
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert_eq!(writes[0]["method"], "POST");
+        assert_eq!(writes[0]["url"], "https://shop.test/orders");
+        assert_eq!(writes[0]["kind"], "explicit");
+        assert_eq!(writes[0]["id"], "s3w1");
+        assert_eq!(writes[0]["step"], 3);
     }
 
     #[tokio::test]
