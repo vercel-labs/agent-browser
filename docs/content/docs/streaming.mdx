@@ -66,6 +66,14 @@ The same port serves the session preview UI and a JSON API under `/api/` (`tabs`
 
 Anything else gets a 403 with no CORS headers, so a page on another origin cannot read these routes or call them. A custom tool that posts to `/api/command`, `/api/chat` or `/api/sessions` must send `Origin: http://127.0.0.1:<port>` (or the `localhost` form) with its `Host` header.
 
+### Browser control capabilities
+
+Same-origin checks are not permission to change host configuration: an automated browser can also load a loopback origin. `POST /api/command` accepts a bounded set of browser actions (navigation, tabs, page evaluation, input, screenshots, cookies and viewport controls). It rejects every `settings` field, including `null` or an empty object, and does not expose `launch`, host authorizers, nested commands or new daemon actions by default.
+
+The dashboard's `POST /api/exec` accepts browser UI commands, not arbitrary CLI commands. Global options are limited to session selection, engine selection, headed mode, output/debug flags and screenshot quality/format. Launch arguments, executable paths, profiles, providers, config files, policy overrides, plugins and batch commands must not be supplied through this endpoint. Configure these in the trusted CLI environment or user config, or start the session from the CLI and use the dashboard to control it. This also means provider-backed sessions must be started from the CLI rather than the dashboard's provider picker.
+
+These restrictions apply even when `Origin` and `Host` match. The CLI and MCP server retain their own command interfaces and configuration rules.
+
 ### Frame messages
 
 The server sends frame messages with base64-encoded images:

@@ -340,6 +340,7 @@ pub(super) async fn relay_command_to_daemon(
     body: &str,
 ) -> Result<String, String> {
     let mut cmd: Value = serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
+    super::control::validate_relay_command(&cmd)?;
 
     if cmd.get("id").is_none() {
         let id = format!(
@@ -706,6 +707,42 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(relayed.contains(r#""action":"tabs""#), "{relayed}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn same_origin_host_commands_never_reach_the_daemon() {
+        let socket_dir = tempfile::tempdir().unwrap();
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "XDG_RUNTIME_DIR"]);
+        guard.set(
+            "AGENT_BROWSER_SOCKET_DIR",
+            socket_dir.path().to_str().unwrap(),
+        );
+        guard.remove("XDG_RUNTIME_DIR");
+        let daemon_command = spawn_fake_daemon(socket_dir.path(), "blocked").await;
+        for body in [
+            r#"{"action":"navigate","url":"about:blank","settings":{"args":["--renderer-cmd-prefix=/bin/false"]}}"#,
+            r#"{"action":"launch","executablePath":"/bin/false"}"#,
+            r#"{"action":"navigate","settings":null}"#,
+            r#"{"action":"poppy_join","authorizer":"/bin/false"}"#,
+        ] {
+            let request = format!(
+                "POST /api/command HTTP/1.1\r\nHost: localhost:7777\r\nOrigin: http://localhost:7777\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let response = send_request_to_handler(&request, "blocked").await;
+            assert!(response.contains(r#""success":false"#), "{response}");
+            assert!(
+                response.contains("Browser controls") || response.contains("browser controls"),
+                "{response}"
+            );
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), daemon_command)
+                .await
+                .is_err(),
+            "a same-origin host command reached the daemon"
+        );
     }
 
     fn assert_forbidden_without_cors(response: &str) {

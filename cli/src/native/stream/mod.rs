@@ -1,5 +1,6 @@
 mod cdp_loop;
 pub(crate) mod chat;
+mod control;
 mod dashboard;
 mod discovery;
 mod http;

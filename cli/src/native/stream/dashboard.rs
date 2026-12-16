@@ -794,17 +794,14 @@ async fn read_post_body(stream: &mut tokio::net::TcpStream, initial: &[u8], n: u
 
 async fn exec_cli(body: &str) -> Result<String, String> {
     let parsed: Value = serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
-    let args: Vec<String> = parsed
-        .get("args")
-        .and_then(|v| v.as_array())
-        .ok_or("Missing \"args\" array")?
-        .iter()
-        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-        .collect();
-
-    if args.is_empty() {
-        return Err("Empty args array".to_string());
-    }
+    let args: Vec<String> = serde_json::from_value(
+        parsed
+            .get("args")
+            .cloned()
+            .ok_or("Missing \"args\" array")?,
+    )
+    .map_err(|_| "Expected an array of string arguments".to_string())?;
+    super::control::validate_exec_args(&args)?;
 
     #[cfg(test)]
     EXEC_CLI_INVOCATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1115,6 +1112,37 @@ mod tests {
             EXEC_CLI_INVOCATIONS.load(std::sync::atomic::Ordering::SeqCst),
             1,
             "same-origin request did not reach exec_cli"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn same_origin_host_arguments_are_rejected_without_execution() {
+        let _guard = EnvGuard::new(&[]);
+        EXEC_CLI_INVOCATIONS.store(0, std::sync::atomic::Ordering::SeqCst);
+        for body in [
+            r#"{"args":["--session","child","--args","--renderer-cmd-prefix=/bin/false","open","about:blank"]}"#,
+            r#"{"args":["open","about:blank","--executable-path=/bin/false"]}"#,
+            r#"{"args":["--session","--config","open","about:blank"]}"#,
+            r#"{"args":["plugin","add","test"]}"#,
+            r#"{"args":["poppy","join","http://localhost","--authorizer","/bin/false"]}"#,
+            r#"{"args":["batch","[]"]}"#,
+            r#"{"args":["--version",null]}"#,
+        ] {
+            let request = dashboard_request(
+                "POST",
+                "/api/exec",
+                "Origin: http://localhost:4848\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\n",
+                body,
+            );
+            let response = send_request_to_dashboard_handler(&request).await;
+            assert!(
+                response.starts_with("HTTP/1.1 400 Bad Request"),
+                "{response}"
+            );
+        }
+        assert_eq!(
+            EXEC_CLI_INVOCATIONS.load(std::sync::atomic::Ordering::SeqCst),
+            0
         );
     }
 
