@@ -60,34 +60,21 @@ pub fn run_chat(flags: &Flags, message: Option<String>) {
             ));
         }
         None if !is_tty => {
-            let mut input = String::new();
-            if let Err(e) = std::io::stdin().read_line(&mut input) {
-                if flags.json {
-                    println!(
-                        "{}",
-                        json!({"success": false, "error": format!("Failed to read stdin: {}", e)})
-                    );
-                } else {
-                    eprintln!("{} Failed to read stdin: {}", color::error_indicator(), e);
+            let input = match read_piped_prompt(std::io::stdin()) {
+                Ok(input) => input,
+                Err(e) => {
+                    if flags.json {
+                        println!("{}", json!({"success": false, "error": e}));
+                    } else {
+                        eprintln!("{} {}", color::error_indicator(), e);
+                    }
+                    exit(1);
                 }
-                exit(1);
-            }
-            let input = input.trim();
-            if input.is_empty() {
-                if flags.json {
-                    println!(
-                        "{}",
-                        json!({"success": false, "error": "No input provided"})
-                    );
-                } else {
-                    eprintln!("{} No input provided", color::error_indicator());
-                }
-                exit(1);
-            }
+            };
             rt.block_on(run_single_turn(
                 &flags.session,
                 &model,
-                input,
+                &input,
                 verbosity,
                 flags.json,
             ));
@@ -100,6 +87,42 @@ pub fn run_chat(flags: &Flags, message: Option<String>) {
                 flags.json,
             ));
         }
+    }
+}
+
+/// Read a prompt piped over stdin, keeping every line of the stream.
+fn read_piped_prompt(mut reader: impl std::io::Read) -> Result<String, String> {
+    let mut input = String::new();
+    reader
+        .read_to_string(&mut input)
+        .map_err(|e| format!("Failed to read stdin: {}", e))?;
+    let input = input.trim();
+    if input.is_empty() {
+        return Err("No input provided".to_string());
+    }
+    Ok(input.to_string())
+}
+
+#[cfg(test)]
+mod read_piped_prompt_tests {
+    use super::read_piped_prompt;
+
+    #[test]
+    fn reads_every_line_of_a_piped_prompt() {
+        let prompt = read_piped_prompt("line 1\nline 2\n".as_bytes()).unwrap();
+        assert_eq!(prompt, "line 1\nline 2");
+    }
+
+    #[test]
+    fn rejects_empty_and_whitespace_only_input() {
+        assert_eq!(
+            read_piped_prompt(String::new().as_bytes()).unwrap_err(),
+            "No input provided"
+        );
+        assert_eq!(
+            read_piped_prompt("  \n\t\n".as_bytes()).unwrap_err(),
+            "No input provided"
+        );
     }
 }
 
