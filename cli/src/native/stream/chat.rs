@@ -529,7 +529,9 @@ fn chat_command_args(session: &str, command: &str) -> Result<Vec<String>, String
         .filter(|w| !CHAT_GLOBAL_FLAGS.contains(&w.as_str()))
         .cloned()
         .collect();
-    if crate::flags::clean_args(&rest) != rest {
+    if crate::flags::clean_args(&rest) != rest
+        || rest.iter().any(|w| crate::flags::is_global_flag(w))
+    {
         return Err(format!(
             "Blocked: this chat is bound to session '{}'. Global flags such as --session are not available; only --json and --annotate are allowed.",
             session
@@ -733,6 +735,36 @@ async fn stream_gateway_response(
 }
 
 pub(super) async fn handle_chat_request(stream: &mut tokio::net::TcpStream, body: &str) {
+    let parsed: Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => {
+            let err = format!(r#"{{"error":"Invalid JSON: {}"}}"#, e);
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                err.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.write_all(err.as_bytes()).await;
+            return;
+        }
+    };
+
+    let session = parsed
+        .get("session")
+        .and_then(|v| v.as_str())
+        .unwrap_or("default")
+        .to_string();
+    if let Err(message) = super::dashboard::validate_dashboard_session_name(&session) {
+        let err = json!({"error": message}).to_string();
+        let resp = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            err.len()
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
+        let _ = stream.write_all(err.as_bytes()).await;
+        return;
+    }
+
     let gateway_url = std::env::var("AI_GATEWAY_URL")
         .unwrap_or_else(|_| DEFAULT_AI_GATEWAY_URL.to_string())
         .trim_end_matches('/')
@@ -754,30 +786,11 @@ pub(super) async fn handle_chat_request(stream: &mut tokio::net::TcpStream, body
     let default_model =
         std::env::var("AI_GATEWAY_MODEL").unwrap_or_else(|_| "openai/gpt-6-luna-fast".to_string());
 
-    let parsed: Value = match serde_json::from_str(body) {
-        Ok(v) => v,
-        Err(e) => {
-            let err = format!(r#"{{"error":"Invalid JSON: {}"}}"#, e);
-            let resp = format!(
-                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                err.len()
-            );
-            let _ = stream.write_all(resp.as_bytes()).await;
-            let _ = stream.write_all(err.as_bytes()).await;
-            return;
-        }
-    };
-
     let messages = parsed.get("messages").cloned().unwrap_or(json!([]));
     let model = parsed
         .get("model")
         .and_then(|v| v.as_str())
         .unwrap_or(&default_model)
-        .to_string();
-    let session = parsed
-        .get("session")
-        .and_then(|v| v.as_str())
-        .unwrap_or("default")
         .to_string();
 
     let mut openai_messages: Vec<Value> =
@@ -1036,6 +1049,7 @@ pub(super) async fn handle_chat_request(stream: &mut tokio::net::TcpStream, body
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
 
     #[test]
     fn chat_allows_webmcp_command() {
@@ -1155,6 +1169,54 @@ mod tests {
         }
         assert!(chat_command_args("s", "webmcp list t --frame f --json").is_ok());
         assert!(chat_command_args("s", "screenshot --annotate").is_ok());
+    }
+
+    #[test]
+    fn chat_rejects_equals_form_global_flags() {
+        for command in [
+            "open example.com --args=--remote-debugging-port=9222",
+            "open example.com --executable-path=/bin/sh",
+            "open example.com --config=/tmp/config.json",
+            "open example.com --action-policy=/tmp/policy.json",
+            "open example.com --confirm-actions=click",
+            "open example.com --allowed-domains=example.com",
+        ] {
+            let err = chat_command_args("s", command).unwrap_err();
+            assert!(err.contains("bound to session 's'"), "{command}: {err}");
+        }
+    }
+
+    async fn send_chat_request(body: &str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = body.to_string();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            handle_chat_request(&mut stream, &body).await;
+        });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        server.await.unwrap();
+        String::from_utf8(response).unwrap()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn chat_request_rejects_invalid_session_names() {
+        for session in ["../escape", "--args", "-s", "has space", "a/b"] {
+            let body = json!({"session": session, "messages": []}).to_string();
+            let response = send_chat_request(&body).await;
+            assert!(
+                response.starts_with("HTTP/1.1 400 Bad Request"),
+                "{session}: {response}"
+            );
+            let json_body = response.split("\r\n\r\n").nth(1).unwrap_or("");
+            let parsed: Value = serde_json::from_str(json_body).unwrap();
+            assert!(
+                parsed.get("error").and_then(Value::as_str).is_some(),
+                "{session}: {response}"
+            );
+        }
     }
 
     #[test]

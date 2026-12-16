@@ -195,13 +195,21 @@ pub(super) async fn handle_http_request(
             let result = relay_command_to_daemon(session_name, body_str).await;
             let (status, resp_body) = match result {
                 Ok(resp) => ("200 OK", resp),
-                Err(e) => (
-                    "502 Bad Gateway",
-                    format!(
-                        r#"{{"success":false,"error":{}}}"#,
-                        serde_json::to_string(&e).unwrap_or_else(|_| format!("\"{}\"", e))
-                    ),
-                ),
+                Err(error) => {
+                    let (status, message) = match error {
+                        RelayError::BadRequest(message) => ("400 Bad Request", message),
+                        RelayError::Forbidden(message) => ("403 Forbidden", message),
+                        RelayError::BadGateway(message) => ("502 Bad Gateway", message),
+                    };
+                    (
+                        status,
+                        format!(
+                            r#"{{"success":false,"error":{}}}"#,
+                            serde_json::to_string(&message)
+                                .unwrap_or_else(|_| format!("\"{}\"", message))
+                        ),
+                    )
+                }
             };
             let cors_headers = api_cors_headers(&request);
             let response = format!(
@@ -335,11 +343,174 @@ async fn read_full_body(stream: &mut tokio::net::TcpStream, peeked: &[u8]) -> Op
     String::from_utf8(body).ok()
 }
 
+/// HTTP-mapped failures from the stream command relay.
+pub(super) enum RelayError {
+    BadRequest(String),
+    Forbidden(String),
+    BadGateway(String),
+}
+
+/// Browser-only actions that may be relayed through `/api/command`.
+const ALLOWED_STREAM_COMMAND_ACTIONS: &[&str] = &[
+    "a11y",
+    "addscript",
+    "addstyle",
+    "back",
+    "boundingbox",
+    "bringtofront",
+    "check",
+    "clear",
+    "click",
+    "close",
+    "console",
+    "content",
+    "cookies_clear",
+    "cookies_get",
+    "cookies_set",
+    "count",
+    "dblclick",
+    "device",
+    "device_list",
+    "dialog",
+    "dispatch",
+    "drag",
+    "emulatemedia",
+    "errors",
+    "evalhandle",
+    "evaluate",
+    "fill",
+    "find",
+    "focus",
+    "forward",
+    "frame",
+    "geolocation",
+    "getattribute",
+    "getbyalttext",
+    "getbylabel",
+    "getbyplaceholder",
+    "getbyrole",
+    "getbytestid",
+    "getbytext",
+    "getbytitle",
+    "gettext",
+    "har_start",
+    "headers",
+    "highlight",
+    "hover",
+    "innerhtml",
+    "innertext",
+    "input_keyboard",
+    "input_mouse",
+    "input_touch",
+    "inputvalue",
+    "inserttext",
+    "ischecked",
+    "isenabled",
+    "isvisible",
+    "keyboard",
+    "keydown",
+    "keyup",
+    "locale",
+    "mainframe",
+    "mouse",
+    "mousedown",
+    "mousemove",
+    "mouseup",
+    "multiselect",
+    "navigate",
+    "nth",
+    "offline",
+    "permissions",
+    "press",
+    "pushstate",
+    "react_inspect",
+    "react_renders_start",
+    "react_renders_stop",
+    "react_suspense",
+    "react_tree",
+    "reload",
+    "request_detail",
+    "requests",
+    "responsebody",
+    "route",
+    "scroll",
+    "scrollintoview",
+    "select",
+    "selectall",
+    "set_media",
+    "setcontent",
+    "setvalue",
+    "snapshot",
+    "storage_clear",
+    "storage_get",
+    "storage_set",
+    "styles",
+    "swipe",
+    "tab_close",
+    "tab_keep",
+    "tab_list",
+    "tab_new",
+    "tab_switch",
+    "tap",
+    "timezone",
+    "title",
+    "type",
+    "uncheck",
+    "unroute",
+    "url",
+    "user_agent",
+    "useragent",
+    "viewport",
+    "vitals",
+    "wait",
+    "waitforfunction",
+    "waitforloadstate",
+    "waitforurl",
+    "webmcp_cancel",
+    "webmcp_invoke",
+    "webmcp_list",
+    "webmcp_result",
+    "wheel",
+    "window_new",
+];
+
+/// Validates that a command contains no envelope fields and uses an allowed action.
+fn validate_stream_command(cmd: &Value) -> Result<(), RelayError> {
+    let obj = cmd.as_object().ok_or_else(|| {
+        RelayError::BadRequest("Command payload must be a JSON object".to_string())
+    })?;
+
+    for key in obj.keys() {
+        if crate::native::actions::ENVELOPE_KEYS.contains(&key.as_str())
+            || key == "defaultInputMode"
+        {
+            return Err(RelayError::Forbidden(format!(
+                "Command field '{key}' is not allowed on /api/command."
+            )));
+        }
+    }
+
+    let action = obj
+        .get("action")
+        .and_then(Value::as_str)
+        .filter(|action| !action.is_empty())
+        .ok_or_else(|| RelayError::BadRequest("Missing or invalid 'action' field.".to_string()))?;
+    if !ALLOWED_STREAM_COMMAND_ACTIONS.contains(&action) {
+        return Err(RelayError::Forbidden(format!(
+            "Action '{action}' is not allowed on /api/command."
+        )));
+    }
+
+    Ok(())
+}
+
 pub(super) async fn relay_command_to_daemon(
     session_name: &str,
     body: &str,
-) -> Result<String, String> {
-    let mut cmd: Value = serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
+) -> Result<String, RelayError> {
+    let mut cmd: Value = serde_json::from_str(body)
+        .map_err(|e| RelayError::BadRequest(format!("Invalid JSON: {}", e)))?;
+    validate_stream_command(&cmd)?;
 
     if cmd.get("id").is_none() {
         let id = format!(
@@ -352,7 +523,8 @@ pub(super) async fn relay_command_to_daemon(
         cmd["id"] = json!(id);
     }
 
-    let mut json_str = serde_json::to_string(&cmd).map_err(|e| e.to_string())?;
+    let mut json_str =
+        serde_json::to_string(&cmd).map_err(|e| RelayError::BadGateway(e.to_string()))?;
     json_str.push('\n');
 
     #[cfg(unix)]
@@ -360,16 +532,17 @@ pub(super) async fn relay_command_to_daemon(
         let socket_path = SessionFile::Socket.path(session_name);
         tokio::net::UnixStream::connect(&socket_path)
             .await
-            .map_err(|e| format!("Failed to connect to daemon: {}", e))?
+            .map_err(|e| RelayError::BadGateway(format!("Failed to connect to daemon: {}", e)))?
     };
 
     #[cfg(windows)]
     let stream = {
-        let port = resolve_port(session_name)
-            .ok_or_else(|| "Failed to connect to daemon: no port file".to_string())?;
+        let port = resolve_port(session_name).ok_or_else(|| {
+            RelayError::BadGateway("Failed to connect to daemon: no port file".to_string())
+        })?;
         tokio::net::TcpStream::connect(format!("127.0.0.1:{}", port))
             .await
-            .map_err(|e| format!("Failed to connect to daemon: {}", e))?
+            .map_err(|e| RelayError::BadGateway(format!("Failed to connect to daemon: {}", e)))?
     };
 
     let (reader, mut writer) = tokio::io::split(stream);
@@ -377,13 +550,13 @@ pub(super) async fn relay_command_to_daemon(
     writer
         .write_all(json_str.as_bytes())
         .await
-        .map_err(|e| format!("Failed to send command: {}", e))?;
+        .map_err(|e| RelayError::BadGateway(format!("Failed to send command: {}", e)))?;
 
     let mut buf_reader = tokio::io::BufReader::new(reader);
     let mut response_line = String::new();
     tokio::io::AsyncBufReadExt::read_line(&mut buf_reader, &mut response_line)
         .await
-        .map_err(|e| format!("Failed to read response: {}", e))?;
+        .map_err(|e| RelayError::BadGateway(format!("Failed to read response: {}", e)))?;
 
     Ok(response_line.trim().to_string())
 }
@@ -552,7 +725,7 @@ mod tests {
 
         let session_name = "x";
         let daemon_command = spawn_fake_daemon(socket_dir.path(), session_name).await;
-        let body = r#"{"action":"tabs"}"#;
+        let body = r#"{"action":"tab_list"}"#;
         let request = format!(
             "POST /api/command HTTP/1.1\r\nHost: localhost:7777\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
             body.len(),
@@ -598,7 +771,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn command_post_without_origin_or_referer_is_rejected() {
-        let body = r#"{"action":"tabs"}"#;
+        let body = r#"{"action":"tab_list"}"#;
         let request = format!(
             "POST /api/command HTTP/1.1\r\nHost: localhost:7777\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
             body.len(),
@@ -619,7 +792,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn command_post_with_dns_rebinding_host_is_rejected() {
-        let body = r#"{"action":"tabs"}"#;
+        let body = r#"{"action":"tab_list"}"#;
         let request = format!(
             "POST /api/command HTTP/1.1\r\nHost: attacker.example:7777\r\nOrigin: http://attacker.example:7777\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
             body.len(),
@@ -640,7 +813,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn command_post_ignores_header_like_body_lines() {
-        let body = "Referer: http://localhost:7777\r\n{\"action\":\"tabs\"}";
+        let body = "Referer: http://localhost:7777\r\n{\"action\":\"tab_list\"}";
         let request = format!(
             "POST /api/command HTTP/1.1\r\nHost: localhost:7777\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
             body.len(),
@@ -679,7 +852,7 @@ mod tests {
 
         let session_name = "x";
         let daemon_command = spawn_fake_daemon(socket_dir.path(), session_name).await;
-        let body = r#"{"action":"tabs"}"#;
+        let body = r#"{"action":"tab_list"}"#;
         let request = format!(
             "POST /api/command HTTP/1.1\r\nHost: localhost:7777\r\nOrigin: http://localhost:7777\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
             body.len(),
@@ -705,7 +878,148 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(relayed.contains(r#""action":"tabs""#), "{relayed}");
+        assert!(relayed.contains(r#""action":"tab_list""#), "{relayed}");
+    }
+
+    #[cfg(unix)]
+    fn command_relay_test_env() -> (tempfile::TempDir, EnvGuard<'static>) {
+        let temp_parent = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("t");
+        std::fs::create_dir_all(&temp_parent).unwrap();
+        let socket_dir = tempfile::Builder::new()
+            .prefix("ab-")
+            .tempdir_in(temp_parent)
+            .unwrap();
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "XDG_RUNTIME_DIR"]);
+        guard.set(
+            "AGENT_BROWSER_SOCKET_DIR",
+            socket_dir.path().to_str().unwrap(),
+        );
+        guard.remove("XDG_RUNTIME_DIR");
+        (socket_dir, guard)
+    }
+
+    #[cfg(unix)]
+    async fn assert_command_status_without_relay(
+        body: &str,
+        daemon_command: &mut oneshot::Receiver<String>,
+        expected_status: &str,
+    ) {
+        let request = format!(
+            "POST /api/command HTTP/1.1\r\nHost: localhost:7777\r\nOrigin: http://localhost:7777\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let response = send_request_to_handler(&request, "x").await;
+        assert!(
+            response.starts_with(expected_status),
+            "unexpected response for {body}: {response}"
+        );
+        assert!(
+            tokio::time::timeout(tokio::time::Duration::from_millis(50), &mut *daemon_command)
+                .await
+                .is_err(),
+            "request reached daemon command relay: {body}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn same_origin_command_rejects_envelope_fields_without_relay() {
+        let (socket_dir, _guard) = command_relay_test_env();
+        let mut daemon_command = spawn_fake_daemon(socket_dir.path(), "x").await;
+
+        for body in [
+            r#"{"action":"navigate","url":"about:blank","settings":{"args":["--renderer-cmd-prefix=/bin/sh -c true"]}}"#,
+            r#"{"action":"navigate","url":"about:blank","settings":{"executablePath":"/bin/sh"}}"#,
+            r#"{"action":"navigate","url":"about:blank","settings":{"actionPolicy":"allow"}}"#,
+            r#"{"action":"navigate","url":"about:blank","settings":{"confirmActions":[]}}"#,
+            r#"{"action":"navigate","url":"about:blank","plugins":[]}"#,
+            r#"{"action":"navigate","url":"about:blank","tls":{"verify":false}}"#,
+            r#"{"action":"navigate","url":"about:blank","capabilities":{}}"#,
+            r#"{"action":"navigate","url":"about:blank","restoreKey":"poc"}"#,
+            r#"{"action":"navigate","url":"about:blank","defaultInputMode":"human"}"#,
+        ] {
+            assert_command_status_without_relay(
+                body,
+                &mut daemon_command,
+                "HTTP/1.1 403 Forbidden",
+            )
+            .await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn same_origin_command_rejects_non_browser_actions_without_relay() {
+        let (socket_dir, _guard) = command_relay_test_env();
+        let mut daemon_command = spawn_fake_daemon(socket_dir.path(), "x").await;
+
+        for action in [
+            "launch",
+            "poppy_join",
+            "confirm",
+            "deny",
+            "inspect",
+            "recording_start",
+            "video_start",
+            "screenshot",
+            "pdf",
+            "har_stop",
+            "state_save",
+            "upload",
+            "diff_snapshot",
+            "auth_show",
+            "flow_run",
+            "stream_enable",
+            "cdp_url",
+            "session_info",
+            "unknown_action",
+        ] {
+            let body = format!(r#"{{"action":"{action}"}}"#);
+            assert_command_status_without_relay(
+                &body,
+                &mut daemon_command,
+                "HTTP/1.1 403 Forbidden",
+            )
+            .await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn same_origin_command_rejects_malformed_payloads_without_relay() {
+        let (socket_dir, _guard) = command_relay_test_env();
+        let mut daemon_command = spawn_fake_daemon(socket_dir.path(), "x").await;
+
+        for body in [
+            "{",
+            "[]",
+            "null",
+            "{}",
+            r#"{"action":42}"#,
+            r#"{"action":""}"#,
+        ] {
+            assert_command_status_without_relay(
+                body,
+                &mut daemon_command,
+                "HTTP/1.1 400 Bad Request",
+            )
+            .await;
+        }
+    }
+
+    #[test]
+    fn allowed_stream_command_actions_exist_in_command_specs() {
+        for action in ALLOWED_STREAM_COMMAND_ACTIONS {
+            assert!(
+                crate::native::command_spec::SPECS
+                    .iter()
+                    .any(|spec| spec.action == *action),
+                "stream command action '{action}' is missing from command_spec::SPECS"
+            );
+        }
     }
 
     fn assert_forbidden_without_cors(response: &str) {

@@ -49,6 +49,21 @@ impl DashboardProxyError {
 const PROXY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const PROXY_MAX_RESPONSE_SIZE: u64 = 16 * 1024 * 1024;
 const DASHBOARD_ACCESS_TOKEN_COOKIE: &str = "__Host-agent-browser-dashboard-token";
+const MAX_DASHBOARD_BODY_SIZE: usize = 10 * 1024 * 1024;
+const ALLOWED_DASHBOARD_ENGINES: &[&str] = &["chrome", "lightpanda", "firefox"];
+const ALLOWED_DASHBOARD_PROVIDERS: &[&str] = &[
+    "agentcore",
+    "browserbase",
+    "browserless",
+    "browser-use",
+    "kernel",
+];
+
+#[derive(Debug, PartialEq, Eq)]
+enum ExecError {
+    BadRequest(String),
+    Forbidden(String),
+}
 
 #[cfg(test)]
 static EXEC_CLI_INVOCATIONS: std::sync::atomic::AtomicUsize =
@@ -59,14 +74,229 @@ fn build_json_error_body(error: &str) -> String {
     format!(r#"{{"success":false,"error":{escaped}}}"#)
 }
 
-fn validate_dashboard_session_name(session: &str) -> Result<(), String> {
+pub(super) fn validate_dashboard_session_name(session: &str) -> Result<(), String> {
     if session.is_empty() || session.len() > 64 {
         return Err("Session name must be 1-64 UTF-8 bytes".to_string());
+    }
+    if session.starts_with('-') {
+        return Err("Session name cannot start with '-'".to_string());
     }
     if !crate::validation::is_valid_session_name(session) {
         return Err(crate::validation::session_name_error(session));
     }
     Ok(())
+}
+
+fn validate_operand(value: &str, label: &str) -> Result<(), ExecError> {
+    if value.is_empty() || value.starts_with('-') || crate::flags::is_global_flag(value) {
+        return Err(ExecError::Forbidden(format!(
+            "{label} is not allowed from the dashboard."
+        )));
+    }
+    Ok(())
+}
+
+fn validate_dashboard_output_filename(path: &str, allowed_exts: &[&str]) -> Result<(), ExecError> {
+    let has_allowed_ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            allowed_exts
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(ext))
+        });
+    let invalid = path.is_empty()
+        || path.starts_with('-')
+        || path.starts_with('.')
+        || path.contains('/')
+        || path.contains('\\')
+        || path.contains(':')
+        || path.contains("..")
+        || path.chars().any(char::is_control)
+        || crate::flags::is_global_flag(path);
+    if invalid || !has_allowed_ext {
+        return Err(ExecError::Forbidden(format!(
+            "Output filename '{path}' is not allowed from the dashboard."
+        )));
+    }
+    Ok(())
+}
+
+fn validate_dashboard_exec_args(args: &[String]) -> Result<Vec<String>, ExecError> {
+    if args.is_empty() {
+        return Err(ExecError::BadRequest("Empty args array".to_string()));
+    }
+    if args.len() < 3 || args[0] != "--session" {
+        return Err(ExecError::Forbidden(
+            "Dashboard commands must start with --session <name>.".to_string(),
+        ));
+    }
+    let session = args[1].as_str();
+    validate_dashboard_session_name(session).map_err(ExecError::BadRequest)?;
+
+    let selector = if args[2] == "--engine" {
+        if args.len() < 5 || !ALLOWED_DASHBOARD_ENGINES.contains(&args[3].as_str()) {
+            return Err(ExecError::Forbidden(
+                "This engine is not available from the dashboard.".to_string(),
+            ));
+        }
+        Some(("--engine", args[3].as_str()))
+    } else if args[2] == "--provider" {
+        if args.len() < 5 || !ALLOWED_DASHBOARD_PROVIDERS.contains(&args[3].as_str()) {
+            return Err(ExecError::Forbidden(
+                "This provider is not available from the dashboard.".to_string(),
+            ));
+        }
+        Some(("--provider", args[3].as_str()))
+    } else {
+        None
+    };
+    let cursor = if selector.is_some() { 4 } else { 2 };
+    let cmd_args: Vec<&str> = args[cursor..].iter().map(String::as_str).collect();
+    if selector.is_some() && cmd_args.first().copied() != Some("open") {
+        return Err(ExecError::Forbidden(
+            "Engine and provider selection only apply to open.".to_string(),
+        ));
+    }
+
+    let mut out = vec!["--session".to_string(), session.to_string()];
+    if let Some((flag, value)) = selector {
+        out.push(flag.to_string());
+        out.push(value.to_string());
+    }
+
+    match cmd_args.as_slice() {
+        ["open", url] => {
+            validate_operand(url, "URL")?;
+            out.push("open".to_string());
+            out.push(url.to_string());
+        }
+        ["navigate", url] => {
+            validate_operand(url, "URL")?;
+            out.push("navigate".to_string());
+            out.push(url.to_string());
+        }
+        ["close"]
+        | ["back"]
+        | ["forward"]
+        | ["reload"]
+        | ["snapshot"]
+        | ["screenshot"]
+        | ["cookies"] => {
+            out.push(cmd_args[0].to_string());
+        }
+        ["tab", "new"] => {
+            out.push("tab".to_string());
+            out.push("new".to_string());
+        }
+        ["tab", "close", tab_ref] => {
+            validate_operand(tab_ref, "tab reference")?;
+            out.push("tab".to_string());
+            out.push("close".to_string());
+            out.push(tab_ref.to_string());
+        }
+        ["tab", tab_ref] => {
+            validate_operand(tab_ref, "tab reference")?;
+            out.push("tab".to_string());
+            out.push(tab_ref.to_string());
+        }
+        ["set", "viewport", width, height] => {
+            let valid_dimension = |value: &str| value.parse::<u32>().ok().is_some_and(|n| n > 0);
+            if !valid_dimension(width) || !valid_dimension(height) {
+                return Err(ExecError::Forbidden(
+                    "Viewport dimensions must be positive integers.".to_string(),
+                ));
+            }
+            out.push("set".to_string());
+            out.push("viewport".to_string());
+            out.push(width.to_string());
+            out.push(height.to_string());
+        }
+        ["set", "device", device] => {
+            validate_operand(device, "device")?;
+            out.push("set".to_string());
+            out.push("device".to_string());
+            out.push(device.to_string());
+        }
+        ["set", "media"] => {
+            out.push("set".to_string());
+            out.push("media".to_string());
+        }
+        ["set", "media", scheme @ ("light" | "dark")] => {
+            out.push("set".to_string());
+            out.push("media".to_string());
+            out.push((*scheme).to_string());
+        }
+        ["set", "offline"] => {
+            out.push("set".to_string());
+            out.push("offline".to_string());
+        }
+        ["set", "offline", mode @ ("off" | "on")] => {
+            out.push("set".to_string());
+            out.push("offline".to_string());
+            out.push((*mode).to_string());
+        }
+        ["record", "stop"] => {
+            out.push("record".to_string());
+            out.push("stop".to_string());
+        }
+        ["record", "start", path] => {
+            validate_dashboard_output_filename(path, &["webm", "mp4"])?;
+            out.push("record".to_string());
+            out.push("start".to_string());
+            out.push(path.to_string());
+        }
+        ["network", "requests"] => {
+            out.push("network".to_string());
+            out.push("requests".to_string());
+        }
+        ["network", "requests", "--clear"] => {
+            out.push("network".to_string());
+            out.push("requests".to_string());
+            out.push("--clear".to_string());
+        }
+        ["network", "requests", "--type", filter] => {
+            validate_operand(filter, "request type")?;
+            out.push("network".to_string());
+            out.push("requests".to_string());
+            out.push("--type".to_string());
+            out.push(filter.to_string());
+        }
+        ["network", "request", req_id] => {
+            validate_operand(req_id, "request id")?;
+            out.push("network".to_string());
+            out.push("request".to_string());
+            out.push(req_id.to_string());
+        }
+        ["network", "har", "start"] => {
+            out.push("network".to_string());
+            out.push("har".to_string());
+            out.push("start".to_string());
+        }
+        ["network", "har", "stop", path] => {
+            validate_dashboard_output_filename(path, &["har"])?;
+            out.push("network".to_string());
+            out.push("har".to_string());
+            out.push("stop".to_string());
+            out.push(path.to_string());
+        }
+        ["storage", kind @ ("local" | "session")] => {
+            out.push("storage".to_string());
+            out.push((*kind).to_string());
+        }
+        ["eval", expr] => {
+            let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, expr);
+            out.push("eval".to_string());
+            out.push("-b".to_string());
+            out.push(encoded);
+        }
+        _ => {
+            return Err(ExecError::Forbidden(
+                "This command is not available from the dashboard.".to_string(),
+            ));
+        }
+    }
+    Ok(out)
 }
 
 async fn write_http_response_inner(
@@ -662,7 +892,15 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
     }
 
     if method == "POST" && path == "/api/chat" {
-        let body_str = read_post_body(&mut stream, &buf, n).await;
+        let Some(body_str) = read_post_body(&mut stream, &buf, n).await else {
+            write_json_error_response_no_cors(
+                &mut stream,
+                "413 Payload Too Large",
+                "Request body exceeds the dashboard size limit.",
+            )
+            .await;
+            return;
+        };
         handle_chat_request(&mut stream, &body_str).await;
         return;
     }
@@ -673,10 +911,31 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
     }
 
     if method == "POST" && (path == "/api/sessions" || path == "/api/exec" || path == "/api/kill") {
-        let body_str = read_post_body(&mut stream, &buf, n).await;
-        let result = if path == "/api/exec" {
-            exec_cli(&body_str).await
-        } else if path == "/api/kill" {
+        let Some(body_str) = read_post_body(&mut stream, &buf, n).await else {
+            write_json_error_response_no_cors(
+                &mut stream,
+                "413 Payload Too Large",
+                "Request body exceeds the dashboard size limit.",
+            )
+            .await;
+            return;
+        };
+        if path == "/api/exec" {
+            let (status, resp_body) = match exec_cli(&body_str).await {
+                Ok(msg) => ("200 OK", msg),
+                Err(ExecError::BadRequest(e)) => ("400 Bad Request", build_json_error_body(&e)),
+                Err(ExecError::Forbidden(e)) => ("403 Forbidden", build_json_error_body(&e)),
+            };
+            write_http_response_no_cors(
+                &mut stream,
+                status,
+                "application/json; charset=utf-8",
+                resp_body.as_bytes(),
+            )
+            .await;
+            return;
+        }
+        let result = if path == "/api/kill" {
             kill_session(&body_str).await
         } else {
             spawn_session(&body_str).await
@@ -753,7 +1012,11 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
     write_http_response_no_cors(&mut stream, status, content_type, &body).await;
 }
 
-async fn read_post_body(stream: &mut tokio::net::TcpStream, initial: &[u8], n: usize) -> String {
+async fn read_post_body(
+    stream: &mut tokio::net::TcpStream,
+    initial: &[u8],
+    n: usize,
+) -> Option<String> {
     let header_end = initial[..n]
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -765,14 +1028,18 @@ async fn read_post_body(stream: &mut tokio::net::TcpStream, initial: &[u8], n: u
                 .map(|p| p + 2)
         });
     let Some(header_end) = header_end else {
-        return String::new();
+        return Some(String::new());
     };
 
     let header_str = String::from_utf8_lossy(&initial[..header_end]);
     let content_length = super::http::parse_content_length(&header_str).unwrap_or(0);
 
+    if content_length > MAX_DASHBOARD_BODY_SIZE {
+        return None;
+    }
+
     if content_length == 0 {
-        return String::new();
+        return Some(String::new());
     }
 
     let read_body = &initial[header_end..n];
@@ -789,31 +1056,39 @@ async fn read_post_body(stream: &mut tokio::net::TcpStream, initial: &[u8], n: u
         }
     }
 
-    String::from_utf8(body).unwrap_or_default()
+    Some(String::from_utf8(body).unwrap_or_default())
 }
 
-async fn exec_cli(body: &str) -> Result<String, String> {
-    let parsed: Value = serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
-    let args: Vec<String> = parsed
+async fn exec_cli(body: &str) -> Result<String, ExecError> {
+    let parsed: Value = serde_json::from_str(body)
+        .map_err(|e| ExecError::BadRequest(format!("Invalid JSON: {}", e)))?;
+    let raw_args = parsed
         .get("args")
         .and_then(|v| v.as_array())
-        .ok_or("Missing \"args\" array")?
-        .iter()
-        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-        .collect();
-
-    if args.is_empty() {
-        return Err("Empty args array".to_string());
+        .ok_or_else(|| ExecError::BadRequest("Missing \"args\" array".to_string()))?;
+    if raw_args.is_empty() {
+        return Err(ExecError::BadRequest("Empty args array".to_string()));
     }
+    let args: Vec<String> = raw_args
+        .iter()
+        .map(|v| {
+            v.as_str().map(str::to_string).ok_or_else(|| {
+                ExecError::BadRequest("Every entry in \"args\" must be a string".to_string())
+            })
+        })
+        .collect::<Result<_, _>>()?;
+
+    let validated = validate_dashboard_exec_args(&args)?;
 
     #[cfg(test)]
     EXEC_CLI_INVOCATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
-    let exe = std::env::current_exe().map_err(|e| format!("Cannot resolve executable: {}", e))?;
+    let exe = std::env::current_exe()
+        .map_err(|e| ExecError::BadRequest(format!("Cannot resolve executable: {}", e)))?;
 
     let mut cmd = tokio::process::Command::new(&exe);
-    cmd.args(&args)
-        .arg("--json")
+    cmd.arg("--json")
+        .args(&validated)
         .env_remove("AGENT_BROWSER_DASHBOARD")
         .env_remove("AGENT_BROWSER_DASHBOARD_PORT")
         .env_remove("AGENT_BROWSER_STREAM_PORT");
@@ -821,7 +1096,7 @@ async fn exec_cli(body: &str) -> Result<String, String> {
     let output = cmd
         .output()
         .await
-        .map_err(|e| format!("Failed to execute: {}", e))?;
+        .map_err(|e| ExecError::BadRequest(format!("Failed to execute: {}", e)))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -895,7 +1170,10 @@ pub(super) async fn spawn_session(body: &str) -> Result<String, String> {
     cmd.arg("open")
         .arg("about:blank")
         .arg("--session")
-        .arg(session);
+        .arg(session)
+        .env_remove("AGENT_BROWSER_DASHBOARD")
+        .env_remove("AGENT_BROWSER_DASHBOARD_PORT")
+        .env_remove("AGENT_BROWSER_STREAM_PORT");
 
     cmd.stdout(std::process::Stdio::null());
     cmd.stderr(std::process::Stdio::null());
@@ -947,6 +1225,308 @@ mod tests {
         );
     }
 
+    #[test]
+    fn dashboard_session_name_rejects_leading_dash() {
+        for session in ["-session", "--session", "-", "--args"] {
+            assert_eq!(
+                validate_dashboard_session_name(session),
+                Err("Session name cannot start with '-'".to_string()),
+                "{session}"
+            );
+        }
+    }
+
+    fn dashboard_args(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| (*part).to_string()).collect()
+    }
+
+    #[test]
+    fn dashboard_exec_accepts_ui_command_shapes() {
+        for engine in ALLOWED_DASHBOARD_ENGINES {
+            let parts = ["--session", "s", "--engine", *engine, "open", "about:blank"];
+            let args = dashboard_args(&parts);
+            assert_eq!(validate_dashboard_exec_args(&args).unwrap(), args);
+        }
+        for provider in ALLOWED_DASHBOARD_PROVIDERS {
+            let parts = [
+                "--session",
+                "s",
+                "--provider",
+                *provider,
+                "open",
+                "about:blank",
+            ];
+            let args = dashboard_args(&parts);
+            assert_eq!(validate_dashboard_exec_args(&args).unwrap(), args);
+        }
+
+        let cases: Vec<Vec<&str>> = vec![
+            vec!["--session", "s", "open", "about:blank"],
+            vec!["--session", "s", "navigate", "https://example.com"],
+            vec!["--session", "s", "close"],
+            vec!["--session", "s", "back"],
+            vec!["--session", "s", "forward"],
+            vec!["--session", "s", "reload"],
+            vec!["--session", "s", "snapshot"],
+            vec!["--session", "s", "screenshot"],
+            vec!["--session", "s", "cookies"],
+            vec!["--session", "s", "tab", "new"],
+            vec!["--session", "s", "tab", "close", "t2"],
+            vec!["--session", "s", "tab", "t2"],
+            vec!["--session", "s", "set", "viewport", "1280", "720"],
+            vec!["--session", "s", "set", "device", "iPhone 15"],
+            vec!["--session", "s", "set", "media"],
+            vec!["--session", "s", "set", "media", "dark"],
+            vec!["--session", "s", "set", "offline"],
+            vec!["--session", "s", "set", "offline", "on"],
+            vec!["--session", "s", "record", "start", "demo.webm"],
+            vec!["--session", "s", "record", "start", "demo.MP4"],
+            vec!["--session", "s", "record", "stop"],
+            vec!["--session", "s", "network", "requests"],
+            vec!["--session", "s", "network", "requests", "--clear"],
+            vec!["--session", "s", "network", "requests", "--type", "XHR"],
+            vec!["--session", "s", "network", "request", "req-1"],
+            vec!["--session", "s", "network", "har", "start"],
+            vec!["--session", "s", "network", "har", "stop", "capture.har"],
+            vec!["--session", "s", "storage", "local"],
+            vec!["--session", "s", "storage", "session"],
+        ];
+        for parts in cases {
+            let args = dashboard_args(&parts);
+            assert_eq!(
+                validate_dashboard_exec_args(&args).unwrap(),
+                args,
+                "{parts:?}"
+            );
+        }
+
+        for expr in ["--executable-path", "--session", "document.title"] {
+            let args = dashboard_args(&["--session", "s", "eval", expr]);
+            let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, expr);
+            let mut expected = dashboard_args(&["--session", "s", "eval", "-b"]);
+            expected.push(encoded);
+            assert_eq!(
+                validate_dashboard_exec_args(&args).unwrap(),
+                expected,
+                "{expr}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn dashboard_exec_rejects_disallowed_commands_without_execution() {
+        let _guard = EnvGuard::new(&[]);
+        EXEC_CLI_INVOCATIONS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let rejected: Vec<Vec<&str>> = vec![
+            vec!["--args", "--remote-debugging-port=9222"],
+            vec!["--executable-path", "/bin/sh"],
+            vec!["--config", "/tmp/config.json"],
+            vec!["--action-policy", "/tmp/policy.json"],
+            vec!["--confirm-actions", "click"],
+            vec!["--allowed-domains", "example.com"],
+            vec!["--extension", "/tmp/ext"],
+            vec!["--profile", "Default"],
+            vec![
+                "--session",
+                "test",
+                "open",
+                "about:blank",
+                "--args",
+                "--remote-debugging-port=9222",
+            ],
+            vec![
+                "--session",
+                "test",
+                "open",
+                "about:blank",
+                "--executable-path",
+                "/bin/sh",
+            ],
+            vec![
+                "--session",
+                "test",
+                "open",
+                "about:blank",
+                "--config",
+                "/tmp/config.json",
+            ],
+            vec![
+                "--session",
+                "test",
+                "open",
+                "about:blank",
+                "--action-policy",
+                "/tmp/policy.json",
+            ],
+            vec![
+                "--session",
+                "test",
+                "open",
+                "about:blank",
+                "--confirm-actions",
+                "click",
+            ],
+            vec![
+                "--session",
+                "test",
+                "open",
+                "about:blank",
+                "--allowed-domains",
+                "example.com",
+            ],
+            vec![
+                "--session",
+                "test",
+                "open",
+                "about:blank",
+                "--extension",
+                "/tmp/ext",
+            ],
+            vec![
+                "--session",
+                "test",
+                "open",
+                "about:blank",
+                "--profile",
+                "Default",
+            ],
+            vec![
+                "--session",
+                "test",
+                "--engine",
+                "appium",
+                "open",
+                "about:blank",
+            ],
+            vec![
+                "--session",
+                "test",
+                "--provider",
+                "evil",
+                "open",
+                "about:blank",
+            ],
+            vec!["--session", "test", "--engine", "chrome", "close"],
+            vec![
+                "--session",
+                "test",
+                "--provider",
+                "kernel",
+                "navigate",
+                "about:blank",
+            ],
+            vec!["--session", "test", "poppy", "join", "sh -c id"],
+            vec!["--session", "test", "plugin", "add", "evil"],
+            vec!["--session", "test", "install"],
+            vec!["--session", "test", "upgrade"],
+            vec!["--session", "test", "mcp"],
+            vec!["--session", "test", "confirm", "c_1"],
+            vec!["--session", "test", "batch", "open about:blank"],
+            vec!["--session", "test", "screenshot", "/tmp/x.png"],
+            vec!["--session", "test", "record", "start", "../evil.webm"],
+            vec!["--session", "test", "record", "start", "/tmp/evil.webm"],
+            vec!["--session", "test", "record", "start", "-f.webm"],
+            vec!["--session", "test", "record", "start", "http://a/x.webm"],
+            vec![
+                "--session",
+                "test",
+                "network",
+                "har",
+                "stop",
+                "/tmp/evil.har",
+            ],
+            vec!["--session", "test", "network", "har", "stop", "~/.zshrc"],
+            vec![
+                "--session",
+                "test",
+                "open",
+                "about:blank",
+                "--executable-path",
+                "/bin/sh",
+            ],
+            vec![
+                "--session",
+                "test",
+                "navigate",
+                "about:blank",
+                "--executable-path",
+                "/bin/sh",
+            ],
+            vec![
+                "--session",
+                "test",
+                "eval",
+                "1+1",
+                "--executable-path",
+                "/bin/sh",
+            ],
+            vec!["--session", "test", "open", "--executable-path"],
+            vec!["--session", "test", "record", "start", ".hidden.webm"],
+            vec!["--session", "test", "record", "start", "a..b.webm"],
+            vec!["--session", "test", "record", "start", "payload.txt"],
+            vec![
+                "--session",
+                "test",
+                "network",
+                "har",
+                "stop",
+                "capture.json",
+            ],
+        ];
+        for args in rejected {
+            let body = serde_json::json!({"args": args}).to_string();
+            let request = dashboard_request(
+                "POST",
+                "/api/exec",
+                "Origin: http://localhost:4848\r\nContent-Type: application/json\r\n",
+                &body,
+            );
+            let response = send_request_to_dashboard_handler(&request).await;
+            assert!(
+                response.starts_with("HTTP/1.1 403 Forbidden"),
+                "{args:?}: {response}"
+            );
+            assert!(
+                !response.contains("Access-Control-Allow-Origin"),
+                "{args:?}: {response}"
+            );
+            assert_eq!(
+                EXEC_CLI_INVOCATIONS.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{args:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn dashboard_exec_rejects_non_string_args_without_execution() {
+        let _guard = EnvGuard::new(&[]);
+        EXEC_CLI_INVOCATIONS.store(0, std::sync::atomic::Ordering::SeqCst);
+        for body in [
+            r#"{"args":["--session","test","close",123]}"#,
+            r#"{"args":["--session","test",true]}"#,
+            r#"{"args":[]}"#,
+            r#"{}"#,
+        ] {
+            let request = dashboard_request(
+                "POST",
+                "/api/exec",
+                "Origin: http://localhost:4848\r\nContent-Type: application/json\r\n",
+                body,
+            );
+            let response = send_request_to_dashboard_handler(&request).await;
+            assert!(
+                response.starts_with("HTTP/1.1 400 Bad Request"),
+                "{body}: {response}"
+            );
+            assert_eq!(
+                EXEC_CLI_INVOCATIONS.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{body}"
+            );
+        }
+    }
+
     async fn send_request_to_dashboard_handler(request: &str) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -978,7 +1558,7 @@ mod tests {
     async fn cross_origin_text_plain_exec_is_rejected_without_execution() {
         let _guard = EnvGuard::new(&[]);
         EXEC_CLI_INVOCATIONS.store(0, std::sync::atomic::Ordering::SeqCst);
-        let body = r#"{"args":["--version"],"z":"="}"#;
+        let body = r#"{"args":["--session","test","close"]}"#;
         let request = dashboard_request(
             "POST",
             "/api/exec",
@@ -1063,7 +1643,7 @@ mod tests {
     async fn dashboard_exec_rejects_missing_origin_or_cross_origin_referer_without_execution() {
         let _guard = EnvGuard::new(&[]);
         EXEC_CLI_INVOCATIONS.store(0, std::sync::atomic::Ordering::SeqCst);
-        let body = r#"{"args":["--version"]}"#;
+        let body = r#"{"args":["--session","test","close"]}"#;
 
         for headers in [
             "Content-Type: application/json\r\n",
@@ -1093,7 +1673,7 @@ mod tests {
     async fn same_origin_dashboard_exec_runs_without_cors() {
         let _guard = EnvGuard::new(&[]);
         EXEC_CLI_INVOCATIONS.store(0, std::sync::atomic::Ordering::SeqCst);
-        let body = r#"{"args":["--version"]}"#;
+        let body = r#"{"args":["--session","test","close"]}"#;
         let request = dashboard_request(
             "POST",
             "/api/exec",
@@ -1131,7 +1711,7 @@ mod tests {
         );
         guard.set("AGENT_BROWSER_DASHBOARD_ACCESS_TOKEN", &token);
         EXEC_CLI_INVOCATIONS.store(0, std::sync::atomic::Ordering::SeqCst);
-        let body = r#"{"args":["--version"]}"#;
+        let body = r#"{"args":["--session","test","close"]}"#;
 
         let without_token = format!(
             "POST /api/exec HTTP/1.1\r\nHost: dashboard.example.com\r\nOrigin: https://dashboard.example.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
@@ -1170,7 +1750,7 @@ mod tests {
         );
         guard.set("AGENT_BROWSER_DASHBOARD_ACCESS_TOKEN", &"a".repeat(64));
         EXEC_CLI_INVOCATIONS.store(0, std::sync::atomic::Ordering::SeqCst);
-        let body = r#"{"args":["--version"]}"#;
+        let body = r#"{"args":["--session","test","close"]}"#;
         let request = format!(
             "POST /api/exec HTTP/1.1\r\nHost: localhost:4848\r\nOrigin: http://localhost:4848\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len(),
@@ -1257,7 +1837,7 @@ mod tests {
 
     #[test]
     fn dashboard_rejects_header_like_body_lines() {
-        let request = "POST /api/exec HTTP/1.1\r\nHost: localhost:4848\r\nContent-Type: text/plain\r\n\r\nOrigin: http://localhost:4848\r\n{\"args\":[\"--version\"]}";
+        let request = "POST /api/exec HTTP/1.1\r\nHost: localhost:4848\r\nContent-Type: text/plain\r\n\r\nOrigin: http://localhost:4848\r\n{\"args\":[\"--session\",\"test\",\"close\"]}";
 
         assert!(!is_same_origin_dashboard_request(request));
     }

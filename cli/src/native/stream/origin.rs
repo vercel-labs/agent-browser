@@ -277,7 +277,7 @@ mod tests {
     }
 
     fn command_post(origin: &str) -> String {
-        let body = r#"{"action":"tabs"}"#;
+        let body = r#"{"action":"tab_list"}"#;
         format!(
             "POST /api/command HTTP/1.1\r\nHost: {}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             host(PORT),
