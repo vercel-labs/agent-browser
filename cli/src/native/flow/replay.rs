@@ -1020,8 +1020,11 @@ pub(super) async fn capture(
             let waiting = !appeared && Instant::now() < appear_by;
             quiet = if !waiting && settled { quiet + 1 } else { 0 };
             // The second poll gives the page's handler time to run with the
-            // answers before the next command touches it.
-            if quiet >= 2 || Instant::now() >= deadline {
+            // answers before the next command touches it. A command that
+            // started no request of its own, and whose recording expects none,
+            // has no answer for the page to handle, so it goes on at once.
+            let idle = own.is_empty() && expected.is_empty();
+            if quiet >= 2 || idle || Instant::now() >= deadline {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1419,6 +1422,22 @@ mod tests {
         launches: Arc<AtomicUsize>,
         captures: Arc<AtomicUsize>,
         commands: Arc<Mutex<Vec<Value>>>,
+        /// Every look at the capture, the per-command settle polls included.
+        probes: Arc<AtomicUsize>,
+        /// What the capture holds: one entry becomes visible per command run.
+        entries: Vec<HarEntry>,
+        ran: usize,
+    }
+
+    impl Spy {
+        /// A spy whose capture holds `entries`, in the order commands sent
+        /// them.
+        fn holding(entries: Vec<HarEntry>) -> Self {
+            Spy {
+                entries,
+                ..Spy::default()
+            }
+        }
     }
 
     #[async_trait::async_trait]
@@ -1451,11 +1470,17 @@ mod tests {
 
         async fn run(&mut self, cmd: &Value) -> Value {
             self.commands.lock().unwrap().push(cmd.clone());
+            self.ran += 1;
             json!({ "success": true })
         }
 
-        async fn captured_since(&mut self, _: usize) -> Vec<HarEntry> {
-            Vec::new()
+        async fn captured_since(&mut self, mark: usize) -> Vec<HarEntry> {
+            self.probes.fetch_add(1, Ordering::SeqCst);
+            // A command's own entry shows up once the command has run, the way
+            // the browser reports it.
+            let end = self.ran.min(self.entries.len());
+            let start = mark.min(end);
+            self.entries[start..end].to_vec()
         }
 
         async fn end_capture(&mut self) {}
@@ -1496,6 +1521,81 @@ mod tests {
         assert!(
             browser.commands.lock().unwrap().is_empty(),
             "no command sent"
+        );
+    }
+
+    fn captured(url: &str, resource_type: &str, mime: &str) -> HarEntry {
+        HarEntry {
+            url: url.to_string(),
+            method: "GET".to_string(),
+            resource_type: resource_type.to_string(),
+            mime_type: mime.to_string(),
+            status: Some(200),
+            loading_finished_timestamp: Some(1.0),
+            ..HarEntry::default()
+        }
+    }
+
+    async fn replay_of(flow: &Flow, browser: &mut Spy) -> Result<ReplayRun, String> {
+        let wanted: &[&PreparedRequest] = &[];
+        let outcome = capture(
+            flow,
+            &[],
+            browser,
+            wanted,
+            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(30),
+        )
+        .await;
+        match outcome {
+            Ok(run) => Ok(run),
+            Err(_) => Err("the replay did not start".to_string()),
+        }
+    }
+
+    /// A navigate and a fill that the recording says send nothing.
+    fn quiet_steps() -> Flow {
+        flow(
+            json!([]),
+            json!([
+                open(),
+                { "seq": 2, "command": { "action": "fill", "selector": "#q", "value": "kettle" } },
+            ]),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_command_that_sends_nothing_does_not_take_a_second_poll() {
+        // The navigate sends a document and takes the deferred poll that lets
+        // its handler run; the fill sends nothing, so it goes on after one.
+        let mut browser = Spy::holding(vec![captured("https://a.test/", "Document", "text/html")]);
+        let run = replay_of(&quiet_steps(), &mut browser)
+            .await
+            .expect("the replay runs");
+        assert_eq!(run.entries.len(), 1);
+        assert_eq!(
+            browser.probes.load(Ordering::SeqCst),
+            7,
+            "the navigate's probe plus two polls, the fill's probe plus one, and the run's two answer reads"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_command_that_sends_a_request_still_takes_the_second_poll() {
+        // The recording expects nothing from the fill either, but the page
+        // sent a request, so the next command waits for its handler.
+        let mut browser = Spy::holding(vec![
+            captured("https://a.test/", "Document", "text/html"),
+            captured("https://a.test/beacon", "XHR", "application/json"),
+        ]);
+        let run = replay_of(&quiet_steps(), &mut browser)
+            .await
+            .expect("the replay runs");
+        assert_eq!(run.entries.len(), 2);
+        assert_eq!(
+            browser.probes.load(Ordering::SeqCst),
+            8,
+            "one more poll than a fill that sends nothing: the deferred one"
         );
     }
 
