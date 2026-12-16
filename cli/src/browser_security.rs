@@ -1,29 +1,116 @@
 //! Warns when the connected Chrome is behind stable and newer Stable releases fixed CVEs.
 
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 type Version = [u64; 4];
 
 const FEED_URL: &str = "https://chromereleases.googleblog.com/feeds/posts/default?alt=json&q=Stable+Channel+Update+for+Desktop&max-results=30";
 const MAX_BODY: usize = 4 * 1024 * 1024;
 
-/// Returns a warning when `product` is a Chrome build older than the current stable release
-/// and the Stable releases after it fixed CVEs; `None` means current, safe, unknown, or not Chrome.
-pub async fn outdated_warning(product: &str) -> Option<String> {
+/// How long a fetched feed is reused before a background refresh replaces it.
+const FEED_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How long a failed fetch waits before the next attempt.
+const FEED_RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// What the stable-release check can report for an installed build.
+pub(crate) enum OutdatedCheck {
+    /// The check ran; the inner value is the warning to show, if any.
+    Decided(Option<String>),
+    /// The feed is stale, so a refresh runs in the background and nothing is decided yet.
+    Pending,
+}
+
+/// The last feed fetch and when it ran, so staleness and backoff are cheap to check.
+struct CachedFeed {
+    attempted: Instant,
+    body: Option<String>,
+}
+
+fn feed_cache() -> &'static Mutex<Option<CachedFeed>> {
+    static CACHE: OnceLock<Mutex<Option<CachedFeed>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn refresh_in_flight() -> &'static AtomicBool {
+    static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+    &IN_FLIGHT
+}
+
+/// Returns a warning when the installed build is behind the cached stable feed.
+///
+/// A missing or stale feed starts a background refresh and reports `Pending`,
+/// so no command waits on the network for this check.
+pub(crate) async fn outdated_warning(product: &str) -> OutdatedCheck {
     if cfg!(test) {
-        return None;
+        return OutdatedCheck::Decided(None);
     }
     let lower = product.to_ascii_lowercase();
     if !["chrome/", "headlesschrome/", "chromium/"]
         .iter()
         .any(|p| lower.starts_with(p))
     {
-        return None;
+        return OutdatedCheck::Decided(None);
     }
-    let installed = first_version(product)?;
-    let feed = fetch_feed().await?;
-    warning_from_feed(installed, &feed)
+    let Some(installed) = first_version(product) else {
+        return OutdatedCheck::Decided(None);
+    };
+    let Some(feed) = cached_feed() else {
+        spawn_feed_refresh();
+        return OutdatedCheck::Pending;
+    };
+    OutdatedCheck::Decided(warning_from_feed(installed, &feed))
+}
+
+/// The cached feed body while its last successful fetch is younger than
+/// [`FEED_TTL`].
+fn cached_feed() -> Option<String> {
+    let cache = feed_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = cache.as_ref()?;
+    let body = entry.body.as_ref()?;
+    (entry.attempted.elapsed() < FEED_TTL).then(|| body.clone())
+}
+
+/// Whether a fetch is due, claiming the in-flight slot when it is.
+fn refresh_due() -> bool {
+    if refresh_in_flight().swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    let cache = feed_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let due = match cache.as_ref() {
+        None => true,
+        Some(entry) if entry.body.is_some() => entry.attempted.elapsed() >= FEED_TTL,
+        Some(entry) => entry.attempted.elapsed() >= FEED_RETRY_AFTER,
+    };
+    drop(cache);
+    if !due {
+        refresh_in_flight().store(false, Ordering::SeqCst);
+    }
+    due
+}
+
+/// Fetches the feed on the runtime so the caller never waits for the network.
+fn spawn_feed_refresh() {
+    if !refresh_due() {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        refresh_in_flight().store(false, Ordering::SeqCst);
+        return;
+    };
+    handle.spawn(async {
+        let body = fetch_feed().await;
+        let mut cache = feed_cache().lock().unwrap_or_else(|e| e.into_inner());
+        *cache = Some(CachedFeed {
+            attempted: Instant::now(),
+            body,
+        });
+        drop(cache);
+        refresh_in_flight().store(false, Ordering::SeqCst);
+    });
 }
 
 async fn fetch_feed() -> Option<String> {
@@ -202,5 +289,46 @@ mod tests {
     fn version_in_html_attribute_is_ignored() {
         let f = feed(&[(T, "<a title=\"999.0.0.1\">149.0.1.1</a> CVE-2026-1111")]);
         assert!(warning_from_feed(OLD, &f).is_none());
+    }
+
+    #[test]
+    fn the_feed_cache_only_reuses_a_fresh_success() {
+        let set = |entry: Option<CachedFeed>| *feed_cache().lock().unwrap() = entry;
+        let ago = |by: Duration| Instant::now().checked_sub(by).expect("a recent instant");
+
+        *feed_cache().lock().unwrap() = None;
+        assert!(refresh_due(), "a missing feed is fetched");
+        refresh_in_flight().store(false, Ordering::SeqCst);
+
+        set(Some(CachedFeed {
+            attempted: ago(Duration::from_secs(1)),
+            body: None,
+        }));
+        assert!(!refresh_due(), "a failed fetch waits before retrying");
+        assert_eq!(cached_feed(), None);
+
+        set(Some(CachedFeed {
+            attempted: ago(FEED_RETRY_AFTER + Duration::from_secs(1)),
+            body: None,
+        }));
+        assert!(refresh_due(), "a failed fetch is retried after the backoff");
+        refresh_in_flight().store(false, Ordering::SeqCst);
+
+        set(Some(CachedFeed {
+            attempted: ago(Duration::from_secs(1)),
+            body: Some("fresh".to_string()),
+        }));
+        assert_eq!(cached_feed().as_deref(), Some("fresh"));
+        assert!(!refresh_due(), "a fresh feed is not fetched again");
+
+        set(Some(CachedFeed {
+            attempted: ago(FEED_TTL + Duration::from_secs(1)),
+            body: Some("stale".to_string()),
+        }));
+        assert_eq!(cached_feed(), None);
+        assert!(refresh_due(), "an expired feed is fetched again");
+        refresh_in_flight().store(false, Ordering::SeqCst);
+
+        *feed_cache().lock().unwrap() = None;
     }
 }
