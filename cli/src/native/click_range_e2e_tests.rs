@@ -809,6 +809,300 @@ async fn e2e_campaign_fill_range_commits_with_a_real_key_press() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_campaign_click_radio_inside_a_radiogroup_keeps_its_own_face() {
+    let (url, server) = campaign_serve(concat!(
+        "<!doctype html><style>",
+        ".wrap{position:relative;display:inline-block;width:22px;height:22px;margin:24px}",
+        ".wrap input{position:absolute;inset:0;margin:0;opacity:0}",
+        ".face{position:absolute;inset:0;border:2px solid #777;border-radius:50%}",
+        "</style><body style='margin:0'>",
+        // A radio drawn inside the radiogroup its markup needs.
+        "<div role='radiogroup' aria-label='Plan'>",
+        "<span class='wrap'><input id='grouped' type='radio' name='q' value='A' aria-label='Grouped'>",
+        "<div class='face'></div></span>",
+        "</div>",
+        // A radio inside a role that is not a control either.
+        "<div role='presentation'>",
+        "<span class='wrap'><input id='presented' type='radio' name='p' value='B' aria-label='Presented'>",
+        "<div class='face'></div></span>",
+        "</div>",
+        // A wrapper that does take the press keeps the point for itself.
+        "<div role='button'>",
+        "<span class='wrap'><input id='blocked' type='radio' name='r' value='C' aria-label='Blocked'>",
+        "<div class='face'></div></span>",
+        "</div>",
+        "<script>",
+        "window.__ev = {};",
+        "for (const id of ['grouped', 'presented', 'blocked']) {",
+        "  const el = document.getElementById(id);",
+        "  window.__ev[id] = { input: 0, change: 0, keydown: 0, keyup: 0 };",
+        "  for (const name of Object.keys(window.__ev[id])) el.addEventListener(name, () => { window.__ev[id][name] += 1; });",
+        "}",
+        "</script></body>"
+    ))
+    .await;
+
+    let mut state = DaemonState::new();
+    campaign_open(&mut state, &url).await;
+
+    let snapshot = execute_command(&json!({"id": "snap", "action": "snapshot"}), &mut state).await;
+    assert_success(&snapshot);
+    let refs = get_data(&snapshot)["refs"]
+        .as_object()
+        .expect("snapshot refs should be an object");
+    let ref_for = |name: &str| {
+        refs.iter()
+            .find(|(_, metadata)| metadata["name"].as_str() == Some(name))
+            .map(|(reference, _)| reference.clone())
+            .unwrap_or_else(|| panic!("no ref named {name}: {snapshot}"))
+    };
+
+    // The group a radio is drawn inside is not another control, so the press
+    // still reaches the radio through its own face, from the keyboard.
+    for (id, checked, label) in [
+        ("grouped", "grouped", "Grouped"),
+        ("presented", "presented", "Presented"),
+    ] {
+        let clicked = execute_command(
+            &json!({"id": id, "action": "click", "selector": format!("@{}", ref_for(label))}),
+            &mut state,
+        )
+        .await;
+        assert_success(&clicked);
+        let seen = execute_command(
+            &json!({
+                "id": format!("{id}-seen"),
+                "action": "evaluate",
+                "script": format!(
+                    "JSON.stringify({{ checked: document.getElementById('{checked}').checked, ev: window.__ev.{checked}, path: location.pathname }})"
+                ),
+            }),
+            &mut state,
+        )
+        .await;
+        assert_success(&seen);
+        let seen = get_data(&seen)["result"].as_str().unwrap_or_default();
+        assert!(
+            seen.contains("\"checked\":true")
+                && seen.contains("\"keydown\":1")
+                && seen.contains("\"keyup\":1")
+                && seen.contains("\"change\":1"),
+            "{id} pressed through its own face: {seen}"
+        );
+    }
+
+    // A wrapper that takes the press itself keeps the point: the drawn-face rule
+    // does not reach the radio there, so no key press ever toggles it.
+    let blocked = execute_command(
+        &json!({"id": "blocked", "action": "click", "selector": format!("@{}", ref_for("Blocked"))}),
+        &mut state,
+    )
+    .await;
+    let untouched = execute_command(
+        &json!({
+            "id": "blocked-seen",
+            "action": "evaluate",
+            "script": "JSON.stringify({ checked: document.getElementById('blocked').checked, ev: window.__ev.blocked })",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&untouched);
+    let untouched = get_data(&untouched)["result"].as_str().unwrap_or_default();
+    assert!(
+        untouched.contains("\"checked\":false") && untouched.contains("\"keydown\":0"),
+        "a role=button wrapper keeps the press away from the radio ({blocked}): {untouched}"
+    );
+
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_campaign_click_refuses_a_covered_link_that_listens() {
+    let (url, server) = campaign_serve(concat!(
+        "<!doctype html><body style='margin:0'>",
+        // A headline link that runs a click handler added with addEventListener,
+        // covered by a passive overlay link to the same page.
+        "<article style='position:relative;width:260px;height:60px;margin:20px'>",
+        "<h3 style='margin:4px'><a id='listening' href='/story/2'>Listened story</a></h3>",
+        "<a id='listening-overlay' href='/story/2' tabindex='-1' style='position:absolute;inset:0'></a>",
+        "</article>",
+        // The same shape without a handler, so the overlay is still accepted.
+        "<article style='position:relative;width:260px;height:60px;margin:20px'>",
+        "<h3 style='margin:4px'><a id='plain' href='/story/3'>Plain story</a></h3>",
+        "<a id='plain-overlay' href='/story/3' tabindex='-1' style='position:absolute;inset:0'></a>",
+        "</article>",
+        "<script>",
+        "window.__listened = 0;",
+        "document.getElementById('listening').addEventListener('click', () => {",
+        "  window.__listened += 1;",
+        "});",
+        "</script></body>"
+    ))
+    .await;
+
+    let mut state = DaemonState::new();
+    campaign_open(&mut state, &url).await;
+
+    let snapshot = execute_command(&json!({"id": "snap", "action": "snapshot"}), &mut state).await;
+    assert_success(&snapshot);
+    let refs = get_data(&snapshot)["refs"]
+        .as_object()
+        .expect("snapshot refs should be an object");
+    let ref_for = |name: &str| {
+        refs.iter()
+            .find(|(_, metadata)| {
+                metadata["role"].as_str() == Some("link") && metadata["name"].as_str() == Some(name)
+            })
+            .map(|(reference, _)| reference.clone())
+            .unwrap_or_else(|| panic!("no link ref named {name}: {snapshot}"))
+    };
+    let listening_ref = ref_for("Listened story");
+    let plain_ref = ref_for("Plain story");
+
+    // The covered link runs its own handler, so pressing the overlay is not the
+    // press the agent asked for: both paths refuse before dispatch.
+    for (id, selector) in [
+        ("listening-selector", "#listening".to_string()),
+        ("listening-ref", format!("@{listening_ref}")),
+    ] {
+        let refused = execute_command(
+            &json!({"id": id, "action": "click", "selector": selector}),
+            &mut state,
+        )
+        .await;
+        assert_eq!(
+            refused["success"], false,
+            "expected the covered handler to refuse {id}: {refused}"
+        );
+        let error = refused["error"].as_str().unwrap_or("");
+        // The selector path names the link that runs the handler; the ref path
+        // names the overlay node its point hit. Either way the press is refused.
+        assert!(
+            error.contains("runs its own press handler") || error.contains("<a#listening-overlay>"),
+            "expected the covered handler in the {id} refusal: {refused}"
+        );
+    }
+    assert_evaluate(&mut state, "handler", "window.__listened || 0", json!(0)).await;
+    assert_evaluate(&mut state, "path", "location.pathname", json!("/")).await;
+
+    // A covered link with no handler is the same press, so the overlay opens the
+    // page for both paths. The ref taken from the first snapshot is pressed
+    // first: an accepted press navigates, which makes every ref stale.
+    assert_success(
+        &execute_command(
+            &json!({"id": "plain-ref", "action": "click", "selector": format!("@{plain_ref}")}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "plain-ref-path",
+        "location.pathname",
+        json!("/story/3"),
+    )
+    .await;
+    assert_success(
+        &execute_command(
+            &json!({"id": "plain-ref-back", "action": "navigate", "url": url}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({"id": "plain-selector", "action": "click", "selector": "#plain"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "plain-selector-path",
+        "location.pathname",
+        json!("/story/3"),
+    )
+    .await;
+
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_campaign_fill_range_inside_a_closed_shadow_root_commits() {
+    let (url, server) = campaign_serve(concat!(
+        "<!doctype html><body style='margin:0'>",
+        "<div id='host'></div><p id='committed'>15000</p>",
+        "<script>",
+        "const root = document.getElementById('host').attachShadow({ mode: 'closed' });",
+        "root.innerHTML =",
+        "  '<input id=\"r\" type=\"range\" min=\"0\" max=\"20000\" step=\"100\" value=\"15000\" aria-label=\"Max\">';",
+        "const r = root.getElementById('r');",
+        "window.__ev = { input: 0, change: 0, keydown: 0, keyup: 0 };",
+        "for (const name of Object.keys(window.__ev)) r.addEventListener(name, () => { window.__ev[name] += 1; });",
+        "const commit = () => { document.getElementById('committed').textContent = r.value; };",
+        "r.addEventListener('keyup', commit);",
+        "window.__closed = root;",
+        "</script></body>"
+    ))
+    .await;
+
+    let mut state = DaemonState::new();
+    campaign_open(&mut state, &url).await;
+
+    let snapshot = execute_command(&json!({"id": "snap", "action": "snapshot"}), &mut state).await;
+    assert_success(&snapshot);
+    let refs = get_data(&snapshot)["refs"]
+        .as_object()
+        .expect("snapshot refs should be an object");
+    let range_ref = refs
+        .iter()
+        .find(|(_, metadata)| metadata["role"].as_str() == Some("slider"))
+        .map(|(reference, _)| reference.clone())
+        .unwrap_or_else(|| panic!("no slider ref in the closed shadow root: {snapshot}"));
+
+    // The window only sees the closed root's host, so the guard has to recognise
+    // the control's own key: a page that commits on keyup sees the fill.
+    assert_success(
+        &execute_command(
+            &json!({"id": "fill", "action": "fill", "selector": format!("@{range_ref}"), "value": "5000"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "value",
+        "window.__closed.getElementById('r').value",
+        json!("5000"),
+    )
+    .await;
+    assert_evaluate(
+        &mut state,
+        "committed",
+        "document.getElementById('committed').textContent",
+        json!("5000"),
+    )
+    .await;
+    assert_evaluate(
+        &mut state,
+        "events",
+        "window.__ev.input === 1 && window.__ev.change === 1 \
+         && window.__ev.keydown === 1 && window.__ev.keyup === 1",
+        json!(true),
+    )
+    .await;
+
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_campaign_click_shadow_face_activates_and_focus_trap_refuses() {
     let (url, server) = campaign_serve(concat!(
         "<!doctype html><body style='margin:0'>",

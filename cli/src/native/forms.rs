@@ -761,11 +761,13 @@ const RANGE_KEY_GUARD: &str = "agent-browser.range-key-guard";
 /// guard installed here, in the same call as the focus check, watches the key at
 /// the window before any element sees it: a press that reaches the control is
 /// recorded, and one that reaches any other element is cancelled, so it moves
-/// nothing. A cancelled keydown and a cancelled keyup are recorded apart: only
-/// a keydown the guard cancelled proves the press moved nothing. A keyup alone
-/// can follow a keydown the guard never saw, such as one delivered inside a
-/// frame that then moved the focus back out. [`RANGE_RELEASE_JS`] removes the
-/// guard and reports what it saw.
+/// nothing. A control inside a closed shadow root is hidden from the window, and
+/// its key arrives named after the host, so the guard watches that root as well,
+/// where the node the key reached is visible. A cancelled keydown and a
+/// cancelled keyup are recorded apart: only a keydown the guard cancelled proves
+/// the press moved nothing. A keyup alone can follow a keydown the guard never
+/// saw, such as one delivered inside a frame that then moved the focus back out.
+/// [`RANGE_RELEASE_JS`] removes the guard and reports what it saw.
 const RANGE_STAGE_JS: &str = r#"function(staged, key, guardName) {
         /*RETARGET*/
         const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
@@ -778,17 +780,29 @@ const RANGE_STAGE_JS: &str = r#"function(staged, key, guardName) {
         if (!root || root.activeElement !== el) return { staged: false };
         const view = el.ownerDocument && el.ownerDocument.defaultView;
         if (!view) return { staged: false };
+        // The shadow roots between the control and the document, and the hosts of
+        // the closed ones: a closed root hides its nodes from a listener outside
+        // it, so the key arrives there named after that root's host, and the
+        // guard on the root itself is the only one that sees the node it reached.
+        const roots = [];
+        const retargeted = new Set();
+        for (let node = el; ;) {
+            const tree = node.getRootNode ? node.getRootNode() : null;
+            if (!tree || !tree.host) break;
+            roots.push(tree);
+            if (!tree.host.shadowRoot) retargeted.add(tree.host);
+            node = tree.host;
+        }
         const slot = Symbol.for(guardName);
         const previous = el[slot];
         if (previous && previous.release) previous.release();
         const guard = { seen: false, misdirectedKeydown: false, strayKeyup: false };
-        const watch = (event) => {
-            if (!event.isTrusted || event.key !== key) return;
-            const path = event.composedPath ? event.composedPath() : [];
-            const origin = path.length ? path[0] : event.target;
+        // Judges a trusted press of the fill's key that reached `origin`, and
+        // returns whether it recorded the press as the control's.
+        const judge = (event, origin) => {
             if (origin === el) {
                 if (event.type === 'keydown') guard.seen = true;
-                return;
+                return true;
             }
             // Focus moved before the press: the key belongs to the fill, not
             // to the element that now holds the focus.
@@ -796,19 +810,40 @@ const RANGE_STAGE_JS: &str = r#"function(staged, key, guardName) {
             else guard.strayKeyup = true;
             event.preventDefault();
             event.stopImmediatePropagation();
+            return false;
+        };
+        const watch = (event) => {
+            if (!event.isTrusted || event.key !== key) return;
+            const path = event.composedPath ? event.composedPath() : [];
+            const origin = path.length ? path[0] : event.target;
+            // The control's own closed tree names the key after one of its hosts
+            // here, so the guard on that root judges it instead.
+            if (retargeted.has(origin)) return;
+            judge(event, origin);
         };
         const done = (event) => {
             if (event.isTrusted && event.key === key) guard.release();
         };
-        view.addEventListener('keydown', watch, true);
-        view.addEventListener('keyup', watch, true);
-        // Registered after `watch`, so it runs once the release is judged.
-        view.addEventListener('keyup', done, true);
+        const targets = [view].concat(roots);
+        // `done` releases the guard once the key's release is judged, so it
+        // watches where the press is judged first: the control's own tree when it
+        // has one, since the window sees only that tree's host and would release
+        // before the root judges the keyup.
+        const innermost = roots.length ? roots[0] : view;
+        for (const target of targets) {
+            target.addEventListener('keydown', watch, true);
+            target.addEventListener('keyup', watch, true);
+        }
+        // Registered after every `watch` on the same target, so it runs once the
+        // release is judged.
+        innermost.addEventListener('keyup', done, true);
         let timer = null;
         guard.release = () => {
-            view.removeEventListener('keydown', watch, true);
-            view.removeEventListener('keyup', watch, true);
-            view.removeEventListener('keyup', done, true);
+            for (const target of targets) {
+                target.removeEventListener('keydown', watch, true);
+                target.removeEventListener('keyup', watch, true);
+            }
+            innermost.removeEventListener('keyup', done, true);
             if (timer !== null) view.clearTimeout(timer);
             timer = null;
         };
@@ -2398,7 +2433,7 @@ mod tests {
                 let staged = self.plan["staged"].as_str() == Some(self.value.as_str());
                 // The guard goes in with the focus check, in the same call.
                 if staged
-                    && js.contains("view.addEventListener('keydown', watch, true)")
+                    && js.contains("target.addEventListener('keydown', watch, true)")
                     && args.get(1).and_then(Value::as_str).is_some()
                     && args.get(2).and_then(Value::as_str) == Some(RANGE_KEY_GUARD)
                 {
@@ -2771,7 +2806,7 @@ mod tests {
         let stage = RANGE_STAGE_JS;
         let focus = stage.find("root.activeElement !== el").unwrap();
         let install = stage
-            .find("view.addEventListener('keydown', watch, true)")
+            .find("target.addEventListener('keydown', watch, true)")
             .unwrap();
         assert!(focus < install);
         for needle in [
@@ -2784,6 +2819,15 @@ mod tests {
         ] {
             assert!(stage.contains(needle), "{needle}");
         }
+        // A control inside a closed shadow root is hidden from the window, so the
+        // guard also watches that root, where the key still names the control,
+        // and a key the window sees only as the root's host is left to it.
+        assert!(stage.contains("if (!tree.host.shadowRoot) retargeted.add(tree.host);"));
+        assert!(stage.contains("const targets = [view].concat(roots);"));
+        assert!(stage.contains("if (retargeted.has(origin)) return;"));
+        assert!(stage.contains(
+            "for (const target of targets) {\n                target.removeEventListener"
+        ));
         assert!(RANGE_RELEASE_JS.contains("guard.release()"));
         assert_eq!(
             key_landing(&json!({ "installed": true, "seen": true, "misdirectedKeydown": true })),
@@ -2811,6 +2855,185 @@ mod tests {
         assert_eq!(
             key_landing(&json!({ "installed": true, "seen": "yes" })),
             KeyLanding::Unseen
+        );
+    }
+
+    /// A fake tree that dispatches the fill's key the way a browser does: the
+    /// window sees a closed tree's nodes named after that tree's host, and a
+    /// listener on the tree itself sees the node the key reached. `__STAGE_JS__`
+    /// and `__RELEASE_JS__` are the real scripts, so the test runs the guard the
+    /// daemon installs.
+    const GUARD_HARNESS: &str = r##"
+class FakeInput {
+    constructor(value) {
+        this._v = String(value);
+        this.localName = 'input';
+        this.type = 'range';
+    }
+    get value() { return this._v; }
+    set value(next) { this._v = String(next); }
+}
+globalThis.HTMLInputElement = FakeInput;
+const target = (name) => {
+    const entry = { name: name, listeners: [] };
+    entry.addEventListener = (type, fn, capture) => entry.listeners.push({ type: type, fn: fn, capture: capture });
+    entry.removeEventListener = (type, fn, capture) => {
+        const index = entry.listeners.findIndex((l) => l.type === type && l.fn === fn && l.capture === capture);
+        if (index >= 0) entry.listeners.splice(index, 1);
+    };
+    return entry;
+};
+const input = (name, document) => {
+    const node = new FakeInput(0);
+    Object.assign(node, target(name));
+    node.name = name;
+    node.ownerDocument = document;
+    node.focus = () => { node.root.activeElement = node; };
+    return node;
+};
+const tree = (kind) => {
+    const view = target('window');
+    view.setTimeout = () => 1;
+    view.clearTimeout = () => {};
+    const document = { defaultView: view };
+    const outside = input('outside', document);
+    outside.getRootNode = () => document;
+    outside.root = document;
+    const built = { view: view, document: document, outside: outside, root: document, sibling: null };
+    if (kind === 'flat') {
+        const el = input('el', document);
+        el.getRootNode = () => document;
+        el.root = document;
+        document.activeElement = el;
+        built.el = el;
+        return built;
+    }
+    const el = input('el', document);
+    const sibling = input('sibling', document);
+    const root = target('root');
+    root.host = target('host');
+    root.host.localName = 'div';
+    root.host.ownerDocument = document;
+    root.host.getRootNode = () => document;
+    root.host.shadowRoot = kind === 'open' ? root : null;
+    for (const node of [el, sibling]) {
+        node.getRootNode = () => root;
+        node.root = root;
+    }
+    root.contains = (node) => node === el || node === sibling;
+    root.activeElement = el;
+    built.el = el;
+    built.sibling = sibling;
+    built.root = root;
+    return built;
+};
+const stage = __STAGE_JS__;
+const release = __RELEASE_JS__;
+const GUARD = 'agent-browser.range-key-guard';
+// Dispatches one trusted key press to `reached`, in the order the browser runs
+// capture listeners, and reports what the guard prevented or stopped.
+const press = (built, type, reached, log) => {
+    let stopped = false;
+    const fire = (listenerTarget, origin, path) => {
+        for (const entry of [...listenerTarget.listeners]) {
+            if (entry.type !== type || !entry.capture) continue;
+            const event = {
+                type: type,
+                key: 'ArrowUp',
+                isTrusted: true,
+                target: origin,
+                composedPath: () => path,
+                preventDefault: () => log.prevented.push(origin.name),
+                stopImmediatePropagation: () => { stopped = true; },
+            };
+            entry.fn(event);
+            if (stopped) return;
+        }
+    };
+    const inTree = built.root !== built.document && (reached === built.el || reached === built.sibling);
+    const closed = inTree && built.root.host.shadowRoot === null;
+    fire(built.view, closed ? built.root.host : reached, closed ? [built.root.host] : [reached]);
+    if (stopped) return;
+    if (inTree) fire(built.root, reached, [reached, built.root]);
+};
+const run = (kind, reachedName) => {
+    const built = tree(kind);
+    const staged = stage.call(built.el, '40', 'ArrowUp', GUARD);
+    if (staged.staged !== true) return { staged: staged };
+    const log = { prevented: [] };
+    for (const type of ['keydown', 'keyup']) {
+        const reached = reachedName === 'own' ? built.el : reachedName === 'sibling' ? built.sibling : built.outside;
+        if (reached) press(built, type, reached, log);
+    }
+    const released = release.call(built.el, GUARD);
+    return {
+        staged: true,
+        landing: [released.seen === true, released.misdirectedKeydown === true, released.strayKeyup === true],
+        prevented: log.prevented,
+    };
+};
+const cases = [
+    { name: 'a closed shadow root: the fill\'s own key is the control\'s', kind: 'closed', reached: 'own', landing: [true, false, false], prevented: [] },
+    { name: 'a closed shadow root: a sibling control\'s key is cancelled', kind: 'closed', reached: 'sibling', landing: [false, true, true], prevented: 2 },
+    { name: 'a closed shadow root: a key outside the tree is cancelled', kind: 'closed', reached: 'outside', landing: [false, true, true], prevented: 2 },
+    { name: 'an open shadow root: the fill\'s own key is the control\'s', kind: 'open', reached: 'own', landing: [true, false, false], prevented: [] },
+    { name: 'a control in the document: the fill\'s own key is the control\'s', kind: 'flat', reached: 'own', landing: [true, false, false], prevented: [] },
+];
+let failures = 0;
+for (const test of cases) {
+    const actual = run(test.kind, test.reached);
+    const prevented = actual.prevented ? actual.prevented.length : -1;
+    const same = actual.staged === true
+        && JSON.stringify(actual.landing) === JSON.stringify(test.landing)
+        && prevented === (Array.isArray(test.prevented) ? test.prevented.length : test.prevented);
+    if (!same) {
+        failures += 1;
+        console.log('mismatch: ' + test.name + ' got ' + JSON.stringify(actual));
+    }
+}
+console.log('checked ' + cases.length + ' trees');
+if (failures > 0) process.exitCode = 1;
+"##;
+
+    /// The key a range fill presses is judged before the guard lets it through.
+    /// A control drawn inside a closed shadow root is hidden from the window, so
+    /// its own key has to be recognised from the tree's guard instead of being
+    /// cancelled and downgrading the fill to a direct assignment.
+    #[test]
+    fn campaign_range_fill_guard_judges_a_key_inside_a_closed_shadow_root() {
+        let retarget = RETARGET_JS;
+        let script = GUARD_HARNESS
+            .replace(
+                "__STAGE_JS__",
+                &RANGE_STAGE_JS.replace("/*RETARGET*/", retarget),
+            )
+            .replace(
+                "__RELEASE_JS__",
+                &RANGE_RELEASE_JS.replace("/*RETARGET*/", retarget),
+            );
+        let node_available = std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        if !node_available {
+            return;
+        }
+        let output = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node runs the range guard harness");
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("checked 5 trees"),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
         );
     }
 

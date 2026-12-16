@@ -2219,6 +2219,7 @@ async fn resolve_by_selector(
                 selector,
                 hit_backend,
                 overlay_backend,
+                backend_node_id,
             )
             .await?
             {
@@ -3205,6 +3206,9 @@ mod tests {
             "chain-node-0" | "main-1000" => 1000,
             "chain-node-1" | "main-1001" => 1001,
             "chain-node-2" | "main-1002" => 1002,
+            "cover-node-0" | "main-4200" => 4200,
+            "cover-node-1" | "main-4201" => 4201,
+            "cover-node-2" | "main-4202" => 4202,
             _ => 0,
         }
     }
@@ -3232,6 +3236,8 @@ mod tests {
         EveryNode,
         HitChild,
         AboveOverlay,
+        /// The covered element itself, the node the agent asked to press.
+        CoveredElement,
     }
 
     /// The `DOMDebugger.getEventListeners` reply for one node of the press path:
@@ -3246,6 +3252,7 @@ mod tests {
             PathListener::EveryNode => true,
             PathListener::HitChild => object_id == "main-1000",
             PathListener::AboveOverlay => object_id == "main-1002",
+            PathListener::CoveredElement => object_id == "main-4200",
         };
         if carries {
             reply.clone()
@@ -3321,6 +3328,10 @@ mod tests {
                     let js = request["params"]["functionDeclaration"]
                         .as_str()
                         .unwrap_or_default();
+                    let owner = request["params"]["objectId"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
                     if js.contains("localName === 'input'") {
                         Ok(serde_json::json!({ "result": { "value": false } }))
                     } else if js.contains("return this.length;") {
@@ -3329,12 +3340,24 @@ mod tests {
                         let index = request["params"]["arguments"][0]["value"]
                             .as_u64()
                             .unwrap_or_default();
+                        let prefix = if owner == "chain-covered" {
+                            "cover-node"
+                        } else {
+                            "chain-node"
+                        };
                         Ok(serde_json::json!({
-                            "result": { "type": "object", "objectId": format!("chain-node-{}", index) }
+                            "result": { "type": "object", "objectId": format!("{}-{}", prefix, index) }
                         }))
                     } else if js.contains("chain.push(node)") {
+                        // The covered element's own path is a second walk, so it
+                        // gets its own nodes.
+                        let handle = if owner == "iso-42" {
+                            "chain-covered"
+                        } else {
+                            "chain-1"
+                        };
                         Ok(serde_json::json!({
-                            "result": { "type": "object", "objectId": "chain-1" }
+                            "result": { "type": "object", "objectId": handle }
                         }))
                     } else if js.contains("if (node === overlay) return true;") {
                         match inside {
@@ -3433,15 +3456,20 @@ mod tests {
         assert_eq!(placed.delivery, Delivery::Pointer);
         assert_eq!(placed.backend_node_id, 42);
         // The whole press path is inspected, not just the link: the hit-tested
-        // child, the link above it, and the ancestor the press bubbles through.
+        // child, the link above it, and the ancestor the press bubbles through,
+        // then the covered element and its own ancestors, whose handlers would
+        // run on the press the agent asked for.
         assert_eq!(
             inspected_nodes(&calls),
             vec![
                 "main-1000".to_string(),
                 "main-1001".to_string(),
-                "main-1002".to_string()
+                "main-1002".to_string(),
+                "main-4200".to_string(),
+                "main-4201".to_string(),
+                "main-4202".to_string()
             ],
-            "every node of the hit node's press path is inspected"
+            "every node of both press paths is inspected"
         );
         // The measurement ran once and answered with the link it validated, so
         // nothing hit-tests the point again for a different node.
@@ -3500,6 +3528,35 @@ mod tests {
             inspected_nodes(&calls),
             vec!["main-1000".to_string()],
             "the hit-tested child is inspected first, and its handler refuses the press"
+        );
+    }
+
+    #[tokio::test]
+    async fn campaign_click_selector_rejects_a_covered_element_that_runs_its_own_handler() {
+        // The overlay link and the node the point hit are passive, but the link
+        // being covered runs a click handler added with `addEventListener`. That
+        // handler would run on the press the agent asked for and not on the press
+        // the overlay receives, so the two are not the same press.
+        let (placed, calls) = selector_measurement_full(
+            Some(node_handle("overlay-in-frame")),
+            Some(node_handle("hit-in-frame")),
+            PathListener::CoveredElement,
+            Ok(serde_json::json!({ "listeners": [{ "type": "click" }] })),
+            Some(true),
+        )
+        .await;
+        let error = refusal(placed);
+        assert!(error.contains("runs its own press handler"), "{error}");
+        assert!(error.contains("a.covered"), "{error}");
+        assert_eq!(
+            inspected_nodes(&calls),
+            vec![
+                "main-1000".to_string(),
+                "main-1001".to_string(),
+                "main-1002".to_string(),
+                "main-4200".to_string()
+            ],
+            "the covered element is read once the overlay's own path is quiet"
         );
     }
 

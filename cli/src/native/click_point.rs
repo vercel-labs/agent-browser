@@ -649,21 +649,27 @@ async fn node_activates_ref(
         .and_then(Value::as_str)
         .map(String::from)
     {
-        // A listener added with `addEventListener` makes the overlay run its own
-        // handler, which the comparator's inline attribute check cannot see. The
-        // handler may sit on the hit-tested child or on any ancestor the press
-        // bubbles through, so the whole path from the receiver up to the
-        // document is inspected.
-        let handlers = press_handlers_along_chain(client, session, &receiver_object).await;
+        // A listener added with `addEventListener` makes the press run page code
+        // that the comparator's inline attribute check cannot see, so both paths
+        // are inspected. The press now lands on the hit-tested node inside the
+        // overlay and bubbles through the overlay and its ancestors; the press
+        // the agent asked for would have started on the covered link and bubbled
+        // through that link's own ancestors. A handler anywhere on either path
+        // runs on one press and not on the other, so both must be passive.
+        let handlers =
+            press_handlers_on_both_paths(client, session, &receiver_object, &ref_object).await;
         release_object(client, session, &overlay_object).await;
         return match handlers {
-            // The covering link opens the same page and runs nothing of its own.
+            // The covering link opens the same page and runs nothing of its own,
+            // and the covered link would have run nothing either.
             PressHandlers::None => Ok(Some(Delivery::Pointer)),
-            // It runs its own handler, so the press is not the same press.
+            // A handler runs on one of the two presses, so they are not the same
+            // press.
             PressHandlers::Present => Ok(None),
-            // Without the listener list the link cannot be shown equivalent.
+            // Without both listener lists the two presses cannot be shown
+            // equivalent.
             PressHandlers::Unknown => Err(format!(
-                "Cannot confirm that the link covering '{}' at the click point opens the same page without running a press handler of its own, so the click was refused: the browser did not report the link's event listeners.",
+                "Cannot confirm that the link covering '{}' at the click point opens the same page without running a press handler of its own, so the click was refused: the browser did not report the event listeners of the press.",
                 target
             )),
         };
@@ -750,6 +756,24 @@ pub(crate) async fn press_handlers_along_chain(
     let verdict = press_chain_handlers(client, session, &chain).await;
     release_object(client, session, &chain).await;
     verdict
+}
+
+/// Whether a press on either of two nodes would run page code: the press the
+/// agent asked for and the press it would get instead. A handler on the first
+/// path already settles it, so the second is read only when the first is quiet or
+/// unread.
+async fn press_handlers_on_both_paths(
+    client: &CdpClient,
+    session: &str,
+    first: &str,
+    second: &str,
+) -> PressHandlers {
+    let first_verdict = press_handlers_along_chain(client, session, first).await;
+    if first_verdict == PressHandlers::Present {
+        return PressHandlers::Present;
+    }
+    let second_verdict = press_handlers_along_chain(client, session, second).await;
+    worse_press_handlers(first_verdict, second_verdict)
 }
 
 /// The ancestors a press on `object_id` bubbles through, read in the isolated
@@ -970,6 +994,17 @@ async fn document_window_press_handlers(
     handlers
 }
 
+/// The worse of two listener verdicts: a handler on either press path makes the
+/// two presses differ, and an answer the browser did not report leaves them
+/// unproven.
+pub(crate) fn worse_press_handlers(first: PressHandlers, second: PressHandlers) -> PressHandlers {
+    match (first, second) {
+        (PressHandlers::Present, _) | (_, PressHandlers::Present) => PressHandlers::Present,
+        (PressHandlers::Unknown, _) | (_, PressHandlers::Unknown) => PressHandlers::Unknown,
+        (PressHandlers::None, PressHandlers::None) => PressHandlers::None,
+    }
+}
+
 /// Whether `object_id`, a link the comparator accepted, runs a press handler of
 /// its own. Only a reported, well-formed listener list without a press handler
 /// counts as `None`: a failed command or an unexpected reply is `Unknown`, so
@@ -1025,7 +1060,9 @@ const HIT_INSIDE_OVERLAY_JS: &str = r#"function(overlay) {
 /// accepted overlay link. The node must still sit inside that link, and neither
 /// it nor any ancestor the press bubbles through may run a press handler, so a
 /// listener on a child of the link or above it refuses the equivalence exactly
-/// as one on the link itself does.
+/// as one on the link itself does. The covered element's own path is inspected
+/// too: the press the agent asked for starts there, and a handler on it or above
+/// it runs on one of the two presses and not the other.
 ///
 /// The path is enumerated in an isolated world, so page-overridable tree
 /// accessors cannot hide the link or an ancestor, and each node's listeners are
@@ -1040,6 +1077,7 @@ pub(crate) async fn overlay_hit_press_handlers(
     target: &str,
     hit_backend_node_id: i64,
     overlay_backend_node_id: i64,
+    covered_backend_node_id: i64,
 ) -> Result<PressHandlers, String> {
     let tree = frame_tree(client, session).await?;
     let frame = root_frame_id(&tree)
@@ -1060,7 +1098,13 @@ pub(crate) async fn overlay_hit_press_handlers(
         release_object(client, session, &hit).await;
         return Err(overlay_hit_unconfirmed(target));
     }
-    let handlers = press_handlers_along_chain(client, session, &hit).await;
+    let Some(covered) = resolve_in_context(client, session, covered_backend_node_id, context).await
+    else {
+        release_object(client, session, &hit).await;
+        return Err(overlay_hit_unconfirmed(target));
+    };
+    let handlers = press_handlers_on_both_paths(client, session, &hit, &covered).await;
+    release_object(client, session, &covered).await;
     release_object(client, session, &hit).await;
     Ok(handlers)
 }
@@ -1321,9 +1365,16 @@ pub(crate) const SAME_DESTINATION_JS: &str = r#"
 /// element, so the cover belongs to the control rather than to a banner, dialog
 /// or unrelated link. Only a native checkbox or radio takes an activation that
 /// the cover can stand in for, the cover must be drawn in the control's own
-/// tree, and the container must not be the page itself.
+/// tree, and the container must not be the page itself. A role counts as another
+/// control only when the role takes the press itself, so the `radiogroup`, group
+/// or landmark a radio is routinely drawn inside is not one.
 const DRAWN_FACE_JS: &str = r#"
-    const OTHER_CONTROL = 'a[href], area[href], button, input, select, textarea, summary, details, iframe, embed, object, [role], [onclick], [tabindex]:not([tabindex="-1"]), video[controls], audio[controls], [contenteditable=""], [contenteditable="true"]';
+    // A role only makes its element another control when the role itself takes
+    // the press. A landmark, a group or `presentation` is not one: a radio is
+    // routinely wrapped in `role="radiogroup"`, and that group is part of how
+    // the control is drawn, so it cannot be what the press reaches instead.
+    const CONTROL_ROLES = ['button', 'checkbox', 'combobox', 'gridcell', 'link', 'listbox', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option', 'radio', 'scrollbar', 'searchbox', 'slider', 'spinbutton', 'switch', 'tab', 'textbox', 'treeitem'].map((role) => '[role~="' + role + '"]').join(', ');
+    const OTHER_CONTROL = 'a[href], area[href], button, input, select, textarea, summary, details, iframe, embed, object, ' + CONTROL_ROLES + ', [onclick], [tabindex]:not([tabindex="-1"]), video[controls], audio[controls], [contenteditable=""], [contenteditable="true"]';
     const isOtherControl = (n) => Boolean(n && n.nodeType === 1 && n.matches && n.matches(OTHER_CONTROL)) || Boolean(n && typeof n.onclick === 'function');
     const isCustomElement = (n) => Boolean(n && n.nodeType === 1 && n.localName && n.localName.includes('-'));
     // A page-level backdrop is not a control's own face: only a container local
@@ -1942,12 +1993,13 @@ if (failures > 0) process.exitCode = 1;
     }
 
     /// A mock browser for `node_activates_ref`: the relation answers with
-    /// `verdict`, and the press path holds one node per entry in `listeners`,
-    /// each with its own `DOMDebugger.getEventListeners` answer. The path is read
-    /// as the isolated `chain` array; node `i` is `isolated-i` in that world and
-    /// `main-<backend>` in the page world, so a test can see which world served
+    /// `verdict`, and the press path that starts on the receiver holds one node
+    /// per entry in `listeners`, each with its own
+    /// `DOMDebugger.getEventListeners` answer. The path is read as the isolated
+    /// chain array; its node `i` is `isolated-i` in that world and
+    /// `main-<200 + i>` in the page world, so a test can see which world served
     /// each call. Nodes are numbered deeply enough to show an ancestor above the
-    /// face's own container.
+    /// face's own container. The covered link's own path is all quiet.
     async fn press_chain_check(
         verdict: Value,
         listeners: Vec<Result<Value, String>>,
@@ -1955,7 +2007,7 @@ if (failures > 0) process.exitCode = 1;
         Result<Option<Delivery>, String>,
         std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
     ) {
-        press_chain_check_with_window(verdict, listeners, None).await
+        press_chain_check_full(verdict, listeners, None, None).await
     }
 
     /// [`press_chain_check`] where the path ends on a document, whose window
@@ -1969,9 +2021,31 @@ if (failures > 0) process.exitCode = 1;
         Result<Option<Delivery>, String>,
         std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
     ) {
+        press_chain_check_full(verdict, listeners, None, window).await
+    }
+
+    /// [`press_chain_check_with_window`] where the covered link's own path holds
+    /// one node per entry in `covered`, with the same answers as the receiver's
+    /// path: node `i` there is `max_covered-i` and `main-<300 + i>`. `None`
+    /// keeps that path as long as the receiver's and quiet, so a test names only
+    /// the path it is about.
+    async fn press_chain_check_full(
+        verdict: Value,
+        listeners: Vec<Result<Value, String>>,
+        covered: Option<Vec<Result<Value, String>>>,
+        window: Option<(Value, Result<Value, String>)>,
+    ) -> (
+        Result<Option<Delivery>, String>,
+        std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    ) {
         let count = listeners.len();
         let listeners = std::sync::Arc::new(listeners);
+        let covered_count = covered.as_ref().map(Vec::len).unwrap_or(count);
+        let covered = std::sync::Arc::new(covered);
         let window = std::sync::Arc::new(window);
+        // The receiver's chain is read from the receiver handle, the covered
+        // link's from the ref handle, so each walk gets its own nodes.
+        let quiet = || Ok(serde_json::json!({ "listeners": [] }));
         let (client, calls) = crate::native::test_support::mock_cdp(move |request| {
             let params = &request["params"];
             match request["method"].as_str().unwrap_or_default() {
@@ -2001,37 +2075,52 @@ if (failures > 0) process.exitCode = 1;
                             None => Err("the window was read for a non-document".to_string()),
                         };
                     }
+                    let chain = params["objectId"].as_str().unwrap_or_default();
+                    let covered_chain = chain == "chain-covered";
                     if params["returnByValue"] == true {
-                        return Ok(
-                            serde_json::json!({ "result": { "type": "number", "value": count } }),
-                        );
+                        let length = if covered_chain { covered_count } else { count };
+                        return Ok(serde_json::json!({
+                            "result": { "type": "number", "value": length }
+                        }));
                     }
                     if params["arguments"]
                         .as_array()
                         .is_some_and(|arguments| !arguments.is_empty())
                     {
                         let index = params["arguments"][0]["value"].as_u64().unwrap_or_default();
+                        let prefix = if covered_chain { "max_covered" } else { "isolated" };
                         return Ok(serde_json::json!({
                             "result": {
                                 "type": "object",
                                 "subtype": "node",
-                                "objectId": format!("isolated-{index}"),
+                                "objectId": format!("{prefix}-{index}"),
                             }
                         }));
                     }
+                    let handle = if chain == "node-42" {
+                        "chain-covered"
+                    } else {
+                        "chain"
+                    };
                     Ok(serde_json::json!({
-                        "result": { "type": "object", "subtype": "array", "className": "Array", "objectId": "chain" }
+                        "result": { "type": "object", "subtype": "array", "className": "Array", "objectId": handle }
                     }))
                 }
                 "DOM.describeNode" => {
                     let object = params["objectId"].as_str().unwrap_or_default();
-                    let index: i64 = object.trim_start_matches("isolated-").parse().unwrap_or(-1);
-                    if window.is_some() && index + 1 == count as i64 {
+                    let (base, length) = if object.starts_with("max_covered-") {
+                        (300, covered_count)
+                    } else {
+                        (200, count)
+                    };
+                    let prefix = if base == 300 { "max_covered-" } else { "isolated-" };
+                    let index: i64 = object.trim_start_matches(prefix).parse().unwrap_or(-1);
+                    if window.is_some() && index + 1 == length as i64 {
                         return Ok(serde_json::json!({
-                            "node": { "backendNodeId": 200 + index, "nodeType": DOCUMENT_NODE }
+                            "node": { "backendNodeId": base + index, "nodeType": DOCUMENT_NODE }
                         }));
                     }
-                    Ok(serde_json::json!({ "node": { "backendNodeId": 200 + index } }))
+                    Ok(serde_json::json!({ "node": { "backendNodeId": base + index } }))
                 }
                 "DOMDebugger.getEventListeners" => {
                     let object = params["objectId"].as_str().unwrap_or_default();
@@ -2041,11 +2130,23 @@ if (failures > 0) process.exitCode = 1;
                             None => Err("an unexpected window was inspected".to_string()),
                         };
                     }
-                    let index = object
+                    let backend = object
                         .trim_start_matches("main-")
                         .parse::<i64>()
-                        .unwrap_or(-1)
-                        - 200;
+                        .unwrap_or(-1);
+                    if backend >= 300 {
+                        let index = backend - 300;
+                        return match covered.as_ref() {
+                            Some(list) => list
+                                .get(usize::try_from(index).unwrap_or(usize::MAX))
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    Err("an unexpected covered node was inspected".to_string())
+                                }),
+                            None => quiet(),
+                        };
+                    }
+                    let index = backend - 200;
                     listeners
                         .get(usize::try_from(index).unwrap_or(usize::MAX))
                         .cloned()
@@ -2095,29 +2196,43 @@ if (failures > 0) process.exitCode = 1;
         .await;
         assert_eq!(delivery, Ok(Some(Delivery::Pointer)));
         let calls = calls.lock().unwrap();
-        // Every node on the path is inspected, and each listener read runs on the
-        // page-world handle rather than the isolated world's wrapper, which would
-        // hide the page's handlers.
+        // Every node on both paths is inspected: the node the press lands on
+        // inside the overlay with the overlay and its ancestors, then the covered
+        // link and its ancestors. Each listener read runs on the page-world
+        // handle rather than the isolated world's wrapper, which would hide the
+        // page's handlers.
         let inspected: Vec<&Value> = calls
             .iter()
             .filter(|call| call["method"] == "DOMDebugger.getEventListeners")
             .collect();
-        assert_eq!(inspected.len(), 3, "the child, the link and the document");
-        for (index, call) in inspected.iter().enumerate() {
+        assert_eq!(
+            inspected.len(),
+            6,
+            "the child, the link and the document, then the covered link and its path"
+        );
+        let expected = [200, 201, 202, 300, 301, 302];
+        for (call, backend) in inspected.iter().zip(expected) {
             assert_eq!(
                 call["params"]["objectId"],
-                format!("main-{}", 200 + index),
+                format!("main-{backend}"),
                 "the listener read uses the page world"
             );
         }
-        // The path is enumerated in the isolated world, one describe per node.
+        // The paths are enumerated in the isolated world, one describe per node.
         let described: Vec<&Value> = calls
             .iter()
             .filter(|call| call["method"] == "DOM.describeNode")
             .collect();
-        assert_eq!(described.len(), 3);
-        for (index, call) in described.iter().enumerate() {
-            assert_eq!(call["params"]["objectId"], format!("isolated-{index}"));
+        assert_eq!(described.len(), 6);
+        for (call, node) in described.iter().zip([
+            "isolated-0",
+            "isolated-1",
+            "isolated-2",
+            "max_covered-0",
+            "max_covered-1",
+            "max_covered-2",
+        ]) {
+            assert_eq!(call["params"]["objectId"], node);
         }
         // Each isolated node is resolved into the page world: those resolutions
         // name no isolated context.
@@ -2126,9 +2241,9 @@ if (failures > 0) process.exitCode = 1;
             .filter(|call| call["method"] == "DOM.resolveNode")
             .filter(|call| call["params"].get("executionContextId").is_none())
             .collect();
-        assert_eq!(page_world.len(), 3);
-        for (index, call) in page_world.iter().enumerate() {
-            assert_eq!(call["params"]["backendNodeId"], 200 + index as i64);
+        assert_eq!(page_world.len(), 6);
+        for (call, backend) in page_world.iter().zip(expected) {
+            assert_eq!(call["params"]["backendNodeId"], backend as i64);
         }
         // One relation call, which answers with the covering link itself.
         let relations: Vec<&Value> = calls
@@ -2182,11 +2297,60 @@ if (failures > 0) process.exitCode = 1;
             .await;
             let error = delivery.expect_err("an unverified covering link is refused");
             assert!(
-                error.contains("did not report the link's event listeners"),
+                error.contains("did not report the event listeners of the press"),
                 "{error}"
             );
             assert!(error.contains("a#ref"), "{error}");
         }
+    }
+
+    #[tokio::test]
+    async fn campaign_click_overlay_listener_check_reads_the_covered_links_own_path() {
+        // The press the agent asked for starts on the covered link, so a handler
+        // added with `addEventListener` there runs on that press and not on the
+        // press the overlay receives. The comparator's inline attribute check
+        // cannot see it, so the covered link's own path is inspected too.
+        let quiet_overlay = || {
+            vec![
+                Ok(serde_json::json!({ "listeners": [] })),
+                Ok(serde_json::json!({ "listeners": [] })),
+                Ok(serde_json::json!({ "listeners": [] })),
+            ]
+        };
+        let (delivery, _) = press_chain_check_full(
+            covering_link(),
+            quiet_overlay(),
+            Some(quiet_overlay()),
+            None,
+        )
+        .await;
+        assert_eq!(delivery, Ok(Some(Delivery::Pointer)));
+
+        // A handler on the covered link itself, and one on an ancestor above it,
+        // both refuse the equivalence: neither would run on the overlay's press.
+        for position in [0, 1] {
+            let mut covered = quiet_overlay();
+            covered[position] = Ok(serde_json::json!({ "listeners": [reported("click")] }));
+            let (delivery, _) =
+                press_chain_check_full(covering_link(), quiet_overlay(), Some(covered), None).await;
+            assert_eq!(
+                delivery,
+                Ok(None),
+                "a click handler at position {position} of the covered path refuses the press"
+            );
+        }
+
+        // A covered path the browser does not report leaves the two presses
+        // unproven, so the click is refused with a reason rather than accepted.
+        let mut unreported = quiet_overlay();
+        unreported[0] = Ok(serde_json::json!({}));
+        let (delivery, _) =
+            press_chain_check_full(covering_link(), quiet_overlay(), Some(unreported), None).await;
+        let error = delivery.expect_err("an unverified covered path refuses the overlay");
+        assert!(
+            error.contains("did not report the event listeners of the press"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -2281,14 +2445,15 @@ if (failures > 0) process.exitCode = 1;
         assert_eq!(delivery, Ok(Some(Delivery::Pointer)));
         {
             let calls = calls.lock().unwrap();
-            // The window is named from the document's page-world handle, and its
+            // The window is named from each document's page-world handle, and its
             // listeners are read on that page-world window.
             let named: Vec<&Value> = calls
                 .iter()
                 .filter(|call| call["params"]["functionDeclaration"] == DOCUMENT_WINDOW_JS)
                 .collect();
-            assert_eq!(named.len(), 1);
+            assert_eq!(named.len(), 2, "both paths end on the document");
             assert_eq!(named[0]["params"]["objectId"], "main-202");
+            assert_eq!(named[1]["params"]["objectId"], "main-302");
             assert!(calls.iter().any(|call| {
                 call["method"] == "DOMDebugger.getEventListeners"
                     && call["params"]["objectId"] == "page-window"
@@ -2414,7 +2579,7 @@ if (failures > 0) process.exitCode = 1;
         assert!(js.contains("cover.closest('label')"));
         assert!(js.contains("smallest === cover"));
         assert!(js.contains("for (const node of smallest.querySelectorAll('*'))"));
-        // The face must be drawn in the control's own tree, the container must
+        // A face must be drawn in the control's own tree, the container must
         // be local to the control, and another tree's control inside the
         // container keeps the point for itself.
         assert!(js.contains("if (cover.getRootNode() !== control.getRootNode()) return false;"));
@@ -2424,6 +2589,35 @@ if (failures > 0) process.exitCode = 1;
         assert!(js.contains("n.localName.includes('-')"));
         // The element relation never turns a press into a key activation.
         assert!(!Relation::Element.source().contains("'keyboard'"));
+    }
+
+    #[test]
+    fn campaign_click_drawn_face_counts_only_roles_that_take_the_press() {
+        // A radio is drawn inside `role="radiogroup"`, `group` or a landmark, so
+        // a bare `[role]` in the control list refuses the very markup the rule
+        // exists for. Only a widget role takes the press the face would stand in
+        // for, and each one is matched as a token so `role="checkbox switch"`
+        // still counts.
+        let js = Relation::FormControl.source();
+        assert!(!js.contains(", [role],"));
+        assert!(js.contains("'[role~=\"' + role + '\"]'"));
+        for role in [
+            "button", "checkbox", "radio", "switch", "slider", "link", "textbox",
+        ] {
+            assert!(js.contains(&format!("'{role}'")), "{role}");
+        }
+        for grouping in [
+            "radiogroup",
+            "group",
+            "presentation",
+            "none",
+            "region",
+            "main",
+        ] {
+            assert!(!js.contains(&format!("'{grouping}'")), "{grouping}");
+        }
+        assert!(js.contains("const OTHER_CONTROL = 'a[href], area[href], button"));
+        assert!(js.contains("+ CONTROL_ROLES +"));
     }
 
     #[test]
