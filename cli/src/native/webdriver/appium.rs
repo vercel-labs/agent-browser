@@ -17,6 +17,10 @@ pub struct AppiumManager {
     appium_process: Option<Child>,
     /// The server's pipes, read so a chatty server cannot block on a full pipe.
     output: Option<ChildOutput>,
+    /// Whether `has_exited` already collected the server's exit status. An
+    /// unreaped child still holds its pid, so only then is the pid, and the
+    /// process group id that follows it, still ours to signal.
+    server_reaped: bool,
     pub device_udid: Option<String>,
 }
 
@@ -38,6 +42,7 @@ impl AppiumManager {
                 Self {
                     appium_process: None,
                     output: None,
+                    server_reaped: false,
                     device_udid: device_udid.map(String::from),
                 },
                 endpoint,
@@ -48,6 +53,7 @@ impl AppiumManager {
         let mut manager = Self {
             appium_process: Some(child),
             output: Some(output),
+            server_reaped: false,
             device_udid: device_udid.map(String::from),
         };
         if let Err(error) = WebDriverClient::wait_until_ready(&endpoint, startup_timeout).await {
@@ -141,9 +147,16 @@ impl AppiumManager {
     }
 
     /// Stops the server this manager started and every process it spawned, so
-    /// nothing keeps port 4723 bound after the manager goes away.
+    /// nothing keeps port 4723 bound after the manager goes away. A server
+    /// `has_exited` already reaped is only dropped: its pid may belong to
+    /// another process by now, so signalling its old process group could kill
+    /// something unrelated.
     fn kill_process(&mut self) {
         if let Some(mut child) = self.appium_process.take() {
+            if self.server_reaped {
+                let _ = child.wait();
+                return;
+            }
             browser_process::kill_process_tree(&mut child);
         }
     }
@@ -159,9 +172,20 @@ impl AppiumManager {
     }
 
     /// Whether the Appium server this manager started has exited. An attached server is never ours.
+    /// Collecting the exit status reaps the child, so teardown stops signalling
+    /// its process group from then on.
     pub fn has_exited(&mut self) -> bool {
+        if self.server_reaped {
+            return true;
+        }
         match self.appium_process.as_mut() {
-            Some(child) => matches!(child.try_wait(), Ok(Some(_))),
+            Some(child) => match child.try_wait() {
+                Ok(Some(_)) => {
+                    self.server_reaped = true;
+                    true
+                }
+                Ok(None) | Err(_) => false,
+            },
             None => false,
         }
     }
@@ -256,6 +280,7 @@ mod tests {
         AppiumManager {
             appium_process: Some(child),
             output: Some(output),
+            server_reaped: false,
             device_udid: None,
         }
     }
@@ -348,5 +373,41 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(!manager.owns_process());
+    }
+
+    /// `has_exited` reaps the server, and a reaped pid can be handed to another
+    /// process, so teardown must never signal the old process group. The
+    /// background sleep stands in for whatever is still in that group: it keeps
+    /// the group alive, and signalling it would be the stale-pid kill.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn teardown_does_not_signal_the_group_of_a_reaped_server() {
+        let mut manager = stub_manager("sleep 30 & echo $!; sleep 0.2");
+        let leftover: i32 = first_output_line(&manager)
+            .await
+            .parse()
+            .expect("the stub server prints its child pid");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !manager.has_exited() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the stub server never exited"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        manager.kill_process();
+
+        // Give the process group time to receive a signal it should never get.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            assert!(
+                unsafe { libc::kill(leftover, 0) } == 0,
+                "teardown signalled the process group of a server it had already reaped"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        unsafe { libc::kill(leftover, libc::SIGKILL) };
     }
 }
