@@ -1313,6 +1313,7 @@ mod tests {
                 secure: true,
                 session: true,
                 same_site: Some("Lax".to_string()),
+                partition_key: None,
             }],
             origins: vec![OriginStorage {
                 origin: "https://example.com".to_string(),

@@ -91,6 +91,7 @@ fn bidi_cookie_to_state(cookie: &Value) -> Cookie {
         secure: cookie["secure"].as_bool().unwrap_or(false),
         session: expiry.is_none(),
         same_site: cookie.get("sameSite").and_then(same_site_to_state),
+        partition_key: None,
     }
 }
 
@@ -1204,6 +1205,7 @@ mod tests {
             secure: false,
             session: true,
             same_site: None,
+            partition_key: None,
         };
         let params = state_cookie_to_bidi(&cookie);
         assert!(params.get("expiry").is_none());
