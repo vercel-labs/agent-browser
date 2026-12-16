@@ -2555,9 +2555,125 @@ fn looks_like_email(value: &str) -> bool {
             .is_some_and(|(user, host)| !user.is_empty() && host.contains('.'))
 }
 
+/// Whether a recorded key names a credential: a value a hint, an MCP response
+/// or a model transcript must never carry, whatever the site called it. A
+/// recorded body or query can hold a session or API token under a key the PII
+/// list does not know, and reaching a hint is enough to leak it.
+pub(crate) fn is_credential_param_name(name: &str) -> bool {
+    const CREDENTIAL: &[&str] = &[
+        "token",
+        "tokens",
+        "secret",
+        "clientsecret",
+        "appsecret",
+        "secretkey",
+        "password",
+        "passwd",
+        "pwd",
+        "passphrase",
+        "apikey",
+        "accesskey",
+        "privatekey",
+        "key",
+        "keys",
+        "auth",
+        "authorization",
+        "authorisation",
+        "authentication",
+        "authn",
+        "authz",
+        "bearer",
+        "jwt",
+        "oauth",
+        "credential",
+        "credentials",
+        "session",
+        "sessionid",
+        "sid",
+        "cookie",
+        "csrf",
+        "xsrf",
+        "csrftoken",
+        "nonce",
+        "signature",
+        "sig",
+        "hmac",
+        "otp",
+        "totp",
+        "pin",
+        "mfa",
+    ];
+    let tokens = param_name_tokens(name);
+    if tokens.is_empty() {
+        return false;
+    }
+    let joined = tokens.join("_");
+    let compact = tokens.join("");
+    CREDENTIAL.contains(&joined.as_str())
+        || CREDENTIAL.contains(&compact.as_str())
+        || tokens.iter().any(|t| CREDENTIAL.contains(&t.as_str()))
+}
+
+/// A value shaped like a credential, whatever its key is called: an auth
+/// scheme, a known token prefix, or a long opaque run of key material.
+fn looks_like_credential(value: &str) -> bool {
+    let trimmed = value.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    const PREFIXES: &[&str] = &[
+        "bearer ",
+        "basic ",
+        "token ",
+        "digest ",
+        "apikey ",
+        "api-key ",
+        "sk_",
+        "sk-",
+        "rk_",
+        "pk_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "akia",
+        "asia",
+        "eyj",
+    ];
+    if PREFIXES.iter().any(|prefix| lower.starts_with(prefix)) {
+        return true;
+    }
+    // A short value with no key or URL punctuation is a word, not key material.
+    let opaque = trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '+' | '/' | '='));
+    if trimmed.len() < 12 || !opaque {
+        return false;
+    }
+    let digits = trimmed.chars().filter(char::is_ascii_digit).count();
+    let upper = trimmed.chars().any(|c| c.is_ascii_uppercase());
+    let alpha = trimmed.chars().any(|c| c.is_ascii_lowercase());
+    // Long key material carries digits: an opaque id of 32 or more characters,
+    // or a mixed-case secret of 20 or more.
+    (trimmed.len() >= 32 && digits > 0) || (trimmed.len() >= 20 && digits >= 4 && upper && alpha)
+}
+
+/// Whether a recorded key and value must not be shown: a personal or
+/// credential-shaped key, or a value that looks like an address or key
+/// material, whatever the key is called.
+pub(crate) fn hides_pair(name: &str, value: &str) -> bool {
+    is_pii_param_name(name)
+        || looks_like_email(value)
+        || is_credential_param_name(name)
+        || looks_like_credential(value)
+}
+
 /// Whether a recorded example must not be shown for this param.
 fn hides_example(name: &str, example: &str) -> bool {
-    is_pii_param_name(name) || looks_like_email(example)
+    hides_pair(name, example)
 }
 
 /// The recorded example a hint or an error may show, if any.
@@ -2672,8 +2788,7 @@ fn fixed_request_inputs(req: &Request) -> Map<String, Value> {
             || v.is_empty()
             || v.len() > 40
             || v.contains("{{")
-            || is_pii_param_name(k)
-            || looks_like_email(&v)
+            || hides_pair(k, &v)
         {
             return;
         }
@@ -4887,6 +5002,88 @@ mod tests {
         );
         // The flow keeps the recorded URL, since the run sends it.
         assert!(flow.start_url.contains("alice@example.com"));
+    }
+
+    #[test]
+    fn a_hint_never_carries_credential_keys_or_key_material() {
+        let flow = flow_of(json!({
+            "name": "checkout",
+            "origin": "a.test",
+            "output": "s2r1",
+            "startUrl": "https://a.test/checkout?access_token=abc123&store=lima",
+            "params": [
+                { "name": "api_key", "example": "k-7" },
+                { "name": "q", "example": "kettle" },
+                { "name": "session", "example": "zz9" },
+                // A benign name with a token-shaped value is still a credential.
+                { "name": "ref", "example": "sk_live_51H8xQ2eZvKYlo2C" },
+            ],
+            "writes": [
+                { "id": "s1r1", "method": "POST", "url": "https://a.test/api/cart?token=abc123&page=2", "kind": "explicit", "step": 1 },
+            ],
+            "steps": [
+                { "seq": 1, "command": { "action": "click" }, "requests": [{
+                    "id": "s1r1", "method": "POST", "url": "https://a.test/api/cart?token=abc123&page=2",
+                    "body": "{\"qty\":2,\"token\":\"abc123\"}",
+                    "expect": { "status": 200, "mime": "application/json", "signature": {}, "bytes": 2 },
+                }] },
+                { "seq": 2, "command": { "action": "click" }, "requests": [{
+                    "id": "s2r1", "method": "GET", "url": "https://a.test/api/order?page=2&api_key=k-7",
+                    "expect": { "status": 200, "mime": "application/json", "signature": {}, "bytes": 2 },
+                }] },
+            ],
+        }));
+        let stored = StoredFlow {
+            dir_origin: "a.test".to_string(),
+            flow: flow.clone(),
+        };
+        let summary = flow_summary(&stored);
+
+        // Examples and schema descriptions hide a credential key or value.
+        assert_eq!(summary["examples"]["api_key"], "<value>");
+        assert_eq!(summary["examples"]["session"], "<value>");
+        assert_eq!(summary["examples"]["ref"], "<value>");
+        assert_eq!(summary["examples"]["q"], "kettle");
+        assert_eq!(
+            input_schema(&flow)["properties"]["api_key"]["description"],
+            "Recorded value hidden; omit to reuse it or pass your own"
+        );
+        assert_eq!(
+            summary["paramLabels"]["api_key"],
+            "recorded value hidden; omit to reuse it or pass your own"
+        );
+
+        // URLs a hint shows mask a credential query value, and keep the rest.
+        assert_eq!(
+            summary["recordedOn"],
+            "https://a.test/checkout?access_token=<value>&store=lima"
+        );
+        assert_eq!(
+            summary["writes"][0]["url"],
+            "https://a.test/api/cart?token=<value>&page=2"
+        );
+
+        // Fixed inputs of a read and of a write drop the credential pairs.
+        assert_eq!(summary["fixedInputs"]["page"], "2");
+        assert!(!summary["fixedInputs"]
+            .as_object()
+            .unwrap()
+            .contains_key("api_key"));
+        assert_eq!(summary["writes"][0]["fixedInputs"]["qty"], "2");
+        assert!(!summary["writes"][0]["fixedInputs"]
+            .as_object()
+            .unwrap()
+            .contains_key("token"));
+
+        // Nor does any of it reach the rendered hint or the flow file's text.
+        let hint = crate::output::format_flow_hint(&json!({ "flows": [summary] })).unwrap();
+        for secret in ["abc123", "k-7", "zz9", "sk_live_51H8xQ2eZvKYlo2C"] {
+            assert!(!hint.contains(secret), "{secret} in {hint}");
+        }
+        assert!(hint.contains("store=lima"), "{hint}");
+        assert!(hint.contains("page=2"), "{hint}");
+        // The flow keeps what it must send, so a run still sends the token.
+        assert!(flow.start_url.contains("abc123"));
     }
 
     #[test]
@@ -12086,6 +12283,50 @@ mod tests {
                 !fixed_request_inputs(&req).contains_key("note"),
                 "email-shaped value skipped"
             );
+        }
+
+        #[test]
+        fn fixed_request_inputs_drops_credential_shaped_keys_and_values() {
+            let mut req: Request = serde_json::from_value(json!({
+                "id": "s1r1",
+                "method": "POST",
+                "url": "https://shop.test/api/order?limit=20&access_token=abc123&session=zz9&api_key=k-7&page=2",
+                "body": r#"{"id":"kettle","qty":1,"token":"abc123","apiKey":"k-7","authorization":"Bearer eyJhbGciOiJIUzI1NiJ9.x.y","refresh_token":"7c9f1e","method":"standard"}"#,
+                "expect": { "status": 200, "bytes": 40, "signature": null }
+            }))
+            .unwrap();
+            let fixed = fixed_request_inputs(&req);
+            assert_eq!(fixed.get("id").and_then(Value::as_str), Some("kettle"));
+            assert_eq!(fixed.get("qty").and_then(Value::as_str), Some("1"));
+            assert_eq!(
+                fixed.get("method").and_then(Value::as_str),
+                Some("standard")
+            );
+            assert_eq!(fixed.get("limit").and_then(Value::as_str), Some("20"));
+            assert_eq!(fixed.get("page").and_then(Value::as_str), Some("2"));
+            for key in [
+                "access_token",
+                "session",
+                "api_key",
+                "token",
+                "apiKey",
+                "authorization",
+                "refresh_token",
+            ] {
+                assert!(!fixed.contains_key(key), "credential key {key} skipped");
+            }
+            let printed = Value::Object(fixed.clone()).to_string();
+            assert!(!printed.contains("abc123"), "{printed}");
+            assert!(!printed.contains("zz9"), "{printed}");
+            // A value shaped like key material is dropped whatever its key says.
+            req.body = Some(
+                r#"{"note":"sk_live_51H8xQ2eZvKYlo2C","label":"kettle","ref":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig"}"#
+                    .to_string(),
+            );
+            let fixed = fixed_request_inputs(&req);
+            assert!(!fixed.contains_key("note"), "token-shaped value skipped");
+            assert!(!fixed.contains_key("ref"), "JWT-shaped value skipped");
+            assert_eq!(fixed.get("label").and_then(Value::as_str), Some("kettle"));
         }
     }
 }

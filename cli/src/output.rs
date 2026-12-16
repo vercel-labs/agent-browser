@@ -813,11 +813,13 @@ pub(crate) fn format_flow_hint(data: &serde_json::Value) -> Option<String> {
             let pairs: Vec<String> = fixed
                 .iter()
                 .filter_map(|(k, v)| {
-                    Some(format!(
-                        "{}={}",
-                        hint_text(k, 32),
-                        hint_text(v.as_str()?, 40)
-                    ))
+                    let value = v.as_str()?;
+                    // A hint carries no credential, even one a summary handed
+                    // over unredacted.
+                    if crate::native::flow::hides_pair(k, value) {
+                        return None;
+                    }
+                    Some(format!("{}={}", hint_text(k, 32), hint_text(value, 40)))
                 })
                 .collect();
             if !pairs.is_empty() {
@@ -833,11 +835,11 @@ pub(crate) fn format_flow_hint(data: &serde_json::Value) -> Option<String> {
                         .map(|m| {
                             m.iter()
                                 .filter_map(|(k, v)| {
-                                    Some(format!(
-                                        "{}={}",
-                                        hint_text(k, 32),
-                                        hint_text(v.as_str()?, 40)
-                                    ))
+                                    let value = v.as_str()?;
+                                    if crate::native::flow::hides_pair(k, value) {
+                                        return None;
+                                    }
+                                    Some(format!("{}={}", hint_text(k, 32), hint_text(value, 40)))
                                 })
                                 .collect()
                         })
@@ -8946,6 +8948,37 @@ hydration: -  phases: 0  hydratedComponents: 0"
             "{hint}"
         );
         assert!(hint.contains("--allow-write s3r1,s15r1"), "{hint}");
+    }
+
+    #[test]
+    fn flow_hint_drops_a_credential_a_summary_hands_over_unredacted() {
+        let hint = super::format_flow_hint(&json!({
+            "flows": [{
+                "name": "checkout-order",
+                "examples": {},
+                "fixedInputs": {
+                    "limit": "20",
+                    "access_token": "abc123",
+                    "note": "sk_live_51H8xQ2eZvKYlo2C"
+                },
+                "writes": [{
+                    "id": "s3r1",
+                    "method": "POST",
+                    "url": "https://shop.test/api/cart/add",
+                    "fixedInputs": { "qty": "1", "session": "zz9" }
+                }],
+                "verifiedAt": null,
+                "lastFailedAt": null
+            }]
+        }))
+        .unwrap();
+        assert!(hint.contains("fixed inputs: limit=20"), "{hint}");
+        assert!(hint.contains("qty=1"), "{hint}");
+        for secret in ["abc123", "sk_live_51H8xQ2eZvKYlo2C", "zz9"] {
+            assert!(!hint.contains(secret), "{secret} in {hint}");
+        }
+        assert!(!hint.contains("access_token="), "{hint}");
+        assert!(!hint.contains("session="), "{hint}");
     }
 
     #[test]
