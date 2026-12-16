@@ -8,10 +8,12 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Map, Value};
 
 use super::actions::HarEntry;
+use slots::Field;
 
 mod hint;
 mod hosts;
 pub mod http;
+mod jar;
 #[cfg(test)]
 mod memory;
 mod model;
@@ -23,6 +25,7 @@ mod recorder;
 pub(crate) use recorder::stable_command;
 pub mod replay;
 mod send;
+mod slots;
 mod template;
 
 pub use hint::*;
@@ -64,6 +67,16 @@ enum HeaderClass {
     /// Set by the browser itself; saved, but not sent by an in-page fetch.
     BrowserSet,
     Kept,
+}
+
+/// The slot a header value is written in. A header that carries a URL holds
+/// percent-encoded text, so its placeholders bind the way a URL's do.
+fn header_slot(lower: &str) -> Slot {
+    if matches!(lower, "referer" | "origin") {
+        Slot::Url
+    } else {
+        Slot::Raw
+    }
 }
 
 fn classify_header(name: &str) -> HeaderClass {
@@ -143,6 +156,20 @@ fn signature_at(v: &Value, depth: usize) -> Value {
         },
         other => json!({ "scalar": type_name(other) }),
     }
+}
+
+/// The `ok`/`success` booleans a recorded body reports as `true` at its root.
+/// A recorded `false` says the call failed, so it is never kept as an expected
+/// value.
+fn ok_flags(body: &Value) -> Vec<(String, bool)> {
+    let Some(map) = body.as_object() else {
+        return Vec::new();
+    };
+    ["ok", "success"]
+        .iter()
+        .filter(|key| map.get(**key).and_then(Value::as_bool) == Some(true))
+        .map(|key| (key.to_string(), true))
+        .collect()
 }
 
 fn signature_type(sig: &Value) -> &str {
@@ -665,6 +692,99 @@ fn with_page_query_params(
     out
 }
 
+/// The first `--param` whose value never stood whole in a request the flow
+/// sends, with the reason. Such a param fills nothing, so a run would send the
+/// recorded value and the save refuses instead. Only the places a request
+/// carries data count: its URL, its body, and a header that is not the
+/// browser's `Referer` or `Origin`, which repeat a page rather than send a
+/// field. A placeholder in a recorded command is no use either, since the
+/// requests a run sends are what the param has to reach. What a value would
+/// fill is read through `Field`, so a host, a field name, a placeholder and a
+/// header the client formats hold no data and cannot count as a literal copy.
+fn unreached_param(
+    flow: &Flow,
+    explicit: &[(String, String)],
+    typed: &[(String, String)],
+) -> Option<String> {
+    let mut sent: Vec<Field> = Vec::new();
+    let mut persisted: Vec<Field> = Vec::new();
+    for request in flow.requests() {
+        sent.push(Field::Url(request.url.clone()));
+        persisted.push(Field::Url(request.url.clone()));
+        for (k, v) in &request.headers {
+            let page = matches!(k.to_ascii_lowercase().as_str(), "referer" | "origin");
+            let field = if page {
+                Field::Page(v.clone())
+            } else {
+                Field::Header {
+                    name: k.to_ascii_lowercase(),
+                    value: v.clone(),
+                }
+            };
+            persisted.push(field);
+            if !page {
+                sent.push(Field::Header {
+                    name: k.to_ascii_lowercase(),
+                    value: v.clone(),
+                });
+            }
+        }
+        if let Some(body) = &request.body {
+            sent.push(Field::Text(body.clone()));
+            persisted.push(Field::Text(body.clone()));
+        }
+    }
+    for write in &flow.writes {
+        persisted.push(Field::Url(write.url.clone()));
+    }
+    for (name, value) in explicit {
+        let placeholder = format!("{{{{{}}}}}", name);
+        if sent.iter().any(|field| field.raw().contains(&placeholder)) {
+            continue;
+        }
+        return Some(if sent.iter().any(|field| field.holds_loose(value)) {
+            format!(
+                "--param {} was only recorded inside a longer value, never as a whole path segment, query value, header or field, so it would fill nothing; nothing was saved",
+                name
+            )
+        } else {
+            format!(
+                "--param {} was not recorded as a whole path segment, query value, header or field in any saved request, so it would fill nothing; nothing was saved",
+                name
+            )
+        });
+    }
+    for (name, value) in typed {
+        if value.chars().count() < 3 {
+            continue;
+        }
+        let placeholder = format!("{{{{{}}}}}", name);
+        let reached = sent.iter().any(|field| field.raw().contains(&placeholder));
+        let personal = is_pii_param_name(name) || looks_like_email(value);
+        // A typed value that still sits literally inside any saved request URL,
+        // header, body, or write URL would be persisted and sent verbatim even
+        // when another request parameterized it. Personal values fail on any
+        // raw/encoded match; all other typed values fail on any residual match
+        // (keeping a path-segment word boundary only for pure ASCII-alphabetic
+        // words that already reached a placeholder, so `/api/team` does not
+        // collide with a parameterized `tea`).
+        let leaked = if personal {
+            persisted.iter().any(|field| field.holds_anywhere(value))
+        } else {
+            persisted
+                .iter()
+                .any(|field| field.holds_residual(value, reached))
+        };
+        if leaked {
+            return Some(format!(
+                "typed param {} was only recorded inside a longer value, never as a whole path segment, query value, header or field, so it would remain literal in the saved request; nothing was saved",
+                name
+            ));
+        }
+    }
+    None
+}
+
 /// The page a saved range starts on: its first `open`, else the page the
 /// first step ran on, else the page open when capture began.
 pub(super) fn save_start_url(commands: &[(u64, Value)], recorder: &FlowRecorder) -> Option<String> {
@@ -702,8 +822,11 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
     let base = base_domain(&host);
     let policy = HostPolicy::from_start(&start);
     // Values typed into ordinary fields are params: the step keeps a
-    // placeholder, and a `--param` with the same value names it.
+    // placeholder, and a `--param` with the same value names it. `all_typed`
+    // keeps every typed value in the saved range (even when `--param` also
+    // names it) so residual-literal checks cover every typed input.
     let mut typed: Vec<(String, String)> = Vec::new();
+    let mut all_typed: Vec<(String, String)> = Vec::new();
     let mut renames: Vec<(String, String)> = Vec::new();
     for (name, value, seq) in &input.recorder.typed {
         if !input.commands.iter().any(|(s, _)| s == seq) {
@@ -714,6 +837,9 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
             if *explicit != name && !renames.iter().any(|(from, _)| *from == name) {
                 renames.push((name, explicit.clone()));
             }
+            if !all_typed.iter().any(|(n, v)| n == explicit && v == value) {
+                all_typed.push((explicit.clone(), value.clone()));
+            }
             continue;
         }
         if input.params.iter().any(|(n, _)| *n == name) {
@@ -722,7 +848,10 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
             name = renamed;
         }
         if !typed.iter().any(|(n, _)| *n == name) {
-            typed.push((name, value.clone()));
+            typed.push((name.clone(), value.clone()));
+        }
+        if !all_typed.iter().any(|(n, v)| *n == name && v == value) {
+            all_typed.push((name, value.clone()));
         }
     }
     let commands: Vec<(u64, Value)> = input
@@ -827,7 +956,17 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
                         v.clone(),
                     ));
                 }
-                headers.insert(k.clone(), template::templatize(v, &given, Slot::Raw));
+                // A header that repeats a page binds placeholders inside its
+                // URL; any other header carries a param only as its whole
+                // value, so a typed word that reads as a token inside a media
+                // type or a list is left as recorded.
+                headers.insert(
+                    k.clone(),
+                    match header_slot(&lower) {
+                        Slot::Url => template::templatize(v, &given, Slot::Url),
+                        _ => slots::templatize_header(&lower, v, &given),
+                    },
+                );
             }
             let item_fields = item_fields(&parsed);
             let id = format!("s{}r{}", index + 1, requests.len() + 1);
@@ -855,6 +994,7 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
                     bytes: body_len as u64,
                     item_fields,
                     extract,
+                    ok_flags: ok_flags(&parsed),
                     // A key with a dot in it cannot be told from a nested path.
                     list: main_list(&parsed)
                         .and_then(|(path, _)| path)
@@ -948,7 +1088,11 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
         for req in steps.iter_mut().flat_map(|s| s.requests.iter_mut()) {
             for (id, key, original) in &referers {
                 if *id == req.id {
-                    let kept = template::templatize(original, &given, Slot::Raw);
+                    let kept = template::templatize(
+                        original,
+                        &given,
+                        header_slot(&key.to_ascii_lowercase()),
+                    );
                     req.headers.insert(key.clone(), kept);
                 }
             }
@@ -1047,8 +1191,19 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
         .find(|r| r.id == output)
         .map(|r| r.expect.item_fields.clone())
         .unwrap_or_default();
+    // A recorded flag is part of the format a run checks, so a file that keeps
+    // one says so in its version.
+    let version = if steps
+        .iter()
+        .flat_map(|s| &s.requests)
+        .any(|r| !r.expect.ok_flags.is_empty())
+    {
+        FLOW_VERSION_OK_FLAGS
+    } else {
+        FLOW_VERSION
+    };
     let flow = Flow {
-        version: FLOW_VERSION,
+        version,
         name: input.name.to_string(),
         origin: host.clone(),
         start_url: start.clone(),
@@ -1076,6 +1231,54 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
     };
     let mut flow = flow;
     scrub(&mut flow, &input.recorder.secrets);
+    // A `--param` that no saved request or replayed command can carry would be
+    // dropped from the run, so the save refuses instead of writing a flow that
+    // quietly sends the recorded value.
+    if let Some(message) = unreached_param(&flow, input.params, &all_typed) {
+        return Err(message);
+    }
+
+    // A write the flow does not keep as a request (a form post, a non-JSON
+    // mutation) cannot be repeated over HTTP: its effect stays in the site's
+    // session, so every request a run sends starts on the replay tier, which
+    // repeats the recorded steps, and the report says why. A write to another
+    // site changes nothing the flow reads back, so it pins nothing.
+    let output_step = flow
+        .steps
+        .iter()
+        .position(|s| s.requests.iter().any(|r| r.id == output));
+    let unkept: Vec<(usize, String, String)> = flow
+        .writes
+        .iter()
+        .filter(|w| flow.request(&w.id).is_none() && policy.allows_url(&w.url))
+        .filter(|w| output_step.is_some_and(|at| w.step <= at + 1))
+        .map(|w| (w.step, w.method.clone(), w.url.clone()))
+        .collect();
+    if !unkept.is_empty() {
+        // Pinning only the output would leave an earlier kept write on HTTP,
+        // where it lands before the replay and makes the replay refuse.
+        let sent = dependencies(&flow, &output);
+        for req in flow.steps.iter_mut().flat_map(|s| s.requests.iter_mut()) {
+            if sent.contains(&req.id) {
+                req.tier = Some(Tier::Replay);
+            }
+        }
+        for (step, method, url) in &unkept {
+            let command = flow
+                .steps
+                .get(step.saturating_sub(1))
+                .map(|s| describe_command(&s.command))
+                .unwrap_or_default();
+            gaps.push(json!({
+                "step": step,
+                "command": command,
+                "reason": format!(
+                    "step {} sent {} {}, which a run cannot repeat over HTTP: the site kept it in the session, so the flow answers {} from the replay tier, which repeats the recorded steps",
+                    step, method, url, output
+                ),
+            }));
+        }
+    }
 
     let requests_report: Vec<Value> = flow
         .requests()
@@ -1403,6 +1606,21 @@ pub fn dependencies(flow: &Flow, id: &str) -> Vec<String> {
             .unwrap_or_default()
     };
     let mut needed = vec![id.to_string()];
+    // A site keeps what a write changed in its session, not only in a value a
+    // later request reads back, so every kept write before the output request
+    // is a prerequisite the run sends first. When the output itself already
+    // starts at replay, the replay repeats every recorded step on its own, so
+    // an unpinned earlier kept write must not be sent over HTTP first.
+    let output_replays = send::starts_at_replay(flow, id);
+    if let Some(at) = flow.requests().position(|r| r.id == id) {
+        for req in flow.requests().take(at) {
+            if flow.write(&req.id).is_some()
+                && (!output_replays || send::starts_at_replay(flow, &req.id))
+            {
+                needed.push(req.id.clone());
+            }
+        }
+    }
     let mut i = 0;
     while i < needed.len() {
         for dep in refs_of(&needed[i].clone()) {
@@ -1950,6 +2168,131 @@ fn is_flow_file(entry: &std::fs::DirEntry) -> bool {
     !name.starts_with('.') && entry.path().extension().and_then(|e| e.to_str()) == Some("json")
 }
 
+fn newer_version(name: &str, version: u64) -> String {
+    format!(
+        "flow '{}' has unsupported version {}: saved by a newer agent-browser, upgrade to run it",
+        name, version
+    )
+}
+
+/// Checks the declared `version` field before any strict schema decode, without
+/// narrowing away high bits. A future version names the upgrade path; a
+/// non-integer, zero, or out-of-range version fails closed instead of falling
+/// through to another origin's flow.
+fn check_declared_version(name: &str, value: &Value) -> Result<(), String> {
+    let Some(raw) = value.get("version") else {
+        return Err(format!("flow '{}' is missing a version; re-save it", name));
+    };
+    match raw.as_u64() {
+        Some(v) if v > u64::from(FLOW_VERSION_OK_FLAGS) => Err(newer_version(name, v)),
+        Some(v) if v == u64::from(FLOW_VERSION) || v == u64::from(FLOW_VERSION_OK_FLAGS) => Ok(()),
+        _ => Err(format!(
+            "flow '{}' has unsupported version {}; re-save it",
+            name, raw
+        )),
+    }
+}
+
+/// Whether any request's expectation lists `okFlags`, even an empty list that
+/// decodes to nothing.
+fn carries_flags(value: &Value) -> bool {
+    let steps = value.get("steps").and_then(Value::as_array);
+    steps.is_some_and(|steps| {
+        steps.iter().any(|step| {
+            let requests = step.get("requests").and_then(Value::as_array);
+            requests.is_some_and(|requests| {
+                requests.iter().any(|req| {
+                    req.get("expect")
+                        .and_then(Value::as_object)
+                        .is_some_and(|expect| expect.contains_key("okFlags"))
+                })
+            })
+        })
+    })
+}
+
+/// A recorded flag must be one a run can check: `ok` or `success`, `true`, and
+/// listed once per request. The first format has no flags at all.
+fn validate_flags(name: &str, value: &Value, flow: &Flow) -> Result<(), String> {
+    if flow.version == FLOW_VERSION && carries_flags(value) {
+        return Err(format!(
+            "flow '{}' is version {} but records okFlags; re-save it",
+            name, FLOW_VERSION
+        ));
+    }
+    for req in flow.requests() {
+        let mut seen: Vec<&str> = Vec::new();
+        for (key, value) in &req.expect.ok_flags {
+            if !matches!(key.as_str(), "ok" | "success") || !value {
+                return Err(format!(
+                    "flow '{}' records an okFlags entry that is not ok=true or success=true; re-save it",
+                    name
+                ));
+            }
+            if seen.contains(&key.as_str()) {
+                return Err(format!(
+                    "flow '{}' records the same okFlags key twice for one request; re-save it",
+                    name
+                ));
+            }
+            seen.push(key.as_str());
+        }
+    }
+    Ok(())
+}
+
+/// The saved flows named like `name`. A file is read once: its version is
+/// checked before the strict decode, so a file from a newer release is named
+/// instead of skipped in favor of another origin's flow.
+fn flow_candidates(name: &str, origin: Option<&str>) -> Result<Vec<StoredFlow>, String> {
+    let mut out = Vec::new();
+    let Ok(origins) = std::fs::read_dir(flows_dir()) else {
+        return Ok(out);
+    };
+    let mut dirs: Vec<_> = origins.flatten().filter(|d| d.path().is_dir()).collect();
+    dirs.sort_by_key(|d| d.file_name());
+    let file_name = format!("{}.json", name);
+    for dir in dirs {
+        let dir_origin = dir.file_name().to_string_lossy().to_string();
+        if let Some(o) = origin {
+            if base_domain(o) != base_domain(&dir_origin) {
+                continue;
+            }
+        }
+        let Ok(files) = std::fs::read_dir(dir.path()) else {
+            continue;
+        };
+        let mut files: Vec<_> = files.flatten().filter(is_flow_file).collect();
+        files.sort_by_key(|f| f.file_name());
+        for f in files {
+            let Ok(text) = std::fs::read_to_string(f.path()) else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            let named = value.get("name").and_then(Value::as_str) == Some(name);
+            // A file can say it is this flow by its JSON or by its name on disk.
+            if !named && f.file_name().to_string_lossy() != file_name {
+                continue;
+            }
+            check_declared_version(name, &value)?;
+            if !named {
+                continue;
+            }
+            let Ok(flow) = serde_json::from_value::<Flow>(value.clone()) else {
+                continue;
+            };
+            validate_flags(name, &value, &flow)?;
+            out.push(StoredFlow {
+                dir_origin: dir_origin.clone(),
+                flow,
+            });
+        }
+    }
+    Ok(out)
+}
+
 fn stored_flows(origin: Option<&str>) -> Vec<StoredFlow> {
     let mut out = Vec::new();
     let Ok(origins) = std::fs::read_dir(flows_dir()) else {
@@ -2219,10 +2562,7 @@ fn unreadable_flow(name: &str, origin: Option<&str>) -> Option<String> {
 
 pub fn load_flow(name: &str, origin: Option<&str>) -> Result<Flow, String> {
     validate_name(name)?;
-    let mut matches: Vec<StoredFlow> = stored_flows(origin)
-        .into_iter()
-        .filter(|s| s.flow.name == name)
-        .collect();
+    let mut matches = flow_candidates(name, origin)?;
     match matches.len() {
         0 => Err(unreadable_flow(name, origin).unwrap_or_else(|| {
             format!(
@@ -2238,11 +2578,15 @@ pub fn load_flow(name: &str, origin: Option<&str>) -> Result<Flow, String> {
                     name, stored.dir_origin
                 ));
             }
-            if stored.flow.version != FLOW_VERSION {
-                return Err(format!(
-                    "flow '{}' has unsupported version {}",
-                    name, stored.flow.version
-                ));
+            if !matches!(stored.flow.version, FLOW_VERSION | FLOW_VERSION_OK_FLAGS) {
+                return Err(if stored.flow.version > FLOW_VERSION_OK_FLAGS {
+                    newer_version(name, u64::from(stored.flow.version))
+                } else {
+                    format!(
+                        "flow '{}' has unsupported version {}",
+                        name, stored.flow.version
+                    )
+                });
             }
             // A request that changes state must be listed as a write, or a run
             // would send it with no gate.
@@ -2353,8 +2697,8 @@ pub fn prepare_all(
             let headers = header_list
                 .iter()
                 .filter_map(|(k, v)| {
-                    let bound =
-                        template::bind_params(&template::parse(v), Slot::Raw, None, &params);
+                    let slot = header_slot(&k.to_ascii_lowercase());
+                    let bound = template::bind_params(&template::parse(v), slot, None, &params);
                     Some((k.clone(), template::show(&bound.ok()?)))
                 })
                 .collect();
@@ -2498,7 +2842,8 @@ fn collect_writes(
 
 impl Flow {
     /// The writes a run sends over HTTP or from the page: the ones among the
-    /// requests the output needs. Each must be allowed or confirmed first.
+    /// requests the output needs, plus the kept writes before the output
+    /// request. Each must be allowed or confirmed first.
     pub fn run_writes(&self) -> Vec<&Write> {
         let needed = dependencies(self, &self.output);
         self.writes
@@ -2729,11 +3074,11 @@ mod tests {
         );
     }
 
-    fn build_flow_value(input: SaveInput<'_>) -> Result<(Value, Value), String> {
+    pub(super) fn build_flow_value(input: SaveInput<'_>) -> Result<(Value, Value), String> {
         build_flow(input).map(|(f, r)| (serde_json::to_value(&f).unwrap(), r))
     }
 
-    fn entry(id: &str, url: &str, rtype: &str, mime: &str, body: &str) -> HarEntry {
+    pub(super) fn entry(id: &str, url: &str, rtype: &str, mime: &str, body: &str) -> HarEntry {
         HarEntry {
             request_id: id.to_string(),
             wall_time: 0.0,
@@ -2856,6 +3201,250 @@ mod tests {
         );
     }
 
+    fn saved_flow(name: &str, body: &str) -> Value {
+        let rec = recorder();
+        let entries = vec![
+            entry(
+                "doc",
+                "https://www.example.com.ar/",
+                "Document",
+                "text/html",
+                "<html>",
+            ),
+            entry(
+                "api",
+                "https://api.example.com.ar/movies",
+                "XHR",
+                "application/json",
+                body,
+            ),
+            entry(
+                "ga",
+                "https://www.google-analytics.com/collect",
+                "XHR",
+                "application/json",
+                "{}",
+            ),
+        ];
+        let (flow, _) = build_flow_value(SaveInput {
+            name,
+            recorder: &rec,
+            commands: &rec.commands,
+            description: None,
+            entries: &entries,
+            params: &[],
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap();
+        flow
+    }
+
+    #[test]
+    fn a_saved_body_that_reports_ok_records_the_flag_and_bumps_the_version() {
+        let flow = saved_flow("flagged", r#"{"ok":true,"movies":[{"id":1}],"total":1}"#);
+        let req = &flow["steps"][0]["requests"][0];
+        assert_eq!(req["expect"]["okFlags"], json!([["ok", true]]));
+        assert_eq!(flow["version"], FLOW_VERSION_OK_FLAGS);
+        // A body with no flag keeps the first format, and no `okFlags` at all.
+        let plain = saved_flow("plain", r#"{"movies":[{"id":1}],"total":1}"#);
+        assert!(plain["steps"][0]["requests"][0]["expect"]
+            .get("okFlags")
+            .is_none());
+        assert_eq!(plain["version"], FLOW_VERSION);
+        // A recorded `ok: false` says the call failed: never an expected value.
+        let failed = saved_flow("failed", r#"{"ok":false,"id":1}"#);
+        assert!(failed["steps"][0]["requests"][0]["expect"]
+            .get("okFlags")
+            .is_none());
+        assert_eq!(failed["version"], FLOW_VERSION);
+    }
+
+    #[test]
+    fn a_file_from_a_newer_version_says_so_even_with_a_field_this_build_lacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        std::fs::create_dir_all(dir.path().join("a.test")).unwrap();
+        let text = serde_json::to_string(&json!({
+            "version": 3, "name": "future", "origin": "a.test", "startUrl": "https://a.test/",
+            "futureField": 123, "steps": []
+        }))
+        .unwrap();
+        std::fs::write(dir.path().join("a.test").join("future.json"), text).unwrap();
+        let err = load_flow("future", None).unwrap_err();
+        assert!(err.contains("version 3"), "{err}");
+        assert!(err.contains("saved by a newer agent-browser"), "{err}");
+    }
+
+    #[test]
+    fn a_flow_file_cannot_carry_flags_its_version_does_not_allow() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        let base = json!({
+            "name": "flags", "origin": "a.test", "startUrl": "https://a.test/",
+            "steps": [{ "requests": [{ "id": "s1r1", "method": "GET", "url": "https://a.test/x",
+                "expect": { "okFlags": [["ok", true]] } }] }]
+        });
+        let with = |version: u32, flags: Value| {
+            let mut v = base.clone();
+            v["version"] = json!(version);
+            v["steps"][0]["requests"][0]["expect"]["okFlags"] = flags;
+            flow_of(v)
+        };
+        // The first format has no flags.
+        write_flow(&with(FLOW_VERSION, json!([["ok", true]]))).unwrap();
+        let err = load_flow("flags", None).unwrap_err();
+        assert!(
+            err.contains("version 1") && err.contains("okFlags"),
+            "{err}"
+        );
+        // A flag a run cannot check is refused, and so is keeping one twice.
+        for flags in [
+            json!([["foo", true]]),
+            json!([["ok", false]]),
+            json!([["ok", true], ["ok", true]]),
+        ] {
+            write_flow(&with(FLOW_VERSION_OK_FLAGS, flags.clone())).unwrap();
+            let err = load_flow("flags", None).unwrap_err();
+            assert!(err.contains("re-save it"), "{flags}: {err}");
+        }
+        write_flow(&with(
+            FLOW_VERSION_OK_FLAGS,
+            json!([["ok", true], ["success", true]]),
+        ))
+        .unwrap();
+        assert_eq!(
+            load_flow("flags", None).unwrap().version,
+            FLOW_VERSION_OK_FLAGS
+        );
+    }
+
+    #[test]
+    fn a_newer_file_is_never_skipped_for_another_origins_flow() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        for host in ["a.example", "b.example"] {
+            std::fs::create_dir_all(dir.path().join(host)).unwrap();
+        }
+        let future = serde_json::to_string(&json!({
+            "version": 3, "name": "search", "origin": "a.example", "startUrl": "https://a.example/",
+            "futureField": 1, "steps": []
+        }))
+        .unwrap();
+        std::fs::write(dir.path().join("a.example").join("search.json"), future).unwrap();
+        let older = flow_of(json!({
+            "name": "search", "origin": "b.example", "startUrl": "https://b.example/"
+        }));
+        std::fs::write(
+            dir.path().join("b.example").join("search.json"),
+            serde_json::to_string(&older).unwrap(),
+        )
+        .unwrap();
+        // Asking for the newer origin, or for no origin at all, names its version
+        // instead of quietly running the other origin's flow.
+        for origin in [Some("a.example"), None] {
+            let err = load_flow("search", origin).unwrap_err();
+            assert!(err.contains("version 3"), "{origin:?}: {err}");
+            assert!(err.contains("newer agent-browser"), "{origin:?}: {err}");
+        }
+        // An origin that names the readable flow still loads it.
+        assert_eq!(
+            load_flow("search", Some("b.example")).unwrap().origin,
+            "b.example"
+        );
+        // A version larger than u32::MAX (which would wrap to 1 if narrowed) or
+        // an undecodable version fails closed rather than loading another origin.
+        for bad_version in [json!(4_294_967_297_u64), json!("future")] {
+            let bad = serde_json::to_string(&json!({
+                "version": bad_version, "name": "search", "origin": "a.example",
+                "startUrl": "https://a.example/", "steps": []
+            }))
+            .unwrap();
+            std::fs::write(dir.path().join("a.example").join("search.json"), bad).unwrap();
+            for origin in [Some("a.example"), None] {
+                let err = load_flow("search", origin).unwrap_err();
+                assert!(
+                    err.contains("unsupported version"),
+                    "{bad_version} {origin:?}: {err}"
+                );
+            }
+        }
+        let missing = serde_json::to_string(&json!({
+            "name": "search", "origin": "a.example", "startUrl": "https://a.example/", "steps": []
+        }))
+        .unwrap();
+        std::fs::write(dir.path().join("a.example").join("search.json"), missing).unwrap();
+        for origin in [Some("a.example"), None] {
+            let err = load_flow("search", origin).unwrap_err();
+            assert!(
+                err.contains("missing a version"),
+                "missing {origin:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_v1_file_cannot_list_an_empty_ok_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        std::fs::create_dir_all(dir.path().join("a.test")).unwrap();
+        let path = dir.path().join("a.test").join("empty.json");
+        let saved = |version: u32| {
+            serde_json::to_string(&json!({
+                "version": version, "name": "empty", "origin": "a.test",
+                "startUrl": "https://a.test/",
+                "steps": [{ "requests": [{ "id": "s1r1", "method": "GET",
+                    "url": "https://a.test/x", "expect": { "okFlags": [] } }] }]
+            }))
+            .unwrap()
+        };
+        std::fs::write(&path, saved(FLOW_VERSION)).unwrap();
+        let err = load_flow("empty", None).unwrap_err();
+        assert!(
+            err.contains("version 1") && err.contains("okFlags"),
+            "{err}"
+        );
+        // At the flag version an empty list is simply no flag.
+        std::fs::write(&path, saved(FLOW_VERSION_OK_FLAGS)).unwrap();
+        assert_eq!(
+            load_flow("empty", None).unwrap().version,
+            FLOW_VERSION_OK_FLAGS
+        );
+    }
+
+    #[test]
+    fn a_flow_without_ok_flags_keeps_the_first_format_and_a_future_one_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        let flow = flow_of(json!({
+            "name": "plain", "origin": "a.test", "startUrl": "https://a.test/",
+            "steps": [{ "requests": [{ "id": "s1r1", "method": "GET", "url": "https://a.test/x" }] }]
+        }));
+        assert_eq!(flow.version, FLOW_VERSION);
+        write_flow(&flow).unwrap();
+        let path = dir.path().join("a.test").join("plain.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("okFlags"), "{text}");
+        let loaded = load_flow("plain", None).unwrap();
+        assert_eq!(loaded.version, FLOW_VERSION);
+        // What was loaded writes back the same file.
+        write_flow(&loaded).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        // A file from a newer release says so instead of half-loading.
+        let mut future = loaded.clone();
+        future.version = 99;
+        write_flow(&future).unwrap();
+        let err = load_flow("plain", None).unwrap_err();
+        assert!(err.contains("newer agent-browser"), "{err}");
+    }
+
     #[test]
     fn save_fails_without_api_traffic() {
         let rec = recorder();
@@ -2964,7 +3553,7 @@ mod tests {
         serde_json::from_value(v).unwrap()
     }
 
-    fn prepared(id: &str) -> PreparedRequest {
+    pub(super) fn prepared(id: &str) -> PreparedRequest {
         PreparedRequest {
             id: id.to_string(),
             step: 1,
@@ -4347,6 +4936,276 @@ mod tests {
     }
 
     #[test]
+    fn a_write_the_flow_does_not_keep_starts_the_output_on_the_replay_tier() {
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "id": "1", "action": "navigate", "url": "https://www.example.com.ar/checkout" }),
+            None,
+            None,
+        );
+        r.tag_now("form");
+        r.begin_command(
+            "click",
+            &json!({ "id": "2", "action": "click", "selector": "@e9" }),
+            None,
+            None,
+        );
+        r.tag_now("order");
+        let form_post = |id: &str| {
+            let mut e = entry(
+                id,
+                "https://www.example.com.ar/checkout",
+                "XHR",
+                "text/plain",
+                "accepted",
+            );
+            e.method = "POST".to_string();
+            e.post_data = Some("card=abc".to_string());
+            e
+        };
+        let order = entry(
+            "order",
+            "https://api.example.com.ar/api/order",
+            "Fetch",
+            "application/json",
+            r#"{"order":7}"#,
+        );
+        let save = |r: &FlowRecorder, entries: &[HarEntry], output: &str| {
+            build_flow_value(SaveInput {
+                name: "buy",
+                recorder: r,
+                commands: &r.commands,
+                description: None,
+                entries,
+                params: &[],
+                output: Some(output),
+                created_at: String::new(),
+                login_wall: false,
+                local_names: &[],
+            })
+            .unwrap()
+        };
+        // The checkout form post stays a write the flow cannot send over HTTP,
+        // so the order starts on the replay tier and the report says why.
+        let (flow, report) = save(&r, &[form_post("form"), order], "s2r1");
+        assert_eq!(flow["writes"][0]["id"], "s1w1");
+        assert_eq!(flow["steps"][1]["requests"][0]["tier"], "replay");
+        let reasons: Vec<String> = report["gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|g| Some(format!("{}: {}", g["step"], g["reason"].as_str()?)))
+            .collect();
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.starts_with("1: ") && r.contains("cannot repeat over HTTP")),
+            "{reasons:?}"
+        );
+        // A write after the output step leaves its tier alone.
+        let mut after = FlowRecorder::default();
+        after.begin_capture(None);
+        after.begin_command(
+            "navigate",
+            &json!({ "id": "1", "action": "navigate", "url": "https://www.example.com.ar/checkout" }),
+            None,
+            None,
+        );
+        after.tag_now("out");
+        after.begin_command(
+            "click",
+            &json!({ "id": "2", "action": "click", "selector": "@e9" }),
+            None,
+            None,
+        );
+        after.tag_now("late");
+        let output_only = entry(
+            "out",
+            "https://api.example.com.ar/api/order",
+            "Fetch",
+            "application/json",
+            r#"{"order":7}"#,
+        );
+        let (kept, _) = save(&after, &[output_only, form_post("late")], "s1r1");
+        assert_eq!(kept["steps"][0]["requests"][0]["tier"], Value::Null);
+    }
+
+    #[test]
+    fn a_third_party_write_does_not_pin_the_output_to_replay() {
+        use memory::{MemorySenders, Scripted};
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "id": "1", "action": "navigate", "url": "https://www.example.com.ar/" }),
+            None,
+            None,
+        );
+        r.tag_now("beacon");
+        r.begin_command(
+            "click",
+            &json!({ "id": "2", "action": "click", "selector": "@e4" }),
+            None,
+            None,
+        );
+        r.tag_now("read");
+        let mut beacon = entry(
+            "beacon",
+            "https://analytics.other.test/v1/t",
+            "XHR",
+            "text/plain",
+            "ok",
+        );
+        beacon.method = "POST".to_string();
+        let read = entry(
+            "read",
+            "https://api.example.com.ar/api/search?page=1",
+            "Fetch",
+            "application/json",
+            r#"{"items":[]}"#,
+        );
+        let (flow, report) = build_flow_value(SaveInput {
+            name: "search",
+            recorder: &r,
+            commands: &r.commands,
+            description: None,
+            entries: &[beacon, read],
+            params: &[],
+            output: Some("s2r1"),
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap();
+        assert_eq!(flow["writes"][0]["id"], "s1w1");
+        assert_eq!(flow["steps"][1]["requests"][0]["tier"], Value::Null);
+        assert!(
+            !report["gaps"].to_string().contains("replay tier"),
+            "{report}"
+        );
+        let flow = flow_of(flow);
+        assert!(flow.run_writes().is_empty(), "no --allow-write needed");
+        let requests = prepare(&flow, &[]).unwrap();
+        assert_eq!(requests.len(), 1);
+        let mut senders = MemorySenders::default().answer(
+            Tier::Http,
+            "s2r1",
+            Scripted::json(200, r#"{"items":[]}"#),
+        );
+        let results = block_on(run_requests(&flow, &requests, &mut senders, &|_| Ok(()))).unwrap();
+        assert!(
+            results.iter().all(|r| r.ok),
+            "{:?}",
+            results
+                .iter()
+                .map(|r| (r.id.as_str(), r.status))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(senders.sent, vec![(Tier::Http, "s2r1".to_string())]);
+    }
+
+    #[test]
+    fn a_first_party_write_the_flow_cannot_send_pins_the_whole_run_to_the_replay_tier() {
+        use memory::{MemorySenders, Scripted};
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "id": "1", "action": "navigate", "url": "https://www.example.com.ar/cart" }),
+            None,
+            None,
+        );
+        r.tag_now("cart");
+        r.begin_command(
+            "click",
+            &json!({ "id": "2", "action": "click", "selector": "#pay" }),
+            None,
+            None,
+        );
+        r.tag_now("form");
+        r.begin_command(
+            "click",
+            &json!({ "id": "3", "action": "click", "selector": "#done" }),
+            None,
+            None,
+        );
+        r.tag_now("order");
+        let mut cart = entry(
+            "cart",
+            "https://api.example.com.ar/api/cart",
+            "Fetch",
+            "application/json",
+            r#"{"cart":[7]}"#,
+        );
+        cart.method = "POST".to_string();
+        cart.post_data = Some(r#"{"id":7}"#.to_string());
+        let mut form = entry(
+            "form",
+            "https://www.example.com.ar/checkout",
+            "XHR",
+            "text/plain",
+            "accepted",
+        );
+        form.method = "POST".to_string();
+        form.post_data = Some("card=abc".to_string());
+        let order = entry(
+            "order",
+            "https://api.example.com.ar/api/order",
+            "Fetch",
+            "application/json",
+            r#"{"order":7}"#,
+        );
+        let (flow, _) = build_flow_value(SaveInput {
+            name: "buy",
+            recorder: &r,
+            commands: &r.commands,
+            description: None,
+            entries: &[cart, form, order],
+            params: &[],
+            output: Some("s3r1"),
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap();
+        assert_eq!(flow["writes"][0]["id"], "s1r1");
+        assert_eq!(flow["writes"][1]["id"], "s2w1");
+        // The kept write before the unkept one starts on replay too, or it
+        // would land over HTTP first and the replay would refuse to repeat it.
+        assert_eq!(flow["steps"][0]["requests"][0]["tier"], "replay");
+        assert_eq!(flow["steps"][2]["requests"][0]["tier"], "replay");
+        let flow = flow_of(flow);
+        let requests = prepare(&flow, &[]).unwrap();
+        assert_eq!(
+            requests.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["s1r1", "s3r1"]
+        );
+        let mut senders = MemorySenders::default()
+            .answer(Tier::Replay, "s1r1", Scripted::json(200, r#"{"cart":[7]}"#))
+            .answer(Tier::Replay, "s3r1", Scripted::json(200, r#"{"order":7}"#));
+        let results = block_on(run_requests(&flow, &requests, &mut senders, &|_| Ok(()))).unwrap();
+        assert!(
+            results.iter().all(|r| r.ok),
+            "{:?}",
+            results
+                .iter()
+                .map(|r| (r.id.as_str(), r.status))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            senders.sent,
+            vec![
+                (Tier::Replay, "s1r1".to_string()),
+                (Tier::Replay, "s3r1".to_string()),
+            ],
+            "no write goes out over HTTP before the replay"
+        );
+        assert_eq!(senders.times("s1r1"), 1);
+    }
+
+    #[test]
     fn the_same_write_in_two_steps_is_listed_for_each_saved_request() {
         let mut r = recorder();
         r.tag_now("add1");
@@ -5231,7 +6090,7 @@ mod tests {
         std::fs::write(&path, serde_json::to_string(&text).unwrap()).unwrap();
         let err = load_flow("f", None).unwrap_err();
         assert!(err.contains("surprise"), "{err}");
-        flow.version = FLOW_VERSION + 1;
+        flow.version = FLOW_VERSION_OK_FLAGS + 1;
         write_flow(&flow).unwrap();
         assert!(load_flow("f", None)
             .unwrap_err()
@@ -5402,7 +6261,7 @@ mod tests {
         assert!(some.check(&flow).unwrap_err().contains("s3w1"));
     }
 
-    fn traits(input_type: &str, autocomplete: &str, hint: &str) -> FieldTraits {
+    pub(super) fn traits(input_type: &str, autocomplete: &str, hint: &str) -> FieldTraits {
         FieldTraits {
             input_type: input_type.to_string(),
             autocomplete: autocomplete.to_string(),
@@ -5587,7 +6446,7 @@ mod tests {
     }
 
     #[test]
-    fn a_run_gates_only_the_writes_its_output_needs() {
+    fn a_run_gates_every_kept_write_before_its_output() {
         let request = |id: &str, url: &str, body: &str| json!({ "id": id, "method": "POST", "url": url, "body": body });
         let writes = json!([
             { "id": "s1r1", "method": "POST", "url": "https://a.test/session", "kind": "explicit" },
@@ -5602,6 +6461,7 @@ mod tests {
             ]
         }));
         assert_eq!(write_ids(&flow), vec!["s1r1", "s2r1"]);
+        // The session write is a prerequisite even when nothing reads it back.
         let only_output = flow_of(json!({
             "output": "s2r1", "writes": writes,
             "steps": [
@@ -5609,13 +6469,172 @@ mod tests {
                 { "command": {}, "requests": [request("s2r1", "https://a.test/cart", "{}")] }
             ]
         }));
-        assert_eq!(write_ids(&only_output), vec!["s2r1"]);
+        assert_eq!(write_ids(&only_output), vec!["s1r1", "s2r1"]);
         let replay: Vec<&str> = only_output
             .replay_only_writes()
             .iter()
             .map(|w| w.id.as_str())
             .collect();
-        assert_eq!(replay, vec!["s1r1", "s3w1"]);
+        assert_eq!(replay, vec!["s3w1"]);
+        // A write after the output step is not a prerequisite.
+        let after = flow_of(json!({
+            "output": "s1r1", "writes": writes,
+            "steps": [
+                { "command": {}, "requests": [request("s1r1", "https://a.test/cart", "{}")] },
+                { "command": {}, "requests": [request("s2r1", "https://a.test/session", "{}")] }
+            ]
+        }));
+        assert_eq!(write_ids(&after), vec!["s1r1"]);
+    }
+
+    #[test]
+    fn a_write_after_the_output_step_is_not_a_dependency() {
+        let flow = flow_of(json!({
+            "output": "s2r1",
+            "writes": [{ "id": "s3r1", "method": "POST", "kind": "explicit" }],
+            "steps": [
+                { "command": {}, "requests": [{ "id": "s1r1", "method": "GET", "url": "https://a.test/one" }] },
+                { "command": {}, "requests": [{ "id": "s2r1", "method": "GET", "url": "https://a.test/two" }] },
+                { "command": {}, "requests": [{ "id": "s3r1", "method": "POST", "url": "https://a.test/three" }] }
+            ]
+        }));
+        assert_eq!(dependencies(&flow, "s2r1"), vec!["s2r1"]);
+        assert!(write_ids(&flow).is_empty());
+        // A write on the output's own step before it still counts.
+        let same_step = flow_of(json!({
+            "output": "s2r2",
+            "writes": [{ "id": "s2r1", "method": "POST", "kind": "explicit" }],
+            "steps": [{ "command": {}, "requests": [
+                { "id": "s2r1", "method": "POST", "url": "https://a.test/cart" },
+                { "id": "s2r2", "method": "GET", "url": "https://a.test/order" }
+            ] }]
+        }));
+        assert_eq!(dependencies(&same_step, "s2r2"), vec!["s2r1", "s2r2"]);
+    }
+
+    #[test]
+    fn a_prerequisite_write_brings_the_reads_it_references() {
+        let (flow, requests) = run_flow(json!({
+            "output": "s3r1",
+            "writes": [
+                { "id": "s2r1", "method": "POST", "kind": "explicit" },
+                { "id": "s3r1", "method": "POST", "kind": "explicit" }
+            ],
+            "steps": [
+                { "command": {}, "requests": [
+                    { "id": "s1r1", "method": "GET", "url": "https://a.test/api/ads" },
+                    { "id": "s1r2", "method": "GET", "url": "https://a.test/api/session" }
+                ] },
+                { "command": {}, "requests": [{ "id": "s2r1", "method": "POST",
+                    "url": "https://a.test/api/cart", "body": "{\"token\":\"{{@s1r2.token}}\"}" }] },
+                { "command": {}, "requests": [{ "id": "s3r1", "method": "POST", "url": "https://a.test/api/order" }] }
+            ]
+        }));
+        let prepared: Vec<String> = requests.into_iter().map(|r| r.id).collect();
+        assert_eq!(prepared, vec!["s1r2", "s2r1", "s3r1"]);
+        assert_eq!(dependencies(&flow, "s3r1"), vec!["s1r2", "s2r1", "s3r1"]);
+    }
+
+    #[test]
+    fn an_earlier_kept_write_is_sent_before_the_output_without_a_reference() {
+        use memory::{MemorySenders, Scripted};
+        let (flow, requests) = run_flow(json!({
+            "output": "s2r1",
+            "writes": [
+                { "id": "s1r1", "method": "POST", "kind": "explicit" },
+                { "id": "s2r1", "method": "POST", "kind": "explicit" }
+            ],
+            "steps": [
+                { "command": {}, "requests": [{ "id": "s1r1", "method": "POST", "url": "https://a.test/api/cart", "expect": ok_expect() }] },
+                { "command": {}, "requests": [{ "id": "s2r1", "method": "POST", "url": "https://a.test/api/order", "expect": ok_expect() }] }
+            ]
+        }));
+        assert_eq!(
+            requests.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["s1r1", "s2r1"]
+        );
+        assert_eq!(write_ids(&flow), vec!["s1r1", "s2r1"]);
+        // The gate refuses the order alone, naming the cart it depends on.
+        let order_only = AllowWrite::parse(Some(&json!("s2r1"))).unwrap();
+        let uncovered: Vec<&str> = flow
+            .run_writes()
+            .iter()
+            .map(|w| w.id.as_str())
+            .filter(|id| !order_only.covers(id))
+            .collect();
+        assert_eq!(uncovered, vec!["s1r1"]);
+        let allow_all = AllowWrite::parse(Some(&json!("all"))).unwrap();
+        assert!(flow.run_writes().iter().all(|w| allow_all.covers(&w.id)));
+        let mut senders = MemorySenders::default()
+            .answer(Tier::Http, "s1r1", Scripted::json(200, OK_JSON))
+            .answer(Tier::Http, "s2r1", Scripted::json(200, OK_JSON));
+        let results = block_on(run_requests(&flow, &requests, &mut senders, &|_| Ok(()))).unwrap();
+        assert!(results.iter().all(|r| r.ok));
+        assert_eq!(
+            senders.sent,
+            vec![
+                (Tier::Http, "s1r1".to_string()),
+                (Tier::Http, "s2r1".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unpinned_earlier_write_is_not_sent_over_http_before_a_replay_pinned_output() {
+        use memory::{MemorySenders, Scripted};
+        let (flow, requests) = run_flow(json!({
+            "output": "s2r1",
+            "writes": [{ "id": "s1r1", "method": "POST", "kind": "explicit" }],
+            "steps": [
+                { "command": {}, "requests": [{ "id": "s1r1", "method": "POST", "url": "https://a.test/api/cart", "expect": ok_expect() }] },
+                { "command": {}, "requests": [{ "id": "s2r1", "method": "GET", "url": "https://a.test/api/order", "tier": "replay", "expect": ok_expect() }] }
+            ]
+        }));
+        assert_eq!(
+            requests.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["s2r1"],
+            "replay already repeats step 1, so unpinned s1r1 must not be queued for HTTP first"
+        );
+        let mut senders =
+            MemorySenders::default().answer(Tier::Replay, "s2r1", Scripted::json(200, OK_JSON));
+        let results = block_on(run_requests(&flow, &requests, &mut senders, &|_| Ok(()))).unwrap();
+        assert!(results.iter().all(|r| r.ok));
+        assert_eq!(senders.sent, vec![(Tier::Replay, "s2r1".to_string())]);
+        assert_eq!(senders.times("s1r1"), 0);
+    }
+
+    #[test]
+    fn an_http_write_before_a_failing_output_is_never_sent_twice() {
+        use memory::{MemorySenders, Scripted};
+        let (flow, requests) = run_flow(json!({
+            "output": "s2r1",
+            "writes": [{ "id": "s1r1", "method": "POST", "kind": "explicit" }],
+            "steps": [
+                { "command": {}, "requests": [{ "id": "s1r1", "method": "POST", "url": "https://a.test/api/cart", "expect": ok_expect() }] },
+                { "command": {}, "requests": [{ "id": "s2r1", "method": "GET", "url": "https://a.test/api/order", "expect": ok_expect() }] }
+            ]
+        }));
+        let mut senders = MemorySenders::default()
+            .answer(Tier::Http, "s1r1", Scripted::json(200, OK_JSON))
+            .answer(Tier::Http, "s2r1", Scripted::json(400, "{}"));
+        let results = block_on(run_requests(&flow, &requests, &mut senders, &|_| Ok(()))).unwrap();
+        assert_eq!(senders.times("s1r1"), 1);
+        assert_eq!(senders.times("s2r1"), 1);
+        assert!(senders.sent.iter().all(|(tier, _)| *tier == Tier::Http));
+        assert_eq!(results.last().unwrap().status, Some(400));
+        // A replay would refuse the write that already landed, not send it again.
+        let mut ledger = WriteLedger::default();
+        let accepted = tier_result(
+            &requests[0],
+            Tier::Http,
+            Instant::now(),
+            Ok((200, OK_JSON.to_string())),
+        );
+        ledger.record(&requests[0], &accepted);
+        assert_eq!(
+            ledger.first_repeated_by_replay(&flow).as_deref(),
+            Some("s1r1")
+        );
     }
 
     fn denied(id: &str, tier: Tier, status: u16) -> TierResult {
@@ -7442,6 +8461,49 @@ mod tests {
     }
 
     #[test]
+    fn a_write_answered_with_a_soft_error_is_never_sent_again() {
+        use memory::{MemorySenders, Scripted};
+        let (flow, requests) = run_flow(json!({
+            "version": FLOW_VERSION_OK_FLAGS,
+            "output": "s1r1",
+            "writes": [{ "id": "s1r1", "method": "POST", "kind": "explicit" }],
+            "steps": [{ "command": {}, "requests": [{ "id": "s1r1", "method": "POST", "url": "https://a.test/cart",
+                "expect": { "signature": signature(&json!({ "ok": true })), "okFlags": [["ok", true]] } }] }]
+        }));
+        let mut senders = MemorySenders::default()
+            .answer(
+                Tier::Http,
+                "s1r1",
+                Scripted::json(200, r#"{"ok":false,"error":"duplicate"}"#),
+            )
+            .answer(Tier::Page, "s1r1", Scripted::json(200, OK_JSON));
+        let results = block_on(run_requests(&flow, &requests, &mut senders, &|_| Ok(()))).unwrap();
+        let last = results.last().unwrap();
+        assert_eq!(last.stop, Some(Stop::OutcomeUnknown));
+        assert!(!last.ok && !last.drift);
+        assert!(
+            last.reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("reports ok=false"),
+            "{:?}",
+            last.reason
+        );
+        assert_eq!(senders.times("s1r1"), 1, "the page tier never re-sends it");
+        let outcome = RunOutcome::stopped(&results).unwrap();
+        assert!(
+            matches!(
+                outcome,
+                RunOutcome::Stopped {
+                    stop: Stop::OutcomeUnknown,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
     fn a_write_answered_with_a_server_error_is_not_sent_again() {
         use memory::{MemorySenders, Scripted};
         for status in [500u16, 502, 503, 408] {
@@ -8106,6 +9168,466 @@ mod tests {
             let saved = save_one_post(body.to_string(), true, &params);
             assert_eq!(saved["body"], "a={{q}}&b=2", "{body}");
         }
+    }
+
+    #[test]
+    fn save_swaps_a_param_into_a_whole_query_value_and_leaves_the_origin() {
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "action": "navigate", "url": "http://127.0.0.1:43613/api/v1/items?qty=1" }),
+            None,
+            None,
+        );
+        r.tag_now("items");
+        let entries = vec![entry(
+            "items",
+            "http://127.0.0.1:43613/api/v1/items?qty=1",
+            "Fetch",
+            "application/json",
+            r#"{"items":[{"id":"kettle-1"}]}"#,
+        )];
+        let params = vec![("qty".to_string(), "1".to_string())];
+        let (flow, report) = build_flow_value(SaveInput {
+            name: "items",
+            recorder: &r,
+            commands: &r.commands,
+            description: None,
+            entries: &entries,
+            params: &params,
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap();
+        assert_eq!(
+            flow["steps"][0]["requests"][0]["url"],
+            "http://127.0.0.1:43613/api/v1/items?qty={{qty}}"
+        );
+        assert_eq!(report["params"], json!(["qty"]));
+    }
+
+    #[test]
+    fn a_replay_swaps_a_param_only_where_its_value_stands_whole() {
+        let flow = navigating_flow(
+            "http://127.0.0.1:43613/",
+            json!([{ "command": { "action": "navigate", "url": "http://127.0.0.1:43613/api/v1/items?qty=1" } }]),
+            json!([{ "name": "qty", "example": "1" }]),
+        );
+        let cmds = replay_commands(&flow, &[("qty".to_string(), "2".to_string())]).unwrap();
+        assert_eq!(cmds[0]["url"], "http://127.0.0.1:43613/api/v1/items?qty=2");
+        // A value that only stands inside a longer one cannot be swapped, so
+        // the replay refuses instead of sending the recorded value.
+        let inside = navigating_flow(
+            "https://a.test/",
+            json!([{ "command": { "action": "fill", "selector": "#t", "value": "14011" } }]),
+            json!([{ "name": "theater", "example": "401" }]),
+        );
+        let err =
+            replay_commands(&inside, &[("theater".to_string(), "402".to_string())]).unwrap_err();
+        assert!(err.contains("is not in the recorded commands"), "{err}");
+        let exact = navigating_flow(
+            "https://a.test/",
+            json!([{ "command": { "action": "fill", "selector": "#t", "value": "401" } }]),
+            json!([{ "name": "theater", "example": "401" }]),
+        );
+        let cmds = replay_commands(&exact, &[("theater".to_string(), "402".to_string())]).unwrap();
+        assert_eq!(cmds[1]["value"], "402");
+    }
+
+    #[test]
+    fn a_replay_probes_and_renders_the_same_swaps() {
+        // Two params share a value that stands twice in the path: the probe
+        // reads the whole swap list, so it sees the placeholders a replay fills.
+        let flow = navigating_flow(
+            "https://a.test/",
+            json!([{ "command": { "action": "navigate", "url": "https://a.test/route/NYC/NYC" } }]),
+            json!([
+                { "name": "from", "example": "NYC" },
+                { "name": "to", "example": "NYC" }
+            ]),
+        );
+        let cmds = replay_commands(
+            &flow,
+            &[
+                ("from".to_string(), "Boston".to_string()),
+                ("to".to_string(), "Denver".to_string()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(cmds[0]["url"], "https://a.test/route/Boston/Denver");
+    }
+
+    #[test]
+    fn a_param_never_rewrites_the_verb_of_a_command() {
+        let flow = navigating_flow(
+            "https://a.test/",
+            json!([{ "command": { "action": "fill", "selector": "#q", "value": "fill" } }]),
+            json!([{ "name": "kind", "example": "fill" }]),
+        );
+        let cmds = replay_commands(&flow, &[("kind".to_string(), "click".to_string())]).unwrap();
+        assert_eq!(cmds[1]["action"], "fill");
+        assert_eq!(cmds[1]["value"], "click");
+    }
+
+    #[test]
+    fn a_referer_is_templatized_and_bound_as_a_url() {
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://app.test/" }),
+            None,
+            None,
+        );
+        r.tag_now("api");
+        let mut api = entry(
+            "api",
+            "https://app.test/api/search?q=hello%20world",
+            "Fetch",
+            "application/json",
+            r#"{"r":[]}"#,
+        );
+        api.request_headers.push((
+            "Referer".to_string(),
+            "https://app.test/search?q=hello%20world".to_string(),
+        ));
+        let params = vec![("q".to_string(), "hello world".to_string())];
+        let (flow, _) = build_flow_value(SaveInput {
+            name: "t",
+            recorder: &r,
+            commands: &r.commands,
+            description: None,
+            entries: &[api],
+            params: &params,
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap();
+        assert_eq!(
+            flow["steps"][0]["requests"][0]["headers"]["Referer"],
+            "https://app.test/search?q={{q}}"
+        );
+        let sent = prepare_all(
+            &flow_of(flow),
+            &[("q".to_string(), "hello world".to_string())],
+        )
+        .unwrap();
+        let referer = sent[0]
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+            .unwrap();
+        assert_eq!(referer.1, "https://app.test/search?q=hello%20world");
+        assert!(!referer.1.contains(' '));
+    }
+
+    #[test]
+    fn a_save_refuses_a_param_that_fills_no_field() {
+        let save = |params: &[(String, String)]| {
+            let mut r = FlowRecorder::default();
+            r.begin_capture(None);
+            r.begin_command(
+                "navigate",
+                &json!({ "action": "navigate", "url": "https://api.example.com.ar/items" }),
+                None,
+                None,
+            );
+            r.tag_now("items");
+            let entries = vec![entry(
+                "items",
+                "https://api.example.com.ar/items/kettle?q=kettle",
+                "Fetch",
+                "application/json",
+                r#"{"items":[]}"#,
+            )];
+            build_flow_value(SaveInput {
+                name: "items",
+                recorder: &r,
+                commands: &r.commands,
+                description: None,
+                entries: &entries,
+                params,
+                output: None,
+                created_at: String::new(),
+                login_wall: false,
+                local_names: &[],
+            })
+        };
+        let inside = save(&[("term".to_string(), "kett".to_string())]).unwrap_err();
+        assert!(
+            inside.contains("only recorded inside a longer value"),
+            "{inside}"
+        );
+        let missing = save(&[("term".to_string(), "zzz".to_string())]).unwrap_err();
+        assert!(
+            missing.contains("was not recorded as a whole path segment"),
+            "{missing}"
+        );
+        assert!(save(&[("q".to_string(), "kettle".to_string())]).is_ok());
+    }
+
+    #[test]
+    fn a_param_only_in_a_referer_or_a_command_fills_nothing() {
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://app.test/" }),
+            None,
+            None,
+        );
+        r.begin_command(
+            "fill",
+            &json!({ "action": "fill", "selector": "#q", "value": "tea" }),
+            None,
+            Some(&traits("text", "", "q")),
+        );
+        r.tag_now("search");
+        let mut search = entry(
+            "search",
+            "https://app.test/api/search",
+            "Fetch",
+            "application/json",
+            r#"{"hits":[]}"#,
+        );
+        search.method = "POST".to_string();
+        search.post_data = Some(r#"{"params":"query=tea&hitsPerPage=20"}"#.to_string());
+        search
+            .request_headers
+            .push(("Referer".to_string(), "https://app.test/?q=tea".to_string()));
+        let params = vec![("q".to_string(), "tea".to_string())];
+        let err = build_flow_value(SaveInput {
+            name: "search",
+            recorder: &r,
+            commands: &r.commands,
+            description: None,
+            entries: &[search],
+            params: &params,
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap_err();
+        assert!(err.contains("only recorded inside a longer value"), "{err}");
+    }
+
+    #[test]
+    fn a_typed_value_embedded_inside_a_longer_request_value_refuses_to_save() {
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://app.test/" }),
+            None,
+            None,
+        );
+        r.begin_command(
+            "fill",
+            &json!({ "action": "fill", "selector": "#email", "value": "alice@example.com" }),
+            None,
+            Some(&traits("email", "", "email")),
+        );
+        r.tag_now("lookup");
+        let mut lookup = entry(
+            "lookup",
+            "https://app.test/api/lookup",
+            "Fetch",
+            "application/json",
+            r#"{"hits":[]}"#,
+        );
+        lookup.method = "POST".to_string();
+        lookup.post_data = Some(r#"{"filter":"user:alice@example.com"}"#.to_string());
+        let err = build_flow_value(SaveInput {
+            name: "lookup",
+            recorder: &r,
+            commands: &r.commands,
+            description: None,
+            entries: &[lookup],
+            params: &[],
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap_err();
+        assert!(err.contains("typed param email"), "{err}");
+        assert!(err.contains("only recorded inside a longer value"), "{err}");
+        assert!(
+            !err.contains("alice@example.com"),
+            "value must not leak: {err}"
+        );
+    }
+
+    #[test]
+    fn a_typed_pii_value_surviving_in_a_second_request_refuses_to_save() {
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://app.test/" }),
+            None,
+            None,
+        );
+        r.begin_command(
+            "fill",
+            &json!({ "action": "fill", "selector": "#email", "value": "alice@example.com" }),
+            None,
+            Some(&traits("email", "", "email")),
+        );
+        r.tag_now("check");
+        let check = entry(
+            "check",
+            "https://app.test/api/check?email=alice%40example.com",
+            "Fetch",
+            "application/json",
+            r#"{"ok":true}"#,
+        );
+        r.tag_now("audit");
+        let mut audit = entry(
+            "audit",
+            "https://app.test/api/audit",
+            "Fetch",
+            "application/json",
+            r#"{"ok":true}"#,
+        );
+        audit.method = "POST".to_string();
+        audit.post_data = Some(r#"{"note":"user:alice@example.com"}"#.to_string());
+        let err = build_flow_value(SaveInput {
+            name: "audit",
+            recorder: &r,
+            commands: &r.commands,
+            description: None,
+            entries: &[check, audit],
+            params: &[],
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap_err();
+        assert!(err.contains("typed param email"), "{err}");
+        assert!(!err.contains("alice@example.com"), "{err}");
+
+        // Even when an explicit `--param` also names the typed email and one
+        // request parameterizes it, a composite query/form occurrence still
+        // refuses to save (including lowercase percent-encoding).
+        let mut r2 = FlowRecorder::default();
+        r2.begin_capture(None);
+        r2.begin_command(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://app.test/" }),
+            None,
+            None,
+        );
+        r2.begin_command(
+            "fill",
+            &json!({ "action": "fill", "selector": "#email", "value": "alice@example.com" }),
+            None,
+            Some(&traits("email", "", "email")),
+        );
+        r2.tag_now("q1");
+        let q1 = entry(
+            "q1",
+            "https://app.test/api/check?contact=alice%40example.com",
+            "Fetch",
+            "application/json",
+            r#"{"ok":true}"#,
+        );
+        r2.tag_now("q2");
+        let mut q2 = entry(
+            "q2",
+            "https://app.test/api/search?filter=email%3aalice%40example.com",
+            "Fetch",
+            "application/json",
+            r#"{"ok":true}"#,
+        );
+        q2.method = "POST".to_string();
+        q2.post_data = Some("filter=user%3aalice%40example.com".to_string());
+        let explicit = vec![("contact".to_string(), "alice@example.com".to_string())];
+        let err2 = build_flow_value(SaveInput {
+            name: "audit",
+            recorder: &r2,
+            commands: &r2.commands,
+            description: None,
+            entries: &[q1, q2],
+            params: &explicit,
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap_err();
+        assert!(err2.contains("typed param contact"), "{err2}");
+        assert!(!err2.contains("alice@example.com"), "{err2}");
+    }
+
+    #[test]
+    fn a_benign_typed_word_inside_an_unrelated_path_word_still_saves() {
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://app.test/" }),
+            None,
+            None,
+        );
+        r.begin_command(
+            "fill",
+            &json!({ "action": "fill", "selector": "#q", "value": "tea" }),
+            None,
+            Some(&traits("text", "", "q")),
+        );
+        r.tag_now("search");
+        let search = entry(
+            "search",
+            "https://app.test/api/search?q=tea",
+            "Fetch",
+            "application/json",
+            r#"{"items":[{"id":1}]}"#,
+        );
+        r.tag_now("team");
+        let team = entry(
+            "team",
+            "https://app.test/api/team/members",
+            "Fetch",
+            "application/json",
+            r#"{"members":[]}"#,
+        );
+        let (flow, _) = build_flow_value(SaveInput {
+            name: "search",
+            recorder: &r,
+            commands: &r.commands,
+            description: None,
+            entries: &[search, team],
+            params: &[],
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .expect("benign substring in /api/team must not block save");
+        assert!(flow.to_string().contains("?q={{q}}"), "{flow}");
+    }
+
+    #[test]
+    fn a_replay_keeps_a_recorded_value_where_the_run_leaves_it() {
+        let flow = navigating_flow(
+            "https://a.test/",
+            json!([{ "command": { "action": "navigate", "url": "https://a.test/route/NYC/NYC" } }]),
+            json!([
+                { "name": "from", "example": "NYC" },
+                { "name": "to", "example": "NYC" }
+            ]),
+        );
+        // Only `to` changes: `from` keeps the recorded value in its own segment.
+        let cmds = replay_commands(&flow, &[("to".to_string(), "Denver".to_string())]).unwrap();
+        assert_eq!(cmds[0]["url"], "https://a.test/route/NYC/Denver");
     }
 
     fn post_flow(headers: Value, body: &str) -> Flow {

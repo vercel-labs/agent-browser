@@ -33296,15 +33296,28 @@ async fn e2e_flow_capture_save_run_and_guards() {
         .await,
     );
     assert!(!plain.flow.active());
+    let plain_pid = plain
+        .browser
+        .as_ref()
+        .expect("a launched browser")
+        .process_id()
+        .expect("an owned Chrome");
     let late = exec(
         &json!({ "id": "p2", "action": "launch", "headless": true, "capture": ["flow"] }),
         &mut plain,
     )
     .await;
     assert_success(&late);
+    // Turning capture on for a running session starts it in place: the same
+    // browser keeps running.
     assert_eq!(
-        late["data"]["lifecycle"]["relaunchedBrowser"], true,
+        late["data"]["lifecycle"]["relaunchedBrowser"], false,
         "{late}"
+    );
+    assert_eq!(
+        plain.browser.as_ref().expect("browser").process_id(),
+        Some(plain_pid),
+        "the browser must not relaunch"
     );
     assert!(plain.flow.active());
     let _ = exec(&json!({ "id": "p3", "action": "close" }), &mut plain).await;
@@ -33535,6 +33548,458 @@ async fn e2e_flow_capture_save_run_and_guards() {
     let closed = exec(&run(&mut n, json!({ "action": "close" })), &mut state).await;
     assert_success(&closed);
     assert!(closed["data"].get("unsaved").is_none(), "{closed}");
+}
+
+/// A Chrome the test starts itself, so an attach drives a browser agent-browser
+/// does not own and its PID is known.
+struct StandaloneChrome {
+    child: std::process::Child,
+    _profile: tempfile::TempDir,
+    ws_url: String,
+}
+
+impl Drop for StandaloneChrome {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Starts a standalone Chrome with a debug port the OS chose, and reads the
+/// port and browser WebSocket path it wrote into its profile.
+async fn start_standalone_chrome() -> StandaloneChrome {
+    let chrome = super::cdp::chrome::find_chrome().expect("Chrome must be installed");
+    let profile = tempfile::tempdir().unwrap();
+    let child = std::process::Command::new(chrome)
+        .args([
+            "--headless=new",
+            "--remote-debugging-port=0",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--no-first-run",
+            "--no-default-browser-check",
+            &format!("--user-data-dir={}", profile.path().display()),
+            "about:blank",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("standalone Chrome must start");
+    // The guard owns the child from here on, so a startup timeout or a panic
+    // below still kills and reaps it instead of leaking the browser.
+    let mut guard = StandaloneChrome {
+        child,
+        _profile: profile,
+        ws_url: String::new(),
+    };
+    let port_file = guard._profile.path().join("DevToolsActivePort");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let (port, path) = loop {
+        if let Ok(text) = std::fs::read_to_string(&port_file) {
+            let mut lines = text.lines();
+            if let (Some(port), Some(path)) = (lines.next(), lines.next()) {
+                break (port.trim().to_string(), path.trim().to_string());
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("standalone Chrome never wrote DevToolsActivePort");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    guard.ws_url = format!("ws://127.0.0.1:{port}{path}");
+    guard
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_flow_capture_in_place_local() {
+    let fx = flow_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let guard = EnvGuard::new(&[
+        "AGENT_BROWSER_FLOWS_DIR",
+        "AGENT_BROWSER_ACTION_POLICY",
+        "AGENT_BROWSER_CONFIRM_ACTIONS",
+        "AGENT_BROWSER_SESSION",
+    ]);
+    guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+    guard.set("AGENT_BROWSER_SESSION", "e2e-flow-capture-in-place-local");
+    guard.remove("AGENT_BROWSER_ACTION_POLICY");
+    guard.remove("AGENT_BROWSER_CONFIRM_ACTIONS");
+    let mut state = DaemonState::new();
+    state.policy = None;
+    state.confirm_actions = None;
+
+    let launch =
+        json!({ "id": "1", "action": "launch", "headless": true, "args": ["--no-sandbox"] });
+    assert_success(&exec(&launch, &mut state).await);
+    let pid = state
+        .browser
+        .as_ref()
+        .expect("a launched browser")
+        .process_id()
+        .expect("an owned Chrome");
+    assert_success(
+        &exec(
+            &json!({ "id": "2", "action": "navigate", "url": format!("{}/", fx.site) }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(&exec(&json!({ "id": "3", "action": "snapshot" }), &mut state).await);
+    let target = state
+        .browser
+        .as_ref()
+        .expect("browser")
+        .active_target_id()
+        .expect("an active tab")
+        .to_string();
+    assert!(!state.flow.active());
+
+    // Enabling capture on the running session starts it in place: same PID,
+    // same target.
+    let capture = exec(
+        &json!({
+            "id": "4",
+            "action": "click",
+            "selector": "#session",
+            "settings": { "capture": ["flow"] },
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&capture);
+    assert_eq!(
+        state.browser.as_ref().expect("browser").process_id(),
+        Some(pid),
+        "capture must not relaunch the local browser"
+    );
+    assert_eq!(
+        state
+            .browser
+            .as_ref()
+            .expect("browser")
+            .active_target_id()
+            .expect("an active tab"),
+        target,
+        "capture must not reattach to another tab"
+    );
+    assert!(state.flow.active());
+    assert!(state.settings.captures_flow());
+    assert_eq!(
+        capture["recorded"]["seq"], 1,
+        "the command that enabled capture is its first step: {capture}"
+    );
+
+    // The next command is recorded too, and a save starts at the open page.
+    let step = fx
+        .run_settled(
+            &mut state,
+            &json!({ "id": "5", "action": "click", "selector": "#login" }),
+        )
+        .await;
+    assert_success(&step);
+    assert_eq!(step["recorded"]["seq"], 2, "{step}");
+    let steps = exec(&json!({ "id": "6", "action": "flow_steps" }), &mut state).await;
+    assert_eq!(
+        steps["data"]["steps"].as_array().unwrap().len(),
+        2,
+        "{steps}"
+    );
+    let saved = exec(
+        &json!({ "id": "7", "action": "flow_save", "name": "inplace" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&saved);
+    let flow_path = dir.path().join("127.0.0.1").join("inplace.json");
+    let flow: Value = serde_json::from_str(&std::fs::read_to_string(&flow_path).unwrap()).unwrap();
+    assert_eq!(
+        flow["startUrl"],
+        json!(format!("{}/", fx.site)),
+        "a save with no navigate step starts at the page capture began on"
+    );
+    let _ = exec(&json!({ "id": "8", "action": "close" }), &mut state).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_flow_capture_in_place_attached_cdp() {
+    let fx = flow_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let guard = EnvGuard::new(&[
+        "AGENT_BROWSER_FLOWS_DIR",
+        "AGENT_BROWSER_ACTION_POLICY",
+        "AGENT_BROWSER_CONFIRM_ACTIONS",
+        "AGENT_BROWSER_CDP",
+        "AGENT_BROWSER_AUTO_CONNECT",
+        "AGENT_BROWSER_SESSION_NAME",
+        "AGENT_BROWSER_SESSION",
+    ]);
+    guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+    guard.set(
+        "AGENT_BROWSER_SESSION",
+        "e2e-flow-capture-in-place-attached",
+    );
+    for key in [
+        "AGENT_BROWSER_ACTION_POLICY",
+        "AGENT_BROWSER_CONFIRM_ACTIONS",
+        "AGENT_BROWSER_CDP",
+        "AGENT_BROWSER_AUTO_CONNECT",
+        "AGENT_BROWSER_SESSION_NAME",
+    ] {
+        guard.remove(key);
+    }
+    let mut chrome = start_standalone_chrome().await;
+    let ws_url = chrome.ws_url.clone();
+
+    let mut state = DaemonState::new();
+    state.policy = None;
+    state.confirm_actions = None;
+    assert_success(
+        &exec(
+            &json!({ "id": "1", "action": "launch", "cdpUrl": ws_url }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "2", "action": "navigate", "url": format!("{}/", fx.site) }),
+            &mut state,
+        )
+        .await,
+    );
+    let target = state
+        .browser
+        .as_ref()
+        .expect("attached browser")
+        .active_target_id()
+        .expect("an active tab")
+        .to_string();
+    let session = state
+        .browser
+        .as_ref()
+        .expect("attached browser")
+        .active_session_id()
+        .expect("an active CDP session")
+        .to_string();
+    assert!(!state.flow.active());
+
+    // #2854: enabling capture on an attached session must not reconnect.
+    let capture = exec(
+        &json!({
+            "id": "3",
+            "action": "click",
+            "selector": "#session",
+            "settings": { "capture": ["flow"] },
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&capture);
+    assert_eq!(
+        chrome.child.try_wait().unwrap(),
+        None,
+        "the attached Chrome must stay alive"
+    );
+    assert_eq!(
+        state
+            .browser
+            .as_ref()
+            .expect("attached browser")
+            .active_target_id()
+            .expect("an active tab"),
+        target,
+        "capture must not reattach to another tab"
+    );
+    assert_eq!(
+        state
+            .browser
+            .as_ref()
+            .expect("attached browser")
+            .active_session_id()
+            .expect("an active CDP session"),
+        session,
+        "capture must not reattach to another CDP session"
+    );
+    assert!(
+        !state
+            .browser
+            .as_ref()
+            .expect("attached browser")
+            .owns_browser(),
+        "the browser must stay the one it attached to"
+    );
+    assert!(state.flow.active());
+    assert!(state.settings.captures_flow());
+    assert_eq!(
+        capture["recorded"]["seq"], 1,
+        "the command that enabled capture is its first step: {capture}"
+    );
+
+    let step = fx
+        .run_settled(
+            &mut state,
+            &json!({ "id": "4", "action": "click", "selector": "#login" }),
+        )
+        .await;
+    assert_success(&step);
+    let steps = exec(&json!({ "id": "5", "action": "flow_steps" }), &mut state).await;
+    assert_eq!(
+        steps["data"]["steps"].as_array().unwrap().len(),
+        2,
+        "{steps}"
+    );
+    let saved = exec(
+        &json!({ "id": "6", "action": "flow_save", "name": "attached" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&saved);
+    let flow_path = dir.path().join("127.0.0.1").join("attached.json");
+    let flow: Value = serde_json::from_str(&std::fs::read_to_string(&flow_path).unwrap()).unwrap();
+    assert_eq!(flow["startUrl"], json!(format!("{}/", fx.site)));
+    let _ = exec(&json!({ "id": "7", "action": "close" }), &mut state).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_flow_capture_records_the_enabling_command() {
+    let fx = flow_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let guard = EnvGuard::new(&[
+        "AGENT_BROWSER_FLOWS_DIR",
+        "AGENT_BROWSER_ACTION_POLICY",
+        "AGENT_BROWSER_CONFIRM_ACTIONS",
+        "AGENT_BROWSER_SESSION",
+    ]);
+    guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+    guard.set("AGENT_BROWSER_SESSION", "e2e-flow-capture-enabling-fill");
+    guard.remove("AGENT_BROWSER_ACTION_POLICY");
+    guard.remove("AGENT_BROWSER_CONFIRM_ACTIONS");
+
+    // The fill that enables capture is step 1, and its password is tracked and
+    // never reaches the saved flow.
+    let mut state = DaemonState::new();
+    state.policy = None;
+    state.confirm_actions = None;
+    assert_success(
+        &exec(
+            &json!({ "id": "1", "action": "launch", "headless": true, "args": ["--no-sandbox"] }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "2", "action": "navigate", "url": format!("{}/", fx.site) }),
+            &mut state,
+        )
+        .await,
+    );
+    assert!(!state.flow.active());
+    let fill = exec(
+        &json!({
+            "id": "3",
+            "action": "fill",
+            "selector": "#pw",
+            "value": "s3cr3t",
+            "settings": { "capture": ["flow"] },
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&fill);
+    assert_eq!(fill["recorded"]["seq"], 1, "{fill}");
+    assert!(state.flow.active());
+    let click = fx
+        .run_settled(
+            &mut state,
+            &json!({ "id": "4", "action": "click", "selector": "#flaky" }),
+        )
+        .await;
+    assert_success(&click);
+    assert_eq!(click["recorded"]["seq"], 2, "{click}");
+    let steps = exec(&json!({ "id": "5", "action": "flow_steps" }), &mut state).await;
+    assert_success(&steps);
+    assert!(
+        steps["data"]["steps"][0]["command"]
+            .as_str()
+            .is_some_and(|command| command.starts_with("fill")),
+        "{steps}"
+    );
+    let saved = exec(
+        &json!({ "id": "6", "action": "flow_save", "name": "enabling-fill" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&saved);
+    let flow_text =
+        std::fs::read_to_string(dir.path().join("127.0.0.1").join("enabling-fill.json"))
+            .expect("the saved flow");
+    assert!(
+        !flow_text.contains("s3cr3t"),
+        "the typed secret must never be saved: {flow_text}"
+    );
+    assert!(flow_text.contains("<redacted>"), "{flow_text}");
+    let _ = exec(&json!({ "id": "7", "action": "close" }), &mut state).await;
+
+    // A click that enables capture is recorded as step 1, ref and all.
+    guard.set("AGENT_BROWSER_SESSION", "e2e-flow-capture-enabling-click");
+    let mut state = DaemonState::new();
+    state.policy = None;
+    state.confirm_actions = None;
+    assert_success(
+        &exec(
+            &json!({ "id": "9", "action": "launch", "headless": true, "args": ["--no-sandbox"] }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "10", "action": "navigate", "url": format!("{}/", fx.site) }),
+            &mut state,
+        )
+        .await,
+    );
+    let snap = exec(&json!({ "id": "11", "action": "snapshot" }), &mut state).await;
+    assert_success(&snap);
+    let login = snapshot_ref(&snap, "\"Login\"");
+    assert!(!state.flow.active());
+    let click = fx
+        .run_settled(
+            &mut state,
+            &json!({
+                "id": "12",
+                "action": "click",
+                "selector": login,
+                "settings": { "capture": ["flow"] },
+            }),
+        )
+        .await;
+    assert_success(&click);
+    assert_eq!(click["recorded"]["seq"], 1, "{click}");
+    let steps = exec(&json!({ "id": "13", "action": "flow_steps" }), &mut state).await;
+    assert_success(&steps);
+    assert_eq!(
+        steps["data"]["steps"].as_array().unwrap().len(),
+        1,
+        "{steps}"
+    );
+    assert!(
+        steps["data"]["steps"][0]["command"]
+            .as_str()
+            .is_some_and(|command| command.starts_with("click")),
+        "{steps}"
+    );
+    let saved = exec(
+        &json!({ "id": "14", "action": "flow_save", "name": "enabling-click" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&saved);
+    let _ = exec(&json!({ "id": "15", "action": "close" }), &mut state).await;
 }
 
 #[tokio::test]
