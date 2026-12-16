@@ -2056,7 +2056,9 @@ fn format_tab_keep_text(action: Option<&str>, data: &serde_json::Value) -> Optio
     ))
 }
 
-/// A new tab or window reports its ID, optional label, and the new tab count.
+/// A new tab or window reports its ID, optional label, the page it opened, and
+/// the new tab count. The `url` is worth printing: on Firefox and WebDriver it
+/// is the URL read after the navigation, so a redirect is visible there.
 fn format_tab_open_text(action: Option<&str>, data: &serde_json::Value) -> Option<String> {
     let tab_id = data.get("tabId").and_then(|v| v.as_str())?;
     let total = data.get("total").and_then(|v| v.as_i64())?;
@@ -2064,24 +2066,15 @@ fn format_tab_open_text(action: Option<&str>, data: &serde_json::Value) -> Optio
         Some("window_new") => "Window opened",
         _ => "Tab opened",
     };
-    let tab_label = data.get("label").and_then(|v| v.as_str());
-    Some(match tab_label {
-        Some(lbl) => format!(
-            "{} {} [{}] {} ({} total)",
-            color::success_indicator(),
-            label_noun,
-            tab_id,
-            lbl,
-            total
-        ),
-        None => format!(
-            "{} {} [{}] ({} total)",
-            color::success_indicator(),
-            label_noun,
-            tab_id,
-            total
-        ),
-    })
+    let mut text = format!("{} {} [{}]", color::success_indicator(), label_noun, tab_id);
+    if let Some(tab_label) = data.get("label").and_then(|v| v.as_str()) {
+        text.push_str(&format!(" {}", tab_label));
+    }
+    if let Some(url) = data.get("url").and_then(|v| v.as_str()) {
+        text.push_str(&format!(" ({})", url));
+    }
+    text.push_str(&format!(" ({} total)", total));
+    Some(text)
 }
 
 /// Tab responses carry a `url` too, so they are formatted before the generic
@@ -2111,6 +2104,15 @@ fn format_navigation_text(action: Option<&str>, data: &serde_json::Value) -> Opt
     Some(url.to_string())
 }
 
+/// The single dispatch for a response that carries a `url`, in the order
+/// `print_primary_response` prints it. Tab responses are checked first: the
+/// navigation line returns early with only the page, which would drop the tab
+/// ID, the new tab count, and the revived or dialog warnings. Keeping both
+/// calls here means the order is the tested behavior.
+fn format_tab_or_navigation_text(action: Option<&str>, data: &serde_json::Value) -> Option<String> {
+    format_tab_output(action, data).or_else(|| format_navigation_text(action, data))
+}
+
 /// Real devices first, then simulators. The daemon emits `isReal` for iOS
 /// devices, so a device without that field is treated as a simulator.
 fn split_ios_devices(
@@ -2126,6 +2128,16 @@ fn split_ios_devices(
         }
     }
     (real_devices, simulators)
+}
+
+/// A device entry: name first, then the runtime in parentheses when the daemon
+/// reports one. A device whose runtime is empty prints only its name.
+fn format_ios_device_line(indicator: &str, name: &str, runtime: &str) -> String {
+    if runtime.is_empty() {
+        format!("  {} {}", indicator, name)
+    } else {
+        format!("  {} {} ({})", indicator, name, runtime)
+    }
 }
 
 fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOptions) {
@@ -2294,16 +2306,9 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
                 return;
             }
         }
-        // Tab responses are checked before the generic navigation branch: they
-        // also carry a `url`, and that branch returns early with only the page,
-        // which would drop the tab ID, the new tab count, and the revived or
-        // dialog warnings.
-        if let Some(output) = format_tab_output(action, data) {
-            println!("{output}");
-            return;
-        }
-        // Navigation response
-        if let Some(output) = format_navigation_text(action, data) {
+        // Tab and navigation responses both carry a `url`; the order inside
+        // this dispatch is load-bearing, so it lives in one tested function.
+        if let Some(output) = format_tab_or_navigation_text(action, data) {
             println!("{output}");
             return;
         }
@@ -2465,7 +2470,10 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
                         .unwrap_or("Unknown");
                     let runtime = device.get("runtime").and_then(|v| v.as_str()).unwrap_or("");
                     let udid = device.get("udid").and_then(|v| v.as_str()).unwrap_or("");
-                    println!("  {} {} ({})", color::green("●"), name, runtime);
+                    println!(
+                        "{}",
+                        format_ios_device_line(&color::green("●"), name, runtime)
+                    );
                     println!("    {}", color::dim(udid));
                 }
                 println!();
@@ -2489,7 +2497,10 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
                     } else {
                         color::dim("○")
                     };
-                    println!("  {} {} ({})", state_indicator, name, runtime);
+                    println!(
+                        "{}",
+                        format_ios_device_line(&state_indicator, name, runtime)
+                    );
                     println!("    {}", color::dim(udid));
                 }
             }
@@ -6528,13 +6539,14 @@ mod tests {
     use super::{
         boundary_nonce, boundary_origin, boundary_origin_for_url, format_a11y_text,
         format_auth_result_text, format_diagnostic, format_get_attribute_text,
-        format_navigation_text, format_network_request_line, format_observation,
-        format_observation_with_nonce, format_react_tree_text, format_request_detail_text,
-        format_snapshot_delta, format_snapshot_delta_body, format_snapshot_delta_hunks,
-        format_started_text, format_storage_text, format_tab_keep_text, format_tab_open_text,
-        format_tab_output, format_tab_switch_text, format_vitals_text, format_webmcp_context,
-        format_webmcp_text, format_webmcp_tool_text, format_with_boundaries, render_snapshot_diff,
-        split_ios_devices, OutputOptions,
+        format_ios_device_line, format_navigation_text, format_network_request_line,
+        format_observation, format_observation_with_nonce, format_react_tree_text,
+        format_request_detail_text, format_snapshot_delta, format_snapshot_delta_body,
+        format_snapshot_delta_hunks, format_started_text, format_storage_text,
+        format_tab_keep_text, format_tab_open_text, format_tab_or_navigation_text,
+        format_tab_switch_text, format_vitals_text, format_webmcp_context, format_webmcp_text,
+        format_webmcp_tool_text, format_with_boundaries, render_snapshot_diff, split_ios_devices,
+        OutputOptions,
     };
     use crate::color;
     use serde_json::json;
@@ -6605,7 +6617,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_open_text_keeps_the_tab_id_label_and_total() {
+    fn tab_open_text_keeps_the_tab_id_label_url_and_total() {
         let data = json!({
             "tabId": "t3",
             "label": "docs",
@@ -6613,17 +6625,47 @@ mod tests {
             "total": 2,
         });
         let text = format_tab_open_text(Some("tab_new"), &data).unwrap();
-        assert!(text.contains("Tab opened [t3] docs (2 total)"), "{text}");
+        assert!(
+            text.contains("Tab opened [t3] docs (https://example.com/docs) (2 total)"),
+            "{text}"
+        );
         let unlabeled = json!({ "tabId": "t6", "url": "about:blank", "total": 3 });
         let text = format_tab_open_text(Some("tab_new"), &unlabeled).unwrap();
-        assert!(text.contains("Tab opened [t6] (3 total)"), "{text}");
+        assert!(
+            text.contains("Tab opened [t6] (about:blank) (3 total)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn tab_open_text_shows_the_post_navigation_url() {
+        // Firefox and WebDriver report the URL read after the navigation, so a
+        // redirect is only visible through this field.
+        let redirected = json!({
+            "tabId": "t4",
+            "url": "https://example.com/login",
+            "total": 2,
+        });
+        let text = format_tab_open_text(Some("tab_new"), &redirected).unwrap();
+        assert!(
+            text.contains("Tab opened [t4] (https://example.com/login) (2 total)"),
+            "{text}"
+        );
     }
 
     #[test]
     fn tab_open_text_names_a_new_window() {
         let data = json!({ "tabId": "t7", "url": "about:blank", "total": 1 });
         let text = format_tab_open_text(Some("window_new"), &data).unwrap();
-        assert!(text.contains("Window opened [t7] (1 total)"), "{text}");
+        assert!(
+            text.contains("Window opened [t7] (about:blank) (1 total)"),
+            "{text}"
+        );
+        // A window response without a URL keeps the old shape.
+        let bare = json!({ "tabId": "t7", "total": 1 });
+        assert!(format_tab_open_text(Some("window_new"), &bare)
+            .unwrap()
+            .contains("Window opened [t7] (1 total)"));
     }
 
     #[test]
@@ -6641,31 +6683,78 @@ mod tests {
 
     #[test]
     fn tab_output_wins_over_the_generic_navigation_line() {
-        // `tab new` and `tab <id>` both answer with a `url`, so the tab line
-        // has to be chosen before the navigation line.
+        // `print_primary_response` prints whatever this dispatch returns, so
+        // these are the printed lines. `tab new` and `tab <id>` both answer
+        // with a `url`, so the tab line has to win over the navigation line,
+        // which would print only the page.
         let switched = json!({
             "tabId": "t2",
             "title": "Docs",
             "url": "https://example.com/docs",
         });
-        assert!(format_tab_output(Some("tab_switch"), &switched)
-            .unwrap()
-            .contains("Switched to tab [t2]"));
+        assert_eq!(
+            format_tab_or_navigation_text(Some("tab_switch"), &switched),
+            Some(format!(
+                "{} Switched to tab [t2] (https://example.com/docs)",
+                color::success_indicator()
+            ))
+        );
         let opened = json!({
             "tabId": "t3",
             "label": "docs",
             "url": "https://example.com/docs",
             "total": 2,
         });
-        assert!(format_tab_output(Some("tab_new"), &opened)
-            .unwrap()
-            .contains("Tab opened [t3] docs (2 total)"));
-        // A page navigation still falls through to the navigation line.
+        assert_eq!(
+            format_tab_or_navigation_text(Some("tab_new"), &opened),
+            Some(format!(
+                "{} Tab opened [t3] docs (https://example.com/docs) (2 total)",
+                color::success_indicator()
+            ))
+        );
+        // A page navigation still reaches the navigation line.
         let goto = json!({ "url": "https://example.com/docs", "title": "Docs" });
-        assert_eq!(format_tab_output(Some("goto"), &goto), None);
-        assert!(format_navigation_text(Some("goto"), &goto)
-            .unwrap()
-            .contains("https://example.com/docs"));
+        assert_eq!(
+            format_tab_or_navigation_text(Some("goto"), &goto),
+            Some(format!(
+                "{} {}\n  {}",
+                color::success_indicator(),
+                color::bold("Docs"),
+                color::dim("https://example.com/docs")
+            ))
+        );
+    }
+
+    #[test]
+    fn closing_a_tab_is_not_reported_as_opening_one() {
+        // `tab_close` answers with a `tabId` but no `total` and no `url`, so it
+        // must not reach the tab-open line.
+        let closed = json!({
+            "tabId": "t2",
+            "targetId": "T2",
+            "label": null,
+            "closed": true,
+        });
+        assert_eq!(
+            format_tab_or_navigation_text(Some("tab_close"), &closed),
+            None
+        );
+    }
+
+    #[test]
+    fn ios_device_line_omits_an_empty_runtime() {
+        assert_eq!(
+            format_ios_device_line("●", "John's iPhone", "iOS 18.0"),
+            "  ● John's iPhone (iOS 18.0)"
+        );
+        assert_eq!(
+            format_ios_device_line("●", "John's iPhone", ""),
+            "  ● John's iPhone"
+        );
+        assert_eq!(
+            format_ios_device_line("○", "iPhone 16 Pro", ""),
+            "  ○ iPhone 16 Pro"
+        );
     }
 
     #[test]
