@@ -8,6 +8,10 @@ use serde_json::Value;
 /// The file format. Nothing older has shipped.
 pub const FLOW_VERSION: u32 = 1;
 
+/// The format written when a request records an `ok` or `success` flag. Every
+/// flow written before it still loads, and stays at `FLOW_VERSION`.
+pub const FLOW_VERSION_OK_FLAGS: u32 = 2;
+
 /// A way of sending a request, in the order a run tries them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -179,6 +183,11 @@ pub struct Expect {
     pub item_fields: Vec<String>,
     #[serde(default)]
     pub extract: Option<Value>,
+    /// Boolean flags the recorded body reported as `true` at its root: a run
+    /// must see the same value again, since a 2xx body can still say the call
+    /// failed. A recorded `false` is never kept as an expected value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ok_flags: Vec<(String, bool)>,
     /// Path of the list the response is about, when the body is not itself a list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list: Option<String>,
