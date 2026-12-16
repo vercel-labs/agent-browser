@@ -1967,14 +1967,22 @@ fn origin_dirs(origin: Option<&str>) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
-/// A saved flow file by name, in each origin directory that holds one.
+/// A saved flow file by name, in each origin directory that holds one. A file
+/// only counts when it really is the saved flow it is named for: a flows
+/// directory can also hold other JSON, and that must never be deleted.
 fn flow_files(name: &str, origin: Option<&str>) -> Vec<(String, PathBuf)> {
     let file_name = format!("{}.json", name);
     origin_dirs(origin)
         .into_iter()
         .filter_map(|(dir_origin, dir)| {
             let path = dir.join(&file_name);
-            path.is_file().then_some((dir_origin, path))
+            if !path.is_file() {
+                return None;
+            }
+            let flow = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Flow>(&text).ok())?;
+            (flow.name == name).then_some((dir_origin, path))
         })
         .collect()
 }
@@ -5031,6 +5039,48 @@ mod tests {
         assert!(dir.path().join("a.test").is_dir());
         delete_flow("only", None).unwrap();
         assert!(!dir.path().join("a.test").exists());
+    }
+
+    /// A flows directory can hold other JSON, so a delete may only remove a
+    /// file that really is the saved flow it names.
+    #[test]
+    fn a_delete_keeps_json_that_is_not_a_flow() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        let site = dir.path().join("a.test");
+        std::fs::create_dir_all(&site).unwrap();
+        std::fs::write(site.join("package.json"), r#"{"name":"pkg"}"#).unwrap();
+        std::fs::write(site.join("broken.json"), "{not json").unwrap();
+        // A real flow whose file name and recorded name disagree is not the
+        // flow this delete names.
+        let mut mismatched = flow_of(json!({ "name": "cart", "origin": "a.test" }));
+        mismatched.name = "renamed".to_string();
+        std::fs::write(
+            site.join("cart.json"),
+            serde_json::to_string(&mismatched).unwrap(),
+        )
+        .unwrap();
+        write_flow(&flow_of(json!({ "name": "other", "origin": "a.test" }))).unwrap();
+
+        let foreign = delete_flow("package", None).unwrap_err();
+        assert!(foreign.contains("is not a valid flow"), "{foreign}");
+        assert!(site.join("package.json").exists(), "other JSON is kept");
+
+        let broken = delete_flow("broken", None).unwrap_err();
+        assert!(broken.contains("is not a valid flow"), "{broken}");
+        assert!(site.join("broken.json").exists(), "unreadable JSON is kept");
+
+        let renamed = delete_flow("cart", None).unwrap_err();
+        assert!(renamed.contains("no saved flow named 'cart'"), "{renamed}");
+        assert!(site.join("cart.json").exists(), "a renamed flow is kept");
+
+        // A real flow still deletes, and the files that are not flows stay.
+        assert_eq!(delete_flow("other", None).unwrap()["deleted"], 1);
+        assert!(!site.join("other.json").exists());
+        assert!(site.join("package.json").exists());
+        assert!(site.join("broken.json").exists());
+        assert!(site.join("cart.json").exists());
     }
 
     #[test]
