@@ -120,11 +120,13 @@ agent-browser flow run search --param q="toaster" --fields title,price --limit 3
 
 ### Capturing
 
-`--capture flow` is a launch setting, like `--allowed-domains`. It records every command with the requests it caused until `close`. Passing it to a session that is already running without it relaunches the browser, as any changed launch setting does, and capture starts from that page. Later commands that repeat it or omit it do not relaunch. `flow` is the only supported value; any other value fails and lists the supported ones.
+`--capture flow` starts recording every command with the requests it caused until `close`, and on a running Chrome DevTools Protocol session it starts in place, without relaunching the browser or reconnecting. Capture begins at the page that is open. A session that has no browser yet starts capturing when its next command launches one. Later commands that repeat it or omit it change nothing. `flow` is the only supported value; any other value fails and lists the supported ones.
+
+The command that enables capture is recorded as the flow's first step, and secrets typed in it are tracked and scrubbed. Anything typed or pasted before capture started is outside the recorder's knowledge and cannot be scrubbed, so enable capture before entering credentials a saved flow must not keep.
 
 Every recorded command returns `recorded: {seq}` in its JSON response. Failed commands stay in the recording with `ok: false`, because a failed click may still have sent requests. `close` reports `unsaved: {steps: N}` when steps after the last save exist.
 
-`har start` and `har stop` are not available while capture owns the recorder. `har stop` fails with a message to use `flow save`.
+`har start` and `har stop` are not available while capture owns the recorder. `har stop` fails with a message to use `flow save`. A `network har start` recording that is still open blocks `--capture flow` with a `har_in_use` error: stop it with `network har stop` first, and its entries are kept.
 
 ### Steps and saving
 
@@ -175,7 +177,7 @@ Before it saves, `flow save` waits for first-party requests that the last step o
 
 The save report lists the requests it kept, the params, and any step it could not turn into a request, with the reason. When the recording stops at a sign-in form, the report says so.
 
-Flow files are `version: 1`. A file with an unknown field, or any other version, fails to load with the reason.
+Flow files are `version: 1`, or `version: 2` when `flow save` captures a top-level `ok: true` or `success: true` from a saved response; it writes `version: 1` otherwise, and both versions load. A `version: 1` file that lists `okFlags` is rejected, and so is a file with an unknown field or any other version; each fails to load with the reason.
 
 ### Params
 
@@ -269,7 +271,7 @@ A bot challenge is recognized only in HTML responses, never in JSON. A write is 
 agent-browser flow run <name> --allow-write <all|id,id,...>
 ```
 
-`--allow-write` takes `all` or comma-separated write ids. A run only sends the writes among the requests its output needs, and a write `--allow-write` does not cover is never sent silently: the run stops with a confirmation request, and `confirm` approves one write at a time. Each write is a policy action named `flow_write:<id>`, so `--action-policy` can deny or require confirmation for it and `--confirm-actions flow_write:<id>` asks even when `--allow-write` covers it. These checks apply to the HTTP and in-page tiers. The command replay also sends writes no kept request covers; those need `--allow-write` or a confirmation too, and the policy file can deny them. A write the site accepted is never sent again by a lower tier.
+`--allow-write` takes `all` or comma-separated write ids. A run sends the writes among the requests its output needs, plus every kept write recorded before the output request: those earlier writes are what the site's session depends on, so a cart flow sends its cart write even when the output never reads it back, and `--allow-write <output>` alone refuses, naming the write it needs. `--from` narrows the recorded range a save keeps, so a step the flow does not hold is never sent. A write `--allow-write` does not cover is never sent silently: the run stops with a confirmation request, and `confirm` approves one write at a time. Each write is a policy action named `flow_write:<id>`, so `--action-policy` can deny or require confirmation for it and `--confirm-actions flow_write:<id>` asks even when `--allow-write` covers it. These checks apply to the HTTP and in-page tiers. A write recorded at or before the output step that the flow does not keep as a request, such as a form post or a non-JSON mutation to the flow's own site, cannot be repeated over HTTP: a run of that flow starts every request it sends on the replay tier, which repeats the recorded steps, and the save report says why in `gaps`. A write to another site pins nothing. The command replay also sends writes no kept request covers; those need `--allow-write` or a confirmation too, and the policy file can deny them. A write the site accepted is never sent again by a lower tier.
 
 A body is read as a form when its content type says so or when it has the shape `k=v&k=v`, whatever its content type. A value that could break the structure of a header, a plain text body or a multipart body, such as a line break or the multipart boundary, is refused before anything is sent. A value is encoded for where it lands: a URL query or path segment, a form body, or a JSON string. Placeholders are filled in one pass, so a value that contains placeholder text is inserted as data. A flow with no `output` sends every request, and every write among them is gated like any other. A param never fills the text of a GraphQL operation; it fills `variables` and the other fields. An operation with a placeholder in its text counts as a write, and a run refuses, before sending anything, a request that becomes a write once its values are filled in but is not in `writes`.
 
