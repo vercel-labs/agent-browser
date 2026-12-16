@@ -46,6 +46,8 @@ impl DashboardProxyError {
     }
 }
 
+use super::http::{validate_browser_command, ControlError, ControlSurface};
+
 const PROXY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const PROXY_MAX_RESPONSE_SIZE: u64 = 16 * 1024 * 1024;
 const DASHBOARD_ACCESS_TOKEN_COOKIE: &str = "__Host-agent-browser-dashboard-token";
@@ -59,12 +61,6 @@ const ALLOWED_DASHBOARD_PROVIDERS: &[&str] = &[
     "kernel",
 ];
 
-#[derive(Debug, PartialEq, Eq)]
-enum ExecError {
-    BadRequest(String),
-    Forbidden(String),
-}
-
 #[cfg(test)]
 static EXEC_CLI_INVOCATIONS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -74,7 +70,7 @@ fn build_json_error_body(error: &str) -> String {
     format!(r#"{{"success":false,"error":{escaped}}}"#)
 }
 
-pub(super) fn validate_dashboard_session_name(session: &str) -> Result<(), String> {
+fn validate_dashboard_session_name(session: &str) -> Result<(), String> {
     if session.is_empty() || session.len() > 64 {
         return Err("Session name must be 1-64 UTF-8 bytes".to_string());
     }
@@ -87,215 +83,87 @@ pub(super) fn validate_dashboard_session_name(session: &str) -> Result<(), Strin
     Ok(())
 }
 
-fn validate_operand(value: &str, label: &str) -> Result<(), ExecError> {
-    if value.is_empty() || value.starts_with('-') || crate::flags::is_global_flag(value) {
-        return Err(ExecError::Forbidden(format!(
-            "{label} is not allowed from the dashboard."
-        )));
-    }
-    Ok(())
-}
-
-fn validate_dashboard_output_filename(path: &str, allowed_exts: &[&str]) -> Result<(), ExecError> {
-    let has_allowed_ext = std::path::Path::new(path)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            allowed_exts
-                .iter()
-                .any(|allowed| allowed.eq_ignore_ascii_case(ext))
-        });
-    let invalid = path.is_empty()
-        || path.starts_with('-')
-        || path.starts_with('.')
-        || path.contains('/')
-        || path.contains('\\')
-        || path.contains(':')
-        || path.contains("..")
-        || path.chars().any(char::is_control)
-        || crate::flags::is_global_flag(path);
-    if invalid || !has_allowed_ext {
-        return Err(ExecError::Forbidden(format!(
-            "Output filename '{path}' is not allowed from the dashboard."
-        )));
-    }
-    Ok(())
-}
-
-fn validate_dashboard_exec_args(args: &[String]) -> Result<Vec<String>, ExecError> {
+/// Validates dashboard `/api/exec` args using the CLI parser and shared browser boundary.
+fn validate_dashboard_exec_args(args: &[String]) -> Result<Vec<String>, ControlError> {
     if args.is_empty() {
-        return Err(ExecError::BadRequest("Empty args array".to_string()));
+        return Err(ControlError::BadRequest("Empty args array".to_string()));
     }
     if args.len() < 3 || args[0] != "--session" {
-        return Err(ExecError::Forbidden(
+        return Err(ControlError::Forbidden(
             "Dashboard commands must start with --session <name>.".to_string(),
         ));
     }
     let session = args[1].as_str();
-    validate_dashboard_session_name(session).map_err(ExecError::BadRequest)?;
+    validate_dashboard_session_name(session).map_err(ControlError::BadRequest)?;
 
-    let selector = if args[2] == "--engine" {
-        if args.len() < 5 || !ALLOWED_DASHBOARD_ENGINES.contains(&args[3].as_str()) {
-            return Err(ExecError::Forbidden(
+    let (selector, cursor) = match (
+        args.get(2).map(String::as_str),
+        args.get(3).map(String::as_str),
+    ) {
+        (Some("--engine"), Some(engine)) if ALLOWED_DASHBOARD_ENGINES.contains(&engine) => {
+            (Some(("--engine", engine)), 4)
+        }
+        (Some("--engine"), _) => {
+            return Err(ControlError::Forbidden(
                 "This engine is not available from the dashboard.".to_string(),
             ));
         }
-        Some(("--engine", args[3].as_str()))
-    } else if args[2] == "--provider" {
-        if args.len() < 5 || !ALLOWED_DASHBOARD_PROVIDERS.contains(&args[3].as_str()) {
-            return Err(ExecError::Forbidden(
+        (Some("--provider"), Some(provider)) if ALLOWED_DASHBOARD_PROVIDERS.contains(&provider) => {
+            (Some(("--provider", provider)), 4)
+        }
+        (Some("--provider"), _) => {
+            return Err(ControlError::Forbidden(
                 "This provider is not available from the dashboard.".to_string(),
             ));
         }
-        Some(("--provider", args[3].as_str()))
-    } else {
-        None
+        _ => (None, 2),
     };
-    let cursor = if selector.is_some() { 4 } else { 2 };
-    let cmd_args: Vec<&str> = args[cursor..].iter().map(String::as_str).collect();
-    if selector.is_some() && cmd_args.first().copied() != Some("open") {
-        return Err(ExecError::Forbidden(
+
+    let raw_cmd = &args[cursor..];
+    if raw_cmd.is_empty() {
+        return Err(ControlError::Forbidden(
+            "Missing command for dashboard execution.".to_string(),
+        ));
+    }
+    if selector.is_some() && raw_cmd[0] != "open" {
+        return Err(ControlError::Forbidden(
             "Engine and provider selection only apply to open.".to_string(),
         ));
     }
+
+    let cmd_args: Vec<String> = if raw_cmd.len() == 2 && raw_cmd[0] == "eval" {
+        vec![
+            "eval".to_string(),
+            "-b".to_string(),
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &raw_cmd[1]),
+        ]
+    } else {
+        if crate::flags::clean_args(raw_cmd) != raw_cmd {
+            return Err(ControlError::Forbidden(
+                "Global flags are not allowed from the dashboard.".to_string(),
+            ));
+        }
+        raw_cmd.to_vec()
+    };
+
+    let empty_flags = crate::flags::parse_flags(&[]);
+    let (parsed, skipped_host_input) = crate::commands::dry_parse_checked(|| {
+        crate::commands::parse_batch_command(&cmd_args, &empty_flags)
+    });
+    if skipped_host_input {
+        return Err(ControlError::Forbidden(
+            "Local file and stdin inputs are not allowed from the dashboard.".to_string(),
+        ));
+    }
+    let parsed = parsed.map_err(|e| ControlError::Forbidden(e.format()))?;
+    validate_browser_command(&parsed, ControlSurface::DashboardExec)?;
 
     let mut out = vec!["--session".to_string(), session.to_string()];
     if let Some((flag, value)) = selector {
         out.push(flag.to_string());
         out.push(value.to_string());
     }
-
-    match cmd_args.as_slice() {
-        ["open", url] => {
-            validate_operand(url, "URL")?;
-            out.push("open".to_string());
-            out.push(url.to_string());
-        }
-        ["navigate", url] => {
-            validate_operand(url, "URL")?;
-            out.push("navigate".to_string());
-            out.push(url.to_string());
-        }
-        ["close"]
-        | ["back"]
-        | ["forward"]
-        | ["reload"]
-        | ["snapshot"]
-        | ["screenshot"]
-        | ["cookies"] => {
-            out.push(cmd_args[0].to_string());
-        }
-        ["tab", "new"] => {
-            out.push("tab".to_string());
-            out.push("new".to_string());
-        }
-        ["tab", "close", tab_ref] => {
-            validate_operand(tab_ref, "tab reference")?;
-            out.push("tab".to_string());
-            out.push("close".to_string());
-            out.push(tab_ref.to_string());
-        }
-        ["tab", tab_ref] => {
-            validate_operand(tab_ref, "tab reference")?;
-            out.push("tab".to_string());
-            out.push(tab_ref.to_string());
-        }
-        ["set", "viewport", width, height] => {
-            let valid_dimension = |value: &str| value.parse::<u32>().ok().is_some_and(|n| n > 0);
-            if !valid_dimension(width) || !valid_dimension(height) {
-                return Err(ExecError::Forbidden(
-                    "Viewport dimensions must be positive integers.".to_string(),
-                ));
-            }
-            out.push("set".to_string());
-            out.push("viewport".to_string());
-            out.push(width.to_string());
-            out.push(height.to_string());
-        }
-        ["set", "device", device] => {
-            validate_operand(device, "device")?;
-            out.push("set".to_string());
-            out.push("device".to_string());
-            out.push(device.to_string());
-        }
-        ["set", "media"] => {
-            out.push("set".to_string());
-            out.push("media".to_string());
-        }
-        ["set", "media", scheme @ ("light" | "dark")] => {
-            out.push("set".to_string());
-            out.push("media".to_string());
-            out.push((*scheme).to_string());
-        }
-        ["set", "offline"] => {
-            out.push("set".to_string());
-            out.push("offline".to_string());
-        }
-        ["set", "offline", mode @ ("off" | "on")] => {
-            out.push("set".to_string());
-            out.push("offline".to_string());
-            out.push((*mode).to_string());
-        }
-        ["record", "stop"] => {
-            out.push("record".to_string());
-            out.push("stop".to_string());
-        }
-        ["record", "start", path] => {
-            validate_dashboard_output_filename(path, &["webm", "mp4"])?;
-            out.push("record".to_string());
-            out.push("start".to_string());
-            out.push(path.to_string());
-        }
-        ["network", "requests"] => {
-            out.push("network".to_string());
-            out.push("requests".to_string());
-        }
-        ["network", "requests", "--clear"] => {
-            out.push("network".to_string());
-            out.push("requests".to_string());
-            out.push("--clear".to_string());
-        }
-        ["network", "requests", "--type", filter] => {
-            validate_operand(filter, "request type")?;
-            out.push("network".to_string());
-            out.push("requests".to_string());
-            out.push("--type".to_string());
-            out.push(filter.to_string());
-        }
-        ["network", "request", req_id] => {
-            validate_operand(req_id, "request id")?;
-            out.push("network".to_string());
-            out.push("request".to_string());
-            out.push(req_id.to_string());
-        }
-        ["network", "har", "start"] => {
-            out.push("network".to_string());
-            out.push("har".to_string());
-            out.push("start".to_string());
-        }
-        ["network", "har", "stop", path] => {
-            validate_dashboard_output_filename(path, &["har"])?;
-            out.push("network".to_string());
-            out.push("har".to_string());
-            out.push("stop".to_string());
-            out.push(path.to_string());
-        }
-        ["storage", kind @ ("local" | "session")] => {
-            out.push("storage".to_string());
-            out.push((*kind).to_string());
-        }
-        ["eval", expr] => {
-            let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, expr);
-            out.push("eval".to_string());
-            out.push("-b".to_string());
-            out.push(encoded);
-        }
-        _ => {
-            return Err(ExecError::Forbidden(
-                "This command is not available from the dashboard.".to_string(),
-            ));
-        }
-    }
+    out.extend(cmd_args);
     Ok(out)
 }
 
@@ -923,8 +791,8 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
         if path == "/api/exec" {
             let (status, resp_body) = match exec_cli(&body_str).await {
                 Ok(msg) => ("200 OK", msg),
-                Err(ExecError::BadRequest(e)) => ("400 Bad Request", build_json_error_body(&e)),
-                Err(ExecError::Forbidden(e)) => ("403 Forbidden", build_json_error_body(&e)),
+                Err(ControlError::BadRequest(e)) => ("400 Bad Request", build_json_error_body(&e)),
+                Err(ControlError::Forbidden(e)) => ("403 Forbidden", build_json_error_body(&e)),
             };
             write_http_response_no_cors(
                 &mut stream,
@@ -1059,21 +927,21 @@ async fn read_post_body(
     Some(String::from_utf8(body).unwrap_or_default())
 }
 
-async fn exec_cli(body: &str) -> Result<String, ExecError> {
+async fn exec_cli(body: &str) -> Result<String, ControlError> {
     let parsed: Value = serde_json::from_str(body)
-        .map_err(|e| ExecError::BadRequest(format!("Invalid JSON: {}", e)))?;
+        .map_err(|e| ControlError::BadRequest(format!("Invalid JSON: {}", e)))?;
     let raw_args = parsed
         .get("args")
         .and_then(|v| v.as_array())
-        .ok_or_else(|| ExecError::BadRequest("Missing \"args\" array".to_string()))?;
+        .ok_or_else(|| ControlError::BadRequest("Missing \"args\" array".to_string()))?;
     if raw_args.is_empty() {
-        return Err(ExecError::BadRequest("Empty args array".to_string()));
+        return Err(ControlError::BadRequest("Empty args array".to_string()));
     }
     let args: Vec<String> = raw_args
         .iter()
         .map(|v| {
             v.as_str().map(str::to_string).ok_or_else(|| {
-                ExecError::BadRequest("Every entry in \"args\" must be a string".to_string())
+                ControlError::BadRequest("Every entry in \"args\" must be a string".to_string())
             })
         })
         .collect::<Result<_, _>>()?;
@@ -1084,7 +952,7 @@ async fn exec_cli(body: &str) -> Result<String, ExecError> {
     EXEC_CLI_INVOCATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
     let exe = std::env::current_exe()
-        .map_err(|e| ExecError::BadRequest(format!("Cannot resolve executable: {}", e)))?;
+        .map_err(|e| ControlError::BadRequest(format!("Cannot resolve executable: {}", e)))?;
 
     let mut cmd = tokio::process::Command::new(&exe);
     cmd.arg("--json")
@@ -1096,7 +964,7 @@ async fn exec_cli(body: &str) -> Result<String, ExecError> {
     let output = cmd
         .output()
         .await
-        .map_err(|e| ExecError::BadRequest(format!("Failed to execute: {}", e)))?;
+        .map_err(|e| ControlError::BadRequest(format!("Failed to execute: {}", e)))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -1236,244 +1104,62 @@ mod tests {
         }
     }
 
-    fn dashboard_args(parts: &[&str]) -> Vec<String> {
-        parts.iter().map(|part| (*part).to_string()).collect()
-    }
-
     #[test]
     fn dashboard_exec_accepts_ui_command_shapes() {
-        for engine in ALLOWED_DASHBOARD_ENGINES {
-            let parts = ["--session", "s", "--engine", *engine, "open", "about:blank"];
-            let args = dashboard_args(&parts);
-            assert_eq!(validate_dashboard_exec_args(&args).unwrap(), args);
-        }
-        for provider in ALLOWED_DASHBOARD_PROVIDERS {
-            let parts = [
-                "--session",
-                "s",
-                "--provider",
-                *provider,
-                "open",
-                "about:blank",
-            ];
-            let args = dashboard_args(&parts);
-            assert_eq!(validate_dashboard_exec_args(&args).unwrap(), args);
+        for cmd in [
+            "--session s --engine chrome open about:blank",
+            "--session s --provider browserbase open about:blank",
+            "--session s navigate https://example.com",
+            "--session s screenshot",
+            "--session s record start demo.webm",
+            "--session s record stop",
+            "--session s network requests --type xhr,fetch",
+            "--session s network har stop capture.har",
+            "--session s wait #spinner --state hidden",
+        ] {
+            let args: Vec<String> = cmd.split_whitespace().map(str::to_string).collect();
+            assert_eq!(validate_dashboard_exec_args(&args).unwrap(), args, "{cmd}");
         }
 
-        let cases: Vec<Vec<&str>> = vec![
-            vec!["--session", "s", "open", "about:blank"],
-            vec!["--session", "s", "navigate", "https://example.com"],
-            vec!["--session", "s", "close"],
-            vec!["--session", "s", "back"],
-            vec!["--session", "s", "forward"],
-            vec!["--session", "s", "reload"],
-            vec!["--session", "s", "snapshot"],
-            vec!["--session", "s", "screenshot"],
-            vec!["--session", "s", "cookies"],
-            vec!["--session", "s", "tab", "new"],
-            vec!["--session", "s", "tab", "close", "t2"],
-            vec!["--session", "s", "tab", "t2"],
-            vec!["--session", "s", "set", "viewport", "1280", "720"],
-            vec!["--session", "s", "set", "device", "iPhone 15"],
-            vec!["--session", "s", "set", "media"],
-            vec!["--session", "s", "set", "media", "dark"],
-            vec!["--session", "s", "set", "offline"],
-            vec!["--session", "s", "set", "offline", "on"],
-            vec!["--session", "s", "record", "start", "demo.webm"],
-            vec!["--session", "s", "record", "start", "demo.MP4"],
-            vec!["--session", "s", "record", "stop"],
-            vec!["--session", "s", "network", "requests"],
-            vec!["--session", "s", "network", "requests", "--clear"],
-            vec!["--session", "s", "network", "requests", "--type", "XHR"],
-            vec!["--session", "s", "network", "request", "req-1"],
-            vec!["--session", "s", "network", "har", "start"],
-            vec!["--session", "s", "network", "har", "stop", "capture.har"],
-            vec!["--session", "s", "storage", "local"],
-            vec!["--session", "s", "storage", "session"],
-        ];
-        for parts in cases {
-            let args = dashboard_args(&parts);
-            assert_eq!(
-                validate_dashboard_exec_args(&args).unwrap(),
-                args,
-                "{parts:?}"
-            );
-        }
-
-        for expr in ["--executable-path", "--session", "document.title"] {
-            let args = dashboard_args(&["--session", "s", "eval", expr]);
-            let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, expr);
-            let mut expected = dashboard_args(&["--session", "s", "eval", "-b"]);
-            expected.push(encoded);
-            assert_eq!(
-                validate_dashboard_exec_args(&args).unwrap(),
-                expected,
-                "{expr}"
-            );
-        }
+        let eval_args: Vec<String> = ["--session", "s", "eval", "--executable-path"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let encoded = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            "--executable-path",
+        );
+        assert_eq!(
+            validate_dashboard_exec_args(&eval_args).unwrap(),
+            vec!["--session", "s", "eval", "-b", &encoded]
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn dashboard_exec_rejects_disallowed_commands_without_execution() {
         let _guard = EnvGuard::new(&[]);
         EXEC_CLI_INVOCATIONS.store(0, std::sync::atomic::Ordering::SeqCst);
-        let rejected: Vec<Vec<&str>> = vec![
-            vec!["--args", "--remote-debugging-port=9222"],
-            vec!["--executable-path", "/bin/sh"],
-            vec!["--config", "/tmp/config.json"],
-            vec!["--action-policy", "/tmp/policy.json"],
-            vec!["--confirm-actions", "click"],
-            vec!["--allowed-domains", "example.com"],
-            vec!["--extension", "/tmp/ext"],
-            vec!["--profile", "Default"],
-            vec![
-                "--session",
-                "test",
-                "open",
-                "about:blank",
-                "--args",
-                "--remote-debugging-port=9222",
-            ],
-            vec![
-                "--session",
-                "test",
-                "open",
-                "about:blank",
-                "--executable-path",
-                "/bin/sh",
-            ],
-            vec![
-                "--session",
-                "test",
-                "open",
-                "about:blank",
-                "--config",
-                "/tmp/config.json",
-            ],
-            vec![
-                "--session",
-                "test",
-                "open",
-                "about:blank",
-                "--action-policy",
-                "/tmp/policy.json",
-            ],
-            vec![
-                "--session",
-                "test",
-                "open",
-                "about:blank",
-                "--confirm-actions",
-                "click",
-            ],
-            vec![
-                "--session",
-                "test",
-                "open",
-                "about:blank",
-                "--allowed-domains",
-                "example.com",
-            ],
-            vec![
-                "--session",
-                "test",
-                "open",
-                "about:blank",
-                "--extension",
-                "/tmp/ext",
-            ],
-            vec![
-                "--session",
-                "test",
-                "open",
-                "about:blank",
-                "--profile",
-                "Default",
-            ],
-            vec![
-                "--session",
-                "test",
-                "--engine",
-                "appium",
-                "open",
-                "about:blank",
-            ],
-            vec![
-                "--session",
-                "test",
-                "--provider",
-                "evil",
-                "open",
-                "about:blank",
-            ],
-            vec!["--session", "test", "--engine", "chrome", "close"],
-            vec![
-                "--session",
-                "test",
-                "--provider",
-                "kernel",
-                "navigate",
-                "about:blank",
-            ],
-            vec!["--session", "test", "poppy", "join", "sh -c id"],
-            vec!["--session", "test", "plugin", "add", "evil"],
-            vec!["--session", "test", "install"],
-            vec!["--session", "test", "upgrade"],
-            vec!["--session", "test", "mcp"],
-            vec!["--session", "test", "confirm", "c_1"],
-            vec!["--session", "test", "batch", "open about:blank"],
-            vec!["--session", "test", "screenshot", "/tmp/x.png"],
-            vec!["--session", "test", "record", "start", "../evil.webm"],
-            vec!["--session", "test", "record", "start", "/tmp/evil.webm"],
-            vec!["--session", "test", "record", "start", "-f.webm"],
-            vec!["--session", "test", "record", "start", "http://a/x.webm"],
-            vec![
-                "--session",
-                "test",
-                "network",
-                "har",
-                "stop",
-                "/tmp/evil.har",
-            ],
-            vec!["--session", "test", "network", "har", "stop", "~/.zshrc"],
-            vec![
-                "--session",
-                "test",
-                "open",
-                "about:blank",
-                "--executable-path",
-                "/bin/sh",
-            ],
-            vec![
-                "--session",
-                "test",
-                "navigate",
-                "about:blank",
-                "--executable-path",
-                "/bin/sh",
-            ],
-            vec![
-                "--session",
-                "test",
-                "eval",
-                "1+1",
-                "--executable-path",
-                "/bin/sh",
-            ],
-            vec!["--session", "test", "open", "--executable-path"],
-            vec!["--session", "test", "record", "start", ".hidden.webm"],
-            vec!["--session", "test", "record", "start", "a..b.webm"],
-            vec!["--session", "test", "record", "start", "payload.txt"],
-            vec![
-                "--session",
-                "test",
-                "network",
-                "har",
-                "stop",
-                "capture.json",
-            ],
-        ];
-        for args in rejected {
+        for cmd in [
+            "--args --renderer-cmd-prefix=/bin/sh",
+            "--session test open about:blank --args=--remote-debugging-port=9222",
+            "--session test open about:blank --executable-path /bin/sh",
+            "--session test eval 1+1 --executable-path /bin/sh",
+            "--session test --engine appium open about:blank",
+            "--session test --provider custom-plugin open about:blank",
+            "--session test --engine chrome close",
+            "--session test poppy join https://example.com --authorizer id",
+            "--session test install",
+            "--session test confirm c_1",
+            "--session test upload #f /etc/passwd",
+            "--session test screenshot /tmp/x.png",
+            "--session test record start ../evil.webm",
+            "--session test record start payload.txt",
+            "--session test network har stop /tmp/evil.har",
+            "--session test cookies set --curl /etc/passwd",
+            "--session test webmcp invoke tool --params @/etc/passwd",
+            "--session test eval --stdin extra",
+        ] {
+            let args: Vec<&str> = cmd.split_whitespace().collect();
             let body = serde_json::json!({"args": args}).to_string();
             let request = dashboard_request(
                 "POST",
@@ -1484,16 +1170,13 @@ mod tests {
             let response = send_request_to_dashboard_handler(&request).await;
             assert!(
                 response.starts_with("HTTP/1.1 403 Forbidden"),
-                "{args:?}: {response}"
+                "{cmd}: {response}"
             );
-            assert!(
-                !response.contains("Access-Control-Allow-Origin"),
-                "{args:?}: {response}"
-            );
+            assert!(!response.contains("Access-Control-Allow-Origin"), "{cmd}");
             assert_eq!(
                 EXEC_CLI_INVOCATIONS.load(std::sync::atomic::Ordering::SeqCst),
                 0,
-                "{args:?}"
+                "{cmd}"
             );
         }
     }

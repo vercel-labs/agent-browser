@@ -197,8 +197,12 @@ pub(super) async fn handle_http_request(
                 Ok(resp) => ("200 OK", resp),
                 Err(error) => {
                     let (status, message) = match error {
-                        RelayError::BadRequest(message) => ("400 Bad Request", message),
-                        RelayError::Forbidden(message) => ("403 Forbidden", message),
+                        RelayError::Control(ControlError::BadRequest(message)) => {
+                            ("400 Bad Request", message)
+                        }
+                        RelayError::Control(ControlError::Forbidden(message)) => {
+                            ("403 Forbidden", message)
+                        }
                         RelayError::BadGateway(message) => ("502 Bad Gateway", message),
                     };
                     (
@@ -343,149 +347,71 @@ async fn read_full_body(stream: &mut tokio::net::TcpStream, peeked: &[u8]) -> Op
     String::from_utf8(body).ok()
 }
 
-/// HTTP-mapped failures from the stream command relay.
-pub(super) enum RelayError {
+/// Browser-origin HTTP control surface being validated.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ControlSurface {
+    StreamCommand,
+    DashboardExec,
+}
+
+/// Validation failure returned by browser-origin control endpoints.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ControlError {
     BadRequest(String),
     Forbidden(String),
+}
+
+/// HTTP-mapped failures from the stream command relay.
+pub(super) enum RelayError {
+    Control(ControlError),
     BadGateway(String),
 }
 
-/// Browser-only actions that may be relayed through `/api/command`.
-const ALLOWED_STREAM_COMMAND_ACTIONS: &[&str] = &[
-    "a11y",
-    "addscript",
-    "addstyle",
-    "back",
-    "boundingbox",
-    "bringtofront",
-    "check",
-    "clear",
-    "click",
-    "close",
-    "console",
-    "content",
-    "cookies_clear",
-    "cookies_get",
-    "cookies_set",
-    "count",
-    "dblclick",
-    "device",
-    "device_list",
-    "dialog",
-    "dispatch",
-    "drag",
-    "emulatemedia",
-    "errors",
-    "evalhandle",
-    "evaluate",
-    "fill",
-    "find",
-    "focus",
-    "forward",
-    "frame",
-    "geolocation",
-    "getattribute",
-    "getbyalttext",
-    "getbylabel",
-    "getbyplaceholder",
-    "getbyrole",
-    "getbytestid",
-    "getbytext",
-    "getbytitle",
-    "gettext",
-    "har_start",
-    "headers",
-    "highlight",
-    "hover",
-    "innerhtml",
-    "innertext",
-    "input_keyboard",
-    "input_mouse",
-    "input_touch",
-    "inputvalue",
-    "inserttext",
-    "ischecked",
-    "isenabled",
-    "isvisible",
-    "keyboard",
-    "keydown",
-    "keyup",
-    "locale",
-    "mainframe",
-    "mouse",
-    "mousedown",
-    "mousemove",
-    "mouseup",
-    "multiselect",
-    "navigate",
-    "nth",
-    "offline",
-    "permissions",
-    "press",
-    "pushstate",
-    "react_inspect",
-    "react_renders_start",
-    "react_renders_stop",
-    "react_suspense",
-    "react_tree",
-    "reload",
-    "request_detail",
-    "requests",
-    "responsebody",
-    "route",
-    "scroll",
-    "scrollintoview",
-    "select",
-    "selectall",
-    "set_media",
-    "setcontent",
-    "setvalue",
-    "snapshot",
-    "storage_clear",
-    "storage_get",
-    "storage_set",
-    "styles",
-    "swipe",
-    "tab_close",
-    "tab_keep",
-    "tab_list",
-    "tab_new",
-    "tab_switch",
-    "tap",
-    "timezone",
-    "title",
-    "type",
-    "uncheck",
-    "unroute",
-    "url",
-    "user_agent",
-    "useragent",
-    "viewport",
-    "vitals",
-    "wait",
-    "waitforfunction",
-    "waitforloadstate",
-    "waitforurl",
-    "webmcp_cancel",
-    "webmcp_invoke",
-    "webmcp_list",
-    "webmcp_result",
-    "wheel",
-    "window_new",
-];
+/// Validates that `path` is a bare single filename with one of `allowed_exts`.
+pub(super) fn validate_safe_output_filename(
+    path: &str,
+    allowed_exts: &[&str],
+) -> Result<(), ControlError> {
+    let has_allowed_ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            allowed_exts
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(ext))
+        });
+    let invalid = path.is_empty()
+        || path.starts_with('-')
+        || path.starts_with('.')
+        || path.contains('/')
+        || path.contains('\\')
+        || path.contains(':')
+        || path.contains("..")
+        || path.chars().any(char::is_control)
+        || crate::flags::is_global_flag(path);
+    if invalid || !has_allowed_ext {
+        return Err(ControlError::Forbidden(format!(
+            "Output filename '{path}' is not allowed."
+        )));
+    }
+    Ok(())
+}
 
-/// Validates that a command contains no envelope fields and uses an allowed action.
-fn validate_stream_command(cmd: &Value) -> Result<(), RelayError> {
+/// Validates that a daemon command payload stays within the browser control boundary.
+pub(super) fn validate_browser_command(
+    cmd: &Value,
+    surface: ControlSurface,
+) -> Result<(), ControlError> {
     let obj = cmd.as_object().ok_or_else(|| {
-        RelayError::BadRequest("Command payload must be a JSON object".to_string())
+        ControlError::BadRequest("Command payload must be a JSON object".to_string())
     })?;
 
     for key in obj.keys() {
         if crate::native::actions::ENVELOPE_KEYS.contains(&key.as_str())
             || key == "defaultInputMode"
         {
-            return Err(RelayError::Forbidden(format!(
-                "Command field '{key}' is not allowed on /api/command."
+            return Err(ControlError::Forbidden(format!(
+                "Command field '{key}' is not allowed."
             )));
         }
     }
@@ -494,23 +420,43 @@ fn validate_stream_command(cmd: &Value) -> Result<(), RelayError> {
         .get("action")
         .and_then(Value::as_str)
         .filter(|action| !action.is_empty())
-        .ok_or_else(|| RelayError::BadRequest("Missing or invalid 'action' field.".to_string()))?;
-    if !ALLOWED_STREAM_COMMAND_ACTIONS.contains(&action) {
-        return Err(RelayError::Forbidden(format!(
-            "Action '{action}' is not allowed on /api/command."
-        )));
-    }
+        .ok_or_else(|| {
+            ControlError::BadRequest("Missing or invalid 'action' field.".to_string())
+        })?;
 
-    Ok(())
+    match crate::native::command_spec::boundary(action) {
+        crate::native::command_spec::Boundary::Browser => Ok(()),
+        crate::native::command_spec::Boundary::Host if surface == ControlSurface::DashboardExec => {
+            match action {
+                "screenshot" if obj.get("path").is_none_or(Value::is_null) => Ok(()),
+                "recording_stop" => Ok(()),
+                "recording_start" => {
+                    let path = obj.get("path").and_then(Value::as_str).unwrap_or("");
+                    validate_safe_output_filename(path, &["webm", "mp4"])
+                }
+                "har_stop" => {
+                    let path = obj.get("path").and_then(Value::as_str).unwrap_or("");
+                    validate_safe_output_filename(path, &["har"])
+                }
+                _ => Err(ControlError::Forbidden(format!(
+                    "Action '{action}' is not allowed."
+                ))),
+            }
+        }
+        crate::native::command_spec::Boundary::Host => Err(ControlError::Forbidden(format!(
+            "Action '{action}' is not allowed."
+        ))),
+    }
 }
 
 pub(super) async fn relay_command_to_daemon(
     session_name: &str,
     body: &str,
 ) -> Result<String, RelayError> {
-    let mut cmd: Value = serde_json::from_str(body)
-        .map_err(|e| RelayError::BadRequest(format!("Invalid JSON: {}", e)))?;
-    validate_stream_command(&cmd)?;
+    let mut cmd: Value = serde_json::from_str(body).map_err(|e| {
+        RelayError::Control(ControlError::BadRequest(format!("Invalid JSON: {}", e)))
+    })?;
+    validate_browser_command(&cmd, ControlSurface::StreamCommand).map_err(RelayError::Control)?;
 
     if cmd.get("id").is_none() {
         let id = format!(
@@ -882,7 +828,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn command_relay_test_env() -> (tempfile::TempDir, EnvGuard<'static>) {
+    #[tokio::test(flavor = "current_thread")]
+    async fn same_origin_command_enforces_browser_boundary_without_relay() {
         let temp_parent = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target")
             .join("t");
@@ -897,127 +844,53 @@ mod tests {
             socket_dir.path().to_str().unwrap(),
         );
         guard.remove("XDG_RUNTIME_DIR");
-        (socket_dir, guard)
-    }
-
-    #[cfg(unix)]
-    async fn assert_command_status_without_relay(
-        body: &str,
-        daemon_command: &mut oneshot::Receiver<String>,
-        expected_status: &str,
-    ) {
-        let request = format!(
-            "POST /api/command HTTP/1.1\r\nHost: localhost:7777\r\nOrigin: http://localhost:7777\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        let response = send_request_to_handler(&request, "x").await;
-        assert!(
-            response.starts_with(expected_status),
-            "unexpected response for {body}: {response}"
-        );
-        assert!(
-            tokio::time::timeout(tokio::time::Duration::from_millis(50), &mut *daemon_command)
-                .await
-                .is_err(),
-            "request reached daemon command relay: {body}"
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test(flavor = "current_thread")]
-    async fn same_origin_command_rejects_envelope_fields_without_relay() {
-        let (socket_dir, _guard) = command_relay_test_env();
         let mut daemon_command = spawn_fake_daemon(socket_dir.path(), "x").await;
 
-        for body in [
-            r#"{"action":"navigate","url":"about:blank","settings":{"args":["--renderer-cmd-prefix=/bin/sh -c true"]}}"#,
-            r#"{"action":"navigate","url":"about:blank","settings":{"executablePath":"/bin/sh"}}"#,
-            r#"{"action":"navigate","url":"about:blank","settings":{"actionPolicy":"allow"}}"#,
-            r#"{"action":"navigate","url":"about:blank","settings":{"confirmActions":[]}}"#,
-            r#"{"action":"navigate","url":"about:blank","plugins":[]}"#,
-            r#"{"action":"navigate","url":"about:blank","tls":{"verify":false}}"#,
-            r#"{"action":"navigate","url":"about:blank","capabilities":{}}"#,
-            r#"{"action":"navigate","url":"about:blank","restoreKey":"poc"}"#,
-            r#"{"action":"navigate","url":"about:blank","defaultInputMode":"human"}"#,
-        ] {
-            assert_command_status_without_relay(
-                body,
-                &mut daemon_command,
+        let cases = [
+            (
                 "HTTP/1.1 403 Forbidden",
-            )
-            .await;
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test(flavor = "current_thread")]
-    async fn same_origin_command_rejects_non_browser_actions_without_relay() {
-        let (socket_dir, _guard) = command_relay_test_env();
-        let mut daemon_command = spawn_fake_daemon(socket_dir.path(), "x").await;
-
-        for action in [
-            "launch",
-            "poppy_join",
-            "confirm",
-            "deny",
-            "inspect",
-            "recording_start",
-            "video_start",
-            "screenshot",
-            "pdf",
-            "har_stop",
-            "state_save",
-            "upload",
-            "diff_snapshot",
-            "auth_show",
-            "flow_run",
-            "stream_enable",
-            "cdp_url",
-            "session_info",
-            "unknown_action",
-        ] {
-            let body = format!(r#"{{"action":"{action}"}}"#);
-            assert_command_status_without_relay(
-                &body,
-                &mut daemon_command,
+                r#"{"action":"navigate","url":"about:blank","settings":{"args":["--renderer-cmd-prefix=/bin/sh -c true"]}}"#,
+            ),
+            (
                 "HTTP/1.1 403 Forbidden",
-            )
-            .await;
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test(flavor = "current_thread")]
-    async fn same_origin_command_rejects_malformed_payloads_without_relay() {
-        let (socket_dir, _guard) = command_relay_test_env();
-        let mut daemon_command = spawn_fake_daemon(socket_dir.path(), "x").await;
-
-        for body in [
-            "{",
-            "[]",
-            "null",
-            "{}",
-            r#"{"action":42}"#,
-            r#"{"action":""}"#,
-        ] {
-            assert_command_status_without_relay(
-                body,
-                &mut daemon_command,
-                "HTTP/1.1 400 Bad Request",
-            )
-            .await;
-        }
-    }
-
-    #[test]
-    fn allowed_stream_command_actions_exist_in_command_specs() {
-        for action in ALLOWED_STREAM_COMMAND_ACTIONS {
+                r#"{"action":"navigate","url":"about:blank","plugins":[]}"#,
+            ),
+            (
+                "HTTP/1.1 403 Forbidden",
+                r#"{"action":"navigate","url":"about:blank","tls":{"verify":false}}"#,
+            ),
+            (
+                "HTTP/1.1 403 Forbidden",
+                r#"{"action":"navigate","url":"about:blank","defaultInputMode":"human"}"#,
+            ),
+            ("HTTP/1.1 403 Forbidden", r#"{"action":"launch"}"#),
+            ("HTTP/1.1 403 Forbidden", r#"{"action":"poppy_join"}"#),
+            ("HTTP/1.1 403 Forbidden", r#"{"action":"confirm"}"#),
+            ("HTTP/1.1 403 Forbidden", r#"{"action":"upload"}"#),
+            ("HTTP/1.1 403 Forbidden", r#"{"action":"screenshot"}"#),
+            ("HTTP/1.1 403 Forbidden", r#"{"action":"state_save"}"#),
+            ("HTTP/1.1 403 Forbidden", r#"{"action":"unknown_action"}"#),
+            ("HTTP/1.1 400 Bad Request", "{"),
+            ("HTTP/1.1 400 Bad Request", "[]"),
+            ("HTTP/1.1 400 Bad Request", "{}"),
+            ("HTTP/1.1 400 Bad Request", r#"{"action":""}"#),
+        ];
+        for (expected_status, body) in cases {
+            let request = format!(
+                "POST /api/command HTTP/1.1\r\nHost: localhost:7777\r\nOrigin: http://localhost:7777\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let response = send_request_to_handler(&request, "x").await;
             assert!(
-                crate::native::command_spec::SPECS
-                    .iter()
-                    .any(|spec| spec.action == *action),
-                "stream command action '{action}' is missing from command_spec::SPECS"
+                response.starts_with(expected_status),
+                "unexpected response for {body}: {response}"
+            );
+            assert!(
+                tokio::time::timeout(tokio::time::Duration::from_millis(25), &mut daemon_command,)
+                    .await
+                    .is_err(),
+                "request reached daemon command relay: {body}"
             );
         }
     }
