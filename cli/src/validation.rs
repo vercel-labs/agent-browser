@@ -60,19 +60,6 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_session_component_produces_valid_component() {
-        let value = sanitize_session_component("Next Dev Loop: /Users/me/worktree!");
-
-        assert_eq!(value, "next-dev-loop-users-me-worktree");
-        assert!(is_valid_session_name(&value));
-    }
-
-    #[test]
-    fn sanitize_session_component_trims_separators() {
-        assert_eq!(sanitize_session_component(" --Agent__ "), "agent");
-    }
-
-    #[test]
     fn sanitize_session_component_accepts_dotted_capital_i() {
         for (input, expected) in [
             ("İstanbul", "istanbul"),
@@ -97,5 +84,18 @@ mod tests {
                 "U+{code:04X} produced invalid session component {component:?}"
             );
         }
+    }
+
+    #[test]
+    fn sanitize_session_component_produces_valid_component() {
+        let value = sanitize_session_component("Next Dev Loop: /Users/me/worktree!");
+
+        assert_eq!(value, "next-dev-loop-users-me-worktree");
+        assert!(is_valid_session_name(&value));
+    }
+
+    #[test]
+    fn sanitize_session_component_trims_separators() {
+        assert_eq!(sanitize_session_component(" --Agent__ "), "agent");
     }
 }
