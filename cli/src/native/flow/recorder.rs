@@ -5,11 +5,14 @@ use std::collections::HashMap;
 use serde_json::{json, Value};
 
 use super::{
-    build_flow, carries_secret, describe_command, dropped_name, may_become_candidate,
-    save_start_url, write_flow, HostPolicy, SaveInput,
+    build_flow, carries_secret, classify_header, describe_command, dropped_name,
+    may_become_candidate, save_start_url, write_flow, HeaderClass, HostPolicy, SaveInput,
 };
-use crate::native::actions::{HarEntry, FIND_ACTIONS};
+use crate::native::actions::HarEntry;
 use crate::native::element::RefMap;
+use crate::native::interaction::{
+    is_non_printable_control_key, key_modifier_bit, modified_key_info, parse_key_chord,
+};
 
 /// Values `--capture` accepts.
 pub const CAPTURE_MODES: &[&str] = &["flow"];
@@ -58,6 +61,7 @@ pub struct StepMeta {
 #[derive(Default)]
 pub struct FlowRecorder {
     capturing: bool,
+    suspended: bool,
     pub(super) commands: Vec<(u64, Value)>,
     pub(super) meta: HashMap<u64, StepMeta>,
     /// HAR request id to the sequence number of the command that was
@@ -75,6 +79,8 @@ pub struct FlowRecorder {
     key_buffer: String,
     /// The last entry of `secrets` is the current `key_buffer`.
     key_active: bool,
+    /// Modifier bitmask held by the daemon from `keydown`.
+    held_modifiers: i32,
     /// A typed step saved as a param before its field could be read.
     pub(super) needs_traits: Option<u64>,
     /// Sequence number the command being executed was recorded under.
@@ -96,6 +102,11 @@ pub struct FlowRecorder {
 impl FlowRecorder {
     pub fn active(&self) -> bool {
         self.capturing
+    }
+
+    /// The step the command being executed was recorded under, if it began one.
+    pub fn begun(&self) -> Option<u64> {
+        self.begun
     }
 
     // The interface the daemon uses: begin, tag, end, steps, save.
@@ -125,7 +136,9 @@ impl FlowRecorder {
         refs: &RefMap,
         from_url: Option<String>,
         traits: Option<&FieldTraits>,
+        held_modifiers: i32,
     ) -> Option<u64> {
+        self.held_modifiers = held_modifiers;
         if self.records(action) {
             let stable = stable_command(action, cmd, refs);
             self.begin_command(action, &stable, from_url, traits)
@@ -135,6 +148,11 @@ impl FlowRecorder {
             }
             None
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn key_buffer(&self) -> &str {
+        &self.key_buffer
     }
 
     /// What the page must be asked after a command: the focused field's
@@ -247,10 +265,18 @@ impl FlowRecorder {
             .count()
     }
 
+    /// Commands run by a replay are not part of the recording.
+    pub fn set_suspended(&mut self, suspended: bool) {
+        if suspended && !self.suspended {
+            self.windows.push((now(), None));
+        }
+        self.suspended = suspended;
+    }
+
     /// Record a command and return its sequence number. The step counts as
     /// failed until `finish_command` says otherwise.
     pub fn records(&self, action: &str) -> bool {
-        self.active() && is_recordable(action)
+        self.active() && !self.suspended && is_recordable(action)
     }
 
     pub(super) fn begin_command(
@@ -271,18 +297,20 @@ impl FlowRecorder {
         from_url: Option<String>,
         traits: Option<&FieldTraits>,
     ) -> Option<u64> {
-        if !self.active() || !is_recordable(action) {
+        if !self.active() || self.suspended || !is_recordable(action) {
             return None;
         }
         self.next_seq += 1;
         let mut recorded = cmd.clone();
         if let Some(obj) = recorded.as_object_mut() {
             obj.remove("id");
+            obj.retain(|k, _| !crate::native::actions::ENVELOPE_KEYS.contains(&k.as_str()));
         }
         let is_key = matches!(action, "press" | "keydown" | "keyup");
         if !is_key {
             self.reset_keys();
         }
+        self.secrets.extend(redact_headers(&mut recorded));
         if let Some(secret) = redact_secret(&mut recorded, traits) {
             self.secrets.push(secret);
         } else if is_key {
@@ -584,6 +612,9 @@ impl FlowRecorder {
     /// the step and joined to the keys before it, so a request carrying the
     /// whole value is dropped at save.
     fn record_key(&mut self, action: &str, cmd: &mut Value, traits: Option<&FieldTraits>) {
+        if action != "press" && cmd["key"].as_str().and_then(key_modifier_bit).is_some() {
+            return;
+        }
         if !traits.is_some_and(FieldTraits::looks_secret) {
             self.reset_keys();
             return;
@@ -591,28 +622,23 @@ impl FlowRecorder {
         let Some(key) = cmd["key"].as_str().map(String::from) else {
             return;
         };
-        let (mods, last): (Vec<String>, String) = if key == "+" {
-            (Vec::new(), key.clone())
-        } else {
-            let mut parts: Vec<&str> = key.split('+').collect();
-            let last = parts.pop().unwrap_or("").to_string();
-            (parts.iter().map(|m| m.to_ascii_lowercase()).collect(), last)
-        };
-        // Only a bare key or Shift plus a key adds a character.
-        let plain = mods.iter().all(|m| m == "shift");
-        let has = |names: &[&str]| mods.iter().any(|m| names.contains(&m.as_str()));
-        let paste = (has(&["control", "ctrl", "meta", "command", "cmd"])
-            && last.eq_ignore_ascii_case("v"))
-            || (has(&["shift"]) && last.eq_ignore_ascii_case("insert"));
-        if plain && last.chars().count() == 1 {
+        let (actual_key, chord_mods) = parse_key_chord(&key);
+        let effective_mods = chord_mods.unwrap_or(0) | self.held_modifiers;
+        let mods_opt = (effective_mods != 0).then_some(effective_mods);
+        let (resolved_key, _, _, _, _) = modified_key_info(&actual_key, mods_opt);
+        let plain = effective_mods & (1 | 2 | 4) == 0;
+        let shift = effective_mods & 8 != 0;
+        let paste = ((effective_mods & (2 | 4) != 0) && resolved_key.eq_ignore_ascii_case("v"))
+            || (shift && resolved_key.eq_ignore_ascii_case("insert"));
+        if plain && resolved_key.chars().count() == 1 {
             if action != "keyup" {
                 let mut buffer = self.key_buffer.clone();
-                buffer.push_str(&last);
+                buffer.push_str(&resolved_key);
                 self.set_key_buffer(buffer);
             }
             cmd["key"] = json!(REDACTED);
             cmd["redacted"] = json!(true);
-        } else if plain && last == "Backspace" {
+        } else if plain && resolved_key == "Backspace" {
             if action != "keyup" {
                 let mut buffer = self.key_buffer.clone();
                 buffer.pop();
@@ -628,8 +654,18 @@ impl FlowRecorder {
             }
             cmd["key"] = json!(REDACTED);
             cmd["redacted"] = json!(true);
-        } else if action != "keyup" {
-            self.reset_keys();
+        } else if is_non_printable_control_key(&resolved_key)
+            || key_modifier_bit(&actual_key).is_some()
+        {
+            if action != "keyup" {
+                self.reset_keys();
+            }
+        } else {
+            if action != "keyup" {
+                self.reset_keys();
+            }
+            cmd["key"] = json!(REDACTED);
+            cmd["redacted"] = json!(true);
         }
     }
 
@@ -721,7 +757,7 @@ fn has_secret_marker(text: &str) -> bool {
     SECRET_MARKERS.iter().any(|m| text.contains(m))
 }
 
-const SECRET_MARKERS: &[&str] = &[
+pub(super) const SECRET_MARKERS: &[&str] = &[
     "pass",
     "contraseña",
     "secret",
@@ -737,21 +773,46 @@ const SECRET_MARKERS: &[&str] = &[
 fn typed_field(cmd: &Value) -> Option<&'static str> {
     let action = cmd["action"].as_str().unwrap_or("");
     let sub = cmd["subaction"].as_str().unwrap_or("");
-    let kind = if matches!(action, "fill" | "type" | "inserttext") {
+    let kind = if matches!(action, "fill" | "setvalue" | "type" | "inserttext") {
         action
     } else {
         sub
     };
     let field = match kind {
-        "fill" => "value",
+        "fill" | "setvalue" => "value",
         "type" | "inserttext" | "insertText" => "text",
         _ => return None,
     };
     cmd[field].as_str().map(|_| field)
 }
 
+/// Headers a command sends, such as `navigate --headers`, are classified like
+/// a request's: a credential or cookie value is never stored. The step is
+/// marked redacted, and the values count as secrets.
+fn redact_headers(cmd: &mut Value) -> Vec<String> {
+    let mut found = Vec::new();
+    let Some(headers) = cmd.get_mut("headers").and_then(|h| h.as_object_mut()) else {
+        return found;
+    };
+    for (name, value) in headers.iter_mut() {
+        let lower = name.to_ascii_lowercase();
+        let secret = classify_header(&lower) == HeaderClass::Credential
+            || matches!(lower.as_str(), "cookie" | "set-cookie");
+        if secret {
+            if let Some(text) = value.as_str().filter(|t| !t.is_empty()) {
+                found.push(text.to_string());
+            }
+            *value = json!(REDACTED);
+        }
+    }
+    if !found.is_empty() || headers.values().any(|v| v == REDACTED) {
+        cmd["redacted"] = json!(true);
+    }
+    found
+}
+
 /// A value typed into a field that looks like a password or code is never
-/// stored; the flow keeps a marker only.
+/// stored; the flow keeps a marker and cannot be replayed through the UI.
 /// Returns the removed value. `fill` stores input in `value`, `type` in `text`.
 fn redact_secret(cmd: &mut Value, traits: Option<&FieldTraits>) -> Option<String> {
     let typed = typed_field(cmd);
@@ -765,6 +826,11 @@ fn redact_secret(cmd: &mut Value, traits: Option<&FieldTraits>) -> Option<String
     let mut target = ["selector", "name", "label", "placeholder"]
         .iter()
         .filter_map(|k| obj.get(*k).and_then(|v| v.as_str()))
+        .chain(
+            obj.get("locator")
+                .and_then(|v| v.get("name"))
+                .and_then(|v| v.as_str()),
+        )
         .collect::<Vec<_>>()
         .join(" ");
     if let Some(t) = traits {
@@ -824,31 +890,67 @@ fn is_recordable(action: &str) -> bool {
         ))
 }
 
-/// Snapshot refs only live until the next snapshot, so a recorded command
-/// that targets one is stored as the role and name the ref pointed at.
-fn stable_command(action: &str, cmd: &Value, refs: &RefMap) -> Value {
-    if !FIND_ACTIONS.contains(&action) {
+/// Top-level actions that target one element through `selector`, so a recorded
+/// `@ref` is stored as the role, name, and duplicate ordinal it stood for.
+pub(crate) const LOCATOR_ACTIONS: &[&str] = &[
+    "click",
+    "dblclick",
+    "fill",
+    "type",
+    "select",
+    "check",
+    "uncheck",
+    "hover",
+    "focus",
+    "scroll",
+    "scrollintoview",
+    "gettext",
+    "getattribute",
+    "isvisible",
+    "isenabled",
+    "ischecked",
+    "boundingbox",
+    "innertext",
+    "innerhtml",
+    "inputvalue",
+    "setvalue",
+    "count",
+    "styles",
+    "clear",
+    "selectall",
+    "highlight",
+    "tap",
+    "dispatch",
+    "multiselect",
+    "snapshot",
+    "wait",
+];
+
+/// Replaces a `@ref` target with the role and name it stood for, keeping every
+/// other field so options such as button, modifiers, and values survive a replay.
+pub(crate) fn stable_command(action: &str, cmd: &Value, refs: &RefMap) -> Value {
+    if !LOCATOR_ACTIONS.contains(&action) {
         return cmd.clone();
     }
     let Some(entry) = cmd
         .get("selector")
         .and_then(|v| v.as_str())
-        .and_then(|s| s.strip_prefix('@'))
-        .and_then(|r| refs.get(r))
-        .filter(|e| !e.role.is_empty() && !e.name.is_empty())
+        .and_then(crate::native::element::parse_ref)
+        .and_then(|r| refs.get(&r))
+        .filter(|entry| !entry.role.is_empty() && entry.frame_id.is_none())
     else {
         return cmd.clone();
     };
-    let mut out = json!({
-        "action": "getbyrole",
-        "role": entry.role,
-        "name": entry.name,
+    let mut locator = json!({
+        "role": entry.role.clone(),
+        "name": entry.name.clone(),
         "exact": true,
-        "subaction": action,
     });
-    if let Some(v) = cmd.get("value") {
-        out["value"] = v.clone();
+    if let Some(index) = entry.nth {
+        locator["index"] = json!(index);
     }
+    let mut out = cmd.clone();
+    out["locator"] = locator;
     out
 }
 
@@ -857,4 +959,132 @@ fn now() -> f64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stable_commands_record_locators_options_and_edge_cases() {
+        let mut refs = RefMap::new();
+        refs.add("e1".to_string(), Some(1), "button", "Delete", Some(1));
+        refs.add("e2".to_string(), Some(2), "button", "", None);
+        refs.add_with_frame(
+            "e3".to_string(),
+            Some(3),
+            "button",
+            "Delete",
+            None,
+            Some("frame-1"),
+        );
+
+        let dbl = stable_command(
+            "dblclick",
+            &json!({ "action": "dblclick", "selector": "@e1", "button": "right", "modifiers": 2 }),
+            &refs,
+        );
+        assert_eq!(dbl["button"], "right");
+        assert_eq!(dbl["modifiers"], 2);
+        assert_eq!(
+            dbl["locator"],
+            json!({ "role": "button", "name": "Delete", "exact": true, "index": 1 })
+        );
+
+        for selector in ["@e2", "ref=e2", "e2", "  e2  "] {
+            let unnamed = stable_command(
+                "gettext",
+                &json!({ "action": "gettext", "selector": selector }),
+                &refs,
+            );
+            assert_eq!(
+                unnamed["locator"],
+                json!({ "role": "button", "name": "", "exact": true }),
+                "{selector}"
+            );
+        }
+
+        let framed = json!({ "action": "click", "selector": "@e3" });
+        assert_eq!(stable_command("click", &framed, &refs), framed);
+
+        let dead = json!({ "action": "text", "selector": "@e1" });
+        assert_eq!(stable_command("text", &dead, &refs), dead);
+    }
+
+    #[test]
+    fn every_locator_action_can_be_replayed() {
+        for action in LOCATOR_ACTIONS {
+            assert!(
+                crate::native::flow::replay::REPLAY_ACTIONS.contains(action),
+                "{action} is recorded with a locator but not replayable"
+            );
+        }
+    }
+
+    #[test]
+    fn capabilities_never_reach_a_recorded_step_or_a_saved_flow() {
+        let mut recorder = FlowRecorder::default();
+        recorder.begin_capture(Some("https://app.example/".to_string()));
+        let cmd = json!({
+            "id": "1",
+            "action": "navigate",
+            "url": "https://app.example/",
+            "headers": { "X-Trace": "ordinary-arg" },
+            "capabilities": {
+                "vendor:options": {
+                    "deviceToken": "vendor-private-token",
+                    "nested": { "signingKey": "vendor-private-key" }
+                }
+            }
+        });
+        assert_eq!(
+            recorder.begin("navigate", &cmd, &RefMap::new(), None, None, 0),
+            Some(1)
+        );
+        let recorded = &recorder.commands[0].1;
+        assert_eq!(recorded["url"], json!("https://app.example/"));
+        assert_eq!(recorded["headers"]["X-Trace"], json!("ordinary-arg"));
+        assert!(recorded.get("capabilities").is_none());
+        assert!(!recorded.to_string().contains("vendor-private"));
+
+        recorder.tag_now("api");
+        recorder.end(
+            1,
+            true,
+            Some("https://app.example/".to_string()),
+            None,
+            None,
+        );
+        let entry = HarEntry {
+            request_id: "api".to_string(),
+            method: "GET".to_string(),
+            url: "https://app.example/api/items".to_string(),
+            resource_type: "Fetch".to_string(),
+            status: Some(200),
+            mime_type: "application/json".to_string(),
+            response_body: Some(r#"{"items":[{"id":"one"}]}"#.to_string()),
+            ..HarEntry::default()
+        };
+        let (flow, _) = build_flow(SaveInput {
+            name: "t",
+            recorder: &recorder,
+            commands: &recorder.commands,
+            description: None,
+            entries: &[entry],
+            params: &[],
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap();
+        let persisted = serde_json::to_string(&flow).unwrap();
+        assert!(!persisted.contains("vendor-private"), "{persisted}");
+        assert!(flow.steps[0].command.get("capabilities").is_none());
+        assert_eq!(flow.steps[0].command["url"], json!("https://app.example/"));
+        assert_eq!(
+            flow.steps[0].command["headers"]["X-Trace"],
+            json!("ordinary-arg")
+        );
+    }
 }
