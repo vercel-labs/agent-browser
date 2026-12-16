@@ -1,5 +1,7 @@
+use std::time::{Duration, Instant};
+
 use serde_json::{json, Value};
-use similar::{ChangeTag, TextDiff};
+use similar::{ChangeTag, DiffOp, TextDiff};
 
 pub struct ScreenshotDiffResult {
     pub total_pixels: u64,
@@ -164,6 +166,104 @@ pub fn diff_unified(a: &str, b: &str) -> String {
     diff_snapshots(a, b).diff
 }
 
+/// One contiguous group of line edits between two snapshot trees.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LineHunk {
+    #[serde(rename = "startLine")]
+    pub start_line: usize,
+    #[serde(rename = "deleteCount")]
+    pub delete_count: usize,
+    pub removed: Vec<String>,
+    pub added: Vec<String>,
+}
+
+/// Group snapshot line edits so a delta response can be read as a patch instead
+/// of JSON positions. Splitting on `'\n'` (not `lines`) keeps empty strings and
+/// trailing newlines so hunks round-trip byte-for-byte through the test-only
+/// `apply_line_hunks`. Daemon callers use [`line_hunks_bounded`].
+pub fn line_hunks(before: &str, after: &str) -> Vec<LineHunk> {
+    if before == after {
+        return Vec::new();
+    }
+    let before_lines: Vec<&str> = before.split('\n').collect();
+    let after_lines: Vec<&str> = after.split('\n').collect();
+    let text_diff = TextDiff::from_slices(&before_lines, &after_lines);
+    hunks_from_ops(text_diff.ops(), &before_lines, &after_lines)
+}
+
+/// Upper bounds on the Myers work one snapshot delta may spend under the
+/// daemon state lock. Past them the response falls back to `full`.
+const MAX_DELTA_DIFF_LINES: usize = 20_000;
+const MAX_DELTA_DIFF_BYTES: usize = 512 * 1024;
+const MAX_DELTA_DIFF_DURATION: Duration = Duration::from_millis(50);
+
+/// [`line_hunks`] with byte, line, and time bounds so one pathological page
+/// cannot stall the daemon. Returns `None` when the inputs exceed them or when
+/// the deadline forced `similar` to approximate, so the caller can send `full`.
+pub fn line_hunks_bounded(before: &str, after: &str) -> Option<Vec<LineHunk>> {
+    if before == after {
+        return Some(Vec::new());
+    }
+    if before.len().saturating_add(after.len()) > MAX_DELTA_DIFF_BYTES {
+        return None;
+    }
+    let before_lines: Vec<&str> = before.split('\n').collect();
+    let after_lines: Vec<&str> = after.split('\n').collect();
+    if before_lines.len().max(after_lines.len()) > MAX_DELTA_DIFF_LINES {
+        return None;
+    }
+    let started = Instant::now();
+    let mut config = TextDiff::configure();
+    config.deadline(started + MAX_DELTA_DIFF_DURATION);
+    let text_diff = config.diff_slices(&before_lines, &after_lines);
+    // A deadline hit still yields a valid but approximate diff; skip it so the
+    // response never ships a degenerate hunk set.
+    if started.elapsed() >= MAX_DELTA_DIFF_DURATION {
+        return None;
+    }
+    Some(hunks_from_ops(text_diff.ops(), &before_lines, &after_lines))
+}
+
+fn hunks_from_ops(ops: &[DiffOp], before_lines: &[&str], after_lines: &[&str]) -> Vec<LineHunk> {
+    let mut hunks = Vec::new();
+    for op in ops {
+        if matches!(op, DiffOp::Equal { .. }) {
+            continue;
+        }
+        let old_range = op.old_range();
+        let new_range = op.new_range();
+        hunks.push(LineHunk {
+            start_line: old_range.start,
+            delete_count: old_range.len(),
+            removed: before_lines[old_range]
+                .iter()
+                .map(|line| (*line).to_string())
+                .collect(),
+            added: after_lines[new_range]
+                .iter()
+                .map(|line| (*line).to_string())
+                .collect(),
+        });
+    }
+    hunks
+}
+
+/// Replay [`line_hunks`] onto `before`. Hunks apply in reverse line order so
+/// earlier offsets stay valid.
+#[cfg(test)]
+pub fn apply_line_hunks(before: &str, hunks: &[LineHunk]) -> String {
+    let mut lines: Vec<String> = before.split('\n').map(str::to_string).collect();
+    let mut ordered: Vec<&LineHunk> = hunks.iter().collect();
+    ordered.sort_by_key(|hunk| std::cmp::Reverse(hunk.start_line));
+    for hunk in ordered {
+        lines.splice(
+            hunk.start_line..hunk.start_line + hunk.delete_count,
+            hunk.added.iter().cloned(),
+        );
+    }
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,6 +317,148 @@ mod tests {
         assert_eq!(result.removals, 0);
         assert_eq!(result.unchanged, input.lines().count());
         assert!(result.diff.is_empty());
+    }
+
+    #[test]
+    fn test_line_hunks_identical_tree_is_empty() {
+        let tree = "- button \"Save\" [ref=e1]\n- checkbox \"Agree\" [ref=e2]";
+        let hunks = line_hunks(tree, tree);
+        assert!(hunks.is_empty());
+        assert_eq!(apply_line_hunks(tree, &hunks), tree);
+    }
+
+    #[test]
+    fn test_line_hunks_empty_and_filled_trees() {
+        for (before, after) in [
+            ("", "- button \"Save\" [ref=e1]"),
+            ("- button \"Save\" [ref=e1]", ""),
+            ("", ""),
+        ] {
+            let hunks = line_hunks(before, after);
+            if before == after {
+                assert!(hunks.is_empty());
+            } else if before.is_empty() {
+                assert_eq!(hunks.len(), 1);
+                assert_eq!(hunks[0].start_line, 0);
+                assert_eq!(hunks[0].delete_count, 1);
+                assert_eq!(hunks[0].removed, vec![String::new()]);
+                assert_eq!(hunks[0].added, vec![after.to_string()]);
+            }
+            assert_eq!(apply_line_hunks(before, &hunks), after);
+        }
+    }
+
+    #[test]
+    fn test_line_hunks_trailing_newline_round_trips() {
+        for (before, after) in [("a", "a\n"), ("a\n", "a"), ("", "\n"), ("\n", "")] {
+            let hunks = line_hunks(before, after);
+            assert!(!hunks.is_empty(), "{before:?} -> {after:?}");
+            assert_eq!(apply_line_hunks(before, &hunks), after, "{before:?}");
+        }
+    }
+
+    #[test]
+    fn test_line_hunks_single_contiguous_edit() {
+        let before = "a\nb\nc\nd";
+        let after = "a\nB\nc\nd";
+        let hunks = line_hunks(before, after);
+        assert_eq!(
+            hunks,
+            vec![LineHunk {
+                start_line: 1,
+                delete_count: 1,
+                removed: vec!["b".to_string()],
+                added: vec!["B".to_string()],
+            }]
+        );
+        assert_eq!(apply_line_hunks(before, &hunks), after);
+    }
+
+    #[test]
+    fn test_line_hunks_distant_edits_stay_separate() {
+        let before = (0..20)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut after_lines: Vec<String> = (0..20).map(|i| format!("line {i}")).collect();
+        after_lines[1] = "line 1 changed".to_string();
+        after_lines[18] = "line 18 changed".to_string();
+        let after = after_lines.join("\n");
+
+        let hunks = line_hunks(&before, &after);
+        assert_eq!(hunks.len(), 2);
+        assert_eq!(hunks[0].start_line, 1);
+        assert_eq!(hunks[1].start_line, 18);
+        assert_eq!(apply_line_hunks(&before, &hunks), after);
+    }
+
+    #[test]
+    fn test_line_hunks_round_trip_varied_edits() {
+        let base: Vec<String> = (0..30)
+            .map(|i| format!("- row \"Row {i}\" [ref=e{i}]"))
+            .collect();
+        let mut cases: Vec<(String, String)> = Vec::new();
+
+        let mut inserted_start = base.clone();
+        inserted_start.insert(0, "- heading \"New\" [ref=e100]".to_string());
+        cases.push((base.join("\n"), inserted_start.join("\n")));
+
+        let mut deleted_start = base.clone();
+        deleted_start.remove(0);
+        cases.push((base.join("\n"), deleted_start.join("\n")));
+
+        let mut replaced_end = base.clone();
+        replaced_end[29] = "- row \"Last\" [ref=e29]".to_string();
+        cases.push((base.join("\n"), replaced_end.join("\n")));
+
+        let mut inserted_end = base.clone();
+        inserted_end.push("- row \"Extra\" [ref=e101]".to_string());
+        cases.push((base.join("\n"), inserted_end.join("\n")));
+
+        let mut deleted_middle = base.clone();
+        deleted_middle.remove(15);
+        cases.push((base.join("\n"), deleted_middle.join("\n")));
+
+        let mut replaced_middle = base.clone();
+        replaced_middle[15] = "- row \"Middle\" [ref=e15] [checked]".to_string();
+        cases.push((base.join("\n"), replaced_middle.join("\n")));
+
+        let mut several = base.clone();
+        several.remove(2);
+        several[9] = "- row \"Nine\" [ref=e9]".to_string();
+        several.insert(20, "- row \"Twenty\" [ref=e102]".to_string());
+        cases.push((base.join("\n"), several.join("\n")));
+
+        for (before, after) in cases {
+            let hunks = line_hunks(&before, &after);
+            assert!(!hunks.is_empty());
+            assert_eq!(apply_line_hunks(&before, &hunks), after);
+            let reserialized: Vec<LineHunk> =
+                serde_json::from_value(serde_json::to_value(&hunks).unwrap()).unwrap();
+            assert_eq!(reserialized, hunks);
+        }
+    }
+
+    #[test]
+    fn test_line_hunks_bounded_matches_unbounded_for_small_trees() {
+        let before = (0..40)
+            .map(|i| format!("- row \"Row {i}\" [ref=e{i}]"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let after = before.replace("Row 7", "Row 7 changed");
+        assert_eq!(
+            line_hunks_bounded(&before, &after),
+            Some(line_hunks(&before, &after))
+        );
+        assert_eq!(line_hunks_bounded(&before, &before), Some(Vec::new()));
+    }
+
+    #[test]
+    fn test_line_hunks_bounded_rejects_inputs_past_the_limits() {
+        let oversized = "x".repeat(MAX_DELTA_DIFF_BYTES);
+        assert_eq!(line_hunks_bounded(&oversized, "after"), None);
+        let many_lines = vec!["line"; MAX_DELTA_DIFF_LINES + 1].join("\n");
+        assert_eq!(line_hunks_bounded(&many_lines, "after"), None);
     }
 
     #[test]
