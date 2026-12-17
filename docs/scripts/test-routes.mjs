@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { access } from "node:fs/promises";
-import { createInterface } from "node:readline";
+import { StringDecoder } from "node:string_decoder";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
@@ -50,16 +50,51 @@ const server = launch(
   ],
   ["ignore", "pipe", "inherit"],
 );
-server.child.stdout.pipe(process.stdout, { end: false });
-const lines = createInterface({ input: server.child.stdout });
-const serverUrl = new Promise((resolve) => {
-  lines.on("line", (line) => {
-    const match = stripVTControlCharacters(line).match(
-      /\bLocal:\s+(http:\/\/127\.0\.0\.1:[1-9]\d*)\s*$/,
-    );
-    if (match) resolve(match[1]);
+/** Scans server stdout for the bound loopback URL without taking ownership of stream flow control. */
+function observeServerUrl(stdout) {
+  const decoder = new StringDecoder("utf8");
+  let pending = "";
+  let settle;
+  const promise = new Promise((resolve) => {
+    settle = resolve;
   });
-});
+  function matchLine(line) {
+    return stripVTControlCharacters(line).match(
+      /\bLocal:\s+(http:\/\/127\.0\.0\.1:[1-9]\d*)\s*$/,
+    )?.[1];
+  }
+  function finish(url) {
+    stdout.off("data", onData);
+    stdout.off("end", onEnd);
+    stdout.off("close", onClose);
+    pending = "";
+    settle(url);
+  }
+  function onData(chunk) {
+    pending += decoder.write(chunk);
+    const lines = pending.split(/\r?\n/);
+    pending = lines.pop() ?? "";
+    for (const line of lines) {
+      const url = matchLine(line);
+      if (url) {
+        finish(url);
+        return;
+      }
+    }
+  }
+  function onEnd() {
+    finish(matchLine(pending + decoder.end()));
+  }
+  function onClose() {
+    finish(undefined);
+  }
+  stdout.on("data", onData);
+  stdout.once("end", onEnd);
+  stdout.once("close", onClose);
+  return { promise, cancel: () => finish(undefined) };
+}
+server.child.stdout.pipe(process.stdout, { end: false });
+const serverUrl = observeServerUrl(server.child.stdout);
 let tests;
 let shutdown;
 let stopping = false;
@@ -89,21 +124,20 @@ for (const [signal, code] of [
 }
 try {
   const deadline = Date.now() + 60000;
-  const startup = setTimeout(() => lines.close(), deadline - Date.now());
+  const startup = setTimeout(serverUrl.cancel, deadline - Date.now());
   try {
     const url = await Promise.race([
-      serverUrl,
+      serverUrl.promise,
       server.exited.then((code) => {
         throw new Error(`Production docs server exited with ${code}`);
       }),
-      new Promise((resolve) => lines.once("close", () => resolve(undefined))),
     ]);
     if (url === undefined)
       throw new Error("Production docs server did not report a loopback URL");
     env.DOCS_TEST_URL = url;
   } finally {
     clearTimeout(startup);
-    lines.close();
+    serverUrl.cancel();
   }
   let ready = false;
   while (Date.now() < deadline && !stopping) {
