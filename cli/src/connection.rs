@@ -509,6 +509,7 @@ pub struct DaemonOptions<'a> {
     pub pin_tab: bool,
     pub idle_timeout: Option<&'a str>,
     pub default_timeout: Option<u64>,
+    pub connect_timeout: Option<u64>,
     pub no_auto_dialog: bool,
     pub plugins: Option<&'a str>,
     /// Ceiling on live session daemons in the socket directory. `None` and
@@ -559,6 +560,7 @@ impl DaemonOptions<'static> {
             pin_tab: false,
             idle_timeout: None,
             default_timeout: None,
+            connect_timeout: None,
             no_auto_dialog: false,
             plugins: None,
             max_sessions: None,
@@ -689,6 +691,9 @@ fn apply_daemon_env(cmd: &mut Command, session: &str, opts: &DaemonOptions) {
     if let Some(timeout) = opts.default_timeout {
         cmd.env("AGENT_BROWSER_DEFAULT_TIMEOUT", timeout.to_string());
     }
+    if let Some(timeout) = opts.connect_timeout {
+        cmd.env("AGENT_BROWSER_CONNECT_TIMEOUT", timeout.to_string());
+    }
     set_daemon_flag_env(cmd, "AGENT_BROWSER_NO_AUTO_DIALOG", opts.no_auto_dialog);
     if let Some(plugins) = opts.plugins {
         cmd.env("AGENT_BROWSER_PLUGINS", plugins);
@@ -714,6 +719,7 @@ fn daemon_config_fingerprint(opts: &DaemonOptions) -> String {
     opts.confirm_actions.hash(&mut hasher);
     opts.idle_timeout.hash(&mut hasher);
     opts.default_timeout.hash(&mut hasher);
+    opts.connect_timeout.hash(&mut hasher);
     opts.no_auto_dialog.hash(&mut hasher);
     format!("{:016x}", hasher.finish())
 }
@@ -727,6 +733,7 @@ fn daemon_config_json(opts: &DaemonOptions) -> String {
         "confirm_actions": opts.confirm_actions,
         "idle_timeout": opts.idle_timeout,
         "default_timeout": opts.default_timeout,
+        "connect_timeout": opts.connect_timeout,
         "no_auto_dialog": opts.no_auto_dialog,
     })
     .to_string()
@@ -758,6 +765,29 @@ pub fn running_daemon_default_timeout(session: &str) -> Option<u64> {
 /// omits the flag waits on the client as long as the daemon now does. `None`
 /// removes it. A missing or legacy config is left alone.
 pub fn record_daemon_default_timeout(session: &str, timeout: Option<u64>) {
+    record_daemon_config_u64(session, "default_timeout", timeout);
+}
+
+/// Connect timeout the session's running daemon was started with, so a command
+/// that omits `--connect-timeout` waits on the client as long as the daemon
+/// will while attaching over `--auto-connect` or `--cdp`.
+pub fn running_daemon_connect_timeout(session: &str) -> Option<u64> {
+    let stored = fs::read_to_string(get_config_path(session)).ok()?;
+    serde_json::from_str::<Value>(&stored)
+        .ok()?
+        .get("connect_timeout")?
+        .as_u64()
+        .filter(|&ms| ms > 0)
+}
+
+/// Records a connect timeout changed while the daemon runs, so a later command
+/// that omits `--connect-timeout` waits on the client as long as the daemon
+/// now does. `None` removes it. A missing or legacy config is left alone.
+pub fn record_daemon_connect_timeout(session: &str, timeout: Option<u64>) {
+    record_daemon_config_u64(session, "connect_timeout", timeout.filter(|&ms| ms > 0));
+}
+
+fn record_daemon_config_u64(session: &str, key: &str, value: Option<u64>) {
     let path = get_config_path(session);
     let Ok(stored) = fs::read_to_string(&path) else {
         return;
@@ -765,9 +795,9 @@ pub fn record_daemon_default_timeout(session: &str, timeout: Option<u64>) {
     let Ok(Value::Object(mut config)) = serde_json::from_str::<Value>(&stored) else {
         return;
     };
-    match timeout {
-        Some(ms) => config.insert("default_timeout".to_string(), json!(ms)),
-        None => config.remove("default_timeout"),
+    match value {
+        Some(ms) => config.insert(key.to_string(), json!(ms)),
+        None => config.remove(key),
     };
     let _ = fs::write(&path, Value::Object(config).to_string());
 }
@@ -1618,9 +1648,16 @@ pub(crate) fn read_timeout_for(cmd: &Value, session: &str) -> Duration {
     if action == "mousemove" {
         op_ms = op_ms.max(cmd.get("duration").and_then(Value::as_u64).unwrap_or(0));
     }
+    let wire_connect = wire_connect_timeout(cmd);
     let mut budget = Duration::from_millis(op_ms.saturating_add(10_000).max(30_000));
+    if let Some(ms) = wire_connect {
+        budget = budget.max(Duration::from_millis(ms.saturating_add(10_000)));
+    }
     if cold_starts_browser(action) {
-        budget = budget.max(cold_start_budget(cmd, session, op_ms));
+        let connect_ms = wire_connect
+            .or_else(|| running_daemon_connect_timeout(session))
+            .unwrap_or(0);
+        budget = budget.max(cold_start_budget(cmd, session, op_ms, connect_ms));
     }
     if cmd.get("observe").and_then(Value::as_bool) == Some(true) {
         // The observation takes its own bounded snapshot after the action, so
@@ -1637,8 +1674,9 @@ pub(crate) fn read_timeout_for(cmd: &Value, session: &str) -> Duration {
 }
 
 /// Client budget for a command that can cold-start a browser: the daemon's
-/// bounded launch plus the command's own timeout or navigation budgets.
-fn cold_start_budget(cmd: &Value, session: &str, op_ms: u64) -> Duration {
+/// bounded launch (or configured connect wait, whichever is larger) plus the
+/// command's own timeout or navigation budgets.
+fn cold_start_budget(cmd: &Value, session: &str, op_ms: u64, connect_ms: u64) -> Duration {
     let load_wait_ms = wire_default_timeout(cmd)
         .or_else(|| running_daemon_default_timeout(session))
         .unwrap_or(crate::session_settings::DEFAULT_TIMEOUT_MS);
@@ -1648,9 +1686,11 @@ fn cold_start_budget(cmd: &Value, session: &str, op_ms: u64) -> Duration {
         1
     };
     let work_ms = op_ms.max(load_wait_ms.saturating_mul(navigations));
-    crate::native::cdp::chrome::CHROME_STARTUP_BUDGET
-        + Duration::from_millis(work_ms)
-        + COLD_START_MARGIN
+    let startup =
+        crate::native::cdp::chrome::CHROME_STARTUP_BUDGET.max(Duration::from_millis(connect_ms));
+    startup
+        .saturating_add(Duration::from_millis(work_ms))
+        .saturating_add(COLD_START_MARGIN)
 }
 
 /// The load wait this invocation set, so the first command for a session waits
@@ -1660,6 +1700,17 @@ fn wire_default_timeout(cmd: &Value) -> Option<u64> {
     cmd.get("settings")
         .and_then(|settings| settings.get(key))
         .and_then(Value::as_u64)
+}
+
+/// The connect wait this invocation set (`--connect-timeout` /
+/// `AGENT_BROWSER_CONNECT_TIMEOUT`), so the client does not time out before
+/// the daemon finishes waiting for CDP discovery or Chrome's approval prompt.
+fn wire_connect_timeout(cmd: &Value) -> Option<u64> {
+    let key = crate::session_settings::spec(crate::session_settings::Key::ConnectTimeout).name;
+    cmd.get("settings")
+        .and_then(|settings| settings.get(key))
+        .and_then(Value::as_u64)
+        .filter(|&ms| ms > 0)
 }
 
 fn send_command_once(cmd: &Value, session: &str) -> Result<Response, SendError> {
@@ -2079,6 +2130,65 @@ mod tests {
         );
     }
 
+    #[test]
+    fn read_timeout_scales_above_configured_connect_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+        ]);
+        _guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        _guard.remove("XDG_RUNTIME_DIR");
+        _guard.remove("AGENT_BROWSER_NAMESPACE");
+
+        // Wire connect-timeout extends both cold-starting and minimal commands above connect-timeout.
+        let wire_connect = read_timeout_for(
+            &json!({
+                "action": "launch",
+                "settings": { "connect-timeout": 120_000 }
+            }),
+            "connect-timeout-wire",
+        );
+        assert_eq!(
+            wire_connect,
+            Duration::from_millis(120_000)
+                + Duration::from_millis(crate::session_settings::DEFAULT_TIMEOUT_MS)
+                + COLD_START_MARGIN
+        );
+        assert!(wire_connect > Duration::from_millis(120_000));
+
+        let bare = read_timeout_for(
+            &json!({ "settings": { "connect-timeout": 120_000 } }),
+            "connect-timeout-wire",
+        );
+        assert_eq!(bare, Duration::from_millis(130_000));
+
+        // Stored daemon connect_timeout applies to later cold-starting commands that omit the flag.
+        let session = "connect-timeout-stored";
+        let mut started = test_daemon_options(None, false, None);
+        started.connect_timeout = Some(90_000);
+        write_daemon_config(session, &started);
+        assert_eq!(running_daemon_connect_timeout(session), Some(90_000));
+        assert_eq!(
+            read_timeout_for(&json!({ "action": "snapshot" }), session),
+            Duration::from_millis(90_000)
+                + Duration::from_millis(crate::session_settings::DEFAULT_TIMEOUT_MS)
+                + COLD_START_MARGIN
+        );
+        // Non-browser-starting commands keep the 30s floor when not carrying wire connect-timeout.
+        assert_eq!(
+            read_timeout_for(&json!({ "action": "close" }), session),
+            Duration::from_secs(30)
+        );
+
+        // Live updates sync stored daemon connect_timeout.
+        record_daemon_connect_timeout(session, Some(150_000));
+        assert_eq!(running_daemon_connect_timeout(session), Some(150_000));
+        record_daemon_connect_timeout(session, None);
+        assert_eq!(running_daemon_connect_timeout(session), None);
+    }
+
     /// Every action the daemon can start a browser for gets the cold-start
     /// budget, and one that cannot keeps the ordinary floor.
     #[test]
@@ -2258,6 +2368,7 @@ mod tests {
             pin_tab: false,
             idle_timeout,
             default_timeout: None,
+            connect_timeout: None,
             no_auto_dialog,
             plugins: None,
             max_sessions: None,

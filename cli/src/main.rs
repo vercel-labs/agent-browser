@@ -2220,6 +2220,7 @@ fn main() {
         pin_tab: flags.pin_tab,
         idle_timeout: flags.idle_timeout.as_deref(),
         default_timeout: flags.default_timeout,
+        connect_timeout: flags.connect_timeout,
         no_auto_dialog: flags.no_auto_dialog,
         plugins: Some(plugin_registry_json.as_str()),
         // A close must always reach its daemon: refusing it at the ceiling
@@ -3807,6 +3808,31 @@ mod tests {
         assert_eq!(
             root_schema["properties"]["smoothScrolling"],
             docs_schema["properties"]["smoothScrolling"]
+        );
+    }
+
+    #[test]
+    fn test_published_schemas_define_matching_connect_timeout_integer() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("cli should have a repository parent");
+        let root_schema: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(repo_root.join("agent-browser.schema.json")).unwrap(),
+        )
+        .unwrap();
+        let docs_schema: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(repo_root.join("docs/public/schema.json")).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            root_schema["properties"]["connectTimeout"]["type"],
+            "integer"
+        );
+        assert_eq!(root_schema["properties"]["connectTimeout"]["minimum"], 1);
+        assert_eq!(
+            root_schema["properties"]["connectTimeout"],
+            docs_schema["properties"]["connectTimeout"]
         );
     }
 

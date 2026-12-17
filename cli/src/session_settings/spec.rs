@@ -38,7 +38,7 @@ keys! {
     // Security.
     AllowedDomains, ActionPolicy, ConfirmActions,
     // Lifetimes and per-session behaviour.
-    IdleTimeout, DefaultTimeout, NoAutoDialog, PinTab, Debug,
+    IdleTimeout, DefaultTimeout, ConnectTimeout, NoAutoDialog, PinTab, Debug,
     RestoreKey, RestoreSave, RestoreCheckUrl, RestoreCheckText, RestoreCheckFn,
 }
 
@@ -78,6 +78,8 @@ pub enum Shape {
     Str,
     StrList,
     Millis,
+    /// Positive millisecond duration (strictly greater than zero).
+    PositiveMillis,
     /// Structured value kept as-is (plugin configs).
     Json,
     /// A string usable as a restore key: alphanumerics, hyphens, underscores.
@@ -104,6 +106,7 @@ impl Shape {
                 .as_array()
                 .is_some_and(|items| items.iter().all(Value::is_string)),
             Shape::Millis => value.is_u64(),
+            Shape::PositiveMillis => value.as_u64().is_some_and(|ms| ms > 0),
             Shape::Json => true,
             Shape::SessionName => match value.as_str() {
                 Some(name) if is_valid_session_name(name) => true,
@@ -359,6 +362,9 @@ fn read_idle_timeout(f: &Flags) -> Option<Requested> {
 }
 fn read_default_timeout(f: &Flags) -> Option<Requested> {
     f.default_timeout.map(|ms| Requested::Set(Value::from(ms)))
+}
+fn read_connect_timeout(f: &Flags) -> Option<Requested> {
+    f.connect_timeout.map(|ms| Requested::Set(Value::from(ms)))
 }
 fn read_no_auto_dialog(f: &Flags) -> Option<Requested> {
     on(f.no_auto_dialog)
@@ -758,6 +764,16 @@ pub static SPECS: &[Spec] = &[
         false,
         Millis,
         read_default_timeout
+    ),
+    row!(
+        ConnectTimeout,
+        "connect-timeout",
+        "--connect-timeout",
+        Live,
+        Memory,
+        false,
+        PositiveMillis,
+        read_connect_timeout
     ),
     row!(
         NoAutoDialog,

@@ -357,11 +357,34 @@ enum WebDriverProbe {
 }
 
 /// Detects the endpoint protocol without mutating the browser.
+#[cfg(test)]
 pub async fn probe(endpoint: &Endpoint) -> Result<Probe, String> {
-    match probe_inner(endpoint).await {
+    probe_with_timeout(endpoint, None).await
+}
+
+/// Detects the endpoint protocol without mutating the browser, using
+/// `connect_timeout` as the shared connection/discovery/probe deadline when
+/// specified.
+pub async fn probe_with_timeout(
+    endpoint: &Endpoint,
+    connect_timeout: Option<Duration>,
+) -> Result<Probe, String> {
+    let deadline = connect_timeout.map(|budget| Instant::now() + budget);
+    match probe_inner(endpoint, deadline).await {
         Ok(probe) => Ok(probe),
         Err(failure) => Err(endpoint.redact(&failure.message)),
     }
+}
+
+fn budget_or(deadline: Option<Instant>, default: Duration) -> Duration {
+    match deadline {
+        Some(d) => d.saturating_duration_since(Instant::now()),
+        None => default,
+    }
+}
+
+fn deadline_expired(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|d| Instant::now() >= d)
 }
 
 /// Polls the endpoint's port until it stops refusing connections or `window`
@@ -391,19 +414,26 @@ pub(super) async fn wait_while_port_refuses(url: &Url, window: Duration) {
     }
 }
 
-async fn probe_inner(endpoint: &Endpoint) -> Result<Probe, Failure> {
+async fn probe_inner(endpoint: &Endpoint, deadline: Option<Instant>) -> Result<Probe, Failure> {
     match endpoint.url().scheme() {
         "ws" | "wss" => {
-            probe_websocket(endpoint, endpoint.url(), true, endpoint.explicit_port).await
+            probe_websocket(
+                endpoint,
+                endpoint.url(),
+                true,
+                endpoint.explicit_port,
+                deadline,
+            )
+            .await
         }
         "http" | "https" if !endpoint.explicit_port && is_root_path(endpoint.url()) => {
-            probe_http_root(endpoint).await
+            probe_http_root(endpoint, deadline).await
         }
         "http" | "https" => {
             if endpoint.explicit_port {
-                wait_while_port_refuses(endpoint.url(), PORT_WAIT).await;
+                wait_while_port_refuses(endpoint.url(), budget_or(deadline, PORT_WAIT)).await;
             }
-            probe_http_endpoint(endpoint).await
+            probe_http_endpoint(endpoint, deadline).await
         }
         scheme => Err(Failure::terminal(format!(
             "Unsupported endpoint scheme '{scheme}'"
@@ -413,37 +443,40 @@ async fn probe_inner(endpoint: &Endpoint) -> Result<Probe, Failure> {
 
 /// Probes a root HTTP(S) endpoint without a port: the root as a WebSocket, then
 /// CDP discovery on the default port, WebDriver, and a BiDi session.
-async fn probe_http_root(endpoint: &Endpoint) -> Result<Probe, Failure> {
+async fn probe_http_root(endpoint: &Endpoint, deadline: Option<Instant>) -> Result<Probe, Failure> {
     let root = endpoint.websocket_root();
-    let ws_error = match probe_websocket(endpoint, &root, false, false).await {
+    let ws_error = match probe_websocket(endpoint, &root, false, false, deadline).await {
         Ok(probe) => return Ok(probe),
         Err(failure) if failure.terminal => return Err(failure),
+        Err(failure) if deadline_expired(deadline) => return Err(failure),
         Err(failure) => failure.message,
     };
 
     let (cdp_failure, credentials_rejected) =
-        match BrowserManager::resolve_cdp_target_with_http_discovery(
+        match BrowserManager::resolve_cdp_target_with_http_discovery_and_timeout(
             endpoint.url().as_str(),
             Some(endpoint.headers().to_vec()),
             endpoint.trust(),
+            deadline.map(|d| d.saturating_duration_since(Instant::now())),
         )
         .await
         {
             Ok(prepared) => return Ok(Probe::Cdp(prepared)),
             Err(error) => classify_cdp_failure(error),
         };
-    if cdp_failure.terminal {
+    if cdp_failure.terminal || deadline_expired(deadline) {
         return Err(cdp_failure);
     }
-    let webdriver_error = match probe_webdriver(endpoint).await {
+    let webdriver_error = match probe_webdriver(endpoint, deadline).await {
         Ok(WebDriverProbe::Ready) => return Ok(Probe::WebDriver),
         Ok(WebDriverProbe::Unrecognized) => None,
         Err(failure) if failure.terminal => return Err(failure),
+        Err(failure) if deadline_expired(deadline) => return Err(failure),
         Err(failure) => Some(failure.message),
     };
 
     let bidi_url = session_url(&root);
-    let bidi_error = match probe_websocket(endpoint, &bidi_url, false, false).await {
+    let bidi_error = match probe_websocket(endpoint, &bidi_url, false, false, deadline).await {
         Ok(probe) => return Ok(probe),
         Err(failure) if failure.terminal => return Err(failure),
         Err(failure) => failure.message,
@@ -460,31 +493,36 @@ async fn probe_http_root(endpoint: &Endpoint) -> Result<Probe, Failure> {
 }
 
 /// Probes an HTTP(S) endpoint with CDP discovery, WebDriver, and then a BiDi session.
-async fn probe_http_endpoint(endpoint: &Endpoint) -> Result<Probe, Failure> {
+async fn probe_http_endpoint(
+    endpoint: &Endpoint,
+    deadline: Option<Instant>,
+) -> Result<Probe, Failure> {
     let (cdp_failure, credentials_rejected) =
-        match BrowserManager::resolve_cdp_target_with_discovery(
+        match BrowserManager::resolve_cdp_target_with_discovery_and_timeout(
             endpoint.url().as_str(),
             Some(endpoint.headers().to_vec()),
             endpoint.trust(),
             endpoint.explicit_port,
+            deadline.map(|d| d.saturating_duration_since(Instant::now())),
         )
         .await
         {
             Ok(prepared) => return Ok(Probe::Cdp(prepared)),
             Err(error) => classify_cdp_failure(error),
         };
-    if cdp_failure.terminal {
+    if cdp_failure.terminal || deadline_expired(deadline) {
         return Err(cdp_failure);
     }
-    let webdriver_error = match probe_webdriver(endpoint).await {
+    let webdriver_error = match probe_webdriver(endpoint, deadline).await {
         Ok(WebDriverProbe::Ready) => return Ok(Probe::WebDriver),
         Ok(WebDriverProbe::Unrecognized) => None,
         Err(failure) if failure.terminal => return Err(failure),
+        Err(failure) if deadline_expired(deadline) => return Err(failure),
         Err(failure) => Some(failure.message),
     };
 
     let bidi_url = endpoint.direct_bidi_url();
-    let bidi_error = match probe_websocket(endpoint, &bidi_url, false, false).await {
+    let bidi_error = match probe_websocket(endpoint, &bidi_url, false, false, deadline).await {
         Ok(probe) => return Ok(probe),
         Err(failure) if failure.terminal => return Err(failure),
         Err(failure) => failure.message,
@@ -542,21 +580,34 @@ async fn probe_websocket(
     target: &Url,
     allow_session_fallback: bool,
     retry_refused: bool,
+    deadline: Option<Instant>,
 ) -> Result<Probe, Failure> {
     let mut selected = target.clone();
     let mut headers = endpoint.headers_for_derived(&selected);
-    let mut stream =
-        match dial_websocket_with_wait(endpoint, &selected, &headers, retry_refused).await {
-            Ok(stream) => stream,
-            Err(failure) if !failure.terminal && allow_session_fallback && is_root_path(target) => {
-                selected = session_url(target);
-                headers = endpoint.headers_for_derived(&selected);
-                dial_websocket(endpoint, &selected, &headers).await?
-            }
-            Err(failure) => return Err(failure),
-        };
+    let mut stream = match dial_websocket_with_wait(
+        endpoint,
+        &selected,
+        &headers,
+        retry_refused,
+        deadline,
+    )
+    .await
+    {
+        Ok(stream) => stream,
+        Err(failure)
+            if !failure.terminal
+                && !deadline_expired(deadline)
+                && allow_session_fallback
+                && is_root_path(target) =>
+        {
+            selected = session_url(target);
+            headers = endpoint.headers_for_derived(&selected);
+            dial_websocket(endpoint, &selected, &headers, deadline).await?
+        }
+        Err(failure) => return Err(failure),
+    };
 
-    match classify_websocket(&mut stream, &endpoint.label()).await? {
+    match classify_websocket(&mut stream, &endpoint.label(), deadline).await? {
         Wire::Cdp => {
             let client = CdpClient::from_stream(stream).map_err(|error| {
                 Failure::retry(format!("CDP probe of {} failed: {error}", endpoint.label()))
@@ -574,22 +625,23 @@ async fn probe_websocket(
 }
 
 /// Dials the WebSocket through the environment's proxy and, when `retry_refused`
-/// is set, retries only `ConnectionRefused` for up to `PORT_WAIT` without
-/// opening a throwaway TCP connection ahead of a ready server.
+/// is set, retries only `ConnectionRefused` until `deadline` (or `PORT_WAIT`)
+/// without opening a throwaway TCP connection ahead of a ready server.
 async fn dial_websocket_with_wait(
     endpoint: &Endpoint,
     target: &Url,
     headers: &[(String, String)],
     retry_refused: bool,
+    deadline: Option<Instant>,
 ) -> Result<WsStream, Failure> {
-    let deadline = Instant::now() + PORT_WAIT;
+    let retry_deadline = deadline.unwrap_or_else(|| Instant::now() + PORT_WAIT);
     loop {
-        match dial_websocket(endpoint, target, headers).await {
+        match dial_websocket(endpoint, target, headers, deadline).await {
             Ok(stream) => return Ok(stream),
             Err(failure)
                 if retry_refused
                     && failure.refused
-                    && Instant::now() + PORT_POLL_INTERVAL < deadline =>
+                    && Instant::now() + PORT_POLL_INTERVAL < retry_deadline =>
             {
                 tokio::time::sleep(PORT_POLL_INTERVAL).await;
             }
@@ -602,6 +654,7 @@ async fn dial_websocket(
     endpoint: &Endpoint,
     target: &Url,
     headers: &[(String, String)],
+    deadline: Option<Instant>,
 ) -> Result<WsStream, Failure> {
     let request = Endpoint::websocket_request(target.as_str(), headers)
         .map_err(|error| Failure::retry(format!("{error} for {}", endpoint.label())))?;
@@ -613,8 +666,12 @@ async fn dial_websocket(
     };
     let config = websocket_config();
     let label = endpoint.label();
+    let timeout = budget_or(deadline, CONNECT_TIMEOUT);
+    if deadline.is_some() && timeout.is_zero() {
+        return Err(Failure::retry(format!("Timed out connecting to {label}")));
+    }
     match tokio::time::timeout(
-        CONNECT_TIMEOUT,
+        timeout,
         super::cdp::proxy::connect(request, Some(config), connector),
     )
     .await
@@ -671,12 +728,17 @@ fn has_tls_error(error: &tokio_tungstenite::tungstenite::Error) -> bool {
     false
 }
 
-async fn classify_websocket(stream: &mut WsStream, label: &str) -> Result<Wire, Failure> {
+async fn classify_websocket(
+    stream: &mut WsStream,
+    label: &str,
+    deadline: Option<Instant>,
+) -> Result<Wire, Failure> {
     let status = probe_command(
         stream,
         1,
         json!({"id": 1, "method": "session.status", "params": {}}),
         label,
+        deadline,
     )
     .await?;
     if !matches!(
@@ -691,6 +753,7 @@ async fn classify_websocket(stream: &mut WsStream, label: &str) -> Result<Wire, 
         2,
         json!({"id": 2, "method": "browsingContext.getTree", "params": {}}),
         label,
+        deadline,
     )
     .await?;
     match tree.get("type").and_then(Value::as_str) {
@@ -717,9 +780,15 @@ async fn probe_command(
     id: u64,
     message: Value,
     label: &str,
+    deadline: Option<Instant>,
 ) -> Result<Value, Failure> {
-    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let deadline = deadline.unwrap_or_else(|| Instant::now() + PROBE_TIMEOUT);
     let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(Failure::retry(format!(
+            "Timed out waiting for probe reply from {label}"
+        )));
+    }
     tokio::time::timeout(remaining, stream.send(Message::Text(message.to_string())))
         .await
         .map_err(|_| Failure::retry(format!("Timed out sending probe to {label}")))?
@@ -769,9 +838,18 @@ async fn read_reply(
     }
 }
 
-async fn probe_webdriver(endpoint: &Endpoint) -> Result<WebDriverProbe, Failure> {
+async fn probe_webdriver(
+    endpoint: &Endpoint,
+    deadline: Option<Instant>,
+) -> Result<WebDriverProbe, Failure> {
     let url = endpoint.appended_path("status");
     let label = endpoint.label();
+    let timeout = budget_or(deadline, PROBE_TIMEOUT);
+    if deadline.is_some() && timeout.is_zero() {
+        return Err(Failure::retry(format!(
+            "Timed out probing WebDriver at {label}"
+        )));
+    }
     let mut builder = crate::tls::apply_to_reqwest(reqwest::Client::builder(), endpoint.trust())
         .map_err(|error| Failure::terminal(format!("Endpoint TLS error: {error}")))?
         .no_proxy();
@@ -780,7 +858,7 @@ async fn probe_webdriver(endpoint: &Endpoint) -> Result<WebDriverProbe, Failure>
     builder = super::cdp::proxy::route_through_proxy(builder, &url, &super::cdp::proxy::ProcessEnv)
         .map_err(Failure::terminal)?;
     let client = builder
-        .timeout(PROBE_TIMEOUT)
+        .timeout(timeout)
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             let same_origin = attempt
                 .previous()
@@ -1741,5 +1819,61 @@ mod tests {
                 "{name} should be allowed"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn probe_with_timeout_honors_custom_connect_timeout_for_slow_cdp_ws() {
+        async fn spawn_slow_cdp_ws(delay: Duration) -> (u16, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::time::sleep(delay).await;
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                if let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let cmd: Value = serde_json::from_str(&text).unwrap();
+                    // Answer with a CDP-shaped error (no BiDi `type` field) so probe classifies as CDP.
+                    let reply = json!({
+                        "id": cmd["id"],
+                        "error": {"code": -32601, "message": "'session.status' wasn't found"}
+                    });
+                    let _ = ws.send(Message::Text(reply.to_string())).await;
+                }
+                let _ = tokio::time::timeout(Duration::from_millis(500), ws.next()).await;
+            });
+            (port, handle)
+        }
+
+        let (short_port, short_handle) = spawn_slow_cdp_ws(Duration::from_millis(350)).await;
+        let short_ep = Endpoint::parse(
+            &format!("ws://127.0.0.1:{short_port}/devtools/browser/slow"),
+            Vec::new(),
+            TrustOptions::default(),
+        )
+        .unwrap();
+        let err = probe_with_timeout(&short_ep, Some(Duration::from_millis(100)))
+            .await
+            .err()
+            .expect("short connect timeout should fail");
+        assert!(err.contains("Timed out"), "{err}");
+        let _ = short_handle.await;
+
+        let (long_port, long_handle) = spawn_slow_cdp_ws(Duration::from_millis(300)).await;
+        let long_ep = Endpoint::parse(
+            &format!("ws://127.0.0.1:{long_port}/devtools/browser/slow"),
+            Vec::new(),
+            TrustOptions::default(),
+        )
+        .unwrap();
+        let probed = probe_with_timeout(&long_ep, Some(Duration::from_secs(2)))
+            .await
+            .expect("raised connect timeout should classify CDP");
+        assert!(matches!(probed, Probe::Cdp(_)));
+        probed.close().await;
+        let _ = long_handle.await;
     }
 }
