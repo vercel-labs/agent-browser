@@ -1,12 +1,22 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use tokio::sync::broadcast::error::RecvError;
+use std::sync::atomic::Ordering;
 
 use super::cdp::client::CdpClient;
 use super::cdp::types::session_matches;
 
 const MAX_PROFILE_EVENTS: usize = 5_000_000;
+
+/// The only CDP methods a stop waits for. Both stops tap exactly these, so a
+/// busy page's unrelated traffic cannot crowd tracing chunks, nor the
+/// `Tracing.tracingComplete` that ends the wait, out of the queue.
+const TRACING_STOP_METHODS: &[&str] = &["Tracing.dataCollected", "Tracing.tracingComplete"];
+
+/// Depth of the profiler stop tap. The receiver drains it continuously, so it
+/// only overflows when the profiler itself outruns the collector; the loss flag
+/// then warns instead of saving a silently truncated profile.
+const TRACING_TAP_BUFFER: usize = 4096;
 
 const DEFAULT_PROFILER_CATEGORIES: &[&str] = &[
     "devtools.timeline",
@@ -139,8 +149,11 @@ pub async fn trace_stop(
 ) -> Result<Value, String> {
     ensure_stoppable(tracing_state.active, Recorder::Trace)?;
 
-    // Subscribe to events before stopping
-    let mut rx = client.subscribe();
+    // Subscribe before stopping. A tap on the two tracing methods is fed before
+    // the lossy broadcast, so unrelated events on a busy page neither drop
+    // `Tracing.dataCollected` chunks nor lose the `Tracing.tracingComplete` that
+    // ends the wait.
+    let mut rx = client.subscribe_methods(TRACING_STOP_METHODS);
 
     client
         .send_command_no_params("Tracing.end", Some(session_id))
@@ -157,7 +170,7 @@ pub async fn trace_stop(
         let result = tokio::time::timeout_at(deadline, rx.recv()).await;
 
         match result {
-            Ok(Ok(event)) => {
+            Ok(Some(event)) => {
                 if !session_matches(Some(session_id), event.session_id.as_deref()) {
                     continue;
                 }
@@ -178,14 +191,9 @@ pub async fn trace_stop(
                     _ => {}
                 }
             }
-            Ok(Err(RecvError::Lagged(_))) => {
-                // The shared CDP event channel overflowed while Tracing.end was in
-                // flight, so some unrelated events were skipped. The tracing data
-                // itself is still delivered (usually through the IO stream), so keep
-                // waiting for Tracing.tracingComplete instead of aborting.
-                continue;
-            }
-            Ok(Err(RecvError::Closed)) => break,
+            // The tap ends when the CDP reader exits, so the wait ends instead of
+            // running out the deadline.
+            Ok(None) => break,
             Err(_) => {
                 return Err("Tracing stop timed out after 30s".to_string());
             }
@@ -294,7 +302,10 @@ pub async fn profiler_stop(
 ) -> Result<Value, String> {
     ensure_stoppable(tracing_state.active, Recorder::Profiler)?;
 
-    let mut rx = client.subscribe();
+    // Same tap as `trace_stop`, bounded so a profiler that outruns the collector
+    // is reported through the loss flag rather than growing memory without limit.
+    let (mut rx, tapped_out) =
+        client.subscribe_methods_bounded_with_loss(TRACING_STOP_METHODS, TRACING_TAP_BUFFER);
 
     client
         .send_command_no_params("Tracing.end", Some(session_id))
@@ -303,14 +314,13 @@ pub async fn profiler_stop(
 
     let mut events: Vec<Value> = Vec::new();
     let mut dropped = false;
-    let mut lagged = false;
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(30);
 
     loop {
         let result = tokio::time::timeout_at(deadline, rx.recv()).await;
 
         match result {
-            Ok(Ok(event)) => {
+            Ok(Some(event)) => {
                 if !session_matches(Some(session_id), event.session_id.as_deref()) {
                     continue;
                 }
@@ -330,19 +340,16 @@ pub async fn profiler_stop(
                     _ => {}
                 }
             }
-            Ok(Err(RecvError::Lagged(_))) => {
-                // The shared CDP event channel overflowed while Tracing.end was in
-                // flight: events were skipped, so record it and keep waiting for
-                // Tracing.tracingComplete rather than saving a silently truncated profile.
-                lagged = true;
-                continue;
-            }
-            Ok(Err(RecvError::Closed)) => break,
+            // The tap ends when the CDP reader exits, so the wait ends instead of
+            // running out the deadline.
+            Ok(None) => break,
             Err(_) => {
                 return Err("Profiler stop timed out after 30s".to_string());
             }
         }
     }
+
+    let lagged = tapped_out.load(Ordering::Acquire);
 
     let save_path = match path {
         Some(p) => p.to_string(),
@@ -490,7 +497,8 @@ mod tests {
 
     /// `burst` unrelated CDP events are emitted while `Tracing.end` is in flight,
     /// before its response is written, so the shared broadcast channel (capacity
-    /// 4096) overflows and the subscriber observes `RecvError::Lagged`.
+    /// 4096) overflows. The stop taps are fed before the broadcast, so the tracing
+    /// events at the end of the same stream still arrive whole.
     async fn mock_tracing_client_with_burst(
         chunks: Vec<Value>,
         fail_read: bool,
@@ -718,7 +726,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trace_stop_waits_past_lagged_events_and_reads_the_stream() {
+    async fn trace_stop_ignores_unrelated_bursts_and_reads_the_stream() {
         let text = json!({ "traceEvents": [{ "name": "stream-event" }] }).to_string();
         let chunks = vec![json!({ "data": text, "eof": true })];
         let server = mock_tracing_client_with_burst(chunks, false, Vec::new(), 8_192).await;
@@ -733,8 +741,8 @@ mod tests {
             .await
             .unwrap();
 
-        // The overflow must not end the wait before Tracing.tracingComplete, so the
-        // IO stream is still read and the saved trace is not empty.
+        // The unrelated overflow must not end the wait before Tracing.tracingComplete,
+        // so the IO stream is still read and the saved trace is not empty.
         assert_eq!(result["eventCount"], 1, "{result}");
         assert!(server.closed.load(Ordering::SeqCst), "{result}");
         let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -745,8 +753,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn profiler_stop_warns_when_events_lag_during_stop() {
-        let events = vec![json!({ "name": "profiler-event" })];
+    async fn profiler_stop_keeps_every_event_during_an_unrelated_burst() {
+        let events = vec![
+            json!({ "name": "profiler-event-1" }),
+            json!({ "name": "profiler-event-2" }),
+            json!({ "name": "profiler-event-3" }),
+        ];
         let server = mock_tracing_client_with_burst(Vec::new(), false, events, 8_192).await;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("profile.json");
@@ -759,11 +771,16 @@ mod tests {
             .await
             .unwrap();
 
-        // Events skipped by the overflow must surface as a warning instead of a
-        // silently truncated profile.
-        assert_eq!(result["eventCount"], 1, "{result}");
-        let warning = result["warning"].as_str().unwrap_or_default();
-        assert!(warning.contains("dropped"), "{result}");
+        // The stop taps only the two tracing methods, so a burst of unrelated CDP
+        // traffic that overflows the shared broadcast neither truncates the profile
+        // nor raises a warning about dropped events.
+        assert_eq!(result["eventCount"], 3, "{result}");
+        assert!(
+            result.get("warning").is_none(),
+            "unrelated traffic must not warn: {result}"
+        );
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["traceEvents"].as_array().unwrap().len(), 3, "{saved}");
 
         server.client.close().await;
         server.task.abort();
