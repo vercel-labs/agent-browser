@@ -61,7 +61,7 @@ The attached browser is externally owned, so `close` ends the BiDi session and l
 
 ## Tab Pinning in a Shared Browser
 
-Full isolation applies when each session launches its own browser. When sessions instead share one Chrome over `--cdp <port>`, cookies and storage are shared, and only the tab selection separates the sessions. Add `--pin-tab` so each session sticks to its own tab. The strict binding described here is CDP-based; `--pin-tab` also works on owned Firefox BiDi and owned local Safari/Ladybird/iOS launches, but attached BiDi and WebDriver sessions reject it:
+Full isolation applies when each session launches its own browser. When sessions instead share one Chrome over `--cdp <port>`, cookies and storage are shared, and only the tab selection separates the sessions. Add `--pin-tab` so each session sticks to its own tab. The strict binding described here is CDP-based; `--pin-tab` also works on Firefox BiDi (launched or attached) and on owned local Safari/Ladybird/iOS launches, while attached WebDriver Classic sessions reject it:
 
 ```bash
 agent-browser --session agent1 --cdp 9222 --pin-tab open https://site-a.com

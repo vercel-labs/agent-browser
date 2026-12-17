@@ -6126,8 +6126,9 @@ Options:
                              Selenium Grid or Appium (or AGENT_BROWSER_CAPABILITIES env)
                              The env value applies only to the default --cdp or --provider
                              endpoint; connect <target> needs an explicit --capabilities
-  --pin-tab                  Pin the session to its bound tab (CDP, owned Firefox BiDi, and
-                             owned local Safari/Ladybird/iOS; attached BiDi and WebDriver reject it)
+  --pin-tab                  Pin the session to its bound tab (CDP, Firefox BiDi whether attached
+                             or launched, and owned local Safari/Ladybird/iOS; attached WebDriver
+                             Classic sessions reject it)
                              (or AGENT_BROWSER_PIN_TAB env)
                              Commands fail with a tab_gone error instead of falling back
                              to another tab when the bound tab is closed. JSON includes

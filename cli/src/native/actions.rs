@@ -8943,9 +8943,6 @@ async fn prepare_transition(
         || state.domain_filter.read().await.is_some();
     let require_bidi = provisional.next.engine().as_deref() == Some("firefox");
     if let Connection::Cdp(target) = &connection {
-        if provisional.next.pin_tab() && (require_bidi || connect::is_bidi_session_url(target)) {
-            return Err(ATTACH_PIN_TAB_ERROR.to_string());
-        }
         ensure_allowed_domains_supported_for_launch(AllowedDomainsLaunchSupport {
             contained,
             cdp_url: Some(target.as_str()),
@@ -9023,9 +9020,6 @@ async fn prepare_transition(
             .and_then(|value| serde_json::from_value(value.clone()).ok())
             .unwrap_or_else(|| plugins_from_command_or_env(cmd));
         check_firefox_launch_flags(&plan.next, &options, &plugins, &connection)?;
-        if matches!(&connection, Connection::Cdp(_)) && plan.next.pin_tab() {
-            return Err(ATTACH_PIN_TAB_ERROR.to_string());
-        }
         let cdp = match &connection {
             Connection::Cdp(target) => Some(target.as_str()),
             _ => None,
@@ -9054,24 +9048,21 @@ async fn prepare_transition(
     Ok((prepared, engine))
 }
 
-/// Why `--pin-tab` is refused on an attached WebDriver session or an attached BiDi browser: the
-/// binding cannot be enforced there, so a closed tab would hand later commands to another tab.
+/// Why `--pin-tab` is refused on a WebDriver session this daemon did not start: the binding
+/// cannot be enforced there, so a closed tab would hand later commands to another tab.
 const ATTACH_PIN_TAB_ERROR: &str =
-    "--pin-tab is not supported on a WebDriver session or an attached BiDi browser; pass --no-pin-tab to disable it";
+    "--pin-tab is not supported on a WebDriver session agent-browser did not start; pass --no-pin-tab to disable it";
 
 /// Whether the running backend cannot enforce `--pin-tab`: a WebDriver session this daemon did
-/// not start, or a BiDi browser the session attached to.
+/// not start. A BiDi browser enforces the pin in its own context registry, whether the daemon
+/// launched it or attached to it.
 fn pin_tab_unenforceable(state: &DaemonState) -> bool {
     match state.protocol() {
         Some(Protocol::WebDriver) => !state
             .webdriver
             .as_ref()
             .is_some_and(WebDriverSession::is_owned_session),
-        Some(Protocol::Bidi) => state
-            .bidi
-            .as_ref()
-            .is_some_and(bidi::session::BidiSession::is_attached),
-        Some(Protocol::Cdp) | None => false,
+        Some(Protocol::Bidi) | Some(Protocol::Cdp) | None => false,
     }
 }
 
@@ -9111,9 +9102,9 @@ fn check_firefox_launch_flags(
     )
 }
 
-/// Rejects the launch Firefox cannot start or attach with: its flags, a pinned tab it cannot
-/// enforce on an attached browser, and an allowlist it cannot enforce. It runs before a relaunch
-/// closes the running browser, so a rejected option leaves that browser and its pages alone.
+/// Rejects the launch Firefox cannot start or attach with: its flags and an allowlist it cannot
+/// enforce. It runs before a relaunch closes the running browser, so a rejected option leaves
+/// that browser and its pages alone.
 async fn validate_firefox_launch(
     state: &DaemonState,
     options: &LaunchOptions,
@@ -9125,9 +9116,6 @@ async fn validate_firefox_launch(
         Connection::Cdp(cdp) => Some(cdp.as_str()),
         _ => None,
     };
-    if cdp.is_some() && state.pin_tab {
-        return Err(ATTACH_PIN_TAB_ERROR.to_string());
-    }
     let contained = state.domain_filter.read().await.is_some();
     ensure_allowed_domains_supported_for_launch(AllowedDomainsLaunchSupport {
         contained,
@@ -9629,20 +9617,14 @@ async fn adopt_provider_webdriver(
     }
 }
 
-/// Adopts the BiDi session a driver provider's endpoint negotiated. A pinned
-/// tab cannot be enforced on a session the daemon did not start, so that link
-/// is closed and the attach refused.
+/// Adopts the BiDi session a driver provider's endpoint negotiated. The BiDi context registry
+/// enforces a pinned tab on that session like any other, so the pin applies here too.
 async fn adopt_provider_bidi(
     state: &mut DaemonState,
     link: BidiLink,
     engine: &str,
     provider: &str,
 ) -> Result<&'static str, String> {
-    if (state.pin_tab || state.settings.pin_tab())
-        && !matches!(link.end, bidi::session::SessionEnd::HttpDelete(_, Some(_)))
-    {
-        return Err(reject_bidi_link(link, ATTACH_PIN_TAB_ERROR.to_string()).await);
-    }
     let options = state.settings.launch_options();
     let headers = state
         .session_setup
@@ -40207,26 +40189,31 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
     }
 
     #[tokio::test]
-    async fn test_pin_tab_is_refused_on_a_firefox_that_is_already_attached() {
+    async fn test_pin_tab_applies_to_a_firefox_that_is_already_attached() {
         let (_env, mut state, calls) = attached_firefox_state().await;
-        for _ in 0..2 {
-            let resp = execute_command(
-                &json!({ "id": "1", "action": "url", "settings": { "pin-tab": true } }),
-                &mut state,
-            )
-            .await;
-            assert_eq!(resp["success"], false, "{resp}");
-            assert!(
-                resp["error"]
-                    .as_str()
-                    .is_some_and(|error| error.contains("--pin-tab is not supported")),
-                "{resp}"
-            );
-            assert!(!state.pin_tab, "a refused pin must not be recorded");
-        }
+        assert!(state.bidi.as_ref().unwrap().is_attached());
+        let resp = execute_command(
+            &json!({ "id": "1", "action": "state_list", "settings": { "pin-tab": true } }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert!(state.pin_tab, "an attached Firefox must take the pin");
+        assert!(
+            state.settings.pin_tab(),
+            "the pin must be recorded in settings"
+        );
+        assert!(
+            state.bidi.as_ref().unwrap().contexts.pinned(),
+            "the pinned tab must be bound in the BiDi context registry"
+        );
+        assert!(
+            !state.bidi.as_ref().unwrap().contexts.follow_opened_tabs(),
+            "a pinned session never follows a tab it discovered"
+        );
         assert!(
             calls.lock().unwrap().is_empty(),
-            "a refused command must not reach the browser"
+            "applying the pin must not touch the browser"
         );
     }
 
@@ -43285,22 +43272,19 @@ mod firefox_routing_tests {
     }
 
     #[tokio::test]
-    async fn pin_tab_is_refused_for_an_attached_firefox_before_anything_changes() {
+    async fn pin_tab_patch_applies_to_an_attached_firefox() {
         let _guard = clean_env();
         let (mut state, _calls) = firefox_state().await;
         assert!(state.bidi.as_ref().unwrap().is_attached());
-        let before = state.settings.clone();
         let patch = Patch::from_entries(vec![(Key::PinTab, Requested::Set(json!(true)))]);
 
-        let error = match apply_settings_patch(&mut state, &patch, SettingsPass::BeforeGates).await
-        {
-            Ok(_) => panic!("the pin was accepted"),
-            Err(error) => error,
-        };
+        apply_settings_patch(&mut state, &patch, SettingsPass::BeforeGates)
+            .await
+            .expect("an attached Firefox must accept the pin");
 
-        assert_eq!(error, ATTACH_PIN_TAB_ERROR);
-        assert!(!state.pin_tab);
-        assert_eq!(state.settings, before);
+        assert!(state.pin_tab);
+        assert!(state.settings.pin_tab());
+        assert!(state.bidi.as_ref().unwrap().contexts.pinned());
     }
 
     #[tokio::test]
@@ -43624,18 +43608,50 @@ mod firefox_routing_tests {
     }
 
     #[tokio::test]
-    async fn firefox_attach_rejects_pin_tab_and_keeps_domains() {
+    async fn firefox_attach_accepts_pin_tab() {
         let guard = clean_env();
         let dir = tempfile::tempdir().unwrap();
         guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
-        let mut state = DaemonState::new();
-        *state.domain_filter.write().await = Some(DomainFilter::new("blocked.test"));
+        let attached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let attached_in_mock = attached.clone();
         let (bidi_url, _tx, _calls, _messages) =
-            bidi::session::tests::fake_bidi_with(|v: &Value| match v["method"].as_str() {
-                Some("browsingContext.getTree") => json!({ "contexts": [] }),
-                _ => json!({}),
+            bidi::session::tests::fake_bidi_with_replies(move |v: &Value| {
+                match v["method"].as_str() {
+                    Some("session.status") => bidi::session::tests::FakeReply::Result(
+                        json!({ "ready": true, "message": "" }),
+                    ),
+                    Some("session.new") => {
+                        attached_in_mock.store(true, std::sync::atomic::Ordering::SeqCst);
+                        bidi::session::tests::FakeReply::Result(json!({
+                            "capabilities": {
+                                "browserName": "zen",
+                                "browserVersion": "1.26",
+                                "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:162.0) Gecko/20100101 Firefox/162.0 Zen/1.26"
+                            }
+                        }))
+                    }
+                    Some("browsingContext.getTree") => {
+                        if attached_in_mock.load(std::sync::atomic::Ordering::SeqCst) {
+                            bidi::session::tests::FakeReply::Result(json!({ "contexts": [
+                                { "context": "ctx-a", "userContext": "default" },
+                                { "context": "ctx-b", "userContext": "default" },
+                            ] }))
+                        } else {
+                            bidi::session::tests::FakeReply::Error {
+                                error: "invalid session id",
+                                message: "no session",
+                            }
+                        }
+                    }
+                    Some("script.callFunction") => bidi::session::tests::FakeReply::Result(json!({
+                        "type": "success",
+                        "result": { "type": "number", "value": 7 }
+                    })),
+                    _ => bidi::session::tests::FakeReply::Result(json!({})),
+                }
             })
             .await;
+        let mut state = DaemonState::new();
 
         let resp = execute_command(
             &json!({
@@ -43648,22 +43664,18 @@ mod firefox_routing_tests {
         )
         .await;
 
-        let error = resp["error"].as_str().unwrap();
+        assert_eq!(resp["success"], true, "{resp}");
+        assert!(state.pin_tab, "the pin must be recorded");
+        let ff = state
+            .bidi
+            .as_ref()
+            .expect("the attach must keep its session");
+        assert!(ff.is_attached());
         assert!(
-            error.contains("--pin-tab") && error.contains("--no-pin-tab"),
-            "{error}"
+            ff.contexts.pinned(),
+            "an attached BiDi browser must bind the pinned tab"
         );
-        assert!(state.pin_tab);
-        assert_eq!(
-            state
-                .domain_filter
-                .read()
-                .await
-                .as_ref()
-                .unwrap()
-                .allowed_domains,
-            vec!["blocked.test".to_string()]
-        );
+        assert_eq!(ff.contexts.active(), "ctx-a");
     }
 
     #[tokio::test]
