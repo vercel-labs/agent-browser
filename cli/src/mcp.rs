@@ -1264,7 +1264,7 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_FIND,
             "Find element",
-            "Find an element with semantic locators and optionally act on it.",
+            "Find an element with semantic locators and optionally act on it. For the role locator, matching more than one element returns an error listing the matched names instead of acting on the first match; narrow with name or exact, or run snapshot and act on a @ref.",
             json!({
                 "locator": { "type": "string", "enum": ["role", "text", "label", "placeholder", "alt", "title", "testid", "first", "last", "nth"] },
                 "value": { "type": "string", "description": "Role, text, label, selector, or test id." },
@@ -11172,5 +11172,30 @@ mod flag_shaped_values {
                 );
             }
         }
+    }
+
+    #[test]
+    fn find_role_cli_and_mcp_stay_aligned_on_exact_and_ambiguity_docs() {
+        let env = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_SESSION"]);
+        env.remove("AGENT_BROWSER_SESSION");
+
+        let (result, runs) = record_call(
+            TOOL_FIND,
+            json!({"locator": "role", "value": "button", "name": "Send", "exact": true}),
+        );
+        assert!(result.is_ok(), "{result:?}");
+        let (_, command) = parsed_run(&runs[0]);
+        assert_eq!(command["action"], "getbyrole");
+        assert_eq!(command["role"], "button");
+        assert_eq!(command["subaction"], "click");
+        assert_eq!(command["name"], "Send");
+        assert_eq!(command["exact"], true);
+
+        let tool = find_tool(TOOL_FIND).expect("find tool must exist");
+        let desc = tool["description"].as_str().unwrap_or("");
+        assert!(
+            desc.contains("more than one element") && desc.contains("@ref"),
+            "{desc}"
+        );
     }
 }

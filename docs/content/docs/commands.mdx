@@ -164,6 +164,8 @@ Options:
 - `--name <name>`: filter role by accessible name
 - `--exact`: exact, case-sensitive match. For `role` it applies to the accessible name, whose default is a case-insensitive substring.
 
+When `find role` matches more than one element, it returns an error listing the matched names instead of acting on the first match. Narrow the match with `--name` or `--exact`, or run `snapshot` and act on a `@ref`.
+
 Examples:
 
 ```bash
