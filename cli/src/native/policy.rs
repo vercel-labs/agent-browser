@@ -189,6 +189,11 @@ fn entry_matches(entry: &str, action: &str) -> bool {
         || action_family(action).is_some_and(|command| entry.eq_ignore_ascii_case(command))
 }
 
+/// Whether any entry in `list` names `action` by action, category, or command family.
+pub(crate) fn rule_matches_action(list: Option<&[String]>, action: &str) -> bool {
+    list.is_some_and(|entries| entries.iter().any(|entry| entry_matches(entry, action)))
+}
+
 /// Per-origin overrides from the policy file's `origins` table.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -206,6 +211,20 @@ pub struct OriginRule {
 pub struct OriginPattern {
     raw: String,
     kind: OriginKind,
+}
+
+/// Serializable representation of a parsed origin pattern for isolated-world bootstrap scripts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OriginPatternSpec {
+    pub(crate) any_origin: bool,
+    pub(crate) file_only: bool,
+    pub(crate) scheme: Option<String>,
+    pub(crate) host_exact: Option<String>,
+    pub(crate) host_suffix: Option<String>,
+    pub(crate) any_host: bool,
+    pub(crate) port: Option<u16>,
+    pub(crate) any_port: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -340,6 +359,44 @@ impl OriginPattern {
     /// The pattern text as it appeared in the policy file.
     pub fn raw(&self) -> &str {
         &self.raw
+    }
+
+    /// Builds a serializable description of this pattern for isolated-world bootstrap scripts.
+    pub(crate) fn to_spec(&self) -> OriginPatternSpec {
+        let mut spec = OriginPatternSpec {
+            any_origin: false,
+            file_only: false,
+            scheme: None,
+            host_exact: None,
+            host_suffix: None,
+            any_host: false,
+            port: None,
+            any_port: false,
+        };
+        let (scheme, host, port) = match &self.kind {
+            OriginKind::Any => {
+                spec.any_origin = true;
+                return spec;
+            }
+            OriginKind::File => {
+                spec.file_only = true;
+                return spec;
+            }
+            OriginKind::Scheme { scheme, host, port } => (Some(scheme), host, *port),
+            OriginKind::Host { host, port } => (None, host, *port),
+        };
+        spec.scheme = scheme.cloned();
+        match host {
+            HostPattern::Any => spec.any_host = true,
+            HostPattern::Exact(host) => spec.host_exact = Some(host.clone()),
+            HostPattern::Suffix(suffix) => spec.host_suffix = Some(suffix.clone()),
+        }
+        match port {
+            PortPattern::Any => spec.any_port = true,
+            PortPattern::Default => {}
+            PortPattern::Exact(port) => spec.port = Some(port),
+        }
+        spec
     }
 }
 
@@ -853,7 +910,8 @@ impl ActionPolicy {
         &self.parsed_origins
     }
 
-    fn is_default_deny(&self) -> bool {
+    /// Whether the policy denies actions by default unless a rule allows them.
+    pub(crate) fn is_default_deny(&self) -> bool {
         self.default
             .as_deref()
             .map(|d| d.eq_ignore_ascii_case("deny"))

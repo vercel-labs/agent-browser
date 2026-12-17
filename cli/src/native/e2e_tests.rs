@@ -42295,3 +42295,634 @@ async fn e2e_firefox_origin_policy_enforces_cross_origin_iframe() {
     assert_success(&firefox_command(&mut state, json!({ "id": "15", "action": "close" })).await);
     server.abort();
 }
+
+#[tokio::test]
+#[ignore]
+async fn e2e_ab_guard_cancels_trusted_key_and_mouse_in_denied_frame_and_disarms_on_reload() {
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let pay_origin = format!("http://localhost:{port}");
+    let pay_url = format!("{pay_origin}/pay");
+    let host_url = format!("http://127.0.0.1:{port}/");
+
+    let pay_url_for_server = pay_url.clone();
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let pay_url = pay_url_for_server.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = match path {
+                    "/pay" => {
+                        r#"<!doctype html><html><body style="margin:0">
+                        <input id="card" style="width:200px;height:40px" />
+                        <button id="buy" style="width:200px;height:40px">Buy</button>
+                        <script>
+                            window.__clicks = 0;
+                            window.__keys = 0;
+                            document.getElementById('buy').addEventListener('click', () => { window.__clicks += 1; });
+                            document.getElementById('card').addEventListener('keydown', () => { window.__keys += 1; });
+                            window.addEventListener('message', (e) => {
+                                if (e.data === 'status') {
+                                    e.source.postMessage({
+                                        clicks: window.__clicks,
+                                        keys: window.__keys,
+                                        val: document.getElementById('card').value
+                                    }, '*');
+                                } else if (e.data === 'focus') {
+                                    document.getElementById('card').focus();
+                                    e.source.postMessage({ focused: document.activeElement.id }, '*');
+                                }
+                            });
+                        </script>
+                        </body></html>"#
+                            .to_string()
+                    }
+                    _ => format!(
+                        r#"<!doctype html><html><body style="margin:0">
+                        <button id="host-btn" style="width:200px;height:40px">Host</button>
+                        <iframe id="pay" src="{pay_url}" style="display:block;width:300px;height:140px;border:0"></iframe>
+                        <script>
+                            window.__hostClicks = 0;
+                            document.getElementById('host-btn').addEventListener('click', () => {{ window.__hostClicks += 1; }});
+                            window.__probePay = (msg) => new Promise((resolve) => {{
+                                const onMsg = (e) => {{
+                                    window.removeEventListener('message', onMsg);
+                                    resolve(e.data);
+                                }};
+                                window.addEventListener('message', onMsg);
+                                document.getElementById('pay').contentWindow.postMessage(msg, '*');
+                            }});
+                        </script>
+                        </body></html>"#
+                    ),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let policy_path = dir.path().join("policy.json");
+    std::fs::write(
+        &policy_path,
+        json!({
+            "default": "allow",
+            "origins": {
+                pay_origin.clone(): {
+                    "deny": ["click", "type", "fill", "press", "eval"]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut state = DaemonState::new();
+    state.policy = Some(super::policy::ActionPolicy::load(policy_path.to_str().unwrap()).unwrap());
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": host_url }),
+            &mut state,
+        )
+        .await,
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_success(&execute_command(&json!({ "id": "3", "action": "snapshot" }), &mut state).await);
+
+    let buy_center = {
+        let eval_res = execute_command(
+            &json!({
+                "id": "4",
+                "action": "evaluate",
+                "script": "(() => { const r = document.getElementById('pay').getBoundingClientRect(); return { x: Math.round(r.left + 80), y: Math.round(r.top + 60) }; })()"
+            }),
+            &mut state,
+        )
+        .await;
+        assert_success(&eval_res);
+        let v = &get_data(&eval_res)["result"];
+        (v["x"].as_f64().unwrap(), v["y"].as_f64().unwrap())
+    };
+
+    let focus_res = execute_command(
+        &json!({
+            "id": "5",
+            "action": "evaluate",
+            "script": "window.__probePay('focus')"
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&focus_res);
+
+    {
+        let mgr = state.browser.as_ref().unwrap();
+        let top_sid = mgr.active_session_id().unwrap().to_string();
+        for ev_type in ["mousePressed", "mouseReleased"] {
+            let _ = mgr
+                .client
+                .send_command(
+                    "Input.dispatchMouseEvent",
+                    Some(json!({
+                        "type": ev_type,
+                        "x": buy_center.0,
+                        "y": buy_center.1,
+                        "button": "left",
+                        "clickCount": 1
+                    })),
+                    Some(&top_sid),
+                )
+                .await;
+        }
+        let _ = mgr
+            .client
+            .send_command(
+                "Input.dispatchKeyEvent",
+                Some(json!({ "type": "keyDown", "key": "a", "text": "a" })),
+                Some(&top_sid),
+            )
+            .await;
+        let _ = mgr
+            .client
+            .send_command(
+                "Input.dispatchKeyEvent",
+                Some(json!({ "type": "keyUp", "key": "a" })),
+                Some(&top_sid),
+            )
+            .await;
+    }
+
+    let status_armed = execute_command(
+        &json!({
+            "id": "6",
+            "action": "evaluate",
+            "script": "window.__probePay('status')"
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&status_armed);
+    assert_eq!(
+        get_data(&status_armed)["result"]["clicks"],
+        0,
+        "{status_armed}"
+    );
+    assert_eq!(
+        get_data(&status_armed)["result"]["keys"],
+        0,
+        "{status_armed}"
+    );
+    assert_eq!(
+        get_data(&status_armed)["result"]["val"],
+        "",
+        "{status_armed}"
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "7", "action": "click", "selector": "#host-btn" }),
+            &mut state,
+        )
+        .await,
+    );
+    let host_clicks = execute_command(
+        &json!({ "id": "8", "action": "evaluate", "script": "window.__hostClicks" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&host_clicks);
+    assert_eq!(get_data(&host_clicks)["result"], 1, "{host_clicks}");
+
+    std::fs::write(&policy_path, json!({ "default": "allow" }).to_string()).unwrap();
+    assert_success(&execute_command(&json!({ "id": "9", "action": "snapshot" }), &mut state).await);
+    {
+        let mgr = state.browser.as_ref().unwrap();
+        let top_sid = mgr.active_session_id().unwrap().to_string();
+        for ev_type in ["mousePressed", "mouseReleased"] {
+            let _ = mgr
+                .client
+                .send_command(
+                    "Input.dispatchMouseEvent",
+                    Some(json!({
+                        "type": ev_type,
+                        "x": buy_center.0,
+                        "y": buy_center.1,
+                        "button": "left",
+                        "clickCount": 1
+                    })),
+                    Some(&top_sid),
+                )
+                .await;
+        }
+    }
+    let status_disarmed = execute_command(
+        &json!({
+            "id": "10",
+            "action": "evaluate",
+            "script": "window.__probePay('status')"
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&status_disarmed);
+    assert_eq!(
+        get_data(&status_disarmed)["result"]["clicks"],
+        1,
+        "{status_disarmed}"
+    );
+
+    state.policy = None;
+    assert_success(&execute_command(&json!({ "id": "11", "action": "close" }), &mut state).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_ab_guard_arms_already_loaded_oopif_on_cdp_attach() {
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let pay_origin = format!("http://localhost:{port}");
+    let pay_url = format!("{pay_origin}/pay");
+    let host_url = format!("http://127.0.0.1:{port}/");
+
+    let pay_url_for_server = pay_url.clone();
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let pay_url = pay_url_for_server.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = match path {
+                    "/pay" => {
+                        r#"<!doctype html><html><body style="margin:0">
+                        <button id="buy" style="width:200px;height:60px">Buy</button>
+                        <script>
+                            window.__clicks = 0;
+                            document.getElementById('buy').addEventListener('click', () => { window.__clicks += 1; });
+                            window.addEventListener('message', (e) => {
+                                if (e.data === 'status') {
+                                    e.source.postMessage({ clicks: window.__clicks }, '*');
+                                }
+                            });
+                        </script>
+                        </body></html>"#
+                            .to_string()
+                    }
+                    _ => format!(
+                        r#"<!doctype html><html><body style="margin:0">
+                        <iframe id="pay" src="{pay_url}" style="display:block;width:300px;height:140px;border:0"></iframe>
+                        <script>
+                            window.__probePay = () => new Promise((resolve) => {{
+                                const onMsg = (e) => {{
+                                    window.removeEventListener('message', onMsg);
+                                    resolve(e.data);
+                                }};
+                                window.addEventListener('message', onMsg);
+                                document.getElementById('pay').contentWindow.postMessage('status', '*');
+                            }});
+                        </script>
+                        </body></html>"#
+                    ),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let chrome = start_standalone_chrome().await;
+
+    let mut setup_state = DaemonState::new();
+    setup_state.session_id = "ab-guard-cdp-setup".to_string();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "s1", "action": "launch", "cdpUrl": chrome.ws_url }),
+            &mut setup_state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "s2", "action": "navigate", "url": host_url }),
+            &mut setup_state,
+        )
+        .await,
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_success(
+        &execute_command(&json!({ "id": "s3", "action": "close" }), &mut setup_state).await,
+    );
+    drop(setup_state);
+
+    let dir = tempfile::tempdir().unwrap();
+    let policy_path = dir.path().join("policy.json");
+    std::fs::write(
+        &policy_path,
+        json!({
+            "default": "allow",
+            "origins": {
+                pay_origin.clone(): {
+                    "deny": ["click", "mouse", "fill", "type", "press"]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut attached = DaemonState::new();
+    attached.session_id = "ab-guard-cdp-attach".to_string();
+    attached.policy =
+        Some(super::policy::ActionPolicy::load(policy_path.to_str().unwrap()).unwrap());
+    assert_success(
+        &execute_command(
+            &json!({ "id": "a1", "action": "launch", "cdpUrl": chrome.ws_url }),
+            &mut attached,
+        )
+        .await,
+    );
+
+    let buy_center = {
+        let eval_res = execute_command(
+            &json!({
+                "id": "a2",
+                "action": "evaluate",
+                "script": "(() => { const r = document.getElementById('pay').getBoundingClientRect(); return { x: Math.round(r.left + 80), y: Math.round(r.top + 30) }; })()"
+            }),
+            &mut attached,
+        )
+        .await;
+        assert_success(&eval_res);
+        let v = &get_data(&eval_res)["result"];
+        (v["x"].as_f64().unwrap(), v["y"].as_f64().unwrap())
+    };
+
+    {
+        let mgr = attached.browser.as_ref().unwrap();
+        let top_sid = mgr.active_session_id().unwrap().to_string();
+        for ev_type in ["mousePressed", "mouseReleased"] {
+            let _ = mgr
+                .client
+                .send_command(
+                    "Input.dispatchMouseEvent",
+                    Some(json!({
+                        "type": ev_type,
+                        "x": buy_center.0,
+                        "y": buy_center.1,
+                        "button": "left",
+                        "clickCount": 1
+                    })),
+                    Some(&top_sid),
+                )
+                .await;
+        }
+    }
+
+    let status = execute_command(
+        &json!({
+            "id": "a3",
+            "action": "evaluate",
+            "script": "window.__probePay()"
+        }),
+        &mut attached,
+    )
+    .await;
+    assert_success(&status);
+    assert_eq!(get_data(&status)["result"]["clicks"], 0, "{status}");
+
+    let coord_denied = execute_command(
+        &json!({
+            "id": "a4",
+            "action": "mouse",
+            "x": buy_center.0,
+            "y": buy_center.1,
+            "button": "left"
+        }),
+        &mut attached,
+    )
+    .await;
+    assert_eq!(coord_denied["success"], false, "{coord_denied}");
+    assert!(
+        coord_denied["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&pay_origin),
+        "{coord_denied}"
+    );
+
+    attached.policy = None;
+    assert_success(
+        &execute_command(&json!({ "id": "a5", "action": "close" }), &mut attached).await,
+    );
+    drop(attached);
+    drop(chrome);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires FIREFOX_BIN; run serially"]
+async fn e2e_firefox_ab_guard_cancels_trusted_input_in_denied_frame() {
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let pay_origin = format!("http://localhost:{port}");
+    let pay_url = format!("{pay_origin}/pay");
+    let host_url = format!("http://127.0.0.1:{port}/");
+
+    let pay_url_for_server = pay_url.clone();
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let pay_url = pay_url_for_server.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = match path {
+                    "/pay" => {
+                        r#"<!doctype html><html><body style="margin:0">
+                        <button id="buy" style="width:200px;height:60px">Buy</button>
+                        <script>
+                            window.__clicks = 0;
+                            document.getElementById('buy').addEventListener('click', () => { window.__clicks += 1; });
+                            window.addEventListener('message', (e) => {
+                                if (e.data === 'status') {
+                                    e.source.postMessage({ clicks: window.__clicks }, '*');
+                                }
+                            });
+                        </script>
+                        </body></html>"#
+                            .to_string()
+                    }
+                    _ => format!(
+                        r#"<!doctype html><html><body style="margin:0">
+                        <button id="host-btn" style="width:200px;height:40px">Host</button>
+                        <iframe id="pay" src="{pay_url}" style="display:block;width:300px;height:140px;border:0"></iframe>
+                        <script>
+                            window.__hostClicks = 0;
+                            document.getElementById('host-btn').addEventListener('click', () => {{ window.__hostClicks += 1; }});
+                            window.__probePay = () => new Promise((resolve) => {{
+                                const onMsg = (e) => {{
+                                    window.removeEventListener('message', onMsg);
+                                    resolve(e.data);
+                                }};
+                                window.addEventListener('message', onMsg);
+                                document.getElementById('pay').contentWindow.postMessage('status', '*');
+                            }});
+                        </script>
+                        </body></html>"#
+                    ),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let policy_path = dir.path().join("policy.json");
+    std::fs::write(
+        &policy_path,
+        json!({
+            "default": "allow",
+            "origins": {
+                pay_origin.clone(): {
+                    "deny": ["click", "fill", "type", "press"]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut state = DaemonState::new();
+    launch_firefox(&mut state, json!({})).await;
+    state.policy = Some(super::policy::ActionPolicy::load(policy_path.to_str().unwrap()).unwrap());
+    assert_success(
+        &firefox_command(
+            &mut state,
+            json!({ "id": "1", "action": "navigate", "url": host_url }),
+        )
+        .await,
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_success(&firefox_command(&mut state, json!({ "id": "2", "action": "snapshot" })).await);
+
+    let buy_center = {
+        let eval_res = firefox_command(
+            &mut state,
+            json!({
+                "id": "3",
+                "action": "evaluate",
+                "script": "(() => { const r = document.getElementById('pay').getBoundingClientRect(); return { x: Math.round(r.left + 80), y: Math.round(r.top + 30) }; })()"
+            }),
+        )
+        .await;
+        assert_success(&eval_res);
+        let v = &get_data(&eval_res)["result"];
+        (v["x"].as_i64().unwrap(), v["y"].as_i64().unwrap())
+    };
+
+    {
+        let ff = state.bidi.as_ref().unwrap();
+        let tab = ff.contexts.active_tab().to_string();
+        let _ = ff
+            .bidi
+            .send(
+                "input.performActions",
+                json!({
+                    "context": tab,
+                    "actions": [{
+                        "type": "pointer",
+                        "id": "mouse",
+                        "parameters": { "pointerType": "mouse" },
+                        "actions": [
+                            { "type": "pointerMove", "x": buy_center.0, "y": buy_center.1, "origin": "viewport" },
+                            { "type": "pointerDown", "button": 0 },
+                            { "type": "pointerUp", "button": 0 }
+                        ]
+                    }]
+                }),
+            )
+            .await;
+    }
+
+    let status = firefox_command(
+        &mut state,
+        json!({
+            "id": "4",
+            "action": "evaluate",
+            "script": "window.__probePay()"
+        }),
+    )
+    .await;
+    assert_success(&status);
+    assert_eq!(get_data(&status)["result"]["clicks"], 0, "{status}");
+
+    assert_success(
+        &firefox_command(
+            &mut state,
+            json!({ "id": "5", "action": "click", "selector": "#host-btn" }),
+        )
+        .await,
+    );
+    let host_clicks = firefox_command(
+        &mut state,
+        json!({ "id": "6", "action": "evaluate", "script": "window.__hostClicks" }),
+    )
+    .await;
+    assert_success(&host_clicks);
+    assert_eq!(get_data(&host_clicks)["result"], 1, "{host_clicks}");
+
+    state.policy = None;
+    assert_success(&firefox_command(&mut state, json!({ "id": "7", "action": "close" })).await);
+    server.abort();
+}

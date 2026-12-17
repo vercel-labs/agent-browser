@@ -791,6 +791,10 @@ impl FrameTreeIndex {
         &self.top_frame_id
     }
 
+    pub(crate) fn frames(&self) -> impl Iterator<Item = &FrameNode> {
+        self.frames.values()
+    }
+
     pub(crate) fn get(&self, frame_id: &str) -> Option<&FrameNode> {
         self.frames.get(frame_id)
     }

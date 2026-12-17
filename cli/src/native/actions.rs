@@ -324,6 +324,7 @@ struct DrainedEvents {
     /// Sessions whose dialog closed, including background tabs, so the press
     /// that dialog blocked can finish releasing its keys.
     closed_dialog_sessions: Vec<Option<String>>,
+    any_frame_navigated: bool,
 }
 
 fn is_active_iframe_network_event(
@@ -968,6 +969,7 @@ pub struct DaemonState {
     browser_product: Option<String>,
     /// Actions already approved while replaying a confirmed command.
     pub(crate) confirmed_policy_actions: HashSet<String>,
+    pub(crate) ab_guard: super::ab_guard::AbGuardTracker,
     /// Strict session-to-tab binding (`--pin-tab` / AGENT_BROWSER_PIN_TAB).
     /// Sticky per session: persisted in the binding file so later commands
     /// and daemon restarts keep the strict semantics.
@@ -1430,6 +1432,7 @@ impl DaemonState {
             browser_security_checked: None,
             browser_product: None,
             confirmed_policy_actions: HashSet::new(),
+            ab_guard: super::ab_guard::AbGuardTracker::default(),
             pin_tab,
             last_persisted_binding: None,
             active_capabilities: None,
@@ -2830,6 +2833,16 @@ impl DaemonState {
         let mut detached_from_active_scope = false;
         for sid in &drained.detached_iframe_sessions {
             detached_from_active_scope |= self.active_iframe_sessions.remove(sid);
+            let detached_frames: Vec<String> = self
+                .iframe_sessions
+                .iter()
+                .filter(|(_, v)| v.as_str() == sid)
+                .map(|(frame_id, _)| frame_id.clone())
+                .collect();
+            for frame_id in detached_frames {
+                super::ab_guard::forget_frame(self, &frame_id);
+            }
+            super::ab_guard::forget_session(self, sid);
             self.iframe_sessions.retain(|_, v| v != sid);
             self.frame_contexts.retain(|(s, _), _| s != sid);
         }
@@ -3044,11 +3057,12 @@ impl DaemonState {
             .and_then(|browser| browser.active_session_id().ok())
             .map(ToString::to_string)
             != previous_active_session;
-        if active_frame_scope_may_have_changed(
+        let frame_scope_changed = active_frame_scope_may_have_changed(
             &drained,
             active_session_changed,
             detached_from_active_scope,
-        ) {
+        );
+        if frame_scope_changed {
             self.refresh_active_iframe_sessions().await;
             for (sid, method, params) in &drained.early_iframe_console_events {
                 if self.active_iframe_sessions.contains(sid) {
@@ -3081,6 +3095,13 @@ impl DaemonState {
             }
         }
 
+        if frame_scope_changed
+            || drained.any_frame_navigated
+            || super::ab_guard::policy_changed(self)
+        {
+            super::ab_guard::sync(self).await;
+        }
+
         Ok(())
     }
 
@@ -3111,6 +3132,7 @@ impl DaemonState {
         let mut har_finished_requests: Vec<(String, Option<String>)> = Vec::new();
         let mut early_iframe_console_events: Vec<(String, String, Value)> = Vec::new();
         let mut closed_dialog_sessions: Vec<Option<String>> = Vec::new();
+        let mut any_frame_navigated = false;
 
         loop {
             match rx.try_recv() {
@@ -3445,6 +3467,7 @@ impl DaemonState {
                             self.webmcp.apply_response(event.params.clone());
                         }
                         "Page.frameNavigated" => {
+                            any_frame_navigated = true;
                             if let Some(frame) = event.params.get("frame") {
                                 let session_id = event.session_id.as_deref().unwrap_or_default();
                                 if frame.get("parentId").is_none() {
@@ -3835,6 +3858,7 @@ impl DaemonState {
             har_finished_requests,
             early_iframe_console_events,
             closed_dialog_sessions,
+            any_frame_navigated,
         }
     }
 }
@@ -4235,6 +4259,7 @@ pub(super) async fn reset_browser_scoped_state(state: &mut DaemonState) {
     state.active_iframe_sessions.clear();
     state.frame_contexts.clear();
     state.webmcp.clear_all();
+    super::ab_guard::clear(state);
     state.screencasting = false;
     state.pending_dialog = None;
     state.reset_input_state();
@@ -5929,6 +5954,10 @@ async fn execute_command_inner(
         }
     }
 
+    if super::ab_guard::policy_changed(state) {
+        super::ab_guard::sync(state).await;
+    }
+
     let dispatch_cmd = located.as_ref().map(|(cmd, _)| cmd).unwrap_or(cmd);
     match origin_policy::check_at_dispatch(state, action, dispatch_cmd, &policy_actions).await {
         OriginPolicyDecision::Allow => {}
@@ -6049,6 +6078,22 @@ async fn execute_command_inner(
     }
 
     Box::pin(super::scroll_settle::after_input(state, action, &result)).await;
+
+    if result.is_ok()
+        && matches!(
+            action,
+            "launch"
+                | "navigate"
+                | "back"
+                | "forward"
+                | "reload"
+                | "tab_new"
+                | "tab_switch"
+                | "setcontent"
+        )
+    {
+        super::ab_guard::sync(state).await;
+    }
 
     if result.is_ok() && should_validate_restore_after_action(action) {
         validate_restore_if_pending(state).await;

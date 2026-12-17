@@ -167,6 +167,18 @@ impl SessionParents {
     }
 }
 
+fn clear_attached_iframes(
+    sessions: &Arc<std::sync::Mutex<HashMap<String, String>>>,
+    target_id: Option<&str>,
+    gone: &[String],
+) {
+    let mut sessions = sessions.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(target_id) = target_id {
+        sessions.remove(target_id);
+    }
+    sessions.retain(|_, session_id| !gone.iter().any(|sid| sid == session_id));
+}
+
 type CrashedSessionSet = Arc<std::sync::Mutex<HashSet<Option<String>>>>;
 
 const TARGET_CRASHED_MESSAGE: &str = "Target crashed: reload the page or navigate to bring it back";
@@ -562,6 +574,7 @@ pub struct CdpClient {
     method_taps: MethodTaps,
     detached_sessions: DetachedSessionSet,
     crashed_sessions: CrashedSessionSet,
+    iframe_sessions: Arc<std::sync::Mutex<HashMap<String, String>>>,
     /// Gate serializing `Page.captureScreenshot` against other screenshots,
     /// input dispatch, and device-metrics updates while screenshot-mode
     /// recording is active. `None` when no screenshot-mode recording is running.
@@ -792,6 +805,8 @@ impl CdpClient {
         let method_taps: MethodTaps = Arc::new(std::sync::Mutex::new(Vec::new()));
         let detached_sessions: DetachedSessionSet = Arc::default();
         let crashed_sessions: CrashedSessionSet = Arc::default();
+        let iframe_sessions: Arc<std::sync::Mutex<HashMap<String, String>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
         let screenshot_gate: ScreenshotGateSlot =
             Arc::new(std::sync::Mutex::new(ScreenshotGateState {
                 gate: None,
@@ -808,6 +823,7 @@ impl CdpClient {
         let taps_clone = method_taps.clone();
         let detached_clone = detached_sessions.clone();
         let crashed_clone = crashed_sessions.clone();
+        let iframe_sessions_clone = iframe_sessions.clone();
 
         // Notify used to stop the keepalive task when the reader loop exits.
         let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
@@ -939,6 +955,7 @@ impl CdpClient {
                     match (event.method.as_str(), target_session) {
                         ("Target.detachedFromTarget", Some(sid)) => {
                             let gone = parents.take_subtree(sid);
+                            clear_attached_iframes(&iframe_sessions_clone, None, &gone);
                             release_detached_sessions(
                                 &pending_clone,
                                 &raw_pending_clone,
@@ -957,6 +974,21 @@ impl CdpClient {
                                     .and_then(Value::as_str);
                                 parents.insert(sid, parent, target_id);
                             }
+                            if let Some(target_info) = event.params.get("targetInfo") {
+                                if target_info.get("type").and_then(Value::as_str) == Some("iframe")
+                                {
+                                    if let Some(target_id) =
+                                        target_info.get("targetId").and_then(Value::as_str)
+                                    {
+                                        if !target_id.is_empty() {
+                                            iframe_sessions_clone
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .insert(target_id.to_string(), sid.to_string());
+                                        }
+                                    }
+                                }
+                            }
                             detached_clone
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -970,6 +1002,7 @@ impl CdpClient {
                             if let Some(tid) = event.params.get("targetId").and_then(Value::as_str)
                             {
                                 let gone = parents.take_target(tid);
+                                clear_attached_iframes(&iframe_sessions_clone, Some(tid), &gone);
                                 if !gone.is_empty() {
                                     release_detached_sessions(
                                         &pending_clone,
@@ -1101,8 +1134,17 @@ impl CdpClient {
             method_taps,
             detached_sessions,
             crashed_sessions,
+            iframe_sessions,
             screenshot_gate,
         })
+    }
+
+    /// Returns currently attached iframe `(frame_id, session_id)` pairs seen by this client.
+    pub fn attached_iframe_sessions(&self) -> HashMap<String, String> {
+        self.iframe_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Enable the screenshot gate for the duration of a screenshot-mode
@@ -2316,6 +2358,117 @@ mod tests {
         .unwrap_err();
         assert!(is_session_detached_error(&error), "{error}");
         assert_eq!(client.pending_len().await, 0);
+
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn attached_iframe_sessions_track_and_clear_iframe_targets() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            ws.send(attached_event("S-FRAME", "S-PAGE", "T-FRAME"))
+                .await
+                .unwrap();
+            ws.send(attached_event("S-NESTED", "S-FRAME", "T-NESTED"))
+                .await
+                .unwrap();
+            ws.send(attached_event("S-OTHER", "S-PAGE", "T-OTHER"))
+                .await
+                .unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "method": "Target.attachedToTarget",
+                    "params": {
+                        "sessionId": "S-WORKER",
+                        "targetInfo": { "targetId": "T-WORKER", "type": "worker" },
+                        "waitingForDebugger": false
+                    },
+                    "sessionId": "S-PAGE"
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "method": "Target.attachedToTarget",
+                    "params": {
+                        "sessionId": "S-EMPTY",
+                        "targetInfo": { "targetId": "", "type": "iframe" },
+                        "waitingForDebugger": false
+                    },
+                    "sessionId": "S-PAGE"
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+
+            let text = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let command = serde_json::from_str::<Value>(&text).unwrap();
+            ws.send(Message::Text(
+                json!({"id": command["id"], "result": {}}).to_string(),
+            ))
+            .await
+            .unwrap();
+
+            for event in [
+                json!({
+                    "method": "Target.detachedFromTarget",
+                    "params": { "sessionId": "S-FRAME", "targetId": "T-FRAME" },
+                    "sessionId": "S-PAGE"
+                }),
+                json!({
+                    "method": "Target.targetDestroyed",
+                    "params": { "targetId": "T-OTHER" }
+                }),
+            ] {
+                let text = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let command = serde_json::from_str::<Value>(&text).unwrap();
+                ws.send(Message::Text(event.to_string())).await.unwrap();
+                ws.send(Message::Text(
+                    json!({"id": command["id"], "result": {}}).to_string(),
+                ))
+                .await
+                .unwrap();
+            }
+            while ws.next().await.is_some() {}
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let wait = Duration::from_secs(2);
+        async fn barrier(client: &CdpClient, wait: Duration) {
+            tokio::time::timeout(
+                wait,
+                client.send_command_no_params("Runtime.evaluate", None),
+            )
+            .await
+            .expect("barrier command should be answered")
+            .unwrap();
+        }
+        barrier(&client, wait).await;
+        assert_eq!(
+            client.attached_iframe_sessions(),
+            HashMap::from([
+                ("T-FRAME".to_string(), "S-FRAME".to_string()),
+                ("T-NESTED".to_string(), "S-NESTED".to_string()),
+                ("T-OTHER".to_string(), "S-OTHER".to_string()),
+            ])
+        );
+
+        barrier(&client, wait).await;
+        assert_eq!(
+            client.attached_iframe_sessions(),
+            HashMap::from([("T-OTHER".to_string(), "S-OTHER".to_string())])
+        );
+
+        barrier(&client, wait).await;
+        assert!(client.attached_iframe_sessions().is_empty());
 
         client.close().await;
         server.await.unwrap();
