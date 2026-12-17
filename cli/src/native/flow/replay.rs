@@ -853,14 +853,10 @@ pub async fn send(
         // writes no kept request covers; every one of them must be approved.
         let replay_only = flow.replay_only_writes();
         if let Err(reason) = browser.writes_approved(&replay_only) {
-            let listed: Vec<String> = replay_only
-                .iter()
-                .map(|w| format!("{} {} ({})", w.method, w.url, w.id))
-                .collect();
+            let listed = listed_writes(&replay_only);
             return fail(Failure::unavailable(format!(
                 "replaying the recorded commands would also send {}: {}",
-                listed.join(", "),
-                reason
+                listed, reason
             )));
         }
         // A write another tier already sent would go out a second time.

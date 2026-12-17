@@ -12,6 +12,12 @@ pub const FLOW_VERSION: u32 = 1;
 /// flow written before it still loads, and stays at `FLOW_VERSION`.
 pub const FLOW_VERSION_OK_FLAGS: u32 = 2;
 
+/// The format written when a flow keeps `lastFailedAt`. Every flow written
+/// before it still loads; a flow that keeps the field says so in its version,
+/// so a binary that predates it reports an unsupported version instead of
+/// failing to decode an unknown field under `deny_unknown_fields`.
+pub const FLOW_VERSION_LAST_FAILED_AT: u32 = 3;
+
 /// A way of sending a request, in the order a run tries them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -73,7 +79,8 @@ pub struct Flow {
     #[serde(default)]
     pub verified_at: Option<String>,
     /// When the last run stopped matching the recording, so a hint can tell a
-    /// flow that never ran from one whose site changed.
+    /// flow that never ran from one whose site changed. It is persisted only
+    /// from [`FLOW_VERSION_LAST_FAILED_AT`] on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_failed_at: Option<String>,
     #[serde(default)]

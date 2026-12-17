@@ -729,7 +729,10 @@ fn flow_state(f: &serde_json::Value) -> &'static str {
     if !f["lastFailedAt"].is_null() {
         return "  (unverified: last run failed or drifted)";
     }
-    ""
+    if f["provenance"].as_str() == Some("auto") {
+        return "  (auto-recorded, not run yet)";
+    }
+    "  (not run yet)"
 }
 
 /// The same state for a one-line list, without the hint's punctuation.
@@ -5917,7 +5920,12 @@ Examples:
 }
 
 pub fn print_help() {
-    println!(
+    println!("{}", help_text());
+}
+
+/// The full `--help` text, built in one function so a test can read it.
+pub(crate) fn help_text() -> String {
+    format!(
         r#"
 agent-browser - fast browser automation CLI for AI agents
 
@@ -5931,8 +5939,8 @@ Interaction: click/dblclick, hover/focus/check/uncheck, drag, scroll,
 scrollintoview, tap. Capture and files: screenshot, pdf, download,
 record start/restart. Inspection and state: snapshot, frame, highlight,
 console, errors, trace start/stop, profiler start/stop,
-state save/load/list/clear/show/clean, network, flow steps/list, react,
-vitals, close, inspect. Operands of select, upload, press/keydown/keyup,
+state save/load/list/clear/show/clean, network, flow steps/list/delete/clear,
+react, vitals, close, inspect. Operands of select, upload, press/keydown/keyup,
 keyboard, set, clipboard, auth, webmcp, dialog, tab, skills and plugin
 also follow a leading --. Put flags before --; values after -- are positional.
 Commands that accept negative numbers take them directly. Other commands
@@ -6088,6 +6096,11 @@ Saved flows (experimental, open the session with --capture flow):
                              --where f=v, --fields a,b, --limit n, --origin <host>,
                              --allow-write <all|id,...>, and --timeout <ms>
   flow list [--origin <host>] Saved flows with params and verified state
+  flow delete <name> [--origin <host>]
+                             Delete one saved flow
+  flow clear [--origin <host>] [--auto]
+                             Delete saved flows for a site, or only the auto-recorded ones with --auto;
+                             --origin matches the host exactly, then the site's base domain
 
 React (requires `open --enable react-devtools`):
   react tree                 Full React component tree (enable with open --enable react-devtools)
@@ -6506,7 +6519,7 @@ iOS Simulator (requires Xcode and Appium):
             .map(|keys| keys.join(", "))
             .collect::<Vec<_>>()
             .join(",\n    ")
-    );
+    )
 }
 
 /// Renders a snapshot diff. The diff body carries page text, so it goes
@@ -9174,6 +9187,20 @@ hydration: -  phases: 0  hydratedComponents: 0"
     }
 
     #[test]
+    fn the_help_lists_every_flow_subcommand() {
+        let help = super::help_text();
+        assert!(help.contains("flow steps/list/delete/clear"), "{help}");
+        assert!(
+            help.contains("flow delete <name> [--origin <host>]"),
+            "{help}"
+        );
+        assert!(
+            help.contains("flow clear [--origin <host>] [--auto]"),
+            "{help}"
+        );
+    }
+
+    #[test]
     fn flow_hint_separates_a_flow_that_never_ran_from_one_that_drifted() {
         let state = |flow: serde_json::Value| {
             let hint = super::format_flow_hint(&json!({ "flows": [flow] })).unwrap();
@@ -9189,12 +9216,18 @@ hydration: -  phases: 0  hydratedComponents: 0"
             "name": "b", "verifiedAt": null, "lastFailedAt": null, "provenance": "observed"
         }));
         assert!(!never_run.contains("unverified"), "{never_run}");
-        assert!(!never_run.contains("not run yet"), "{never_run}");
+        assert!(
+            never_run.ends_with("(not run yet)"),
+            "a flow that never ran says so: {never_run}"
+        );
         let auto = state(json!({
             "name": "c", "verifiedAt": null, "lastFailedAt": null, "provenance": "auto"
         }));
         assert!(!auto.contains("unverified"), "{auto}");
-        assert!(!auto.contains("not run yet"), "{auto}");
+        assert!(
+            auto.ends_with("(auto-recorded, not run yet)"),
+            "an auto-recorded flow that never ran says so: {auto}"
+        );
         let listed = super::format_flow_text(
             Some("flow_list"),
             &json!({ "flows": [

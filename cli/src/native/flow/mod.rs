@@ -1991,8 +1991,16 @@ fn origin_dirs(origin: Option<&str>) -> Vec<(String, PathBuf)> {
             .filter(|(name, _)| name.eq_ignore_ascii_case(filter))
             .collect();
     }
+    // Only a bare base domain stands for the sites under it. A full host
+    // (`a.example.com`) narrowed to its base domain would reach a sibling
+    // (`b.example.com`) once its own directory is gone, which the doc comment
+    // above and the docs both rule out.
+    let base = base_domain(filter);
+    if !base.eq_ignore_ascii_case(filter) {
+        return Vec::new();
+    }
     dirs.into_iter()
-        .filter(|(name, _)| base_domain(filter) == base_domain(name))
+        .filter(|(name, _)| base == base_domain(name))
         .collect()
 }
 
@@ -2102,6 +2110,13 @@ pub fn write_flow(flow: &Flow) -> Result<PathBuf, String> {
     // Whatever produced the flow, nothing sensitive reaches the file.
     let mut flow = flow.clone();
     scrub(&mut flow, &[]);
+    // A stored failure time is an unknown field to a binary that only knows
+    // the older formats, which would fail to decode the whole file and drop
+    // it. Declaring the format that has the field turns that into the upgrade
+    // message instead.
+    if flow.last_failed_at.is_some() && flow.version < FLOW_VERSION_LAST_FAILED_AT {
+        flow.version = FLOW_VERSION_LAST_FAILED_AT;
+    }
     let flow = &flow;
     let path = flow_path(&flow.origin, &flow.name)?;
     if let Some(parent) = path.parent() {
@@ -2352,8 +2367,12 @@ fn check_declared_version(name: &str, value: &Value) -> Result<(), String> {
         return Err(format!("flow '{}' is missing a version; re-save it", name));
     };
     match raw.as_u64() {
-        Some(v) if v > u64::from(FLOW_VERSION_OK_FLAGS) => Err(newer_version(name, v)),
-        Some(v) if v == u64::from(FLOW_VERSION) || v == u64::from(FLOW_VERSION_OK_FLAGS) => Ok(()),
+        Some(v) if v > u64::from(FLOW_VERSION_LAST_FAILED_AT) => Err(newer_version(name, v)),
+        Some(v)
+            if (u64::from(FLOW_VERSION)..=u64::from(FLOW_VERSION_LAST_FAILED_AT)).contains(&v) =>
+        {
+            Ok(())
+        }
         _ => Err(format!(
             "flow '{}' has unsupported version {}; re-save it",
             name, raw
@@ -2412,6 +2431,18 @@ fn validate_flags(name: &str, value: &Value, flow: &Flow) -> Result<(), String> 
 /// The saved flows named like `name`. A file is read once: its version is
 /// checked before the strict decode, so a file from a newer release is named
 /// instead of skipped in favor of another origin's flow.
+/// A persisted failure time is part of the format, so a file that keeps one
+/// must declare a version with room for it.
+fn validate_last_failed(name: &str, flow: &Flow) -> Result<(), String> {
+    if flow.version < FLOW_VERSION_LAST_FAILED_AT && flow.last_failed_at.is_some() {
+        return Err(format!(
+            "flow '{}' is version {} but records lastFailedAt; re-save it",
+            name, flow.version
+        ));
+    }
+    Ok(())
+}
+
 fn flow_candidates(name: &str, origin: Option<&str>) -> Result<Vec<StoredFlow>, String> {
     let mut out = Vec::new();
     let Ok(origins) = std::fs::read_dir(flows_dir()) else {
@@ -2452,6 +2483,7 @@ fn flow_candidates(name: &str, origin: Option<&str>) -> Result<Vec<StoredFlow>, 
                 continue;
             };
             validate_flags(name, &value, &flow)?;
+            validate_last_failed(name, &flow)?;
             out.push(StoredFlow {
                 dir_origin: dir_origin.clone(),
                 flow,
@@ -2855,6 +2887,17 @@ fn param_label(param: &Param) -> Option<&'static str> {
     }
 }
 
+/// How a refusal lists the writes a run would send: method, URL with any
+/// personal-data query value masked, and write id. The CLI refusal and the
+/// replay refusal both use it, so neither echoes a value a hint hides.
+pub(crate) fn listed_writes(writes: &[&Write]) -> String {
+    writes
+        .iter()
+        .map(|w| format!("{} {} ({})", w.method, mask_pii_query_in_url(&w.url), w.id))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The writes a default `flow run` needs `--allow-write` for, in run order. A
 /// flow whose output request starts at the replay repeats every recorded
 /// command, so every write it recorded is gated too.
@@ -3000,8 +3043,8 @@ pub fn load_flow(name: &str, origin: Option<&str>) -> Result<Flow, String> {
                     name, stored.dir_origin
                 ));
             }
-            if !matches!(stored.flow.version, FLOW_VERSION | FLOW_VERSION_OK_FLAGS) {
-                return Err(if stored.flow.version > FLOW_VERSION_OK_FLAGS {
+            if !(FLOW_VERSION..=FLOW_VERSION_LAST_FAILED_AT).contains(&stored.flow.version) {
+                return Err(if stored.flow.version > FLOW_VERSION_LAST_FAILED_AT {
                     newer_version(name, u64::from(stored.flow.version))
                 } else {
                     format!(
@@ -3690,14 +3733,15 @@ mod tests {
         let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
         guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
         std::fs::create_dir_all(dir.path().join("a.test")).unwrap();
+        let future = FLOW_VERSION_LAST_FAILED_AT + 1;
         let text = serde_json::to_string(&json!({
-            "version": 3, "name": "future", "origin": "a.test", "startUrl": "https://a.test/",
+            "version": future, "name": "future", "origin": "a.test", "startUrl": "https://a.test/",
             "futureField": 123, "steps": []
         }))
         .unwrap();
         std::fs::write(dir.path().join("a.test").join("future.json"), text).unwrap();
         let err = load_flow("future", None).unwrap_err();
-        assert!(err.contains("version 3"), "{err}");
+        assert!(err.contains(&format!("version {}", future)), "{err}");
         assert!(err.contains("saved by a newer agent-browser"), "{err}");
     }
 
@@ -3745,6 +3789,58 @@ mod tests {
         );
     }
 
+    /// `Flow` refuses an unknown field, so a file that keeps `lastFailedAt`
+    /// must declare the format that has room for it; an older binary then
+    /// reports an upgrade instead of failing to decode and dropping the flow.
+    #[test]
+    fn a_failure_time_is_persisted_only_from_its_own_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        let mut flow = flow_of(json!({ "name": "drifted", "origin": "a.test" }));
+        assert_eq!(flow.version, FLOW_VERSION);
+        flow.last_failed_at = Some("2026-12-01T00:00:00Z".to_string());
+        let path = write_flow(&flow).unwrap();
+        let text: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(text["version"], FLOW_VERSION_LAST_FAILED_AT, "{text}");
+        assert_eq!(
+            load_flow("drifted", None).unwrap().version,
+            FLOW_VERSION_LAST_FAILED_AT
+        );
+        // A file that carries the field under an older version is refused
+        // rather than read as if the field were part of that format.
+        let mut older = text.clone();
+        older["version"] = json!(FLOW_VERSION_OK_FLAGS);
+        std::fs::write(&path, serde_json::to_string(&older).unwrap()).unwrap();
+        let err = load_flow("drifted", None).unwrap_err();
+        assert!(
+            err.contains("lastFailedAt") && err.contains("re-save it"),
+            "{err}"
+        );
+        // A flow with no failure time keeps the version it was saved at.
+        flow.last_failed_at = None;
+        flow.version = FLOW_VERSION;
+        let path = write_flow(&flow).unwrap();
+        let text: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(text["version"], FLOW_VERSION, "{text}");
+    }
+
+    /// A refusal lists method, id and a URL with personal-data query values
+    /// masked, exactly as a hint does.
+    #[test]
+    fn a_refusal_masks_personal_data_in_the_urls_it_lists() {
+        let flow = flow_of(json!({
+            "name": "buy", "origin": "a.test",
+            "writes": [{ "id": "s1r1", "method": "POST", "kind": "explicit", "step": 1,
+                "url": "https://a.test/buy?email=user%40example.com&size=l" }],
+        }));
+        let listed = listed_writes(&flow.writes.iter().collect::<Vec<_>>());
+        assert_eq!(
+            listed, "POST https://a.test/buy?email=<value>&size=l (s1r1)",
+            "{listed}"
+        );
+    }
+
     #[test]
     fn a_newer_file_is_never_skipped_for_another_origins_flow() {
         let dir = tempfile::tempdir().unwrap();
@@ -3753,8 +3849,9 @@ mod tests {
         for host in ["a.example", "b.example"] {
             std::fs::create_dir_all(dir.path().join(host)).unwrap();
         }
+        let future_version = FLOW_VERSION_LAST_FAILED_AT + 1;
         let future = serde_json::to_string(&json!({
-            "version": 3, "name": "search", "origin": "a.example", "startUrl": "https://a.example/",
+            "version": future_version, "name": "search", "origin": "a.example", "startUrl": "https://a.example/",
             "futureField": 1, "steps": []
         }))
         .unwrap();
@@ -3771,7 +3868,10 @@ mod tests {
         // instead of quietly running the other origin's flow.
         for origin in [Some("a.example"), None] {
             let err = load_flow("search", origin).unwrap_err();
-            assert!(err.contains("version 3"), "{origin:?}: {err}");
+            assert!(
+                err.contains(&format!("version {}", future_version)),
+                "{origin:?}: {err}"
+            );
             assert!(err.contains("newer agent-browser"), "{origin:?}: {err}");
         }
         // An origin that names the readable flow still loads it.
@@ -5381,6 +5481,37 @@ mod tests {
             .exists());
     }
 
+    /// Deleting the last flow of `a.example.com` removes its empty directory,
+    /// so a later call must not treat that host as a base domain and reach
+    /// `b.example.com`'s flows.
+    #[test]
+    fn an_origin_whose_directory_is_gone_never_reaches_a_sibling_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        for origin in ["a.example.com", "b.example.com"] {
+            write_flow(&flow_of(json!({ "name": "search", "origin": origin }))).unwrap();
+        }
+        assert_eq!(
+            delete_flow("search", Some("a.example.com")).unwrap()["deleted"],
+            1
+        );
+        assert!(!dir.path().join("a.example.com").exists());
+        // The empty `a.example.com/` directory is gone, and neither call may
+        // fall through to the sibling host.
+        let cleared = clear_flows(Some("a.example.com"), false).unwrap();
+        assert_eq!(cleared["deleted"], 0, "{cleared}");
+        assert!(delete_flow("search", Some("a.example.com")).is_err());
+        assert!(dir
+            .path()
+            .join("b.example.com")
+            .join("search.json")
+            .exists());
+        // A bare base domain still reaches every site under it.
+        let cleared = clear_flows(Some("example.com"), false).unwrap();
+        assert_eq!(cleared["deleted"], 1, "{cleared}");
+    }
+
     /// A flows directory can hold other JSON, and a symbolic link is not an
     /// origin directory of ours, so neither may lose data.
     #[cfg(unix)]
@@ -6963,7 +7094,7 @@ mod tests {
         std::fs::write(&path, serde_json::to_string(&text).unwrap()).unwrap();
         let err = load_flow("f", None).unwrap_err();
         assert!(err.contains("surprise"), "{err}");
-        flow.version = FLOW_VERSION_OK_FLAGS + 1;
+        flow.version = FLOW_VERSION_LAST_FAILED_AT + 1;
         write_flow(&flow).unwrap();
         assert!(load_flow("f", None)
             .unwrap_err()
