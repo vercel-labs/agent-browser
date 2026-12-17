@@ -6052,6 +6052,8 @@ Authentication:
                              (or AGENT_BROWSER_RESTORE env). Session and restore names
                              accept Unicode letters and numbers, hyphens, and underscores
                              only; spaces such as "my session" are rejected.
+                             Refused with --cdp or --auto-connect, since saved state
+                             loaded into an attached browser replaces its login.
   --restore-save <policy>    Restore auto-save policy: auto, always, never (default: auto)
   --restore-check-url <glob> Validate restored state against current URL pattern
   --restore-check-text <txt> Validate restored state against visible page text
@@ -6059,7 +6061,8 @@ Authentication:
   --session-name <name>      Legacy alias for restore persistence key
                              (or AGENT_BROWSER_SESSION_NAME env)
   --state <path>             Load saved auth state (cookies + storage) from JSON file
-                             (or AGENT_BROWSER_STATE env)
+                             (or AGENT_BROWSER_STATE env). Refused with --cdp or
+                             --auto-connect; `state load` is refused in an attached session.
   --auto-connect             Connect to a running Chrome to reuse its auth state
                              Tip: agent-browser --auto-connect state save ./auth.json
   --headers <json>           HTTP headers scoped to URL's origin (e.g., Authorization bearer token)

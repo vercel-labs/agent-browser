@@ -5370,6 +5370,9 @@ async fn execute_command_inner(
         if let Err(e) = check_capture_setting(&patch) {
             return error_response(&id, &e);
         }
+        if let Err(e) = check_storage_state_setting(state, &patch) {
+            return error_response(&id, &e);
+        }
         let outcome = match Box::pin(apply_settings_patch(
             state,
             &patch,
@@ -6393,9 +6396,83 @@ struct AllowedDomainsLaunchSupport<'a> {
     storage_state: Option<&'a str>,
 }
 
+/// Why saved state is refused in a session attached to an existing browser
+/// (#2988). That browser is not one agent-browser launched, and it usually holds
+/// someone's real login, so replaying saved cookies into it silently swaps that
+/// login for a different account.
+const ATTACHED_SAVED_STATE_HINT: &str =
+    "use a session without saved state for the attached browser, or let agent-browser launch the browser";
+
+/// The flag that names the attach a launch performs, or `None` when
+/// agent-browser launches the browser itself.
+fn attach_flag(support: &AllowedDomainsLaunchSupport<'_>) -> Option<&'static str> {
+    if support.auto_connect {
+        Some("--auto-connect")
+    } else if support.cdp_url.is_some() || support.cdp_port.is_some() {
+        Some("--cdp")
+    } else {
+        None
+    }
+}
+
+/// Refuses a restore key or a state file for a browser the launch attaches to
+/// with `--cdp` or `--auto-connect`, before anything is replayed into it.
+///
+/// The restore key stays on the session once it is set, so an attach command
+/// that never mentions `--session-name` would otherwise auto-restore into the
+/// attached browser and replace its login. Save and restore in a browser
+/// agent-browser launched stay as they are, and providers keep their own
+/// handling of `--state`.
+fn ensure_attached_browser_keeps_its_state(
+    attach: Option<&'static str>,
+    restore_key: Option<&str>,
+    storage_state: Option<&str>,
+) -> Result<(), String> {
+    let Some(attach) = attach else {
+        return Ok(());
+    };
+
+    if restore_key.is_some_and(|key| !key.trim().is_empty()) {
+        return Err(format!(
+            "{} is not supported with a restore key (--session-name/--restore) because loading saved state into a browser agent-browser attached to replaces its login; {}",
+            attach, ATTACHED_SAVED_STATE_HINT
+        ));
+    }
+
+    if storage_state.is_some_and(|path| !path.trim().is_empty()) {
+        return Err(format!(
+            "{} is not supported with --state because loading saved state into a browser agent-browser attached to replaces its login; {}",
+            attach, ATTACHED_SAVED_STATE_HINT
+        ));
+    }
+
+    Ok(())
+}
+
+/// Why `state load` is refused in a session attached to an existing browser
+/// (#2988): the file replays cookies over that browser's own login.
+const STATE_LOAD_ATTACHED_ERROR: &str =
+    "state load is not supported in a session attached to a browser agent-browser did not launch because loading saved state replaces its login; use a session where agent-browser launched the browser";
+
+fn ensure_state_load_target_is_owned(state: &DaemonState) -> Result<(), String> {
+    match state.browser.as_ref() {
+        Some(mgr) if !mgr.owns_browser() => Err(STATE_LOAD_ATTACHED_ERROR.to_string()),
+        _ => Ok(()),
+    }
+}
+
 fn ensure_allowed_domains_supported_for_launch(
     support: AllowedDomainsLaunchSupport<'_>,
 ) -> Result<(), String> {
+    // Saved state stays out of an attached browser whether or not a domain
+    // filter is installed, so this comes before the `contained` early return.
+    // Every launch and attach path runs this preflight.
+    ensure_attached_browser_keeps_its_state(
+        attach_flag(&support),
+        support.restore_key,
+        support.storage_state,
+    )?;
+
     if !support.contained {
         return Ok(());
     }
@@ -7646,7 +7723,9 @@ async fn launch_browser_from_settings(
                 provider_name: None,
                 args: &options.args,
                 restore_key: state.session_name.as_deref(),
-                storage_state: None,
+                // The request is refused for an attached browser even though
+                // only a launched browser would replay it (#2988).
+                storage_state: options.storage_state.as_deref(),
             })
         {
             close_prepared(prepared).await;
@@ -7771,7 +7850,9 @@ async fn launch_browser_from_settings(
     let local = matches!(connection, Connection::Local);
     let has_proxy_auth = local && options.proxy_username.is_some();
     store_proxy_credentials(state, &options, local).await;
-    // Nor is a state file replayed into one.
+    // Nor is a state file replayed into one. The request itself is kept, so an
+    // attach path can refuse it instead of silently dropping it (#2988).
+    let requested_storage_state = storage_state_path.clone();
     let storage_state_path = if local { storage_state_path } else { None };
     let storage_state = storage_state_path.as_deref();
 
@@ -7797,7 +7878,7 @@ async fn launch_browser_from_settings(
                 provider_name: None,
                 args: &options.args,
                 restore_key: restore_key.as_deref(),
-                storage_state,
+                storage_state: requested_storage_state.as_deref(),
             })
         {
             // The preflight already dialed the candidate transport; close it
@@ -7839,7 +7920,7 @@ async fn launch_browser_from_settings(
             provider_name: None,
             args: &options.args,
             restore_key: restore_key.as_deref(),
-            storage_state,
+            storage_state: requested_storage_state.as_deref(),
         })?;
         state.reset_input_state();
         state.browser = Some(BrowserManager::connect_auto().await?);
@@ -8828,6 +8909,28 @@ fn patch_enables_flow_capture(patch: &Patch) -> bool {
         .is_some_and(|modes| modes.iter().any(|mode| mode.as_str() == Some("flow")))
 }
 
+/// Rejects a state file on a command that aims the session at a browser
+/// agent-browser does not launch (#2988). The settings plan would drop the file
+/// silently for an attached browser, and replaying it there would replace that
+/// browser's login.
+fn check_storage_state_setting(state: &DaemonState, patch: &Patch) -> Result<(), String> {
+    let Some(path) = patch.value(Key::StorageState).and_then(Value::as_str) else {
+        return Ok(());
+    };
+    if path.trim().is_empty() {
+        return Ok(());
+    }
+    let attach = match state.settings.plan(patch).next.connection() {
+        Connection::Cdp(_) => "--cdp",
+        Connection::AutoConnect => "--auto-connect",
+        Connection::Local | Connection::Provider(_) => return Ok(()),
+    };
+    Err(format!(
+        "{} is not supported with --state because loading saved state into a browser agent-browser attached to replaces its login; {}",
+        attach, ATTACHED_SAVED_STATE_HINT
+    ))
+}
+
 /// Rejects an allowlist that lists no domain, before it is stored or applied.
 fn check_allowed_domains_setting(patch: &Patch) -> Result<(), String> {
     match patch.value(Key::AllowedDomains) {
@@ -9050,6 +9153,23 @@ async fn prepare_transition(
             restore_key: restore.as_deref(),
             storage_state: options.storage_state.as_deref(),
         })?;
+    }
+    // A CDP attach that carries a restore key or a state file is refused once
+    // the endpoint's protocol is known, so the mode checks above keep the first
+    // word on what an attach cannot do (#2988).
+    if !bidi && matches!(&connection, Connection::Cdp(_)) {
+        let restore = cmd
+            .get("restoreKey")
+            .and_then(Value::as_str)
+            .filter(|key| !key.is_empty())
+            .map(String::from)
+            .or_else(|| plan.next.restore().key)
+            .or_else(|| state.session_name.clone());
+        ensure_attached_browser_keeps_its_state(
+            Some("--cdp"),
+            restore.as_deref(),
+            options.storage_state.as_deref(),
+        )?;
     }
     Ok((prepared, engine))
 }
@@ -13296,6 +13416,7 @@ async fn handle_state_load(cmd: &Value, state: &mut DaemonState) -> Result<Value
         .and_then(|v| v.as_str())
         .ok_or("Missing 'path' parameter")?;
 
+    ensure_state_load_target_is_owned(state)?;
     ensure_state_replay_supported_by_active_domain_filter(state, "state load").await?;
     let skipped = {
         let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
@@ -30961,12 +31082,13 @@ pub(crate) mod tests {
         url
     }
 
-    /// A reconnect that also carries a new restore key names its own target, so
-    /// the attach record must judge that connection and not the local one the
-    /// session ran with: the restore unit alone never names a target, and
-    /// reading its plan as a fallback refused the reconnect (#2857).
+    /// A reconnect that carries a new restore key is refused before it attaches:
+    /// loading that key into the browser the session only attached to would
+    /// replace its login (#2988). The attach record and the key the session had
+    /// stay as they were, so the connection is not treated as a local fallback
+    /// (#2857), and the reconnect succeeds once the key is dropped.
     #[tokio::test]
-    async fn test_reconnect_with_a_new_restore_key_keeps_an_attach_record() {
+    async fn test_reconnect_with_a_new_restore_key_is_refused_and_keeps_the_attach_record() {
         let (_env, mut state) = isolated_state();
         state.settings.set(Key::RestoreKey, json!("old-key"));
         state.session_name = Some("old-key".to_string());
@@ -30984,14 +31106,23 @@ pub(crate) mod tests {
         )
         .await;
 
-        assert_eq!(resp["success"], true, "{resp}");
-        assert_eq!(state.session_name.as_deref(), Some("new-key"), "{resp}");
-        assert_eq!(state.settings.connection(), Connection::Cdp(url), "{resp}");
-        assert!(state.browser.is_some(), "the reconnect attached: {resp}");
+        assert_eq!(resp["success"], false, "{resp}");
+        let error = resp["error"].as_str().unwrap_or("");
+        assert!(error.contains("--cdp"), "{resp}");
+        assert!(error.contains("restore key"), "{resp}");
+        assert!(
+            state.browser.is_none(),
+            "the refused reconnect must not attach: {resp}"
+        );
+        assert_eq!(
+            state.session_name.as_deref(),
+            Some("old-key"),
+            "the refused reconnect leaves the restore key alone: {resp}"
+        );
         assert_eq!(
             super::attach_record::load(&session),
             Ok(Some(super::attach_record::AttachVia::Cdp)),
-            "a reconnect under a new key stays attached"
+            "a refused reconnect keeps its attach record"
         );
 
         let _ = handle_close(&mut state).await;
@@ -35704,6 +35835,131 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         assert!(
             state.browser.is_none(),
             "storageState replay should be rejected before launching Chrome"
+        );
+    }
+
+    /// #2988: a command that only attaches with `--cdp` must not replay the
+    /// restore key the session carries, because that browser is not one
+    /// agent-browser launched and loading saved cookies replaces its login.
+    #[tokio::test]
+    async fn test_cdp_attach_refuses_the_sessions_restore_key() {
+        let (target, server) = bare_cdp_server().await;
+
+        let (_env, mut state) = isolated_state();
+        state.session_name = Some("invite".to_string());
+        let error = handle_launch(
+            &json!({ "action": "launch", "cdpUrl": target.clone() }),
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.contains("--cdp"), "got: {}", error);
+        assert!(error.contains("restore key"), "got: {}", error);
+        assert!(
+            error.contains("let agent-browser launch the browser"),
+            "got: {}",
+            error
+        );
+        assert!(
+            state.browser.is_none(),
+            "a refused attach must not connect to the attached browser"
+        );
+        assert_eq!(
+            state.session_name.as_deref(),
+            Some("invite"),
+            "a refused attach must not drop the restore key"
+        );
+        server.abort();
+    }
+
+    /// #2988: `--state` is refused on an attach too, instead of being dropped
+    /// silently, so the command does not run.
+    #[tokio::test]
+    async fn test_attached_launch_refuses_a_state_file() {
+        for (cmd, expected) in [
+            (
+                json!({
+                    "id": "1",
+                    "action": "launch",
+                    "autoConnect": true,
+                    "storageState": "/tmp/agent-browser-state.json"
+                }),
+                "--auto-connect",
+            ),
+            (
+                json!({
+                    "id": "1",
+                    "action": "launch",
+                    "cdpUrl": "ws://127.0.0.1:1/devtools/browser/fake",
+                    "storageState": "/tmp/agent-browser-state.json"
+                }),
+                "--cdp",
+            ),
+        ] {
+            let (_env, mut state) = isolated_state();
+            let resp = execute_command(&cmd, &mut state).await;
+
+            assert_eq!(resp["success"], false, "{resp}");
+            let error = resp["error"].as_str().unwrap_or("");
+            assert!(error.contains(expected), "{expected} {resp}");
+            assert!(error.contains("--state"), "{expected} {resp}");
+            assert!(error.contains("replaces its login"), "{expected} {resp}");
+            assert!(
+                state.browser.is_none(),
+                "{expected} a refused attach must not connect to the attached browser"
+            );
+        }
+    }
+
+    /// A browser agent-browser launched keeps both the restore key and the
+    /// state file, which is what the refusal above must not change.
+    #[test]
+    fn test_a_launched_browser_still_loads_saved_state() {
+        assert!(
+            ensure_allowed_domains_supported_for_launch(AllowedDomainsLaunchSupport {
+                contained: false,
+                cdp_url: None,
+                cdp_port: None,
+                auto_connect: false,
+                profile: None,
+                provider_name: None,
+                args: &[],
+                restore_key: Some("invite"),
+                storage_state: Some("/tmp/agent-browser-state.json"),
+            })
+            .is_ok()
+        );
+    }
+
+    /// #2988: `state load` must not replay a file over the login of a browser
+    /// the session attached to.
+    #[tokio::test]
+    async fn test_state_load_refuses_an_attached_browser() {
+        let (url, calls) = version_server().await;
+        let (_env, mut state) = isolated_state();
+        let client = crate::native::cdp::client::CdpClient::connect(&url)
+            .await
+            .unwrap();
+        state.browser = Some(super::BrowserManager::for_test(client, url.clone()));
+
+        let error = handle_state_load(
+            &json!({ "action": "state_load", "path": "/tmp/invite-state.json" }),
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            error.contains("state load is not supported"),
+            "got: {}",
+            error
+        );
+        assert!(error.contains("replaces its login"), "got: {}", error);
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a refused state load must not touch the attached browser"
         );
     }
 
