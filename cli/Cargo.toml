@@ -37,7 +37,8 @@ hmac = "0.12"
 hex = "0.4"
 chrono = "0.4"
 urlencoding = "2"
-rust-embed = "8"
+rust-embed = { version = "8", features = ["interpolate-folder-path"] }
+flate2 = "1"
 psl = "=2.1.246"
 encoding_rs = "0.8.35"
 tempfile = "3"
@@ -47,6 +48,10 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52", features = ["Win32_System_Threading", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_JobObjects", "Win32_System_StationsAndDesktops", "Win32_Graphics_Gdi"] }
+
+[build-dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+walkdir = "2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

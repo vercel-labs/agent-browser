@@ -1,4 +1,3 @@
-use rust_embed::Embed;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -17,10 +16,7 @@ use super::origin::{
     is_loopback_authority, normalize_host_authority, origin_matches_host, request_header_value,
 };
 use super::FirefoxTabs;
-
-#[derive(Embed)]
-#[folder = "../packages/dashboard/out/"]
-struct DashboardAssets;
+use crate::native::assets::dashboard_file;
 
 pub(super) const CORS_HEADERS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n";
 
@@ -400,9 +396,9 @@ pub(super) fn serve_embedded_file(url_path: &str) -> (&'static str, &'static str
         clean
     };
 
-    let file = DashboardAssets::get(key)
+    let file = dashboard_file(key)
         .map(|file| (key, file))
-        .or_else(|| DashboardAssets::get("index.html").map(|file| ("index.html", file)));
+        .or_else(|| dashboard_file("index.html").map(|file| ("index.html", file)));
 
     match file {
         Some((key, content)) => {
@@ -420,7 +416,7 @@ pub(super) fn serve_embedded_file(url_path: &str) -> (&'static str, &'static str
                 "txt" => "text/plain; charset=utf-8",
                 _ => "application/octet-stream",
             };
-            ("200 OK", ct, content.data.to_vec())
+            ("200 OK", ct, content)
         }
         None => (
             "404 Not Found",
