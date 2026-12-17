@@ -150,10 +150,11 @@ fn obscura_existing_daemon_does_not_reuse_stale_proxy_bypass() {
     assert_eq!(session.pid(), pid);
     assert_eq!(output.status.code(), Some(1));
     let response = payload(&output);
+    assert_eq!(response["code"], "engine_not_installed", "{response}");
     assert!(
         response["error"]
             .as_str()
-            .is_some_and(|error| error.contains("Failed to launch Obscura")),
+            .is_some_and(|error| error.contains("Obscura not found")),
         "{response}"
     );
 }

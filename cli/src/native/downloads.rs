@@ -55,8 +55,15 @@ impl DownloadLedger {
             | "browsingContext.downloadWillBegin" => {
                 let record = self.record_mut(guid);
                 record.browser_events |= method.starts_with("Browser.");
-                record.context = params["context"].as_str().map(String::from);
-                record.suggested_filename = params["suggestedFilename"].as_str().map(String::from);
+                if let Some(context) = params.get("context").and_then(|value| value.as_str()) {
+                    record.context = Some(context.to_string());
+                }
+                if let Some(filename) = params
+                    .get("suggestedFilename")
+                    .and_then(|value| value.as_str())
+                {
+                    record.suggested_filename = Some(filename.to_string());
+                }
                 true
             }
             "Browser.downloadProgress" | "Page.downloadProgress" => {
@@ -240,6 +247,41 @@ mod tests {
             Some("/dl/g.bin")
         );
         assert!(ledger.claim_finished().is_none());
+    }
+
+    #[test]
+    fn keeps_metadata_when_a_later_event_omits_it() {
+        let mut ledger = DownloadLedger::default();
+        ledger.observe(
+            "Page.downloadWillBegin",
+            &json!({ "guid": "g", "suggestedFilename": "report.pdf", "context": "ctx-1" }),
+        );
+        ledger.observe("Browser.downloadWillBegin", &json!({ "guid": "g" }));
+        ledger.observe(
+            "Browser.downloadProgress",
+            &json!({ "guid": "g", "state": "completed", "filePath": "/dl/report.pdf" }),
+        );
+        let record = ledger
+            .claim_finished_since(0, &["ctx-1"])
+            .expect("download should keep its context");
+        assert_eq!(record.suggested_filename.as_deref(), Some("report.pdf"));
+        assert_eq!(record.context.as_deref(), Some("ctx-1"));
+    }
+
+    #[test]
+    fn later_events_still_update_provided_metadata() {
+        let mut ledger = DownloadLedger::default();
+        ledger.observe(
+            "Page.downloadWillBegin",
+            &json!({ "guid": "g", "suggestedFilename": "first.pdf", "context": "ctx-1" }),
+        );
+        ledger.observe(
+            "Browser.downloadWillBegin",
+            &json!({ "guid": "g", "suggestedFilename": "second.pdf", "context": "ctx-2" }),
+        );
+        let record = ledger.record_mut("g").clone();
+        assert_eq!(record.suggested_filename.as_deref(), Some("second.pdf"));
+        assert_eq!(record.context.as_deref(), Some("ctx-2"));
     }
 
     #[test]

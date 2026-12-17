@@ -266,7 +266,9 @@ Example policy (restrictive):
 
 A missing or invalid policy file blocks every command until it is fixed (`close --all` can still shut the daemon down); an empty `allow` list falls back to `default`.
 
-A `find` command is checked as two actions: its locator (`getbyrole`, `getbytext`, `getbylabel`, `getbyplaceholder`, `getbyalttext`, `getbytitle`, `getbytestid`, or `nth`) and the action it runs on the match (`click`, `fill`, `check`, `hover`, or `gettext` for `text`). A policy that denies `click` therefore also denies `find role button click`. A command that loads a URL before it reads the page is checked as `navigate` too: `a11y <url>`, `vitals <url>`, and `diff url`. `--confirm-actions` applies the same rules.
+A `find` command is checked as two actions: its locator (`getbyrole`, `getbytext`, `getbylabel`, `getbyplaceholder`, `getbyalttext`, `getbytitle`, `getbytestid`, or `nth`) and the action it runs on the match (`click`, `fill`, `check`, `hover`, or `gettext` for `text`). A policy that denies `click` therefore also denies `find role button click`. A command that loads a page before it reads it is checked as `navigate` too: `a11y <url>`, `vitals` (which loads its URL, or reloads the current page when it has none), and `diff url`. `--confirm-actions` applies the same rules.
+
+A `wait` that runs page script is checked as `eval` as well as `wait`, so `wait --fn` stays denied, or asking for confirmation, whenever `eval` is. A `keyboard` command is checked as `fill` when it types text and as `interact` when it dispatches a key event, and a `keyboard` entry covers both. A `record start` or `record restart` that takes a URL is checked as `navigate` too, because it loads that URL first, and so is an `auth login` that loads a sign-in page. The state file commands (`state list`, `state show`, `state clear`, `state clean`, `state rename`) run through the daemon whenever a policy or confirmation gate is configured, so they answer to the `state` category like the rest.
 
 <table>
   <thead>

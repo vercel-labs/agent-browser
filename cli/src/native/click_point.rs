@@ -1282,7 +1282,7 @@ pub(crate) const OVERLAY_REACHES_JS: &str = r#"
 /// no inline handler, and agree exactly on the destination and on the
 /// navigation's effect on the opener and the referrer. The flags are the
 /// browser's effective ones, not the spelled attributes. A page also embeds
-/// this unchanged in `BLOCKER_AT_JS`, so both paths agree.
+/// this unchanged in `BLOCKER_BODY`, so both paths agree.
 pub(crate) const SAME_DESTINATION_JS: &str = r#"
     // Only the reserved keywords fold case: a named target is compared as the
     // author spelled it, since `_self` and `_Self` are the same place but

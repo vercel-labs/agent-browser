@@ -702,16 +702,17 @@ impl StreamServer {
         let _ = self.frame_tx.send(msg.to_string());
     }
 
-    /// Broadcast a page error (uncaught exception) from the browser.
-    pub fn broadcast_page_error(&self, text: &str, line: Option<i64>, column: Option<i64>) {
-        let msg = json!({
-            "type": "page_error",
-            "text": text,
-            "line": line,
-            "column": column,
-            "timestamp": timestamp_ms(),
-        });
-        let _ = self.frame_tx.send(msg.to_string());
+    /// Broadcast a page error (uncaught exception) and the source it was thrown from.
+    pub fn broadcast_page_error(
+        &self,
+        text: &str,
+        url: Option<&str>,
+        line: Option<i64>,
+        column: Option<i64>,
+    ) {
+        let _ = self
+            .frame_tx
+            .send(page_error_message(text, url, line, column).to_string());
     }
 
     /// Broadcast the current tab list so the dashboard can render a tab bar.
@@ -763,9 +764,48 @@ pub(crate) fn timestamp_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// The stream message for one page error.
+pub(super) fn page_error_message(
+    text: &str,
+    url: Option<&str>,
+    line: Option<i64>,
+    column: Option<i64>,
+) -> Value {
+    let mut msg = json!({
+        "type": "page_error",
+        "text": text,
+        "line": line,
+        "column": column,
+        "timestamp": timestamp_ms(),
+    });
+    if let Some(url) = url {
+        msg["url"] = json!(url);
+    }
+    msg
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_error_message_carries_the_source_when_known() {
+        let with_source = page_error_message(
+            "Error: boom",
+            Some("https://example.test/app.js"),
+            Some(3),
+            Some(7),
+        );
+        assert_eq!(with_source["type"], "page_error");
+        assert_eq!(with_source["url"], "https://example.test/app.js");
+        assert_eq!(
+            (with_source["line"].as_i64(), with_source["column"].as_i64()),
+            (Some(3), Some(7))
+        );
+
+        let without_source = page_error_message("Error: boom", None, None, None);
+        assert!(without_source.get("url").is_none());
+    }
 
     #[test]
     fn test_screencast_config_defaults_when_unset() {

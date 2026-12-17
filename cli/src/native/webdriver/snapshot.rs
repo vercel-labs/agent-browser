@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use super::backend::{ElementHandle, WebDriverSession, MAX_RETAINED_ELEMENTS};
 use super::client::ELEMENT_KEY;
-use crate::native::dom_walk::{self, WalkedNode};
+use crate::native::dom_walk::{self, WalkedNode, DOM_ACCESS_JS};
 use crate::native::element::RefMap;
 use crate::native::snapshot::{
     snapshot_from_ax_nodes_scoped, SnapshotOptions, SnapshotOutput, SnapshotRefContext,
@@ -23,12 +23,18 @@ impl WebDriverSession {
     ) -> Result<(SnapshotOutput, String), String> {
         self.restore_active_frames().await?;
         let start_frames = self.active_frames.clone();
+        let modal_scope = options.selector.is_none();
         let (mut walked, document, scoped) = self
-            .walk_frame(&start_frames, options.selector.as_deref(), options)
+            .walk_frame(
+                &start_frames,
+                options.selector.as_deref(),
+                options,
+                modal_scope,
+            )
             .await?;
         let mut frames = 0;
         let result = self
-            .walk_child_frames(&mut walked, 0, 0, &mut frames, options)
+            .walk_child_frames(&mut walked, 0, 0, &mut frames, options, modal_scope)
             .await;
         if frames > 0 {
             let _ = self.restore_active_frames().await;
@@ -127,7 +133,9 @@ impl WebDriverSession {
         let root = self
             .client
             .execute_script(
-                "return { doc: document.documentElement, url: location.href };",
+                &format!(
+                    "{DOM_ACCESS_JS}return {{ doc: get(document, 'documentElement'), url: location.href }};"
+                ),
                 vec![],
             )
             .await?;
@@ -139,11 +147,13 @@ impl WebDriverSession {
     }
 
     /// Walks the current frame, returning its nodes, document element ID, and selector matches.
+    /// A frame walked without a selector is reduced to its open modal dialog when it has one.
     async fn walk_frame(
         &self,
         frames: &[String],
         selector: Option<&str>,
         options: &SnapshotOptions,
+        modal_scope: bool,
     ) -> Result<(Vec<WalkedNode<ElementHandle>>, String, Option<Vec<usize>>), String> {
         let result = self
             .client
@@ -158,6 +168,7 @@ impl WebDriverSession {
                     json!(false),
                     Value::Null,
                     json!(false),
+                    json!(modal_scope),
                 ],
             )
             .await?;
@@ -167,7 +178,7 @@ impl WebDriverSession {
                 selector.unwrap_or_default()
             ));
         }
-        let frame = dom_walk::decode_walked_frame(
+        let mut frame = dom_walk::decode_walked_frame(
             &result,
             |value| {
                 value
@@ -180,6 +191,11 @@ impl WebDriverSession {
             },
             |_| None,
         )?;
+        if modal_scope {
+            if let Some(root) = frame.modal {
+                dom_walk::retain_modal_subtree(&mut frame.nodes, root);
+            }
+        }
         let document = frame
             .document_id
             .ok_or("The snapshot returned no document")?;
@@ -197,6 +213,7 @@ impl WebDriverSession {
         depth: usize,
         frames: &mut usize,
         options: &SnapshotOptions,
+        modal_scope: bool,
     ) -> Result<(), String> {
         if depth >= MAX_IFRAME_SNAPSHOT_DEPTH {
             return Ok(());
@@ -216,7 +233,7 @@ impl WebDriverSession {
             }
             let mut path = frame.frames.clone();
             path.push(frame.id.clone());
-            if let Ok((child, _, _)) = self.walk_frame(&path, None, options).await {
+            if let Ok((child, _, _)) = self.walk_frame(&path, None, options, modal_scope).await {
                 if walked.len() + child.len() <= dom_walk::MAX_WALKED_NODES {
                     let offset = walked.len();
                     walked.extend(child.into_iter().map(|mut node| {
@@ -227,8 +244,15 @@ impl WebDriverSession {
                         };
                         node
                     }));
-                    Box::pin(self.walk_child_frames(walked, offset, depth + 1, frames, options))
-                        .await?;
+                    Box::pin(self.walk_child_frames(
+                        walked,
+                        offset,
+                        depth + 1,
+                        frames,
+                        options,
+                        modal_scope,
+                    ))
+                    .await?;
                 }
             }
             self.client.switch_to_parent_frame().await?;

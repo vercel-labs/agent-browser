@@ -62,6 +62,7 @@ export interface UrlMessage {
 export interface PageErrorMessage {
   type: "page_error";
   text: string;
+  url?: string;
   line: number | null;
   column: number | null;
   timestamp: number;
