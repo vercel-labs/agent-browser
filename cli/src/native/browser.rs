@@ -1570,6 +1570,13 @@ impl BrowserManager {
                 });
             }
 
+            // A pinned attach selects and initializes its own target after
+            // reading the binding. Don't probe or revive an arbitrary tab
+            // first, even when every existing renderer has been discarded.
+            if self.pin_tab {
+                return Ok(());
+            }
+
             // Enable domains on a live tab, not blindly on the first target.
             // Target.getTargets order is not activity-sorted, so the first
             // target is often a Memory-Saver-discarded tab whose renderer is

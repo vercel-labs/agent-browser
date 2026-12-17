@@ -6218,14 +6218,12 @@ async fn apply_tab_binding_on_attach(
     let created = match binding {
         Some(b) => {
             let restored = mgr.restore_target_binding(&b.target_id, &b.url);
-            if restored {
-                // Attach only enables the CDP domains on the first target; the
-                // restored tab needs them too (like tab_switch), or
-                // lifecycle-dependent commands such as navigate hang. The tab
-                // may have been discarded by Memory Saver, so revive it before
-                // enabling domains instead of hanging on Page.enable.
+            if restored && !tab_new {
+                // A restored tab needs its domains enabled before use, but
+                // `tab new` never needs the previous renderer. Reviving it
+                // could steal focus or fail if Memory Saver discarded it.
                 mgr.revive_and_enable_active().await?;
-            } else if !pin {
+            } else if !restored && !pin {
                 // Keep a stale pin so a restart re-derives tab_gone. Only
                 // legacy sessions can fall back to an unbound selection.
                 tab_binding::clear(&session);
@@ -7336,8 +7334,13 @@ async fn apply_session_setup_reporting(
     }
 
     for (index, script) in setup.init_scripts.iter().enumerate() {
-        // A tab created during attach already received the launch scripts.
-        if script.session_identifiers.contains_key(session_id) {
+        // Launch records an empty identifier on failure. Only skip scripts
+        // that were registered successfully on this target during attach.
+        if script
+            .session_identifiers
+            .get(session_id)
+            .is_some_and(|id| !id.is_empty())
+        {
             continue;
         }
         let result = client
@@ -7350,6 +7353,7 @@ async fn apply_session_setup_reporting(
         let identifier = result
             .get("identifier")
             .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
             .ok_or("Page.addScriptToEvaluateOnNewDocument returned no identifier")?;
         let tracked = state
             .session_setup
@@ -25328,6 +25332,86 @@ pub(crate) mod tests {
                     && c["sessionId"] == "S-new"
                     && c["params"]["url"] == cmd["url"]));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn first_pin_tab_new_retries_failed_init_script_before_navigation() {
+        let (env, mut state) = isolated_state();
+        let register = "Page.addScriptToEvaluateOnNewDocument";
+        let (endpoint, calls) = pin_tab_endpoint(false, Some(register)).await;
+        let script = env._dir.path().join("init.js");
+        fs::write(&script, "window.ready = true").unwrap();
+        let response = execute_command(
+            &json!({
+                "id": "init", "action": "tab_new", "url": "https://example.com/",
+                "settings": {"cdp": endpoint, "pin-tab": true, "init-scripts": [script]}
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(response["success"], false, "{response}");
+        assert!(response["error"]
+            .as_str()
+            .unwrap()
+            .contains("new tab failed"));
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.iter().filter(|c| c["method"] == register).count(), 2);
+        assert!(!calls.iter().any(|c| c["method"] == "Page.navigate"));
+    }
+
+    #[tokio::test]
+    async fn pin_tab_new_skips_a_discarded_previous_binding() {
+        for live_neighbor in [true, false] {
+            let (_env, mut state) = isolated_state();
+            tab_binding::save(
+                &state.session_id,
+                &tab_binding::TabBinding {
+                    target_id: "old".into(),
+                    url: "about:blank".into(),
+                    pinned: true,
+                },
+            )
+            .unwrap();
+            let (endpoint, calls) = mock_cdp_endpoint(move |cmd| {
+                let method = cmd["method"].as_str().unwrap();
+                Ok(match method {
+                    "Target.getTargets" => {
+                        let mut pages = vec![json!({"targetId":"old","type":"page","title":"","url":"about:blank"})];
+                        if live_neighbor {
+                            pages.insert(0, json!({"targetId":"live","type":"page","title":"","url":"about:blank"}));
+                        }
+                        json!({"targetInfos":pages})
+                    }
+                    "Target.attachToTarget" => json!({"sessionId":cmd["params"]["targetId"]}),
+                    "Target.createTarget" => json!({"targetId":"new"}),
+                    "Runtime.evaluate" | "Page.enable" if cmd["sessionId"] == "old" => {
+                        return Err("Target crashed: reload the page or navigate to bring it back".into());
+                    }
+                    _ => json!({}),
+                })
+            }).await;
+            let response = execute_command(
+                &json!({
+                    "id":"replace", "action":"tab_new",
+                    "settings":{"cdp":endpoint, "pin-tab":true}
+                }),
+                &mut state,
+            )
+            .await;
+            assert_eq!(response["success"], true, "{response}");
+            assert_eq!(response["data"]["targetId"], "new");
+            assert_eq!(
+                tab_binding::load(&state.session_id)
+                    .unwrap()
+                    .unwrap()
+                    .target_id,
+                "new"
+            );
+            let calls = calls.lock().unwrap();
+            assert!(!calls
+                .iter()
+                .any(|c| c["sessionId"] == "old" && c["method"] == "Page.enable"));
         }
     }
 
