@@ -200,7 +200,7 @@ fn reclaim_dead(dir: &Path, name: &str, probe: &dyn Fn(&Path, &str) -> bool) {
     if probe(dir, name) {
         return;
     }
-    if record_pid_is_running(dir, name) {
+    if running_record_pid(dir, name).is_some() {
         return;
     }
     remove_daemon_files(dir, name);
@@ -249,11 +249,7 @@ fn pid_record_is_live(dir: &Path, name: &str) -> bool {
     if started_after(pid, &pid_path) {
         return false;
     }
-    // Where the image name cannot be determined the check returns false, which
-    // would hide a live daemon; only Linux, macOS, and Windows have it.
-    if cfg!(any(target_os = "linux", target_os = "macos", windows))
-        && !is_agent_browser_process(pid)
-    {
+    if !matches_daemon_image(pid) {
         return false;
     }
     // On Unix the caller already found the socket unreachable, so the record
@@ -298,19 +294,32 @@ fn recent(path: &Path, grace: Duration) -> bool {
         .is_some_and(|age| age < grace)
 }
 
-/// Whether the record's pid names a process that is still running. A zombie
-/// exited already, however long its parent takes to reap it.
-pub(crate) fn record_pid_is_running(dir: &Path, name: &str) -> bool {
-    let Some(pid) = read_record_pid(&SessionFile::Pid.path_in(dir, name)) else {
-        return false;
-    };
-    if pid == std::process::id() || Some(pid) == parent_process_id() {
-        return false;
-    }
-    is_pid_alive(pid) && !is_zombie(pid)
+/// Only require an image match where the platform can inspect process images.
+fn matches_daemon_image(pid: u32) -> bool {
+    !cfg!(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        windows
+    )) || is_agent_browser_process(pid)
 }
 
-#[cfg(target_os = "linux")]
+/// An explicit close must protect an unreachable daemon regardless of record
+/// age, but a PID recycled by an unrelated process doesn't own the session.
+pub(crate) fn recorded_daemon_is_running(dir: &Path, name: &str) -> bool {
+    running_record_pid(dir, name).is_some_and(matches_daemon_image)
+}
+
+/// A zombie exited already, however long its parent takes to reap it.
+fn running_record_pid(dir: &Path, name: &str) -> Option<u32> {
+    let pid = read_record_pid(&SessionFile::Pid.path_in(dir, name))?;
+    if pid == std::process::id() || Some(pid) == parent_process_id() {
+        return None;
+    }
+    (is_pid_alive(pid) && !is_zombie(pid)).then_some(pid)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn is_zombie(pid: u32) -> bool {
     // The state is the first field after the executable name, which is in
     // parentheses and may itself contain spaces.
@@ -323,7 +332,7 @@ fn is_zombie(pid: u32) -> bool {
         .is_some_and(|state| state == "Z")
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn is_zombie(_pid: u32) -> bool {
     false
 }

@@ -115,6 +115,25 @@ fn close_removes_runtime_files_after_a_daemon_is_killed() {
 }
 
 #[test]
+fn close_without_daemon_cleans_up_a_pid_reused_by_an_unrelated_process() {
+    let mut d = Daemon::start();
+    d.child.kill().unwrap();
+    d.child.wait().unwrap();
+    d.child = Command::new("sleep").arg("30").spawn().unwrap();
+    fs::write(d.path("pid"), d.child.id().to_string()).unwrap();
+    for ext in ["attach", "target"] {
+        fs::write(d.path(ext), "stale").unwrap();
+    }
+    let reply = d.close();
+    assert_eq!(reply["data"]["closed"], false, "{reply}");
+    assert!(d.child.try_wait().unwrap().is_none());
+    for ext in ["pid", "sock", "attach", "target"] {
+        assert!(!d.path(ext).exists(), "{ext} should be removed");
+    }
+    assert!(d.path("lock").exists());
+}
+
+#[test]
 fn close_preserves_files_when_a_live_daemon_is_unreachable() {
     let d = Daemon::start();
     fs::remove_file(d.path("sock")).unwrap();
@@ -122,6 +141,13 @@ fn close_preserves_files_when_a_live_daemon_is_unreachable() {
 
     let reply = d.close();
     assert_eq!(reply["success"], false, "{reply}");
+    assert!(
+        reply["error"]
+            .as_str()
+            .unwrap()
+            .contains("socket is unreachable"),
+        "{reply}"
+    );
     assert_eq!(read(&d.path("pid")), d.child.id().to_string());
     assert_eq!(read(&d.path("target")), "binding");
 }

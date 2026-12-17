@@ -200,7 +200,7 @@ pub fn is_pid_alive(pid: u32) -> bool {
 /// Another agent-browser process that reuses the PID still passes.
 pub fn is_agent_browser_process(pid: u32) -> bool {
     let path: Option<String>;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         path = fs::read_link(format!("/proc/{}/exe", pid))
             .ok()
@@ -237,7 +237,12 @@ pub fn is_agent_browser_process(pid: u32) -> bool {
             }
         };
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        windows
+    )))]
     {
         let _ = pid;
         path = None;
@@ -1105,7 +1110,7 @@ where
     // Falling through to ensure_daemon would replace an unreachable daemon
     // and remove its files even if the process is still running.
     let dir = get_socket_dir();
-    if crate::admission::record_pid_is_running(&dir, session) {
+    if crate::admission::recorded_daemon_is_running(&dir, session) {
         return Err(format!(
             "The daemon for session '{session}' is running but its socket is unreachable"
         ));
