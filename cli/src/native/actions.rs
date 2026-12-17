@@ -5625,6 +5625,17 @@ async fn execute_command_inner(
         return resp;
     }
 
+    if cmd.get("locator").is_some_and(|v| !v.is_null())
+        && !super::flow::LOCATOR_ACTIONS.contains(&action)
+    {
+        let mut resp = error_response(
+            &id,
+            &format!("`{action}` does not accept a semantic locator"),
+        );
+        attach_settings_outcome(&mut resp, &settings_outcome);
+        return resp;
+    }
+
     let must_prepare = launches
         && (needs_launch
             || launch_plan.is_some()
@@ -5848,14 +5859,6 @@ async fn execute_command_inner(
 
     let mut located: Option<(Value, String)> = None;
     if cmd.get("locator").is_some_and(|v| !v.is_null()) {
-        if !super::flow::LOCATOR_ACTIONS.contains(&action) {
-            let mut resp = error_response(
-                &id,
-                &format!("`{action}` does not accept a semantic locator"),
-            );
-            attach_settings_outcome(&mut resp, &settings_outcome);
-            return resp;
-        }
         match resolve_command_locator(cmd, state).await {
             Ok(Some((selector, temp_ref))) => {
                 let mut owned = cmd.clone();
