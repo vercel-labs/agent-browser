@@ -66,7 +66,7 @@ pub fn find_installed_chrome() -> Option<PathBuf> {
         })
         .collect();
 
-    versions.sort_by_key(|b| std::cmp::Reverse(b.file_name()));
+    sort_chrome_versions_by_newest(&mut versions, |e| e.file_name());
 
     for entry in versions {
         let dir = entry.path();
@@ -96,6 +96,29 @@ pub fn find_installed_chrome() -> Option<PathBuf> {
         let _ = writeln!(io::stderr(), "[chrome-search] no installed Chrome found");
     }
     None
+}
+
+/// Sort Chrome-for-Testing cache directories by version, newest first.
+fn sort_chrome_versions_by_newest<T, F>(versions: &mut [T], name_of: F)
+where
+    F: Fn(&T) -> std::ffi::OsString,
+{
+    versions.sort_by(|a, b| {
+        let a_key = chrome_version_key(&name_of(a));
+        let b_key = chrome_version_key(&name_of(b));
+        b_key.cmp(&a_key)
+    });
+}
+
+/// Parse a `chrome-<version>` directory name into numeric components so that
+/// `107` compares greater than `91` (text comparison gets this backwards).
+fn chrome_version_key(name: &std::ffi::OsStr) -> Vec<u64> {
+    let name = name.to_string_lossy();
+    let version = name.strip_prefix("chrome-").unwrap_or(&name);
+    version
+        .split('.')
+        .map(|part| part.parse::<u64>().unwrap_or(0))
+        .collect()
 }
 
 fn chrome_binary_in_dir(dir: &Path) -> Option<PathBuf> {
@@ -989,6 +1012,36 @@ mod tests {
         let request = String::from_utf8_lossy(&buf[..n]).to_string();
         s.write_all(response).await.unwrap();
         request
+    }
+
+    #[test]
+    fn chrome_versions_are_sorted_numerically_not_lexicographically() {
+        // Version directory names must be ordered by numeric version, not
+        // lexicographically. Text order puts ".91" before ".107" because
+        // '9' > '1', which makes doctor and new sessions pick an older build.
+        let mut versions: Vec<PathBuf> = [
+            "chrome-158.0.8127.91",
+            "chrome-158.0.8127.107",
+            "chrome-157.0.8132.40",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+        sort_chrome_versions_by_newest(&mut versions, |p| {
+            p.file_name().unwrap().to_os_string()
+        });
+        let names: Vec<String> = versions
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "chrome-158.0.8127.107".to_string(),
+                "chrome-158.0.8127.91".to_string(),
+                "chrome-157.0.8132.40".to_string(),
+            ]
+        );
     }
 
     #[test]
