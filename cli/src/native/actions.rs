@@ -4138,7 +4138,7 @@ async fn attach_probed_provider(
         return Err(error);
     }
     match probe {
-        Probe::Cdp(prepared) => BrowserManager::connect_cdp_prepared(prepared)
+        Probe::Cdp(prepared) => BrowserManager::connect_cdp_prepared(prepared, false)
             .await
             .map(ProviderAttach::Cdp),
         Probe::Bidi { client, bound, .. } => {
@@ -4532,6 +4532,7 @@ fn dispatch_cdp_action<'a>(
     cmd: &'a Value,
     state: &'a mut DaemonState,
     run_flow: Option<Box<super::flow::Flow>>,
+    new_tab: Option<Value>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>> {
     Box::pin(async move {
         match action {
@@ -4582,7 +4583,7 @@ fn dispatch_cdp_action<'a>(
             "recording_restart" => handle_recording_restart(cmd, state).await,
             "pdf" => handle_pdf(cmd, state).await,
             "tab_list" => handle_tab_list(state).await,
-            "tab_new" => Box::pin(handle_tab_new(cmd, state)).await,
+            "tab_new" => Box::pin(handle_tab_new(cmd, state, new_tab)).await,
             "tab_switch" => Box::pin(handle_tab_switch(cmd, state)).await,
             "tab_close" => Box::pin(handle_tab_close(cmd, state)).await,
             "tab_keep" => handle_tab_keep(cmd, state).await,
@@ -5725,6 +5726,7 @@ async fn execute_command_inner(
         }
     }
 
+    let mut new_tab = None;
     if !skip_launch {
         if needs_launch {
             lifecycle_relaunched_browser |= restore_applied.relaunched_browser;
@@ -5771,7 +5773,10 @@ async fn execute_command_inner(
             ))
             .await;
             let launched = match launched {
-                Ok(_) => Box::pin(reconcile_flow_capture(state)).await,
+                Ok(outcome) => {
+                    new_tab = outcome.new_tab;
+                    Box::pin(reconcile_flow_capture(state)).await
+                }
                 Err(e) => Err(e),
             };
             if let Err(e) = launched {
@@ -5956,7 +5961,7 @@ async fn execute_command_inner(
                 .await),
             }
         }
-        _ => dispatch_cdp_action(action, dispatch_cmd, state, run_flow.take()).await,
+        _ => dispatch_cdp_action(action, dispatch_cmd, state, run_flow.take(), new_tab).await,
     };
     if let Some((_, temp_ref)) = located {
         if action != "snapshot" || result.is_err() {
@@ -6183,11 +6188,12 @@ fn maybe_persist_tab_binding(state: &mut DaemonState) -> Option<String> {
 /// target returned by `Target.getTargets`, i.e. the browser's most recently
 /// active tab, which in a shared browser is usually another session's tab).
 ///
-/// Returns true when the session ends up with an established selection:
-/// re-bound to the persisted target, entered the `tab_gone` state (pin-tab,
-/// bound tab dead), or bound to a fresh tab (pin-tab, no prior binding).
-/// Returns false when no binding existed and the legacy selection stands.
-async fn apply_tab_binding_on_attach(state: &mut DaemonState) -> Result<bool, String> {
+/// Only a first `tab_new` can consume the tab created for a new pin. Never
+/// reuse a restored tab, even if it happens to be blank.
+async fn apply_tab_binding_on_attach(
+    state: &mut DaemonState,
+    cmd: &Value,
+) -> Result<Option<Value>, String> {
     let session = state.session_id.clone();
     // A corrupt or unreadable binding file is a recovery error, not a
     // first-time session: it may have carried pinned=true, and silently
@@ -6204,69 +6210,48 @@ async fn apply_tab_binding_on_attach(state: &mut DaemonState) -> Result<bool, St
         state.settings.set(Key::PinTab, Value::Bool(true));
     }
     let pin = state.pin_tab;
-    if state.browser.is_none() {
-        return Ok(false);
-    }
-    if let Some(ref mut mgr) = state.browser {
-        mgr.set_pin_tab(pin);
-    }
-    let established = match binding {
+    let Some(mgr) = state.browser.as_mut() else {
+        return Ok(None);
+    };
+    mgr.set_pin_tab(pin);
+    let tab_new = cmd["action"] == "tab_new";
+    let created = match binding {
         Some(b) => {
-            let restored = state
-                .browser
-                .as_mut()
-                .map(|mgr| mgr.restore_target_binding(&b.target_id, &b.url))
-                .unwrap_or(false);
+            let restored = mgr.restore_target_binding(&b.target_id, &b.url);
             if restored {
                 // Attach only enables the CDP domains on the first target; the
                 // restored tab needs them too (like tab_switch), or
                 // lifecycle-dependent commands such as navigate hang. The tab
                 // may have been discarded by Memory Saver, so revive it before
                 // enabling domains instead of hanging on Page.enable.
-                if let Some(ref mgr) = state.browser {
-                    mgr.revive_and_enable_active().await?;
-                }
-            }
-            if restored || pin {
-                // Restored, or entered the tab_gone state (the stale binding
-                // file is intentionally kept so the state is re-derived if
-                // the daemon restarts again before the agent re-binds).
-                true
-            } else {
-                // Legacy sessions fall back to the first target; drop the
-                // stale binding.
+                mgr.revive_and_enable_active().await?;
+            } else if !pin {
+                // Keep a stale pin so a restart re-derives tab_gone. Only
+                // legacy sessions can fall back to an unbound selection.
                 tab_binding::clear(&session);
                 state.last_persisted_binding = None;
-                false
+                return select_unbound_tab(state).await;
             }
+            None
         }
-        None => {
-            if pin {
-                // A pinned session never implicitly adopts an existing tab:
-                // start it on a fresh one.
-                if let Some(ref mut mgr) = state.browser {
-                    mgr.tab_new(None, None).await?;
-                }
-                true
-            } else {
-                false
-            }
+        None if pin => {
+            let label = if tab_new { cmd["label"].as_str() } else { None };
+            Some(mgr.tab_new(None, label).await?)
         }
+        None => return select_unbound_tab(state).await,
     };
-    if established {
-        if let Some(err) = maybe_persist_tab_binding(state) {
-            // Strict pinning is only as durable as the binding file: fail
-            // the attach instead of pretending the pin is in place.
-            if state.pin_tab {
-                return Err(format!(
-                    "cannot persist the pinned tab binding: {} — \
-                     --pin-tab requires a writable socket directory",
-                    err
-                ));
-            }
+    if let Some(err) = maybe_persist_tab_binding(state).filter(|_| pin) {
+        let target = created.as_ref().and_then(|tab| tab["targetId"].as_str());
+        if let (Some(mgr), Some(target)) = (&state.browser, target) {
+            mgr.rollback_new_target(target).await;
         }
+        return Err(format!(
+            "cannot persist the pinned tab binding: {} — \
+             --pin-tab requires a writable socket directory",
+            err
+        ));
     }
-    Ok(established)
+    Ok(created.filter(|_| tab_new))
 }
 
 /// Run `apply_tab_binding_on_attach`, but tear the connection down on failure.
@@ -6274,8 +6259,11 @@ async fn apply_tab_binding_on_attach(state: &mut DaemonState) -> Result<bool, St
 /// rollback a binding-recovery error would leave a live but un-recovered
 /// browser, and the next command would skip the attach path and act on the
 /// wrong tab.
-async fn apply_tab_binding_on_attach_or_rollback(state: &mut DaemonState) -> Result<bool, String> {
-    match apply_tab_binding_on_attach(state).await {
+async fn apply_tab_binding_on_attach_or_rollback(
+    state: &mut DaemonState,
+    cmd: &Value,
+) -> Result<Option<Value>, String> {
+    match apply_tab_binding_on_attach(state, cmd).await {
         Ok(v) => Ok(v),
         Err(e) => {
             let _ = rollback_failed_launch(state).await;
@@ -6290,9 +6278,12 @@ async fn apply_tab_binding_on_attach_or_rollback(state: &mut DaemonState) -> Res
 
 /// Open a fresh tab so auto-connect navigations don't hijack the user's
 /// existing tabs. Used when no persisted binding re-established a tab.
-async fn open_fresh_tab_for_auto_connect(state: &mut DaemonState) -> Result<(), String> {
+async fn select_unbound_tab(state: &mut DaemonState) -> Result<Option<Value>, String> {
+    if !matches!(state.settings.connection(), Connection::AutoConnect) {
+        return Ok(None);
+    }
     let Some(ref mut mgr) = state.browser else {
-        return Ok(());
+        return Ok(None);
     };
     mgr.tab_new(None, None).await?;
     let session_id = mgr.active_session_id()?.to_string();
@@ -6302,7 +6293,7 @@ async fn open_fresh_tab_for_auto_connect(state: &mut DaemonState) -> Result<(), 
         .await;
     // Best effort: a failed write is retried after the next command.
     let _ = maybe_persist_tab_binding(state);
-    Ok(())
+    Ok(None)
 }
 
 async fn current_allowed_domains(state: &DaemonState) -> Vec<String> {
@@ -7345,6 +7336,10 @@ async fn apply_session_setup_reporting(
     }
 
     for (index, script) in setup.init_scripts.iter().enumerate() {
+        // A tab created during attach already received the launch scripts.
+        if script.session_identifiers.contains_key(session_id) {
+            continue;
+        }
         let result = client
             .send_command(
                 "Page.addScriptToEvaluateOnNewDocument",
@@ -7398,12 +7393,19 @@ async fn auto_launch(
     state: &mut DaemonState,
     plugins: Vec<crate::plugins::PluginConfig>,
 ) -> Result<Value, String> {
-    auto_launch_with(state, plugins, &Value::Null, false, None).await
+    auto_launch_with(state, plugins, &Value::Null, false, None)
+        .await
+        .map(|outcome| outcome.extras)
 }
 
-/// Launches or attaches the session's browser from its settings. `cmd` is the
-/// launch command that asked for it, when there is one; it carries only what
-/// the settings do not (device selection for the WebDriver providers).
+struct LaunchOutcome {
+    extras: Value,
+    /// A fresh pinned tab created for the command that triggered the attach.
+    new_tab: Option<Value>,
+}
+
+/// Launches or attaches the session's browser from its settings. `cmd` is
+/// the command that triggered the launch, when there is one.
 ///
 /// `strict_state` is set when the command named a `--state` file: a file that
 /// cannot be loaded then fails the launch instead of launching without state.
@@ -7413,7 +7415,7 @@ async fn auto_launch_with(
     cmd: &Value,
     strict_state: bool,
     prepared: Option<Probe>,
-) -> Result<Value, String> {
+) -> Result<LaunchOutcome, String> {
     let resumed = state.attached_target.is_some() && cmd.is_null();
     let result = Box::pin(auto_launch_with_settings(
         state,
@@ -7491,7 +7493,7 @@ async fn auto_launch_with_settings(
     cmd: &Value,
     strict_state: bool,
     prepared: Option<Probe>,
-) -> Result<Value, String> {
+) -> Result<LaunchOutcome, String> {
     if state.attached_target.is_some() && cmd.is_null() {
         let launch = json!({ "action": "launch", "plugins": plugins });
         return Box::pin(handle_launch_prepared(
@@ -7502,7 +7504,11 @@ async fn auto_launch_with_settings(
                 relaunched: false,
             },
         ))
-        .await;
+        .await
+        .map(|extras| LaunchOutcome {
+            extras,
+            new_tab: None,
+        });
     }
     let connection = state.settings.connection();
     if matches!(connection, Connection::Cdp(_) | Connection::AutoConnect)
@@ -7556,7 +7562,7 @@ async fn auto_launch_inner(
     cmd: &Value,
     strict_state: bool,
     prepared: Option<Probe>,
-) -> Result<Value, String> {
+) -> Result<LaunchOutcome, String> {
     // Only a browser agent-browser launches itself keeps its session setup
     // across a relaunch; an attached or provider browser starts without one,
     // and a failed attach leaves the previous setup in place.
@@ -7566,12 +7572,15 @@ async fn auto_launch_inner(
             std::mem::take(&mut state.touch_sessions),
         )
     });
-    let result = launch_browser_from_settings(state, plugins, cmd, strict_state, prepared).await;
+    let mut new_tab = None;
+    let result =
+        launch_browser_from_settings(state, plugins, cmd, strict_state, prepared, &mut new_tab)
+            .await;
     if let (Err(_), Some((setup, touch))) = (&result, saved) {
         state.session_setup = setup;
         state.touch_sessions = touch;
     }
-    result
+    result.map(|extras| LaunchOutcome { extras, new_tab })
 }
 
 async fn launch_browser_from_settings(
@@ -7580,6 +7589,7 @@ async fn launch_browser_from_settings(
     cmd: &Value,
     strict_state: bool,
     prepared: Option<Probe>,
+    new_tab: &mut Option<Value>,
 ) -> Result<Value, String> {
     let mut options = state.settings.launch_options();
     let effective_ca_cert = state.effective_ca_cert.clone();
@@ -7812,7 +7822,7 @@ async fn launch_browser_from_settings(
         let Some(prepared) = prepared_cdp else {
             return Err(format!("No CDP endpoint at {cdp}"));
         };
-        let mgr = BrowserManager::connect_cdp_prepared(prepared).await?;
+        let mgr = BrowserManager::connect_cdp_prepared(prepared, state.pin_tab).await?;
         state.cdp_headers = headers.map(|headers| (cdp.clone(), headers));
         state.reset_input_state();
         state.browser = Some(mgr);
@@ -7820,7 +7830,7 @@ async fn launch_browser_from_settings(
         state.subscribe_to_browser_events();
         state.start_fetch_handler();
         state.start_dialog_handler();
-        apply_tab_binding_on_attach_or_rollback(state).await?;
+        *new_tab = apply_tab_binding_on_attach_or_rollback(state, cmd).await?;
         state.update_stream_client().await;
         install_network_controls_or_close(state, has_proxy_auth).await?;
         apply_launch_init_scripts(state, &enable_features, &init_script_paths).await;
@@ -7842,13 +7852,8 @@ async fn launch_browser_from_settings(
             storage_state,
         })?;
         state.reset_input_state();
-        state.browser = Some(BrowserManager::connect_auto().await?);
-        if !apply_tab_binding_on_attach_or_rollback(state).await? {
-            if let Err(e) = open_fresh_tab_for_auto_connect(state).await {
-                let _ = rollback_failed_launch(state).await;
-                return Err(e);
-            }
-        }
+        state.browser = Some(BrowserManager::connect_auto(state.pin_tab).await?);
+        *new_tab = apply_tab_binding_on_attach_or_rollback(state, cmd).await?;
         state.launch_identity = Some(state.settings.launch_identity());
         state.subscribe_to_browser_events();
         state.start_fetch_handler();
@@ -10715,7 +10720,7 @@ async fn handle_launch_inner_prepared(
     )
     .await
     {
-        Ok(extras) => {
+        Ok(LaunchOutcome { extras, .. }) => {
             settle_awaited_settings(state, &mut outcome);
             let mut result = json!({
                 "launched": true,
@@ -13902,7 +13907,11 @@ fn check_tab_unlocked(state: &DaemonState, tab_id: Option<u32>) -> Result<(), St
     Ok(())
 }
 
-async fn handle_tab_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+async fn handle_tab_new(
+    cmd: &Value,
+    state: &mut DaemonState,
+    new_tab: Option<Value>,
+) -> Result<Value, String> {
     let url = cmd.get("url").and_then(|v| v.as_str());
     let label = cmd.get("label").and_then(|v| v.as_str());
     let domain_filter = state.domain_filter.read().await.clone();
@@ -13912,8 +13921,9 @@ async fn handle_tab_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
     // UA, init scripts, headers, and routes are per-session in CDP, so when
     // any are configured the tab is created blank and navigated only after
     // they are replayed onto it; otherwise the first document would miss them.
-    let defer_url =
-        defer_url_until_controls || (url.is_some() && session_setup_pending(state).await);
+    let defer_url = new_tab.is_some()
+        || defer_url_until_controls
+        || (url.is_some() && session_setup_pending(state).await);
 
     let previous_session = state
         .browser
@@ -13922,9 +13932,13 @@ async fn handle_tab_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
         .map(str::to_string);
     let (mut result, new_session_id) = {
         let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
-        let result = mgr
-            .tab_new(if defer_url { None } else { url }, label)
-            .await?;
+        let result = match new_tab {
+            Some(tab) => tab,
+            None => {
+                mgr.tab_new(if defer_url { None } else { url }, label)
+                    .await?
+            }
+        };
         (result, mgr.active_session_id()?.to_string())
     };
 
@@ -23780,6 +23794,13 @@ pub(crate) mod tests {
     pub(crate) async fn mock_cdp(
         handler: impl Fn(&Value) -> Result<Value, String> + Send + Sync + 'static,
     ) -> (CdpClient, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+        let (url, calls) = mock_cdp_endpoint(handler).await;
+        (CdpClient::connect(&url).await.unwrap(), calls)
+    }
+
+    async fn mock_cdp_endpoint(
+        handler: impl Fn(&Value) -> Result<Value, String> + Send + Sync + 'static,
+    ) -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message;
 
@@ -23809,8 +23830,7 @@ pub(crate) mod tests {
                 }
             }
         });
-        let client = CdpClient::connect(&url).await.unwrap();
-        (client, calls)
+        (url, calls)
     }
 
     /// A mid-login CDP disconnect must stop the selector wait immediately with a
@@ -25229,6 +25249,139 @@ pub(crate) mod tests {
         );
     }
 
+    async fn pin_tab_endpoint(
+        empty: bool,
+        fail: Option<&'static str>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
+        mock_cdp_endpoint(move |cmd| {
+            let method = cmd["method"].as_str().unwrap();
+            if fail == Some(method)
+                && (cmd["params"]["targetId"] == "new" || cmd["sessionId"] == "S-new")
+            {
+                return Err("new tab failed".into());
+            }
+            Ok(match method {
+                "Target.getTargets" if empty => json!({ "targetInfos": [] }),
+                "Target.getTargets" => json!({ "targetInfos": [{
+                    "targetId": "existing", "type": "page", "title": "", "url": "about:blank"
+                }] }),
+                "Target.createTarget" => json!({ "targetId": "new" }),
+                "Target.attachToTarget" => {
+                    let target = cmd["params"]["targetId"].as_str().unwrap();
+                    json!({ "sessionId": format!("S-{target}") })
+                }
+                "Page.addScriptToEvaluateOnNewDocument" => json!({ "identifier": "init" }),
+                "Page.navigate" => json!({ "frameId": "main" }),
+                _ => json!({}),
+            })
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn first_pin_tab_command_creates_one_fresh_target() {
+        for (empty, mut cmd) in [
+            (false, json!({"action": "tab_new"})),
+            (true, json!({"action": "tab_new", "url": "about:blank"})),
+            (
+                false,
+                json!({"action": "tab_new", "url": "https://example.com/", "label": "work"}),
+            ),
+            (false, json!({"action": "tab_list"})),
+        ] {
+            let (env, mut state) = isolated_state();
+            let (endpoint, calls) = pin_tab_endpoint(empty, None).await;
+            cmd["id"] = json!("first");
+            let script = env._dir.path().join("init.js");
+            fs::write(&script, "window.ready = true").unwrap();
+            cmd["settings"] = json!({"cdp": endpoint, "pin-tab": true, "init-scripts": [script]});
+            let resp = execute_command(&cmd, &mut state).await;
+            assert_eq!(resp["success"], true, "{resp}");
+            let binding = tab_binding::load(&state.session_id).unwrap().unwrap();
+            assert!(binding.pinned);
+            assert_eq!(binding.target_id, "new");
+            let calls = calls.lock().unwrap();
+            let creates: Vec<_> = calls
+                .iter()
+                .filter(|c| c["method"] == "Target.createTarget")
+                .collect();
+            assert_eq!(creates.len(), 1, "{cmd}: {creates:?}");
+            assert_eq!(creates[0]["params"]["url"], "about:blank");
+            let scripts: Vec<_> = calls
+                .iter()
+                .filter(|c| c["method"] == "Page.addScriptToEvaluateOnNewDocument")
+                .collect();
+            assert_eq!(scripts.len(), 1, "{cmd}: {scripts:?}");
+            assert_eq!(scripts[0]["sessionId"], "S-new");
+            if cmd["action"] == "tab_new" {
+                let data = &resp["data"];
+                assert_eq!(data["targetId"], binding.target_id);
+                assert_eq!(data["tabId"], if empty { "t1" } else { "t2" });
+                assert_eq!(data["total"], if empty { 1 } else { 2 });
+                assert_eq!(data["label"], cmd["label"]);
+                assert_eq!(data["url"], cmd["url"].as_str().unwrap_or("about:blank"));
+                assert_eq!(data["url"], binding.url);
+            }
+            if cmd["label"] == "work" {
+                assert!(state.browser.as_ref().unwrap().has_label("work"));
+                assert!(calls.iter().any(|c| c["method"] == "Page.navigate"
+                    && c["sessionId"] == "S-new"
+                    && c["params"]["url"] == cmd["url"]));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pin_tab_failure_closes_only_the_new_external_target() {
+        for (restore, fail) in [
+            (false, Some("Target.attachToTarget")),
+            (false, Some("Page.enable")),
+            (false, None),
+            (true, None),
+        ] {
+            let (_env, mut state) = isolated_state();
+            let (endpoint, calls) = pin_tab_endpoint(false, fail).await;
+            if restore {
+                tab_binding::save(
+                    &state.session_id,
+                    &tab_binding::TabBinding {
+                        target_id: "existing".into(),
+                        url: "about:blank".into(),
+                        pinned: true,
+                    },
+                )
+                .unwrap();
+            }
+            if fail.is_none() {
+                // Leave the binding readable but block its atomic replacement.
+                let tmp = tab_binding::binding_path(&state.session_id)
+                    .with_extension(format!("target.tmp.{}", std::process::id()));
+                fs::create_dir(tmp).unwrap();
+            }
+            let resp = execute_command(&json!({
+                "id": "fail", "action": "tab_new", "settings": {"cdp": endpoint, "pin-tab": true}
+            }), &mut state).await;
+            let expected = if fail.is_some() {
+                "new tab failed"
+            } else {
+                "cannot persist the pinned tab binding"
+            };
+            assert!(resp["error"].as_str().unwrap().contains(expected), "{resp}");
+            assert!(state.browser.is_none());
+            let calls = calls.lock().unwrap();
+            let closed: Vec<_> = calls
+                .iter()
+                .filter(|c| c["method"] == "Target.closeTarget")
+                .map(|c| c["params"]["targetId"].as_str().unwrap())
+                .collect();
+            if restore {
+                assert!(closed.is_empty());
+            } else {
+                assert_eq!(closed, ["new"]);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn pin_tab_false_disables_a_pin_read_from_disk_on_attach() {
         use super::super::tab_binding::{load, save, TabBinding};
@@ -25256,7 +25409,9 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
-        apply_tab_binding_on_attach(&mut state).await.unwrap();
+        apply_tab_binding_on_attach(&mut state, &Value::Null)
+            .await
+            .unwrap();
         assert!(state.pin_tab);
 
         let off = json!({ "action": "state_list", "id": "off", "settings": { "pin-tab": false } });
@@ -25291,7 +25446,7 @@ pub(crate) mod tests {
         .unwrap();
         state.launch_identity = Some(42);
 
-        let err = apply_tab_binding_on_attach_or_rollback(&mut state)
+        let err = apply_tab_binding_on_attach_or_rollback(&mut state, &Value::Null)
             .await
             .expect_err("a corrupt binding file is a recovery failure");
 
