@@ -6,12 +6,13 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, Mutex};
 
 use super::cdp::chrome::{
-    auto_connect_port_candidate, auto_connect_profile_candidates, devtools_file_names_port,
+    auto_connect_port_url, auto_connect_profile_candidates, devtools_file_names_port,
     launch_chrome, AutoConnectCandidate, ChromeProcess, LaunchOptions, AUTO_CONNECT_COMMON_PORTS,
     CHROME_STARTUP_BUDGET,
 };
 use super::cdp::client::{
     is_session_detached_error, is_target_crashed_error, is_transport_failure_error, CdpClient,
+    WebSocketConnectError,
 };
 use super::cdp::discovery::{discover_cdp_target_with_tls, discover_cdp_url_with_headers_and_tls};
 use super::cdp::lightpanda::{launch_lightpanda, LightpandaLaunchOptions, LightpandaProcess};
@@ -219,75 +220,43 @@ fn update_page_target_info_in_pages(pages: &mut [PageInfo], target: &TargetInfo)
     false
 }
 
-/// Distinguishes why a CDP connection attempt failed, so auto-connect can
-/// decide whether to try the next candidate or stop.
-enum CdpConnectError {
-    /// No listener or a refused WebSocket endpoint. Safe to skip to the next
-    /// candidate. An associated stale `DevToolsActivePort` file is pruned only
-    /// when a follow-up TCP probe confirms nothing is listening: a live port
-    /// can fail the handshake while a remote-debugging approval is pending
-    /// (#2041), and deleting the file would break other CDP clients.
-    Unreachable(String),
-    /// Reached the endpoint but a CDP setup command failed. Terminal: another
-    /// connection to the same live endpoint would only re-trigger Chrome's
-    /// approval prompt.
-    Other(String),
-    /// The handshake or CDP setup did not finish before the deadline, which is
-    /// how a pending approval prompt looks. Terminal for the same reason as
-    /// `Other`. Any connection opened by the attempt is already closed.
-    TimedOut,
+/// Once the WebSocket is open, a timeout is a CDP setup failure, not a
+/// pending approval. Explicit CDP connections have no auto-connect deadline.
+async fn initialize_cdp(
+    auto_connect: Option<(tokio::time::Instant, Duration)>,
+    setup: impl Future<Output = Result<(), String>>,
+) -> Result<(), String> {
+    let Some((deadline, timeout)) = auto_connect else {
+        return setup.await;
+    };
+    let setup = super::cdp::client::AUTO_CONNECT_SETUP.scope((), setup);
+    tokio::time::timeout_at(deadline, setup).await.map_err(|_| {
+        format!(
+            "auto_connect_setup_timeout: Connected to Chrome, but CDP initialization timed out after {}ms. \
+             Check that Chrome is responsive or increase `autoConnectTimeout`.",
+            timeout.as_millis()
+        )
+    })?
 }
 
-impl CdpConnectError {
-    fn message(&self) -> &str {
-        match self {
-            CdpConnectError::Unreachable(m) | CdpConnectError::Other(m) => m,
-            CdpConnectError::TimedOut => "CDP connection timed out",
-        }
-    }
-}
-
-/// Await `future`, giving up at `deadline` when one is set. `None` means the
-/// deadline passed and the future was dropped.
-async fn within_deadline<F: Future>(
-    deadline: Option<tokio::time::Instant>,
-    future: F,
-) -> Option<F::Output> {
-    match deadline {
-        Some(deadline) => tokio::time::timeout_at(deadline, future).await.ok(),
-        None => Some(future.await),
-    }
-}
-
-const AUTO_CONNECT_APPROVAL_PREFIX: &str = "Chrome is waiting for remote-debugging approval on";
-const AUTO_CONNECT_OUT_OF_TIME_PREFIX: &str = "Auto-connect ran out of time";
 const NO_RUNNING_CHROME_ERROR: &str =
     "No running Chrome instance found. Launch Chrome with --remote-debugging-port or use --cdp.";
 
 fn auto_connect_approval_error(host: &str, port: u16, timeout: Duration) -> String {
     format!(
-        "{} {}:{} (timed out after {}ms). Approve the prompt in Chrome and retry, or increase \
+        "auto_connect_approval_timeout: Chrome is waiting for remote-debugging approval on \
+         {host}:{port} (timed out after {}ms). Approve the prompt in Chrome and retry, or increase \
          `autoConnectTimeout`.",
-        AUTO_CONNECT_APPROVAL_PREFIX,
-        host,
-        port,
         timeout.as_millis()
     )
 }
 
 fn auto_connect_out_of_time_error(timeout: Duration) -> String {
     format!(
-        "{} after {}ms before it could connect to Chrome. Retry, or increase \
-         `autoConnectTimeout`.",
-        AUTO_CONNECT_OUT_OF_TIME_PREFIX,
+        "auto_connect_discovery_timeout: Auto-connect ran out of time after {}ms before it could \
+         connect to Chrome. Retry, or increase `autoConnectTimeout`.",
         timeout.as_millis()
     )
-}
-
-/// Auto-connect timeout errors already say what to do. The generic timeout
-/// rewrite in [`to_ai_friendly_error`] would replace that guidance.
-fn is_auto_connect_guidance(error: &str) -> bool {
-    error.contains(AUTO_CONNECT_APPROVAL_PREFIX) || error.contains(AUTO_CONNECT_OUT_OF_TIME_PREFIX)
 }
 
 /// Timeout for the TCP reachability check that guards pruning of a stale
@@ -630,7 +599,7 @@ pub fn to_ai_friendly_error(error: &str) -> String {
         // expired; the generic message below would hide both.
         return error.to_string();
     }
-    if lower.contains("timeout") && !is_auto_connect_guidance(error) {
+    if lower.contains("timeout") {
         return "Operation timed out. The page may still be loading or the element may not exist."
             .to_string();
     }
@@ -1566,94 +1535,43 @@ impl BrowserManager {
     pub async fn connect_cdp_prepared(prepared: PreparedCdp) -> Result<Self, String> {
         let ws_url = prepared.ws_url().to_string();
         let client = prepared.clone_client();
-        let manager = Self::from_connected_client(client, ws_url, false).await?;
+        let manager = Self::from_connected_client(client, ws_url, false, None).await?;
         // The manager owns the socket now; only here is the guard disarmed.
         prepared.disarm();
         Ok(manager)
     }
 
-    /// Upstream's contract for callers and tests: plain message strings.
-    ///
-    /// The typed setup is boxed: its deadline wrappers make the future large,
-    /// and inlined into the daemon's launch futures it overflows a debug-build
-    /// worker stack.
     async fn connect_cdp_inner(
         url: &str,
         direct_page: bool,
         headers: Option<Vec<(String, String)>>,
         trust: &crate::tls::TrustOptions,
     ) -> Result<Self, String> {
-        Box::pin(Self::connect_cdp_typed(
-            url,
-            direct_page,
-            headers,
-            trust,
-            None,
-        ))
-        .await
-        .map_err(|e| e.message().to_string())
-    }
-
-    /// Typed core so auto-connect can classify a refusal (prune and move on)
-    /// against a terminal setup failure or approval timeout.
-    ///
-    /// With a `deadline`, the handshake and the CDP setup each stop at that
-    /// instant. A setup that times out closes its transport before returning:
-    /// dropping the setup future alone would leave the client's reader and
-    /// keepalive tasks holding the WebSocket open. The handshake can be dropped
-    /// safely because the client spawns those tasks only after it completes.
-    async fn connect_cdp_typed(
-        url: &str,
-        direct_page: bool,
-        headers: Option<Vec<(String, String)>>,
-        trust: &crate::tls::TrustOptions,
-        deadline: Option<tokio::time::Instant>,
-    ) -> Result<Self, CdpConnectError> {
-        let ws_url = within_deadline(
-            deadline,
-            resolve_cdp_url(
+        // Keep setup boxed to bound the daemon's debug-build worker stack.
+        Box::pin(async {
+            let ws_url = resolve_cdp_url(
                 url,
                 headers.as_deref().unwrap_or_default(),
                 trust,
                 false,
                 true,
-            ),
-        )
-        .await
-        .ok_or(CdpConnectError::TimedOut)?
-        .map_err(CdpConnectError::Unreachable)?;
-        let headers = headers_for_resolved_websocket(url, &ws_url, headers);
-        let client = Arc::new(
-            within_deadline(
-                deadline,
-                CdpClient::connect_with_headers_and_tls(&ws_url, headers, trust),
             )
-            .await
-            .ok_or(CdpConnectError::TimedOut)?
-            .map_err(CdpConnectError::Unreachable)?,
-        );
-        Self::from_connected_client_typed(client, ws_url, direct_page, deadline).await
+            .await?;
+            let headers = headers_for_resolved_websocket(url, &ws_url, headers);
+            let client = CdpClient::connect_with_headers_and_tls(&ws_url, headers, trust).await?;
+            Self::from_connected_client(Arc::new(client), ws_url, direct_page, None).await
+        })
+        .await
     }
 
+    /// Initialize an open transport. A failed or timed-out setup must close
+    /// the reader and keepalive tasks before returning.
     async fn from_connected_client(
         client: Arc<CdpClient>,
         ws_url: String,
         direct_page: bool,
+        auto_connect: Option<(tokio::time::Instant, Duration)>,
     ) -> Result<Self, String> {
-        Self::from_connected_client_typed(client, ws_url, direct_page, None)
-            .await
-            .map_err(|e| e.message().to_string())
-    }
-
-    /// Builds the manager on a connected client and runs the CDP setup, which
-    /// stops at `deadline` when one is set. A failed or timed-out setup closes
-    /// the transport before returning.
-    async fn from_connected_client_typed(
-        client: Arc<CdpClient>,
-        ws_url: String,
-        direct_page: bool,
-        deadline: Option<tokio::time::Instant>,
-    ) -> Result<Self, CdpConnectError> {
         let mut manager = Self {
             client,
             browser_process: None,
@@ -1687,16 +1605,11 @@ impl BrowserManager {
                 target_type: "page".to_string(),
             });
             manager.active_page_index = 0;
-            within_deadline(deadline, manager.enable_domains_direct()).await
+            initialize_cdp(auto_connect, manager.enable_domains_direct()).await
         } else {
-            within_deadline(deadline, manager.discover_and_attach_targets()).await
+            initialize_cdp(auto_connect, manager.discover_and_attach_targets()).await
         };
-        let failure = match initialization {
-            Some(Ok(())) => None,
-            Some(Err(error)) => Some(CdpConnectError::Other(error)),
-            None => Some(CdpConnectError::TimedOut),
-        };
-        if let Some(error) = failure {
+        if let Err(error) = initialization {
             let _ = manager
                 .close_with_timeout(Some(FAILED_INITIALIZATION_CLOSE_TIMEOUT))
                 .await;
@@ -1738,74 +1651,83 @@ impl BrowserManager {
         timeout: std::time::Duration,
     ) -> Result<Self, String> {
         let deadline = tokio::time::Instant::now() + timeout;
-        let profile_ports: HashSet<u16> = profile.iter().map(|candidate| candidate.port).collect();
-        if let Some(manager) = Self::try_auto_connect_candidates(profile, deadline, timeout).await?
-        {
-            return Ok(manager);
-        }
-
-        for &port in common_ports {
-            if profile_ports.contains(&port) {
+        let mut seen = HashSet::new();
+        let candidates = profile.into_iter().chain(
+            common_ports
+                .iter()
+                .copied()
+                .map(AutoConnectCandidate::from_port),
+        );
+        for candidate in candidates {
+            if !seen.insert(candidate.port) {
                 continue;
             }
-            let Some(candidate) = auto_connect_port_candidate(port, deadline).await else {
-                break;
-            };
+            if tokio::time::Instant::now() >= deadline {
+                return Err(auto_connect_out_of_time_error(timeout));
+            }
             if let Some(manager) =
-                Self::try_auto_connect_candidates(vec![candidate], deadline, timeout).await?
+                Self::try_auto_connect_candidate(candidate, deadline, timeout).await?
             {
                 return Ok(manager);
             }
         }
-
         if tokio::time::Instant::now() >= deadline {
             return Err(auto_connect_out_of_time_error(timeout));
         }
         Err(NO_RUNNING_CHROME_ERROR.to_string())
     }
 
-    /// Try each candidate in order until `deadline`. `Ok(None)` means every
-    /// candidate was unreachable. Each candidate gets at most one real CDP
-    /// connection; there is no throwaway probe, so a live Chrome instance is
-    /// prompted at most once per `--auto-connect`.
-    ///
-    /// A WebSocket refusal (`Unreachable`) moves on to the next candidate and
-    /// prunes an associated stale `DevToolsActivePort` file only when a TCP
-    /// probe confirms nothing is listening (#2041): a live port can fail the
-    /// handshake while an approval is pending. A setup failure (`Other`) or an
-    /// approval timeout (`TimedOut`) is terminal: retrying the same live
-    /// endpoint would only produce another approval prompt.
-    async fn try_auto_connect_candidates(
-        candidates: Vec<AutoConnectCandidate>,
+    /// Try the exact path first. Only an HTTP 404 proves that the path is
+    /// missing, rather than a pending or denied approval. Never retry a URL.
+    async fn try_auto_connect_candidate(
+        candidate: AutoConnectCandidate,
         deadline: tokio::time::Instant,
-        timeout: std::time::Duration,
+        timeout: Duration,
     ) -> Result<Option<Self>, String> {
-        for candidate in candidates {
-            // A candidate reached after the deadline was never contacted, so
-            // it cannot be waiting for approval.
+        let mut can_rediscover = candidate.ws_url.is_some();
+        let mut ws_url = match candidate.ws_url {
+            Some(url) => url,
+            None => {
+                let Some(url) = auto_connect_port_url(candidate.port, deadline).await? else {
+                    return Ok(None);
+                };
+                url
+            }
+        };
+        loop {
             if tokio::time::Instant::now() >= deadline {
                 return Err(auto_connect_out_of_time_error(timeout));
             }
-            let attempt = Box::pin(Self::connect_cdp_typed(
-                &candidate.ws_url,
-                false,
-                None,
-                &crate::tls::TrustOptions::default(),
-                Some(deadline),
-            ))
+            let attempt = tokio::time::timeout_at(
+                deadline,
+                CdpClient::connect_classified(&ws_url, None, &crate::tls::TrustOptions::default()),
+            )
             .await;
             match attempt {
-                Ok(mgr) => return Ok(Some(mgr)),
-                Err(CdpConnectError::Unreachable(_)) => {
-                    // #2041: a WebSocket failure does not prove the port is
-                    // dead. Prune only when the file still names this
-                    // candidate's port and a TCP connect is explicitly
-                    // refused. A live port may hold a pending or denied
-                    // approval, and deleting its file would break every other
-                    // CDP client until remote debugging is re-toggled. Chrome
-                    // may also have restarted debugging on a new port since
-                    // discovery, in which case the file now names a live
-                    // session and must survive.
+                Ok(Ok(client)) => {
+                    return Self::from_connected_client(
+                        Arc::new(client),
+                        ws_url,
+                        false,
+                        Some((deadline, timeout)),
+                    )
+                    .await
+                    .map(Some);
+                }
+                Ok(Err(WebSocketConnectError::PathNotFound(_))) if can_rediscover => {
+                    can_rediscover = false;
+                    let Some(current) = auto_connect_port_url(candidate.port, deadline).await?
+                    else {
+                        return Ok(None);
+                    };
+                    if current == ws_url {
+                        return Ok(None);
+                    }
+                    ws_url = current;
+                }
+                Ok(Err(WebSocketConnectError::PathNotFound(_))) => return Ok(None),
+                Ok(Err(WebSocketConnectError::Unreachable(_))) => {
+                    // A reset alone does not prove the port is dead (#2041).
                     if let Some(stale) = candidate.stale_devtools_file {
                         prune_stale_devtools_file(
                             &stale,
@@ -1814,20 +1736,18 @@ impl BrowserManager {
                         )
                         .await;
                     }
-                    continue;
+                    return Ok(None);
                 }
-                Err(CdpConnectError::Other(msg)) => return Err(msg),
-                Err(CdpConnectError::TimedOut) => {
+                Ok(Err(WebSocketConnectError::Terminal(message))) => return Err(message),
+                Err(_) => {
                     return Err(auto_connect_approval_error(
                         &candidate.host,
                         candidate.port,
                         timeout,
-                    ));
+                    ))
                 }
             }
         }
-
-        Ok(None)
     }
 
     async fn discover_and_attach_targets(&mut self) -> Result<(), String> {
@@ -5996,7 +5916,10 @@ mod tests {
         });
 
         let candidates = vec![AutoConnectCandidate {
-            ws_url: format!("ws://127.0.0.1:{}/devtools/browser/test-browser", port),
+            ws_url: Some(format!(
+                "ws://127.0.0.1:{}/devtools/browser/test-browser",
+                port
+            )),
             host: "127.0.0.1".to_string(),
             port,
             stale_devtools_file: Some(profile_dir.path().join("DevToolsActivePort")),
@@ -6026,7 +5949,10 @@ mod tests {
         std::fs::write(&stale, format!("{}\n/devtools/browser/dead\n", dead_port)).unwrap();
 
         let candidates = vec![AutoConnectCandidate {
-            ws_url: format!("ws://127.0.0.1:{}/devtools/browser/dead", dead_port),
+            ws_url: Some(format!(
+                "ws://127.0.0.1:{}/devtools/browser/dead",
+                dead_port
+            )),
             host: "127.0.0.1".to_string(),
             port: dead_port,
             stale_devtools_file: Some(stale.clone()),
@@ -6060,7 +5986,7 @@ mod tests {
         std::fs::write(&stale, format!("{}\n/devtools/browser/live\n", port)).unwrap();
 
         let candidates = vec![AutoConnectCandidate {
-            ws_url: format!("ws://127.0.0.1:{}/devtools/browser/live", port),
+            ws_url: Some(format!("ws://127.0.0.1:{}/devtools/browser/live", port)),
             host: "127.0.0.1".to_string(),
             port,
             stale_devtools_file: Some(stale.clone()),
@@ -6082,26 +6008,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_auto_connect_approval_timeout_keeps_devtools_file() {
-        // A WebSocket that completes its handshake but never answers the first
-        // CDP command models Chrome holding commands while the
-        // "Allow remote debugging?" approval is pending. The per-candidate
-        // timeout must fire with the approval message and must not prune.
+        // Chrome holds the handshake, not a CDP command, during approval.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
-            use futures_util::StreamExt;
-            while let Ok((stream, _)) = listener.accept().await {
-                if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
-                    while ws.next().await.is_some() {}
-                }
-            }
+            let (_stream, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
         });
         let profile_dir = tempfile::tempdir().unwrap();
         let stale = profile_dir.path().join("DevToolsActivePort");
         std::fs::write(&stale, format!("{}\n/devtools/browser/pending\n", port)).unwrap();
 
         let candidates = vec![AutoConnectCandidate {
-            ws_url: format!("ws://127.0.0.1:{}/devtools/browser/pending", port),
+            ws_url: Some(format!("ws://127.0.0.1:{}/devtools/browser/pending", port)),
             host: "127.0.0.1".to_string(),
             port,
             stale_devtools_file: Some(stale.clone()),
@@ -6172,7 +6091,7 @@ mod tests {
         .unwrap();
 
         let candidates = vec![AutoConnectCandidate {
-            ws_url: format!("ws://127.0.0.1:{}/devtools/browser/old", dead_port),
+            ws_url: Some(format!("ws://127.0.0.1:{}/devtools/browser/old", dead_port)),
             host: "127.0.0.1".to_string(),
             port: dead_port,
             stale_devtools_file: Some(stale.clone()),
@@ -6218,7 +6137,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_auto_connect_approval_timeout_tries_no_further_candidate() {
-        use futures_util::StreamExt;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         // The first candidate holds its WebSocket open like Chrome holding
@@ -6233,11 +6151,8 @@ mod tests {
         let fallback_connections = Arc::clone(&connections);
 
         let held_server = tokio::spawn(async move {
-            while let Ok((stream, _)) = held.accept().await {
-                if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
-                    while ws.next().await.is_some() {}
-                }
-            }
+            let (_stream, _) = held.accept().await.unwrap();
+            std::future::pending::<()>().await;
         });
         let fallback_server = tokio::spawn(async move {
             while let Ok((stream, _)) = fallback.accept().await {
@@ -6256,13 +6171,16 @@ mod tests {
 
         let candidates = vec![
             AutoConnectCandidate {
-                ws_url: format!("ws://127.0.0.1:{}/devtools/browser/pending", held_port),
+                ws_url: Some(format!(
+                    "ws://127.0.0.1:{}/devtools/browser/pending",
+                    held_port
+                )),
                 host: "127.0.0.1".to_string(),
                 port: held_port,
                 stale_devtools_file: Some(stale.clone()),
             },
             AutoConnectCandidate {
-                ws_url: format!("ws://127.0.0.1:{}/devtools/browser", fallback_port),
+                ws_url: Some(format!("ws://127.0.0.1:{}/devtools/browser", fallback_port)),
                 host: "127.0.0.1".to_string(),
                 port: fallback_port,
                 stale_devtools_file: None,
@@ -6294,6 +6212,136 @@ mod tests {
         fallback_server.abort();
     }
 
+    fn fake_browser_reply(req: Value) -> Option<Value> {
+        let id = req.get("id")?;
+        let result = match req["method"].as_str()? {
+            "Target.getTargets" => json!({
+                "targetInfos": [{
+                    "targetId": "page-1",
+                    "type": "page",
+                    "title": "",
+                    "url": "about:blank",
+                    "attached": false
+                }]
+            }),
+            "Target.attachToTarget" => json!({ "sessionId": "session-1" }),
+            _ => json!({}),
+        };
+        Some(json!({ "id": id, "result": result }))
+    }
+
+    async fn discovery_browser() -> crate::native::test_wire::MockServer {
+        use crate::native::test_wire::{spawn_http_ws, HttpReply};
+        spawn_http_ws(
+            |request| match request.path.as_str() {
+                "/json/version" => HttpReply::json(
+                    r#"{"webSocketDebuggerUrl":"ws://localhost/devtools/browser/current"}"#,
+                ),
+                _ => HttpReply::status("404 Not Found", ""),
+            },
+            |request| {
+                if request.path == "/devtools/browser/current" {
+                    Some(Box::new(fake_browser_reply))
+                } else {
+                    None
+                }
+            },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn auto_connect_discovers_the_profile_port_after_a_missing_path() {
+        for path in ["/devtools/browser/stale", ""] {
+            let server = discovery_browser().await;
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("DevToolsActivePort");
+            std::fs::write(&file, format!("{}\n{path}", server.port)).unwrap();
+            let candidate = AutoConnectCandidate::from_profile(dir.path()).unwrap();
+            let manager = BrowserManager::connect_auto_from_sources(
+                vec![candidate],
+                &[],
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("discovery must find the current path on a dynamic profile port");
+            let requests = server.requests();
+            let paths: Vec<_> = requests.iter().map(|r| r.path.as_str()).collect();
+            let mut expected = vec!["/json/version", "/devtools/browser/current"];
+            if !path.is_empty() {
+                expected.insert(0, path);
+            }
+            assert_eq!(paths, expected);
+            assert_eq!(manager.pages.len(), 1);
+            assert!(file.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_connect_does_not_retry_denied_profile_handshakes() {
+        use crate::native::test_wire::{spawn_http, HttpReply};
+        let server = spawn_http(|_| HttpReply::status("403 Forbidden", "")).await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("DevToolsActivePort");
+        std::fs::write(&file, format!("{}\n/devtools/browser/denied", server.port)).unwrap();
+        let candidate = AutoConnectCandidate::from_profile(dir.path()).unwrap();
+        let other = discovery_browser().await;
+        let result = BrowserManager::connect_auto_from_sources(
+            vec![candidate],
+            &[server.port, other.port],
+            Duration::from_secs(3),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(server.requests().len(), 1);
+        assert!(other.requests().is_empty());
+        assert!(file.exists());
+    }
+
+    #[tokio::test]
+    async fn auto_connect_stops_on_terminal_http_discovery_errors() {
+        use crate::native::test_wire::{spawn_http, HttpReply};
+        for (status, body) in [
+            (
+                "200 OK",
+                r#"{"webSocketDebuggerUrl":"http://localhost/wrong"}"#,
+            ),
+            ("401 Unauthorized", ""),
+            ("200 OK", "not JSON"),
+        ] {
+            let server = spawn_http(move |_| HttpReply::status(status, body)).await;
+            let other = discovery_browser().await;
+            let result = BrowserManager::connect_auto_from_sources(
+                vec![],
+                &[server.port, other.port],
+                Duration::from_secs(3),
+            )
+            .await;
+            let error = result
+                .err()
+                .expect("invalid discovery must stop auto-connect");
+            assert_ne!(error, NO_RUNNING_CHROME_ERROR);
+            assert_eq!(server.requests().len(), 1, "{error}");
+            assert!(other.requests().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_connect_skips_a_stalled_http_port_before_the_approval_deadline() {
+        use crate::native::test_wire::{spawn_http, HttpReply};
+        let slow = spawn_http(|_| HttpReply::Hang).await;
+        let browser = discovery_browser().await;
+        let manager = BrowserManager::connect_auto_from_sources(
+            vec![],
+            &[slow.port, browser.port],
+            Duration::from_secs(4),
+        )
+        .await
+        .expect("a slow HTTP port must leave time for the next browser");
+        assert_eq!(slow.requests().len(), 1);
+        assert_eq!(manager.pages.len(), 1);
+    }
+
     /// Answer CDP setup commands like a browser with one blank page, until the
     /// client closes the WebSocket.
     async fn serve_fake_browser(mut ws: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) {
@@ -6302,25 +6350,8 @@ mod tests {
 
         while let Some(Ok(WsMsg::Text(text))) = ws.next().await {
             let req: Value = serde_json::from_str(&text).unwrap();
-            let id = req.get("id").cloned().unwrap_or_else(|| json!(0));
-            let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-            let result = match method {
-                "Target.getTargets" => json!({
-                    "targetInfos": [{
-                        "targetId": "page-1",
-                        "type": "page",
-                        "title": "",
-                        "url": "about:blank",
-                        "attached": false
-                    }]
-                }),
-                "Target.attachToTarget" => json!({ "sessionId": "session-1" }),
-                _ => json!({}),
-            };
             if ws
-                .send(WsMsg::Text(
-                    json!({ "id": id, "result": result }).to_string(),
-                ))
+                .send(WsMsg::Text(fake_browser_reply(req).unwrap().to_string()))
                 .await
                 .is_err()
             {
@@ -6331,7 +6362,7 @@ mod tests {
 
     fn test_candidate(port: u16, path: &str) -> AutoConnectCandidate {
         AutoConnectCandidate {
-            ws_url: format!("ws://127.0.0.1:{}{}", port, path),
+            ws_url: Some(format!("ws://127.0.0.1:{}{}", port, path)),
             host: "127.0.0.1".to_string(),
             port,
             stale_devtools_file: None,
@@ -6399,13 +6430,52 @@ mod tests {
         let result =
             BrowserManager::connect_auto_from_sources(candidates, &[], Duration::from_millis(300))
                 .await;
-        assert!(result.is_err(), "stalled setup must time out");
+        let error = result.err().expect("stalled setup must time out");
+        assert_eq!(
+            crate::native::error_code::declared_code(&error),
+            Some("auto_connect_setup_timeout"),
+            "{error}"
+        );
+        assert_eq!(to_ai_friendly_error(&error), error);
 
         assert!(
             tokio::time::timeout(Duration::from_secs(2), closed_rx)
                 .await
                 .is_ok(),
             "the timed-out attempt must close its WebSocket"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn auto_connect_setup_uses_the_shared_deadline_not_the_command_timer() {
+        use futures_util::StreamExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let first = ws.next().await.unwrap().unwrap();
+            assert!(first.is_text());
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(31)).await;
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_secs(30)).await;
+            while ws.next().await.is_some() {}
+        });
+
+        let result = BrowserManager::connect_auto_from_sources(
+            vec![test_candidate(port, "/devtools/browser/stalled")],
+            &[],
+            Duration::from_secs(60),
+        )
+        .await;
+        let error = result.err().expect("stalled setup must time out");
+        assert_eq!(
+            crate::native::error_code::declared_code(&error),
+            Some("auto_connect_setup_timeout"),
+            "{error}"
         );
         server.abort();
     }
@@ -6589,7 +6659,8 @@ mod tests {
             Err(error) => error,
         };
         assert!(
-            error.contains(AUTO_CONNECT_OUT_OF_TIME_PREFIX),
+            crate::native::error_code::declared_code(&error)
+                == Some("auto_connect_discovery_timeout"),
             "unexpected error: {}",
             error
         );
@@ -6605,10 +6676,14 @@ mod tests {
     /// rewrite applied to every command error must not replace it.
     #[test]
     fn test_to_ai_friendly_error_keeps_auto_connect_approval_guidance() {
-        let approval = "Chrome is waiting for remote-debugging approval on 127.0.0.1:9222 \
-                        (timed out after 20000ms). Approve the prompt in Chrome and retry, \
-                        or increase `autoConnectTimeout`.";
-        assert_eq!(to_ai_friendly_error(approval), approval);
+        let approval = auto_connect_approval_error("127.0.0.1", 9222, Duration::from_secs(20));
+        let wrapped =
+            crate::native::error_code::wrap_preserving_code("Auto-launch failed", approval);
+        assert_eq!(
+            crate::native::error_code::declared_code(&wrapped),
+            Some("auto_connect_approval_timeout")
+        );
+        assert_eq!(to_ai_friendly_error(&wrapped), wrapped);
     }
 
     #[test]

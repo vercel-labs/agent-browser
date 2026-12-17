@@ -24,6 +24,12 @@ use super::types::{CdpCommand, CdpError, CdpEvent, CdpMessage};
 
 pub(crate) const DEFAULT_CDP_COMMAND_TIMEOUT_SECS: u64 = 30;
 
+tokio::task_local! {
+    /// Auto-connect wraps the entire CDP setup in one deadline. Its setup
+    /// commands must not race a second, shorter command timer.
+    pub(crate) static AUTO_CONNECT_SETUP: ();
+}
+
 /// Returns the timeout for a single CDP command, honoring the test-only
 /// `AGENT_BROWSER_TEST_CDP_TIMEOUT_MS` override when running tests.
 pub(crate) fn cdp_command_timeout() -> Duration {
@@ -690,6 +696,25 @@ impl Drop for PendingGuard {
     }
 }
 
+/// Only a missing path is safe to rediscover on the same live port. Preserve
+/// the handshake status until auto-connect has made that decision.
+#[derive(Debug)]
+pub(crate) enum WebSocketConnectError {
+    PathNotFound(String),
+    Unreachable(String),
+    Terminal(String),
+}
+
+impl WebSocketConnectError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::PathNotFound(message) | Self::Unreachable(message) | Self::Terminal(message) => {
+                message
+            }
+        }
+    }
+}
+
 fn cdp_websocket_connect_error(error: tokio_tungstenite::tungstenite::Error) -> String {
     if let tokio_tungstenite::tungstenite::Error::Http(response) = &error {
         if matches!(response.status().as_u16(), 401 | 403) {
@@ -729,18 +754,29 @@ impl CdpClient {
         headers: Option<Vec<(String, String)>>,
         trust: &crate::tls::TrustOptions,
     ) -> Result<Self, String> {
+        Self::connect_classified(url, headers, trust)
+            .await
+            .map_err(WebSocketConnectError::into_message)
+    }
+
+    pub(crate) async fn connect_classified(
+        url: &str,
+        headers: Option<Vec<(String, String)>>,
+        trust: &crate::tls::TrustOptions,
+    ) -> Result<Self, WebSocketConnectError> {
         let normalized_url = normalize_websocket_root_path(url);
         let request = crate::native::connect::Endpoint::websocket_request(
             &normalized_url,
             headers.as_deref().unwrap_or_default(),
-        )?;
+        )
+        .map_err(WebSocketConnectError::Terminal)?;
 
         let ws_config = crate::native::connect::websocket_config();
 
         let connector = if url::Url::parse(&normalized_url)
             .is_ok_and(|parsed| parsed.scheme().eq_ignore_ascii_case("wss"))
         {
-            crate::tls::tungstenite_connector(trust)?
+            crate::tls::tungstenite_connector(trust).map_err(WebSocketConnectError::Terminal)?
         } else {
             None
         };
@@ -752,17 +788,27 @@ impl CdpClient {
         request: Request<()>,
         ws_config: WebSocketConfig,
         connector: Option<Connector>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, WebSocketConnectError> {
+        use tokio_tungstenite::tungstenite::Error;
+        use WebSocketConnectError::{PathNotFound, Terminal, Unreachable};
+
         let ws_stream = super::proxy::connect(request, Some(ws_config), connector)
             .await
             .map_err(|error| match error {
                 super::proxy::ConnectError::Routing(message) => {
-                    format!("CDP WebSocket connect failed: {message}")
+                    Terminal(format!("CDP WebSocket connect failed: {message}"))
                 }
-                super::proxy::ConnectError::Handshake(error) => cdp_websocket_connect_error(*error),
+                super::proxy::ConnectError::Handshake(error) => {
+                    let classify = match &*error {
+                        Error::Http(response) if response.status().as_u16() == 404 => PathNotFound,
+                        Error::Io(_) | Error::Protocol(_) | Error::ConnectionClosed => Unreachable,
+                        _ => Terminal,
+                    };
+                    classify(cdp_websocket_connect_error(*error))
+                }
             })?;
 
-        Self::from_stream(ws_stream)
+        Self::from_stream(ws_stream).map_err(Terminal)
     }
 
     /// Creates a client from an already connected WebSocket.
@@ -1381,7 +1427,12 @@ impl CdpClient {
             }
         } else {
             let rx = command_rx.take().expect("command response waiter");
-            match tokio::time::timeout(cdp_command_timeout(), rx).await {
+            let reply = if AUTO_CONNECT_SETUP.try_with(|_| ()).is_ok() {
+                Ok(rx.await)
+            } else {
+                tokio::time::timeout(cdp_command_timeout(), rx).await
+            };
+            match reply {
                 Ok(Ok(resp)) => {
                     guard.done = true;
                     resp

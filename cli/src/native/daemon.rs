@@ -753,7 +753,24 @@ async fn handle_connection<S>(
 
                 let response = {
                     let mut s = state.lock().await;
-                    let response = execute_command(&cmd, &mut s).await;
+                    let mut response = execute_command(&cmd, &mut s).await;
+                    // Publish the parked work before a client can confirm it,
+                    // including a second prompt nested in a replay.
+                    if let Some(pending) = s.pending_confirmation.as_ref().filter(|_| {
+                        response
+                            .get("data")
+                            .and_then(crate::confirmation_prompt_from_data)
+                            .is_some()
+                    }) {
+                        if let Err(error) =
+                            crate::connection::record_confirmation_work(&s.session_id, &pending.cmd)
+                        {
+                            // The client cannot safely size a replay. Do not
+                            // leave a command waiting for an unseen prompt.
+                            s.pending_confirmation = None;
+                            response = serde_json::json!({"id": cmd["id"], "success": false, "error": error});
+                        }
+                    }
                     // Refresh while the state lock is still held. An idle
                     // timer waiting on this command will observe the updated
                     // clock as soon as it acquires the lock.

@@ -45,6 +45,64 @@ fn run(command: &mut Command, input: &str) -> Output {
         })
 }
 
+#[test]
+fn cli_and_mcp_reject_invalid_auto_connect_timeouts_before_dispatch() {
+    let home = tempfile::tempdir().unwrap();
+    let config_dir = home.path().join(".agent-browser");
+    std::fs::create_dir(&config_dir).unwrap();
+    let config = config_dir.join("config.json");
+    for args in [&["session", "list"][..], &["mcp"][..]] {
+        std::fs::write(&config, r#"{"autoConnectTimeout":12000}"#).unwrap();
+        for value in ["0", "invalid"] {
+            let output = run(
+                command(&home)
+                    .args(args)
+                    .env("AGENT_BROWSER_AUTO_CONNECT_TIMEOUT", value),
+                "",
+            );
+            assert!(!output.status.success(), "{args:?} accepted {value}");
+            let error = String::from_utf8(output.stderr).unwrap();
+            assert!(
+                error.contains("AGENT_BROWSER_AUTO_CONNECT_TIMEOUT") && error.contains(value),
+                "{error}"
+            );
+        }
+
+        for content in [
+            r#"{"autoConnectTimeout":null}"#,
+            r#"{"autoConnectTimeout":0}"#,
+            r#"{"autoConnectTimeout":}"#,
+            r#"{"autoConnectTimeout":0,"autoConnectTimeout":12000}"#,
+            r#"{"autoConnectTimeout":12000,"headed":"bad"}"#,
+        ] {
+            std::fs::write(&config, content).unwrap();
+            let output = run(command(&home).args(args), "");
+            assert!(!output.status.success(), "{args:?} accepted {content}");
+            let error = String::from_utf8(output.stderr).unwrap();
+            assert!(error.contains("autoConnectTimeout"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn unreadable_automatic_config_does_not_block_help_or_cleanup() {
+    let home = tempfile::tempdir().unwrap();
+    let project = home.path().join("agent-browser.json");
+    std::fs::create_dir(&project).unwrap();
+    for args in [&["--help"][..], &["session", "list"][..]] {
+        let output = run(command(&home).args(args), "");
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    }
+    std::fs::create_dir_all(home.path().join(".agent-browser/config.json")).unwrap();
+    let output = run(command(&home).arg("close"), "");
+    assert!(output.status.success(), "{output:?}");
+    let explicit = run(
+        command(&home).args(["--config", "agent-browser.json", "--help"]),
+        "",
+    );
+    assert!(!explicit.status.success());
+}
+
 fn mcp_call(args: &[&str], stdin: Option<&str>) -> (i32, Value) {
     let home = tempfile::tempdir().unwrap();
     let output = run(

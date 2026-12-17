@@ -9,7 +9,7 @@ use crate::native::browser_process::{self, ChildOutput, LaunchFailure};
 use crate::native::connect::{format_transport_error, is_tls_failure, read_bounded_body};
 
 /// Default timeout for CDP discovery HTTP requests.
-const DEFAULT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const DEFAULT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Largest discovery response body that is read before failing.
 const MAX_DISCOVERY_BODY: usize = 2 * 1024 * 1024;
@@ -128,30 +128,6 @@ pub async fn discover_cdp_url_with_timeout(
     .await
 }
 
-/// Discover a CDP WebSocket URL using HTTP endpoints only, falling back to the
-/// generic `/devtools/browser` URL without probing it.
-///
-/// This avoids opening a throwaway WebSocket when the caller intends to keep
-/// the first WebSocket connection, which matters for Chrome approval prompts.
-pub async fn discover_cdp_url_http_with_timeout(
-    host: &str,
-    port: u16,
-    query: Option<&str>,
-    timeout: Duration,
-) -> Result<String, String> {
-    discover(
-        host,
-        port,
-        query,
-        timeout,
-        &[],
-        false,
-        &crate::tls::TrustOptions::default(),
-        false,
-    )
-    .await
-}
-
 /// HTTP and WebSocket schemes for discovery. `secure` preserves the
 /// encryption of the user-supplied CDP URL.
 fn discovery_schemes(secure: bool) -> (&'static str, &'static str) {
@@ -185,8 +161,8 @@ async fn discover(
                 host, port
             )
         }
-        Err(e) if is_terminal_error(&e) => return Err(e),
-        Err(e) => e,
+        Err(HttpDiscoveryError::Terminal(e)) => return Err(e),
+        Err(HttpDiscoveryError::Unavailable(e)) => e,
     };
 
     // Fallback: /json/list (returns target list; look for the browser target)
@@ -195,8 +171,8 @@ async fn discover(
             let pinned = rewrite_ws_host(&ws_url, host, port, secure)?;
             return Ok(append_query(&pinned, query));
         }
-        Err(e) if is_terminal_error(&e) => return Err(e),
-        Err(e) => e,
+        Err(HttpDiscoveryError::Terminal(e)) => return Err(e),
+        Err(HttpDiscoveryError::Unavailable(e)) => e,
     };
 
     if !probe_fallback {
@@ -232,6 +208,20 @@ fn bracket_ipv6(host: &str) -> String {
     }
 }
 
+/// Only unavailable endpoints permit trying another discovery method.
+/// Invalid replies and local configuration errors must reach the caller.
+#[derive(Debug)]
+enum HttpDiscoveryError {
+    Unavailable(String),
+    Terminal(String),
+}
+
+impl From<String> for HttpDiscoveryError {
+    fn from(message: String) -> Self {
+        Self::Terminal(message)
+    }
+}
+
 /// Fetch `/json/version` from the given host:port and parse the response.
 async fn fetch_cdp_info(
     host: &str,
@@ -240,7 +230,7 @@ async fn fetch_cdp_info(
     headers: &[(String, String)],
     secure: bool,
     trust: &crate::tls::TrustOptions,
-) -> Result<BrowserVersionInfo, String> {
+) -> Result<BrowserVersionInfo, HttpDiscoveryError> {
     let (http_scheme, _) = discovery_schemes(secure);
     let url = format!(
         "{}://{}:{}/json/version",
@@ -251,9 +241,12 @@ async fn fetch_cdp_info(
 
     let body = tokio::time::timeout(timeout, reqwest_get_string(&url, headers, trust))
         .await
-        .map_err(|_| format!("Timeout connecting to CDP at {}:{}", host, port))??;
+        .map_err(|_| {
+            HttpDiscoveryError::Unavailable(format!("Timeout connecting to CDP at {host}:{port}"))
+        })??;
 
-    serde_json::from_str(&body).map_err(|e| format!("Invalid /json/version response: {}", e))
+    serde_json::from_str(&body)
+        .map_err(|e| HttpDiscoveryError::Terminal(format!("Invalid /json/version response: {e}")))
 }
 
 /// Rewrites a discovered WebSocket URL onto the target host, port, and scheme
@@ -332,7 +325,7 @@ async fn fetch_cdp_list(
     headers: &[(String, String)],
     secure: bool,
     trust: &crate::tls::TrustOptions,
-) -> Result<String, String> {
+) -> Result<String, HttpDiscoveryError> {
     let (http_scheme, _) = discovery_schemes(secure);
     let url = format!(
         "{}://{}:{}/json/list",
@@ -343,7 +336,11 @@ async fn fetch_cdp_list(
 
     let body = tokio::time::timeout(timeout, reqwest_get_string(&url, headers, trust))
         .await
-        .map_err(|_| format!("Timeout connecting to /json/list at {}:{}", host, port))??;
+        .map_err(|_| {
+            HttpDiscoveryError::Unavailable(format!(
+                "Timeout connecting to /json/list at {host}:{port}"
+            ))
+        })??;
 
     let targets: Vec<serde_json::Value> =
         serde_json::from_str(&body).map_err(|e| format!("Invalid /json/list response: {}", e))?;
@@ -355,11 +352,15 @@ async fn fetch_cdp_list(
 
     let target = browser_target.or_else(|| targets.first());
 
-    target
-        .and_then(|t| t.get("webSocketDebuggerUrl"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .ok_or_else(|| "No webSocketDebuggerUrl found in /json/list targets".to_string())
+    match target.and_then(|t| t.get("webSocketDebuggerUrl")) {
+        Some(serde_json::Value::String(url)) => Ok(url.clone()),
+        Some(_) => Err(HttpDiscoveryError::Terminal(
+            "Invalid /json/list response: webSocketDebuggerUrl must be a string".to_string(),
+        )),
+        None => Err(HttpDiscoveryError::Unavailable(
+            "No webSocketDebuggerUrl found in /json/list targets".to_string(),
+        )),
+    }
 }
 
 /// Discover a CDP endpoint by connecting directly to `ws://host:port/devtools/browser`
@@ -473,7 +474,7 @@ async fn reqwest_get_string(
     url: &str,
     headers: &[(String, String)],
     trust: &crate::tls::TrustOptions,
-) -> Result<String, String> {
+) -> Result<String, HttpDiscoveryError> {
     reqwest_get_string_with_env(url, headers, trust, &super::proxy::ProcessEnv).await
 }
 
@@ -485,7 +486,7 @@ async fn reqwest_get_string_with_env(
     headers: &[(String, String)],
     trust: &crate::tls::TrustOptions,
     env: &(impl super::proxy::ProxyEnv + ?Sized),
-) -> Result<String, String> {
+) -> Result<String, HttpDiscoveryError> {
     let builder = crate::tls::apply_to_reqwest(reqwest::Client::builder(), trust)?
         .redirect(reqwest::redirect::Policy::custom(discovery_redirect));
     let parsed = url::Url::parse(url).map_err(|e| format!("Invalid CDP URL {url}: {e}"))?;
@@ -497,23 +498,33 @@ async fn reqwest_get_string_with_env(
     }
     let resp = request.send().await.map_err(|error| {
         let formatted = format_transport_error(&error, DISCOVERY_TARGET);
-        if is_tls_failure(&formatted) {
-            formatted
+        if crate::native::connect::tls_cause(&error).is_some() {
+            HttpDiscoveryError::Terminal(formatted)
         } else if error.is_timeout() {
-            format!("Timeout connecting to CDP: {formatted}")
+            HttpDiscoveryError::Unavailable(format!("Timeout connecting to CDP: {formatted}"))
         } else {
-            format!("Failed to connect to CDP: {formatted}")
+            HttpDiscoveryError::Unavailable(format!("Failed to connect to CDP: {formatted}"))
         }
     })?;
     let status = resp.status().as_u16();
+    if matches!(status, 404 | 405 | 501) {
+        return Err(HttpDiscoveryError::Unavailable(format!(
+            "CDP discovery unavailable (HTTP {status})"
+        )));
+    }
     if matches!(status, 401 | 403) {
-        return Err(format!("CDP authentication failed (HTTP {status})"));
+        return Err(format!("CDP authentication failed (HTTP {status})").into());
     }
     if (300..400).contains(&status) {
-        return Err(format!("CDP discovery redirect refused (HTTP {status})"));
+        return Err(format!("CDP discovery redirect refused (HTTP {status})").into());
+    }
+    if !resp.status().is_success() {
+        return Err(format!("CDP discovery failed (HTTP {status})").into());
     }
     let body = read_bounded_body(resp, MAX_DISCOVERY_BODY, DISCOVERY_BODY_LABEL).await?;
-    String::from_utf8(body).map_err(|_| "CDP discovery response was not UTF-8".to_string())
+    String::from_utf8(body).map_err(|_| {
+        HttpDiscoveryError::Terminal("CDP discovery response was not UTF-8".to_string())
+    })
 }
 
 /// Keeps a discovery redirect only on the original origin and within the limit.
@@ -716,6 +727,9 @@ mod tests {
         .await
         .expect("the redirect target must never be dialled")
         .unwrap_err();
+        let HttpDiscoveryError::Terminal(error) = error else {
+            panic!("redirect must be terminal")
+        };
         assert!(error.contains("CDP discovery redirect refused"), "{error}");
         assert_eq!(
             server.requests().len(),
@@ -763,6 +777,32 @@ mod tests {
         assert_eq!(requests.len(), 2, "discovery made extra requests");
         assert_eq!(requests[0].path, "/json/version");
         assert_eq!(requests[1].path, "/json/list");
+    }
+
+    #[tokio::test]
+    async fn auto_connect_rejects_non_string_discovery_urls_without_upgrading() {
+        for value in ["123", "null"] {
+            for list in [true, false] {
+                let server = spawn_http(move |request| {
+                    let target = format!(r#"{{"type":"browser","webSocketDebuggerUrl":{value}}}"#);
+                    if !list {
+                        HttpReply::json(target)
+                    } else if request.path == "/json/version" {
+                        HttpReply::status("404 Not Found", "")
+                    } else {
+                        HttpReply::json(format!("[{target}]"))
+                    }
+                })
+                .await;
+                let result = super::super::chrome::auto_connect_port_url(
+                    server.port,
+                    tokio::time::Instant::now() + Duration::from_secs(3),
+                )
+                .await;
+                assert!(result.is_err(), "list={list} value={value}: {result:?}");
+                assert_eq!(server.requests().len(), if list { 2 } else { 1 });
+            }
+        }
     }
 
     #[tokio::test]
@@ -1118,6 +1158,9 @@ mod tests {
         )
         .await
         .unwrap_err();
+        let HttpDiscoveryError::Terminal(error) = error else {
+            panic!("unsupported proxy must be terminal")
+        };
         assert!(error.contains("SOCKS proxy"), "{error}");
         assert!(!error.contains("s3cret"), "{error}");
     }

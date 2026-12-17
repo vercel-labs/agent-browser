@@ -35,7 +35,7 @@
       },
       {
         "from": "--auto-connect           # Auto-discover and connect to running Chrome",
-        "to": "--auto-connect           # Auto-discover and connect to running Chrome\n--no-auto-connect        # Return an --auto-connect session to a local launch (overrides AGENT_BROWSER_AUTO_CONNECT)\n# autoConnectTimeout / AGENT_BROWSER_AUTO_CONNECT_TIMEOUT adjusts auto-connect discovery and approval wait for a connection attempt (default 20000ms when omitted, including implicit recovery); changing or omitting it reuses an existing daemon and browser connection"
+        "to": "--auto-connect           # Auto-discover and connect to running Chrome\n--no-auto-connect        # Return an --auto-connect session to a local launch (overrides AGENT_BROWSER_AUTO_CONNECT)\n# autoConnectTimeout / AGENT_BROWSER_AUTO_CONNECT_TIMEOUT sets a positive integer timeout in ms for discovery, approval, and CDP setup (default 20000, including implicit recovery); changing or omitting it reuses the current connection"
       },
       {
         "from": "# Trust a CA for locally launched Chromium on Linux",
@@ -448,6 +448,22 @@
     ],
     "/cdp-mode": [
       {
+        "from": "Chrome 144+ shows a remote-debugging permission prompt on the first connection. Auto-connect waits up to 20 seconds for approval. If the prompt is still open after that, the command fails with a message asking you to approve it and retry, without opening a second prompt.",
+        "to": "Chrome 144+ can ask you to approve remote debugging. Auto-connect keeps the first connection and doesn't retry a pending or denied request. If the WebSocket opens but Chrome doesn't finish setting up CDP in time, the command reports a setup timeout instead of asking you to approve the connection again."
+      },
+      {
+        "from": "Reading Chrome's `DevToolsActivePort` file from the default user data directory and connecting to its WebSocket endpoint, then HTTP discovery (`/json/version`, `/json/list`) for older Chrome versions",
+        "to": "Reading Chrome's `DevToolsActivePort` file and connecting to the WebSocket path it lists. If the file contains only a port or Chrome returns HTTP 404 for the path, agent-browser checks `/json/version` and `/json/list` on that port."
+      },
+      {
+        "from": "Reading Chrome's DevToolsActivePort file from the default user data directory and connecting to its WebSocket endpoint, then HTTP discovery (/json/version, /json/list) for older Chrome versions",
+        "to": "Reading Chrome's DevToolsActivePort file and connecting to the WebSocket path it lists. If the file contains only a port or Chrome returns HTTP 404 for the path, agent-browser checks /json/version and /json/list on that port."
+      },
+      {
+        "from": "Falling back to probing common debugging ports (9222, 9229)",
+        "to": "Checking common debugging ports (9222, 9229) that it hasn't already tried."
+      },
+      {
         "from": "pass it once and later commands and daemon restarts keep the strict semantics.",
         "to": "pass it once and later commands keep the strict semantics. Daemon restarts keep the pin; an explicit close releases it so other sessions can take the tab, and the next pinned command pins again."
       },
@@ -775,8 +791,8 @@
   },
   "resources": {
     "/schema.json": {
-      "size": 10697,
-      "sha256": "4c0323b0c751a517a9d8aedbdcb469f7e699622835b704d4bfdb267e2d76d379"
+      "size": 10668,
+      "sha256": "dab85e6486b824b3a026e3d739bb4ffbc15a68385d14e4c04b76d203514aff28"
     }
   }
 }

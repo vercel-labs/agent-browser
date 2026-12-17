@@ -20,7 +20,14 @@ pub(crate) const ENGINE_CODES: [&str; 8] = [
     "action_unsupported",
 ];
 
-const SESSION_CODES: [&str; 3] = ["tab_gone", "page_wedged", "attach_required"];
+const SESSION_CODES: [&str; 6] = [
+    "tab_gone",
+    "page_wedged",
+    "attach_required",
+    "auto_connect_discovery_timeout",
+    "auto_connect_approval_timeout",
+    "auto_connect_setup_timeout",
+];
 
 /// The code an error declares with a `<code>: ` prefix and a message after it.
 pub(crate) fn declared_code(error: &str) -> Option<&'static str> {

@@ -4668,7 +4668,6 @@ fn dispatch_cdp_action<'a>(
             "auth_list" => handle_credentials_list().await,
             "auth_delete" => handle_credentials_delete(cmd).await,
             "auth_show" => handle_auth_show(cmd).await,
-            "confirm" => Box::pin(handle_confirm(cmd, state)).await,
             "deny" => handle_deny(cmd, state).await,
             "swipe" => handle_swipe(cmd, state).await,
             "device_list" => handle_device_list().await,
@@ -5260,6 +5259,12 @@ async fn execute_command_inner(
             return error_response(&id, &err);
         }
     }
+    // Reject an unusable auto-connect timeout before any setting, restore or
+    // launch takes effect, so no attempt runs on a zero or substituted budget.
+    let auto_connect_timeout = match auto_connect_timeout_from_command_or_env(cmd) {
+        Ok(timeout) => timeout,
+        Err(err) => return error_response(&id, &err),
+    };
     if let Some(mode @ ("instant" | "smooth" | "human")) =
         cmd.get("defaultInputMode").and_then(Value::as_str)
     {
@@ -5768,7 +5773,7 @@ async fn execute_command_inner(
                 cmd,
                 strict_state,
                 prepared.take(),
-                auto_connect_timeout_from_command_or_env(cmd),
+                auto_connect_timeout,
             ))
             .await;
             let launched = match launched {
@@ -5957,6 +5962,9 @@ async fn execute_command_inner(
                 .await),
             }
         }
+        // A replay recursively dispatches the parked command. Keep the
+        // large CDP dispatch frame off the stack until the replay needs it.
+        "confirm" => Box::pin(handle_confirm(dispatch_cmd, state)).await,
         _ => dispatch_cdp_action(action, dispatch_cmd, state, run_flow.take()).await,
     };
     if let Some((_, temp_ref)) = located {
@@ -6289,28 +6297,24 @@ async fn apply_tab_binding_on_attach_or_rollback(state: &mut DaemonState) -> Res
 // Auto-launch
 // ---------------------------------------------------------------------------
 
-fn auto_connect_timeout_from_ms(ms: Option<u64>) -> tokio::time::Duration {
-    tokio::time::Duration::from_millis(ms.unwrap_or(DEFAULT_AUTO_CONNECT_TIMEOUT_MS))
+/// The daemon's spawn-time auto-connect budget: its environment, or the
+/// default when unset. A zero or malformed value is an error, not the default.
+fn auto_connect_timeout_from_env() -> Result<tokio::time::Duration, String> {
+    let ms = crate::flags::auto_connect_timeout_from_env()?;
+    Ok(tokio::time::Duration::from_millis(
+        ms.unwrap_or(DEFAULT_AUTO_CONNECT_TIMEOUT_MS),
+    ))
 }
 
-fn auto_connect_timeout_from_env() -> tokio::time::Duration {
-    auto_connect_timeout_from_ms(
-        env::var("AGENT_BROWSER_AUTO_CONNECT_TIMEOUT")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok()),
-    )
-}
-
-fn auto_connect_timeout_from_command_or_env(cmd: &Value) -> tokio::time::Duration {
-    auto_connect_timeout_from_ms(
-        cmd.get("autoConnectTimeout")
-            .and_then(|v| v.as_u64())
-            .or_else(|| {
-                env::var("AGENT_BROWSER_AUTO_CONNECT_TIMEOUT")
-                    .ok()
-                    .and_then(|s| s.parse::<u64>().ok())
-            }),
-    )
+/// The command's `autoConnectTimeout` when it carries one, else the daemon's
+/// environment or default. A present value must be a positive integer; it never
+/// falls back to the environment.
+fn auto_connect_timeout_from_command_or_env(cmd: &Value) -> Result<tokio::time::Duration, String> {
+    match cmd.get(crate::flags::AUTO_CONNECT_TIMEOUT_KEY) {
+        Some(value) => crate::flags::auto_connect_timeout_from_json(value, "the command")
+            .map(tokio::time::Duration::from_millis),
+        None => auto_connect_timeout_from_env(),
+    }
 }
 
 /// Open a fresh tab so auto-connect navigations don't hijack the user's
@@ -7434,7 +7438,7 @@ async fn auto_launch(
         &Value::Null,
         false,
         None,
-        auto_connect_timeout_from_env(),
+        auto_connect_timeout_from_env()?,
     )
     .await
 }
@@ -10732,6 +10736,7 @@ async fn handle_launch_inner_prepared(
         .map(String::from)
         .or_else(|| state.settings.engine());
     let patch = launch_envelope_patch(cmd, engine.as_deref())?;
+    let auto_connect_timeout = auto_connect_timeout_from_command_or_env(cmd)?;
     let had_browser_before_launch = has_active_browser_session(state);
     let (mut prepared, mut outcome, planned_relaunched) = match request {
         LaunchRequest::Planned {
@@ -10780,7 +10785,7 @@ async fn handle_launch_inner_prepared(
         cmd,
         strict_state,
         prepared,
-        auto_connect_timeout_from_command_or_env(cmd),
+        auto_connect_timeout,
     )
     .await
     {
@@ -18520,8 +18525,11 @@ async fn handle_flow_run_inner(
     }
     let client = super::flow::http_client(filter.clone(), &flow).await?;
     let results = {
-        let mut wiring = FlowWiring::new(state, &allow);
-        wiring.auto_connect_timeout = auto_connect_timeout_from_command_or_env(cmd);
+        let wiring = FlowWiring::new(
+            state,
+            &allow,
+            auto_connect_timeout_from_command_or_env(cmd)?,
+        );
         let mut senders = DaemonSenders {
             wiring,
             client,
@@ -18794,14 +18802,18 @@ struct FlowWiring<'a> {
 }
 
 impl<'a> FlowWiring<'a> {
-    fn new(state: &'a mut DaemonState, allow: &'a super::flow::AllowWrite) -> Self {
+    fn new(
+        state: &'a mut DaemonState,
+        allow: &'a super::flow::AllowWrite,
+        auto_connect_timeout: tokio::time::Duration,
+    ) -> Self {
         FlowWiring {
             state,
             allow,
             started_har: false,
             restore_content: None,
             mark: 0,
-            auto_connect_timeout: auto_connect_timeout_from_env(),
+            auto_connect_timeout,
         }
     }
 }
@@ -23263,7 +23275,11 @@ pub(crate) mod tests {
         state.har_recording = true;
         state.har_content_mode = HarContentMode::None;
         let allow = crate::native::flow::AllowWrite::default();
-        let mut wiring = FlowWiring::new(&mut state, &allow);
+        let mut wiring = FlowWiring::new(
+            &mut state,
+            &allow,
+            tokio::time::Duration::from_millis(DEFAULT_AUTO_CONNECT_TIMEOUT_MS),
+        );
         wiring.begin_capture().await.unwrap();
         assert_eq!(
             wiring.state.har_content_mode,
@@ -23308,7 +23324,11 @@ pub(crate) mod tests {
         state.har_content_mode = HarContentMode::None;
         state.har_entries.push(entry("before", None));
         let allow = crate::native::flow::AllowWrite::default();
-        let mut wiring = FlowWiring::new(&mut state, &allow);
+        let mut wiring = FlowWiring::new(
+            &mut state,
+            &allow,
+            tokio::time::Duration::from_millis(DEFAULT_AUTO_CONNECT_TIMEOUT_MS),
+        );
         let mark = wiring.begin_capture().await.unwrap();
         // A body fetched while the replay ran, for a request that began earlier.
         wiring.state.har_entries[0].response_body = Some("{}".to_string());
@@ -32748,7 +32768,7 @@ pub(crate) mod tests {
         assert_eq!(changed["script"], "1");
         assert_eq!(
             auto_connect_timeout_from_command_or_env(&changed),
-            tokio::time::Duration::from_millis(180)
+            Ok(tokio::time::Duration::from_millis(180))
         );
 
         // A confirmation without the field (a client that does not send it)
@@ -32760,7 +32780,9 @@ pub(crate) mod tests {
         assert!(omitted.get("autoConnectTimeout").is_none());
         assert_eq!(
             auto_connect_timeout_from_command_or_env(&omitted),
-            tokio::time::Duration::from_millis(DEFAULT_AUTO_CONNECT_TIMEOUT_MS)
+            Ok(tokio::time::Duration::from_millis(
+                DEFAULT_AUTO_CONNECT_TIMEOUT_MS
+            ))
         );
     }
 
@@ -32768,7 +32790,7 @@ pub(crate) mod tests {
     async fn test_auto_launch_wrapper_does_not_inline_the_launch_future() {
         let (_env, mut state) = isolated_state();
         let cmd = Value::Null;
-        let timeout = auto_connect_timeout_from_env();
+        let timeout = tokio::time::Duration::from_millis(DEFAULT_AUTO_CONNECT_TIMEOUT_MS);
         let inner = std::mem::size_of_val(&auto_launch_with_settings(
             &mut state,
             Vec::new(),
@@ -38558,7 +38580,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
 
         assert_eq!(
             auto_connect_timeout_from_env(),
-            tokio::time::Duration::from_millis(12_000)
+            Ok(tokio::time::Duration::from_millis(12_000))
         );
     }
 
@@ -38570,8 +38592,43 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
 
         assert_eq!(
             auto_connect_timeout_from_command_or_env(&cmd),
-            tokio::time::Duration::from_millis(25_000)
+            Ok(tokio::time::Duration::from_millis(25_000))
         );
+    }
+
+    /// The daemon rejects a zero or malformed command `autoConnectTimeout`
+    /// instead of falling back to its environment or the default.
+    #[test]
+    fn test_auto_connect_timeout_rejects_zero_or_malformed_command_value() {
+        let env = EnvGuard::new(&["AGENT_BROWSER_AUTO_CONNECT_TIMEOUT"]);
+        env.set("AGENT_BROWSER_AUTO_CONNECT_TIMEOUT", "12000");
+        for value in [json!(0), json!(-1), json!(1.5), json!("20000"), json!(null)] {
+            let cmd = json!({ "autoConnectTimeout": value.clone() });
+            let error = auto_connect_timeout_from_command_or_env(&cmd).unwrap_err();
+            assert!(error.contains("autoConnectTimeout"), "{error}");
+            assert!(error.contains(&value.to_string()), "{error}");
+        }
+    }
+
+    /// A command with an unusable timeout fails before it launches or
+    /// changes anything, with the error naming the setting.
+    #[tokio::test]
+    async fn test_execute_command_rejects_zero_auto_connect_timeout_before_launch() {
+        let env = EnvGuard::new(&["AGENT_BROWSER_CDP", "AGENT_BROWSER_AUTO_CONNECT_TIMEOUT"]);
+        env.remove("AGENT_BROWSER_CDP");
+        env.remove("AGENT_BROWSER_AUTO_CONNECT_TIMEOUT");
+        let mut state = DaemonState::new();
+        let cmd = json!({
+            "action": "navigate",
+            "id": "t-1",
+            "url": "about:blank",
+            "autoConnectTimeout": 0,
+        });
+        let result = execute_command(&cmd, &mut state).await;
+        assert_eq!(result["success"], false);
+        let error = result["error"].as_str().unwrap();
+        assert!(error.contains("autoConnectTimeout"), "{error}");
+        assert!(state.browser.is_none());
     }
 
     #[test]
@@ -38581,7 +38638,9 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
 
         assert_eq!(
             auto_connect_timeout_from_env(),
-            tokio::time::Duration::from_millis(DEFAULT_AUTO_CONNECT_TIMEOUT_MS)
+            Ok(tokio::time::Duration::from_millis(
+                DEFAULT_AUTO_CONNECT_TIMEOUT_MS
+            ))
         );
     }
 

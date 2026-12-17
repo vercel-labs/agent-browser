@@ -30,10 +30,7 @@ const INVALID_OBSERVE_VALUE: &str = "Invalid --observe value: use --observe or -
 /// fail; dropping the file would run the session without it.
 const SECURITY_CONFIG_KEYS: &[&str] = &["allowedDomains", "actionPolicy", "confirmActions"];
 
-/// Fails when a config file tries to set a security key and cannot: the value
-/// is unusable, or another field makes the whole file unreadable.
-fn check_security_config(path: &Path) -> Result<(), String> {
-    let result = check_security_config_inner(path);
+fn security_config_result(result: Result<(), String>) -> Result<(), String> {
     match result {
         Err(error) if LENIENT_SECURITY_CONFIG.load(std::sync::atomic::Ordering::Relaxed) => {
             eprintln!("{} {}", color::warning_indicator(), error);
@@ -111,26 +108,53 @@ fn decode_unicode_escapes(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-fn check_security_config_inner(path: &Path) -> Result<(), String> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("cannot read config {}: {}", path.display(), e)),
-    };
-    let decoded = decode_unicode_escapes(&bytes);
-    let mentions_security = SECURITY_CONFIG_KEYS
-        .iter()
-        .any(|k| decoded.windows(k.len()).any(|w| w == k.as_bytes()));
-    let object = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+/// Inspect the same bytes we deserialize. Security settings retain their
+/// existing leniency for non-browser commands; explicit timeouts must always
+/// be positive integers, including in files used to start the MCP server.
+fn check_trusted_config(
+    path: &Path,
+    bytes: &[u8],
+    parse_error: Option<&serde_json::Error>,
+) -> Result<(), String> {
+    let object = match serde_json::from_slice::<serde_json::Value>(bytes) {
         Ok(serde_json::Value::Object(object)) => object,
-        Ok(_) | Err(_) if mentions_security => {
+        invalid => {
+            let decoded = decode_unicode_escapes(bytes);
+            let mentions = |key: &str| decoded.windows(key.len()).any(|w| w == key.as_bytes());
+            if mentions(AUTO_CONNECT_TIMEOUT_KEY) {
+                let reason = match invalid {
+                    Err(error) => error.to_string(),
+                    Ok(_) => "expected a JSON object".to_string(),
+                };
+                return Err(format!("failed to load config from {}: cannot read {AUTO_CONNECT_TIMEOUT_KEY}: {reason}", path.display()));
+            }
+            if SECURITY_CONFIG_KEYS.iter().any(|key| mentions(key)) {
+                return security_config_result(Err(format!(
+                    "invalid config file {}: not a valid JSON object; it mentions security settings, so it is not skipped",
+                    path.display()
+                )));
+            }
+            // The normal config parser below reports unrelated syntax errors.
+            return Ok(());
+        }
+    };
+    if let Some(value) = object.get(AUTO_CONNECT_TIMEOUT_KEY) {
+        auto_connect_timeout_from_json(value, &format!("config file {}", path.display()))?;
+        if let Some(error) = parse_error {
             return Err(format!(
-                "invalid config file {}: not a valid JSON object; it mentions security settings, so it is not skipped",
+                "failed to load config from {}: cannot apply {AUTO_CONNECT_TIMEOUT_KEY}: {error}",
                 path.display()
             ));
         }
-        _ => return Ok(()),
-    };
+    }
+    security_config_result(check_security_settings(path, parse_error, &object))
+}
+
+fn check_security_settings(
+    path: &Path,
+    parse_error: Option<&serde_json::Error>,
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
     if !SECURITY_CONFIG_KEYS.iter().any(|k| object.contains_key(*k)) {
         return Ok(());
     }
@@ -146,15 +170,13 @@ fn check_security_config_inner(path: &Path) -> Result<(), String> {
             ));
         }
     }
-    serde_json::from_slice::<Config>(&bytes)
-        .map(|_| ())
-        .map_err(|e| {
-            format!(
-                "invalid config file {}: {}; it sets security settings, so it is not skipped",
-                path.display(),
-                e
-            )
-        })
+    if let Some(error) = parse_error {
+        return Err(format!(
+            "invalid config file {}: {error}; it sets security settings, so it is not skipped",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Split `--args` into launch args. Newlines always separate args; commas separate
@@ -470,10 +492,25 @@ impl Config {
 }
 
 /// Read configuration, applying the preference allowlist to automatic project files.
-fn read_config_file(path: &Path, is_auto_project_config: bool) -> Option<Config> {
-    let content = fs::read_to_string(path).ok()?;
+fn read_config_file(path: &Path, is_auto_project_config: bool) -> Result<Option<Config>, String> {
+    let content = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        // An automatic project file is optional and cannot supply this
+        // setting. An unreadable user file still blocks browser commands,
+        // but must not prevent help or cleanup. Explicit config requires
+        // Some(config) at the call site even for those commands.
+        Err(_) if is_auto_project_config => return Ok(None),
+        Err(error) => {
+            security_config_result(Err(format!(
+                "cannot read config {}: {error}",
+                path.display()
+            )))?;
+            return Ok(None);
+        }
+    };
     let parsed = if is_auto_project_config {
-        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&content).and_then(
+        serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&content).and_then(
             |mut object| {
                 let mut ignored = 0;
                 object.retain(|key, value| {
@@ -497,7 +534,9 @@ fn read_config_file(path: &Path, is_auto_project_config: bool) -> Option<Config>
             },
         )
     } else {
-        serde_json::from_str::<Config>(&content)
+        let parsed = serde_json::from_slice::<Config>(&content);
+        check_trusted_config(path, &content, parsed.as_ref().err())?;
+        parsed
     };
     match parsed {
         Ok(mut config) => {
@@ -505,7 +544,7 @@ fn read_config_file(path: &Path, is_auto_project_config: bool) -> Option<Config>
                 config.idle_timeout.take(),
                 &format!("config file {}", path.display()),
             );
-            Some(config)
+            Ok(Some(config))
         }
         Err(e) => {
             if is_auto_project_config {
@@ -522,7 +561,7 @@ fn read_config_file(path: &Path, is_auto_project_config: bool) -> Option<Config>
                     e
                 );
             }
-            None
+            Ok(None)
         }
     }
 }
@@ -655,8 +694,75 @@ pub(crate) fn extract_config_path(args: &[String]) -> Option<Option<String>> {
     None
 }
 
+/// Environment variable that sets the auto-connect timeout in milliseconds.
+pub(crate) const AUTO_CONNECT_TIMEOUT_ENV: &str = "AGENT_BROWSER_AUTO_CONNECT_TIMEOUT";
+
+/// Config and daemon command key that sets the auto-connect timeout in milliseconds.
+pub(crate) const AUTO_CONNECT_TIMEOUT_KEY: &str = "autoConnectTimeout";
+
+/// What every auto-connect timeout source must hold. Zero would end discovery
+/// and the remote-debugging approval wait before either could succeed.
+const AUTO_CONNECT_TIMEOUT_EXPECTED: &str = "expected a positive whole number of milliseconds";
+
+/// Reads `AGENT_BROWSER_AUTO_CONNECT_TIMEOUT`: `None` when unset, an error
+/// naming the variable and its value when it is not a positive integer.
+pub(crate) fn auto_connect_timeout_from_env() -> Result<Option<u64>, String> {
+    auto_connect_timeout_from_env_value(env::var(AUTO_CONNECT_TIMEOUT_ENV))
+}
+
+/// The parsing behind `auto_connect_timeout_from_env`, given the variable as
+/// `env::var` returns it.
+fn auto_connect_timeout_from_env_value(
+    value: Result<String, env::VarError>,
+) -> Result<Option<u64>, String> {
+    let raw = match value {
+        Ok(raw) => raw,
+        Err(env::VarError::NotPresent) => return Ok(None),
+        Err(env::VarError::NotUnicode(raw)) => raw.to_string_lossy().into_owned(),
+    };
+    match raw.parse::<u64>() {
+        Ok(ms) if ms > 0 => Ok(Some(ms)),
+        _ => Err(format!(
+            "invalid {} value {:?}: {}",
+            AUTO_CONNECT_TIMEOUT_ENV, raw, AUTO_CONNECT_TIMEOUT_EXPECTED
+        )),
+    }
+}
+
+/// Reads an `autoConnectTimeout` JSON value from `source` (a config file or a
+/// daemon command), failing with the key, the value and the source unless it
+/// is a positive integer.
+pub(crate) fn auto_connect_timeout_from_json(
+    value: &serde_json::Value,
+    source: &str,
+) -> Result<u64, String> {
+    match value.as_u64() {
+        Some(ms) if ms > 0 => Ok(ms),
+        _ => Err(format!(
+            "invalid {} value {} in {}: {}",
+            AUTO_CONNECT_TIMEOUT_KEY, value, source, AUTO_CONNECT_TIMEOUT_EXPECTED
+        )),
+    }
+}
+
 /// Load trusted configuration and allowed preferences from the automatic project file.
 pub fn load_config(args: &[String]) -> Result<Config, String> {
+    let user_config_path = std::env::home_dir().map(|d| d.join(CONFIG_DIR).join(CONFIG_FILENAME));
+    load_config_from(
+        args,
+        user_config_path.as_deref(),
+        Path::new(PROJECT_CONFIG_FILENAME),
+    )
+}
+
+/// `load_config` with the trusted user file and the automatic project file at
+/// the given paths, so tests can load real files without changing the
+/// process-wide HOME or working directory that concurrent tests read.
+fn load_config_from(
+    args: &[String],
+    user_config_path: Option<&Path>,
+    project_config: &Path,
+) -> Result<Config, String> {
     let explicit = extract_config_path(args)
         .map(|p| ("--config", p))
         .or_else(|| {
@@ -671,20 +777,15 @@ pub fn load_config(args: &[String]) -> Result<Config, String> {
         if !path.exists() {
             return Err(format!("config file not found: {}", path_str));
         }
-        check_security_config(&path)?;
-        return read_config_file(&path, false)
+        return read_config_file(&path, false)?
             .ok_or_else(|| format!("failed to load config from {}", path_str));
     }
 
-    let user_config_path = std::env::home_dir().map(|d| d.join(CONFIG_DIR).join(CONFIG_FILENAME));
-    if let Some(path) = user_config_path.as_deref() {
-        check_security_config(path)?;
-    }
-    let user_config = user_config_path
-        .and_then(|p| read_config_file(&p, false))
-        .unwrap_or_default();
-
-    let project_config = read_config_file(Path::new(PROJECT_CONFIG_FILENAME), true);
+    let user_config = match user_config_path {
+        Some(path) => read_config_file(path, false)?.unwrap_or_default(),
+        None => Config::default(),
+    };
+    let project_config = read_config_file(project_config, true)?;
 
     Ok(match project_config {
         Some(project) => user_config.merge(project),
@@ -934,8 +1035,11 @@ pub fn parse_flags(args: &[String]) -> Flags {
 
 /// Parse flags and return errors when the selected config cannot be loaded.
 pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
-    let config = load_config(args)?;
+    try_parse_flags_with_config(args, load_config(args)?)
+}
 
+/// Parse flags over an already loaded config: flags over environment over config.
+fn try_parse_flags_with_config(args: &[String], config: Config) -> Result<Flags, String> {
     let extensions_env = env::var("AGENT_BROWSER_EXTENSIONS")
         .ok()
         .map(|s| {
@@ -1094,10 +1198,7 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         auto_connect: env_var_is_truthy("AGENT_BROWSER_AUTO_CONNECT")
             || config.auto_connect.unwrap_or(false),
         pin_tab: env_var_is_truthy("AGENT_BROWSER_PIN_TAB") || config.pin_tab.unwrap_or(false),
-        auto_connect_timeout: env::var("AGENT_BROWSER_AUTO_CONNECT_TIMEOUT")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .or(config.auto_connect_timeout),
+        auto_connect_timeout: auto_connect_timeout_from_env()?.or(config.auto_connect_timeout),
         session_name: env::var("AGENT_BROWSER_SESSION_NAME")
             .ok()
             .or(config.session_name),
@@ -2584,11 +2685,11 @@ mod tests {
         let path = dir.path().join("config.json");
 
         fs::write(&path, r#"{"maxSessions": 3, "maxOutput": 10}"#).unwrap();
-        let config = read_config_file(&path, false).unwrap();
+        let config = read_config_file(&path, false).unwrap().unwrap();
         assert_eq!(config.max_sessions, Some(3));
 
         fs::write(&path, r#"{"maxSessions": "abc", "maxOutput": 10}"#).unwrap();
-        let config = read_config_file(&path, false).unwrap();
+        let config = read_config_file(&path, false).unwrap().unwrap();
         assert_eq!(config.max_sessions, None);
         assert_eq!(
             config.max_output,
@@ -2597,7 +2698,13 @@ mod tests {
         );
 
         fs::write(&path, r#"{"maxSessions": -1}"#).unwrap();
-        assert_eq!(read_config_file(&path, false).unwrap().max_sessions, None);
+        assert_eq!(
+            read_config_file(&path, false)
+                .unwrap()
+                .unwrap()
+                .max_sessions,
+            None
+        );
     }
 
     #[test]
@@ -2606,7 +2713,7 @@ mod tests {
         let path = dir.path().join(PROJECT_CONFIG_FILENAME);
         fs::write(&path, r#"{"maxSessions": 2, "maxOutput": 100}"#).unwrap();
 
-        let project = read_config_file(&path, true).unwrap();
+        let project = read_config_file(&path, true).unwrap().unwrap();
 
         assert_eq!(project.max_sessions, None);
         assert_eq!(project.max_output, Some(100));
@@ -2853,7 +2960,7 @@ mod tests {
         )
         .unwrap();
 
-        let project = read_config_file(&config_path, true).unwrap();
+        let project = read_config_file(&config_path, true).unwrap().unwrap();
         assert_eq!(project.headed, Some(false));
         assert_eq!(project.json, Some(true));
         assert_eq!(project.debug, Some(true));
@@ -2877,7 +2984,7 @@ mod tests {
         assert!(project.allowed_domains.is_none());
         assert!(project.clear_ca_cert.is_none());
 
-        let mut user = read_config_file(&config_path, false).unwrap();
+        let mut user = read_config_file(&config_path, false).unwrap().unwrap();
         assert_eq!(user.session.as_deref(), Some("test-session"));
         assert_eq!(user.extensions, Some(vec!["/test/extension".to_string()]));
         assert_eq!(user.profile.as_deref(), Some("/test/profile"));
@@ -2936,7 +3043,7 @@ mod tests {
                 serde_json::json!({"headed": true, key: {}}).to_string(),
             )
             .unwrap();
-            let config = read_config_file(&config_path, true).unwrap();
+            let config = read_config_file(&config_path, true).unwrap().unwrap();
             assert_eq!(config.headed, Some(true), "{key}");
         }
     }
@@ -2963,7 +3070,7 @@ mod tests {
         let mut f = fs::File::create(&config_path).unwrap();
         writeln!(f, r#"{{"headed": true, "proxy": "http://test:1234"}}"#).unwrap();
 
-        let config = read_config_file(&config_path, false).unwrap();
+        let config = read_config_file(&config_path, false).unwrap().unwrap();
         assert_eq!(config.headed, Some(true));
         assert_eq!(config.proxy.as_deref(), Some("http://test:1234"));
 
@@ -2973,7 +3080,7 @@ mod tests {
 
     #[test]
     fn test_load_config_missing_file_returns_none() {
-        let result = read_config_file(Path::new("/nonexistent/agent-browser.json"), false);
+        let result = read_config_file(Path::new("/nonexistent/agent-browser.json"), false).unwrap();
         assert!(result.is_none());
     }
 
@@ -2987,7 +3094,9 @@ mod tests {
         writeln!(f, "{{not valid json}}").unwrap();
 
         for is_auto_project_config in [false, true] {
-            assert!(read_config_file(&config_path, is_auto_project_config).is_none());
+            assert!(read_config_file(&config_path, is_auto_project_config)
+                .unwrap()
+                .is_none());
         }
 
         let _ = fs::remove_file(&config_path);
@@ -3006,7 +3115,9 @@ mod tests {
         ] {
             fs::write(&config_path, content).unwrap();
             for is_auto_project_config in [false, true] {
-                assert!(read_config_file(&config_path, is_auto_project_config).is_none());
+                assert!(read_config_file(&config_path, is_auto_project_config)
+                    .unwrap()
+                    .is_none());
             }
         }
     }
@@ -3017,7 +3128,7 @@ mod tests {
         let config_path = dir.path().join(PROJECT_CONFIG_FILENAME);
         for content in ["[]", "[true]", "true", "1", r#""config""#] {
             fs::write(&config_path, content).unwrap();
-            assert!(read_config_file(&config_path, true).is_none());
+            assert!(read_config_file(&config_path, true).unwrap().is_none());
         }
     }
 
@@ -3032,7 +3143,9 @@ mod tests {
             )
             .unwrap();
             for is_auto_project_config in [false, true] {
-                let config = read_config_file(&config_path, is_auto_project_config).unwrap();
+                let config = read_config_file(&config_path, is_auto_project_config)
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(config.headed, Some(true));
                 assert!(config.idle_timeout.is_none());
             }
@@ -3346,20 +3459,127 @@ mod tests {
         assert_eq!(flags.auto_connect_timeout, Some(12000));
     }
 
+    /// No explicit config file and no timeout in the environment. Tests never
+    /// set an invalid value process-wide: a concurrent `parse_flags` would exit.
+    fn auto_connect_timeout_env_guard() -> EnvGuard<'static> {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_CONFIG", "AGENT_BROWSER_AUTO_CONNECT_TIMEOUT"]);
+        guard.remove("AGENT_BROWSER_CONFIG");
+        guard.remove("AGENT_BROWSER_AUTO_CONNECT_TIMEOUT");
+        guard
+    }
+
+    /// The trusted user config sets autoConnectTimeout, the automatic
+    /// project file cannot (not even with an invalid value), and the
+    /// environment overrides the user config.
     #[test]
-    fn test_config_merge_auto_connect_timeout_project_overrides_user() {
-        let user = Config {
-            auto_connect_timeout: Some(10000),
-            ..Config::default()
-        };
-        let project = Config {
-            auto_connect_timeout: Some(25000),
-            ..Config::default()
-        };
+    fn test_auto_connect_timeout_precedence_from_real_config_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = auto_connect_timeout_env_guard();
+        let user_file = dir.path().join(CONFIG_FILENAME);
+        let project_file = dir.path().join(PROJECT_CONFIG_FILENAME);
+        let load = || load_config_from(&args("open"), Some(&user_file), &project_file);
 
-        let merged = user.merge(project);
+        let config = load().unwrap();
+        assert_eq!(config.auto_connect_timeout, None);
 
-        assert_eq!(merged.auto_connect_timeout, Some(25000));
+        fs::write(&user_file, r#"{"autoConnectTimeout": 10000}"#).unwrap();
+        for project_value in ["25000", "0", "\"bad\""] {
+            fs::write(
+                &project_file,
+                format!(r#"{{"autoConnectTimeout": {project_value}, "headed": true}}"#),
+            )
+            .unwrap();
+            let config = load().unwrap();
+            assert_eq!(config.auto_connect_timeout, Some(10000), "{project_value}");
+            // The allowed project key still applies, so the file was read.
+            assert_eq!(config.headed, Some(true));
+        }
+
+        let flags = try_parse_flags_with_config(&args("open"), load().unwrap()).unwrap();
+        assert_eq!(flags.auto_connect_timeout, Some(10000));
+        guard.set("AGENT_BROWSER_AUTO_CONNECT_TIMEOUT", "12000");
+        let flags = try_parse_flags_with_config(&args("open"), load().unwrap()).unwrap();
+        assert_eq!(flags.auto_connect_timeout, Some(12000));
+    }
+
+    /// A zero or malformed AGENT_BROWSER_AUTO_CONNECT_TIMEOUT fails and
+    /// names the variable and its value instead of falling back to config or
+    /// the default.
+    #[test]
+    fn test_auto_connect_timeout_env_rejects_zero_and_malformed_values() {
+        for raw in [
+            "0",
+            "",
+            "abc",
+            "-5",
+            "1.5",
+            "20s",
+            " 5",
+            "18446744073709551616",
+        ] {
+            let error = match auto_connect_timeout_from_env_value(Ok(raw.to_string())) {
+                Ok(ms) => panic!("{raw:?} accepted as {ms:?}"),
+                Err(error) => error,
+            };
+            assert!(
+                error.contains("AGENT_BROWSER_AUTO_CONNECT_TIMEOUT"),
+                "{error}"
+            );
+            assert!(error.contains(&format!("{raw:?}")), "{error}");
+        }
+        assert_eq!(
+            auto_connect_timeout_from_env_value(Ok("1".to_string())),
+            Ok(Some(1))
+        );
+        assert_eq!(
+            auto_connect_timeout_from_env_value(Err(env::VarError::NotPresent)),
+            Ok(None)
+        );
+    }
+
+    /// An explicit or trusted user config with a zero or malformed
+    /// autoConnectTimeout fails, naming the key, the value and the file,
+    /// instead of being dropped or replaced by the default; the environment
+    /// does not hide it.
+    #[test]
+    fn test_config_auto_connect_timeout_rejects_zero_and_malformed_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = auto_connect_timeout_env_guard();
+        let explicit = dir.path().join("explicit.json");
+        let user = dir.path().join(CONFIG_FILENAME);
+        let project = dir.path().join(PROJECT_CONFIG_FILENAME);
+        let explicit_args = vec![
+            "--config".to_string(),
+            explicit.to_string_lossy().to_string(),
+            "open".to_string(),
+        ];
+        for value in ["0", "-1", "1.5", "\"20000\"", "true", "null"] {
+            let content = format!(r#"{{"autoConnectTimeout": {value}}}"#);
+            fs::write(&explicit, &content).unwrap();
+            fs::write(&user, &content).unwrap();
+            guard.remove("AGENT_BROWSER_AUTO_CONNECT_TIMEOUT");
+            for env_value in [None, Some("12000")] {
+                if let Some(env_value) = env_value {
+                    guard.set("AGENT_BROWSER_AUTO_CONNECT_TIMEOUT", env_value);
+                }
+                for (result, path) in [
+                    (try_parse_flags(&explicit_args), &explicit),
+                    (
+                        load_config_from(&args("open"), Some(&user), &project)
+                            .and_then(|config| try_parse_flags_with_config(&args("open"), config)),
+                        &user,
+                    ),
+                ] {
+                    let error = match result {
+                        Ok(flags) => panic!("{value} accepted as {:?}", flags.auto_connect_timeout),
+                        Err(error) => error,
+                    };
+                    assert!(error.contains("autoConnectTimeout"), "{error}");
+                    assert!(error.contains(value), "{error}");
+                    assert!(error.contains(&path.display().to_string()), "{error}");
+                }
+            }
+        }
     }
 
     #[test]

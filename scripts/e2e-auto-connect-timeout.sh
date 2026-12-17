@@ -42,6 +42,19 @@ if [[ -z "$CHROME" ]]; then
     done
 fi
 
+# The inner shell changes into its temporary directory before it runs either
+# executable, so anchor relative overrides to the caller's directory here.
+absolute_path() {
+    case "$1" in
+        /*) printf '%s\n' "$1" ;;
+        *) printf '%s/%s\n' "$PWD" "$1" ;;
+    esac
+}
+BINARY="$(absolute_path "$BINARY")"
+if [[ -n "$CHROME" ]]; then
+    CHROME="$(absolute_path "$CHROME")"
+fi
+
 if [[ ! -x "$BINARY" ]]; then
     echo "isolated agent-browser binary not found or not executable: $BINARY" >&2
     echo "Build it with: CARGO_TARGET_DIR=/tmp/agent-browser-worker-target cargo build --manifest-path cli/Cargo.toml --bin agent-browser" >&2
@@ -49,7 +62,7 @@ if [[ ! -x "$BINARY" ]]; then
 fi
 
 if [[ -z "$CHROME" || ! -x "$CHROME" ]]; then
-    echo "Chrome/Chromium executable not found" >&2
+    echo "Chrome/Chromium executable not found or not executable: ${CHROME:-<none found on PATH>}" >&2
     exit 2
 fi
 
@@ -58,7 +71,13 @@ PATH_VALUE="${PATH:-/usr/bin:/bin}"
 # Do not inherit the caller's HOME, proxy, agent-browser configuration, or
 # browser-related environment into the namespace. The inner shell sets only
 # the temporary values used by this fixture.
-exec env -i "PATH=$PATH_VALUE" LC_ALL=C unshare -Urn bash -s -- "$BINARY" "$CHROME" <<'INNER_SCRIPT'
+#
+# The inner shell is PID 1 of a private PID namespace, so every other process
+# in it belongs to this fixture, and the kernel kills any survivor when the
+# shell exits. Cleanup can therefore stop daemons whose PID it never learned
+# (a failed first navigation, a replacement daemon) without touching any
+# process outside the fixture.
+exec env -i "PATH=$PATH_VALUE" LC_ALL=C unshare -Urn --pid --fork --kill-child --mount-proc bash -s -- "$BINARY" "$CHROME" <<'INNER_SCRIPT'
 set -Eeuo pipefail
 
 BINARY="$1"
@@ -85,6 +104,11 @@ unset AGENT_BROWSER_ENABLE AGENT_BROWSER_NO_WEBMCP AGENT_BROWSER_WEBGPU AGENT_BR
 unset AGENT_BROWSER_PROXY AGENT_BROWSER_PROXY_BYPASS AGENT_BROWSER_PIN_TAB AGENT_BROWSER_AUTO_CONNECT AGENT_BROWSER_CONFIG
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy NO_PROXY no_proxy
 
+if [[ $$ -ne 1 ]]; then
+    echo "fixture shell is PID $$, not PID 1 of a private PID namespace" >&2
+    exit 1
+fi
+
 CHROME_PID=""
 SERVER_PID=""
 RELAY_PID=""
@@ -92,7 +116,7 @@ DAEMON_PID=""
 
 stop_owned_process() {
     local pid="$1"
-    [[ -n "$pid" ]] || return 0
+    [[ "$pid" =~ ^[1-9][0-9]*$ && "$pid" != 1 ]] || return 0
     if ! kill -0 "$pid" 2>/dev/null; then
         return 0
     fi
@@ -106,13 +130,24 @@ stop_owned_process() {
 
 cleanup() {
     set +e
-    stop_owned_process "$DAEMON_PID"
+    # The first command can fail before DAEMON_PID is assigned, and a
+    # later command may have replaced it. Both belong to this namespace.
+    local current=""
+    if [[ -f "$SOCKET_DIR/$SESSION.pid" ]]; then
+        current="$(<"$SOCKET_DIR/$SESSION.pid")"
+    fi
+    stop_owned_process "$current"
+    if [[ "$current" != "$DAEMON_PID" ]]; then
+        stop_owned_process "$DAEMON_PID"
+    fi
     stop_owned_process "$RELAY_PID"
     stop_owned_process "$SERVER_PID"
     stop_owned_process "$CHROME_PID"
     rm -rf "$RUN_ROOT"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 python3 - "$RUN_ROOT/fixture.url" >"$RUN_ROOT/server.log" 2>&1 <<'PY' &
 import http.server
@@ -547,12 +582,10 @@ fi
 echo "Daemon PID $DAEMON_PID started once"
 wait_for_relay_count 1
 echo "CDP relay accepted exactly one browser connection"
-daemon_env="$RUN_ROOT/daemon.env"
-tr '\0' '\n' <"/proc/$DAEMON_PID/environ" >"$daemon_env"
-if ! grep -Fxq 'AGENT_BROWSER_AUTO_CONNECT=1' "$daemon_env"; then
-    echo "daemon does not retain AGENT_BROWSER_AUTO_CONNECT=1 for implicit recovery" >&2
-    exit 1
-fi
+# The daemon keeps auto-connect as session state, not as an environment
+# variable (#2871). The recovery_* commands below prove it: they pass neither
+# --auto-connect nor AGENT_BROWSER_AUTO_CONNECT, yet must report a browser
+# recovery that reattaches to the same Chrome target through the relay.
 
 run_cli first_tabs env AGENT_BROWSER_AUTO_CONNECT_TIMEOUT=60000 "$BINARY" --json --session "$SESSION" --auto-connect tab list
 extract_tab_stats first_tabs "$FIRST_TARGET"

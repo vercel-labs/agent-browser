@@ -654,10 +654,21 @@ pub struct CallArgument {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserVersionInfo {
-    #[serde(rename = "webSocketDebuggerUrl")]
+    #[serde(
+        rename = "webSocketDebuggerUrl",
+        default,
+        deserialize_with = "present_websocket_url"
+    )]
     pub web_socket_debugger_url: Option<String>,
     #[serde(rename = "Browser")]
     pub browser: Option<String>,
+}
+
+// An omitted URL permits list discovery. A present null is not a URL.
+fn present_websocket_url<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(input).map(Some)
 }
 
 #[cfg(test)]

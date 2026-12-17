@@ -160,7 +160,7 @@
       "type": "integer",
       "minimum": 1,
       "default": 20000,
-      "description": "Auto-connect discovery and approval timeout in milliseconds, including Chrome remote-debugging approval prompts. The effective value defaults to 20000ms when omitted, including implicit recovery after a disconnect; changing or omitting it between commands reuses an existing daemon and browser connection."
+      "description": "Timeout for auto-connect discovery, Chrome approval, and CDP setup in milliseconds. The effective value defaults to 20000ms when omitted, including implicit recovery after a disconnect; changing or omitting it between commands reuses an existing daemon and browser connection."
     },
     "annotate": {
       "type": "boolean",

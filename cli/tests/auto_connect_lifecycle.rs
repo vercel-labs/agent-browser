@@ -19,38 +19,100 @@ const BIN: &str = env!("CARGO_BIN_EXE_agent-browser");
 const SESSION: &str = "auto-connect-lifecycle";
 const RECOVERY_TAG: &str = "AUTO_CONNECT_RECOVERY_TRIGGER_7F3A";
 
-// Auto-connect also probes common ports. Re-execute each test in its own
-// network namespace before starting any fixture or daemon, even under cargo test.
+const ISOLATION: &[&str] = &["-Urn", "--pid", "--fork", "--mount-proc"];
+
+// Only a kernel refusal can skip a test. An unsuccessful exit from the
+// unshare utility (bad flags, missing helper, etc.) is a test failure.
+fn namespaces_available() -> bool {
+    use std::os::unix::process::CommandExt;
+
+    let mut probe = std::process::Command::new("/bin/true");
+    // SAFETY: run the syscall in the single-threaded child only. The hook
+    // uses no locks or allocation between fork and exec.
+    unsafe {
+        probe.pre_exec(|| {
+            let flags =
+                libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWPID | libc::CLONE_NEWNS;
+            if libc::unshare(flags) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    match probe.status() {
+        Ok(status) => {
+            assert!(status.success(), "namespace probe failed: {status}");
+            true
+        }
+        Err(error) if matches!(error.raw_os_error(), Some(libc::EPERM | libc::ENOSYS)) => false,
+        Err(error) => panic!("namespace probe failed: {error}"),
+    }
+}
+
+// A private PID namespace reaps detached daemons when the test exits.
+fn run_isolated(program: &std::ffi::OsStr, args: &[&str]) -> Result<(), std::process::Output> {
+    let output = std::process::Command::new("unshare")
+        .args(ISOLATION)
+        .args(["sh", "-c", "ip link set lo up && exec \"$@\"", "sh"])
+        .arg(program)
+        .args(args)
+        .env(
+            "AGENT_BROWSER_TEST_PARENT_NET",
+            fs::read_link("/proc/self/ns/net").unwrap(),
+        )
+        .output()
+        .expect("lifecycle tests require unshare and ip for browser isolation");
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(output)
+    }
+}
+
+// Auto-connect also probes common ports. Never run against the host network.
 fn run_in_private_network(test_name: &str) -> bool {
-    let namespace = fs::read_link("/proc/self/ns/net").unwrap();
-    if let Some(parent_namespace) = std::env::var_os("AGENT_BROWSER_TEST_PARENT_NET") {
+    if let (1, Some(parent_namespace)) = (
+        std::process::id(),
+        std::env::var_os("AGENT_BROWSER_TEST_PARENT_NET"),
+    ) {
+        let namespace = fs::read_link("/proc/self/ns/net").unwrap();
         assert_ne!(namespace.as_os_str(), parent_namespace);
         return false;
     }
-    let output = std::process::Command::new("unshare")
-        .args(["-Urn", "sh", "-c", "ip link set lo up && exec \"$@\"", "sh"])
-        .arg(std::env::current_exe().unwrap())
-        .args(["--exact", test_name, "--nocapture"])
-        .env("AGENT_BROWSER_TEST_PARENT_NET", namespace)
-        .output()
-        .expect("lifecycle tests require unshare and ip for browser isolation");
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        // Some hosted CI runners forbid unprivileged user namespaces
-        // (unshare fails writing /proc/self/uid_map with EPERM). Without the
-        // namespace these tests could probe the host's real browsers on the
-        // common ports, so skip rather than run unisolated.
-        if stderr.contains("Operation not permitted") {
-            eprintln!("skipped {test_name}: user namespaces are not permitted here");
-            return true;
-        }
+    if !namespaces_available() {
+        eprintln!("skipped {test_name}: unprivileged user and network namespaces unavailable");
+        return true;
+    }
+    if let Err(output) = run_isolated(
+        std::env::current_exe().unwrap().as_os_str(),
+        &["--exact", test_name, "--nocapture"],
+    ) {
         panic!(
-            "isolated lifecycle test failed (unshare and ip are required)\nstdout:\n{}\nstderr:\n{}",
+            "isolated lifecycle test {test_name} failed ({})\nstdout:\n{}\nstderr:\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
-            stderr
+            String::from_utf8_lossy(&output.stderr)
         );
     }
     true
+}
+
+#[test]
+fn isolated_child_failure_is_not_mistaken_for_unavailable_namespaces() {
+    if !namespaces_available() {
+        eprintln!("skipped: unprivileged user and network namespaces unavailable");
+        return;
+    }
+    let output = run_isolated(
+        "sh".as_ref(),
+        &[
+            "-c",
+            "printf child-started; echo 'Operation not permitted' >&2; exit 42",
+        ],
+    )
+    .unwrap_err();
+    assert_eq!(output.stdout, b"child-started", "the fixture did not run");
+    assert_eq!(output.status.code(), Some(42));
 }
 
 #[derive(Clone)]
@@ -73,7 +135,7 @@ struct RecoveryPlan {
 
 struct FakeCdpServer {
     port: u16,
-    stall_target_setup: Arc<AtomicBool>,
+    stall_handshake: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     connections: Arc<AtomicUsize>,
     recovery: Option<Arc<RecoveryPlan>>,
@@ -85,11 +147,12 @@ impl FakeCdpServer {
         Self::start_with_recovery(None)
     }
 
-    /// Every connection completes its handshake but never answers target
-    /// setup, like Chrome holding commands while its approval prompt is open.
-    fn start_stalled() -> Self {
+    /// Every connection is accepted but never answered, so the WebSocket
+    /// upgrade does not complete, like Chrome holding the handshake while its
+    /// remote-debugging approval prompt is open.
+    fn start_stalled_handshake() -> Self {
         let server = Self::start_with_recovery(None);
-        server.stall_target_setup.store(true, Ordering::SeqCst);
+        server.stall_handshake.store(true, Ordering::SeqCst);
         server
     }
 
@@ -106,7 +169,7 @@ impl FakeCdpServer {
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let stop = Arc::new(AtomicBool::new(false));
-        let stall_target_setup = Arc::new(AtomicBool::new(false));
+        let stall_handshake = Arc::new(AtomicBool::new(false));
         let connections = Arc::new(AtomicUsize::new(0));
         let recovery = recovery.map(Arc::new);
         let targets = Arc::new(Mutex::new(vec![FakeTarget {
@@ -117,7 +180,7 @@ impl FakeCdpServer {
         let server_connections = Arc::clone(&connections);
         let server_targets = Arc::clone(&targets);
         let server_recovery = recovery.clone();
-        let server_stall = Arc::clone(&stall_target_setup);
+        let server_stall = Arc::clone(&stall_handshake);
         let thread = thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -135,9 +198,17 @@ impl FakeCdpServer {
                     let targets = Arc::clone(&server_targets);
                     let connections = Arc::clone(&server_connections);
                     let recovery = server_recovery.clone();
-                    let stall = server_stall.load(Ordering::SeqCst);
+                    if server_stall.load(Ordering::SeqCst) {
+                        // Keep the socket open without answering the upgrade
+                        // until the server stops.
+                        tokio::spawn(async move {
+                            let _stream = stream;
+                            std::future::pending::<()>().await;
+                        });
+                        continue;
+                    }
                     tokio::spawn(async move {
-                        serve_connection(stream, targets, connections, recovery, stall).await;
+                        serve_connection(stream, targets, connections, recovery).await;
                     });
                 }
             });
@@ -145,7 +216,7 @@ impl FakeCdpServer {
 
         Self {
             port,
-            stall_target_setup,
+            stall_handshake,
             stop,
             connections,
             recovery,
@@ -187,7 +258,6 @@ async fn serve_connection(
     targets: Arc<Mutex<Vec<FakeTarget>>>,
     connections: Arc<AtomicUsize>,
     recovery: Option<Arc<RecoveryPlan>>,
-    stall_target_setup: bool,
 ) {
     let mut ws = match tokio_tungstenite::accept_async(stream).await {
         Ok(ws) => ws,
@@ -202,17 +272,10 @@ async fn serve_connection(
     while let Some(Ok(message)) = ws.next().await {
         match message {
             Message::Text(text) => {
-                let Ok(request) = serde_json::from_str::<Value>(text.as_ref()) else {
-                    continue;
-                };
-                let id = request.get("id").cloned().unwrap_or_else(|| json!(0));
-                let method = request
-                    .get("method")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                if stall_target_setup && method == "Target.setDiscoverTargets" {
-                    std::future::pending::<()>().await;
-                }
+                let request: Value =
+                    serde_json::from_str(text.as_ref()).expect("invalid CDP request");
+                let id = request.get("id").expect("missing CDP request id");
+                let method = request["method"].as_str().expect("missing CDP method");
                 if connection_number == 2 && method == "Target.setDiscoverTargets" {
                     if let Some(recovery) = recovery.as_ref() {
                         match recovery.second_connection {
@@ -334,54 +397,20 @@ impl Harness {
         }
     }
 
+    /// A command with only the environment this fixture sets. Clearing the
+    /// inherited environment keeps caller settings such as
+    /// AGENT_BROWSER_DEBUG or AGENT_BROWSER_ALLOWED_DOMAINS, a config file, or
+    /// a proxy from changing the daemon or the browser connection.
     fn command(&self, timeout: Option<&str>) -> std::process::Command {
         let mut command = std::process::Command::new(BIN);
         command
+            .env_clear()
+            .current_dir(self.home.path())
             .env("HOME", self.home.path())
             .env("AGENT_BROWSER_SOCKET_DIR", self.socket_dir.path())
-            .env_remove("XDG_RUNTIME_DIR")
-            .env_remove("AGENT_BROWSER_NAMESPACE")
-            .env_remove("AGENT_BROWSER_DAEMON")
-            .env_remove("AGENT_BROWSER_CONFIG")
-            .env_remove("AGENT_BROWSER_AUTO_CONNECT")
-            .env_remove("AGENT_BROWSER_PIN_TAB")
-            .env_remove("AGENT_BROWSER_NO_AUTO_DIALOG")
-            .env_remove("AGENT_BROWSER_CDP")
-            .env_remove("AGENT_BROWSER_PROVIDER")
-            .env_remove("AGENT_BROWSER_PROFILE")
-            .env_remove("AGENT_BROWSER_STATE")
-            .env_remove("AGENT_BROWSER_ARGS")
-            .env_remove("AGENT_BROWSER_EXECUTABLE_PATH")
-            .env_remove("AGENT_BROWSER_ENGINE")
-            .env_remove("AGENT_BROWSER_HEADED")
-            .env_remove("AGENT_BROWSER_HEADLESS")
-            .env_remove("AGENT_BROWSER_RESTORE")
-            .env_remove("AGENT_BROWSER_SESSION_NAME")
-            .env_remove("AGENT_BROWSER_ACTION_POLICY")
-            .env_remove("AGENT_BROWSER_CONFIRM_ACTIONS")
-            .env_remove("AGENT_BROWSER_DEFAULT_TIMEOUT")
-            .env_remove("AGENT_BROWSER_IDLE_TIMEOUT_MS")
-            .env_remove("AGENT_BROWSER_PLUGINS")
-            .env_remove("AGENT_BROWSER_INIT_SCRIPTS")
-            .env_remove("AGENT_BROWSER_ENABLE")
-            .env_remove("AGENT_BROWSER_NO_WEBMCP")
-            .env_remove("AGENT_BROWSER_WEBGPU")
-            .env_remove("AGENT_BROWSER_CA_CERT")
-            .env_remove("AGENT_BROWSER_CLEAR_CA_CERT")
-            .env_remove("AGENT_BROWSER_PROXY")
-            .env_remove("HTTP_PROXY")
-            .env_remove("HTTPS_PROXY")
-            .env_remove("ALL_PROXY")
-            .env_remove("http_proxy")
-            .env_remove("https_proxy")
-            .env_remove("all_proxy")
-            .env_remove("NO_PROXY")
-            .env_remove("no_proxy")
             .env("NO_COLOR", "1");
         if let Some(timeout) = timeout {
             command.env("AGENT_BROWSER_AUTO_CONNECT_TIMEOUT", timeout);
-        } else {
-            command.env_remove("AGENT_BROWSER_AUTO_CONNECT_TIMEOUT");
         }
         command
     }
@@ -642,7 +671,7 @@ fn auto_connect_approval_timeout_reaches_the_cli_with_guidance() {
     if run_in_private_network("auto_connect_approval_timeout_reaches_the_cli_with_guidance") {
         return;
     }
-    let harness = Harness::with_server(FakeCdpServer::start_stalled());
+    let harness = Harness::with_server(FakeCdpServer::start_stalled_handshake());
     let endpoint = format!("127.0.0.1:{}", harness.server.as_ref().unwrap().port);
 
     let response = harness.run_failure(Some("300"), &["--auto-connect", "eval", "1"]);

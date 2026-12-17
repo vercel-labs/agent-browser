@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-use super::discovery::discover_cdp_url_http_with_timeout;
+use super::discovery::{discover_cdp_target_with_tls, DEFAULT_DISCOVERY_TIMEOUT};
 use crate::ca_bundle::CaBundle;
 use crate::native::error_code;
 
@@ -1676,19 +1676,23 @@ fn find_macos_chrome(
 
 pub fn read_devtools_active_port(user_data_dir: &Path) -> Option<(u16, String)> {
     let path = user_data_dir.join("DevToolsActivePort");
-    read_devtools_active_port_file(&path)
+    let (port, path) = read_devtools_active_port_file(&path)?;
+    Some((
+        port,
+        path.unwrap_or_else(|| "/devtools/browser".to_string()),
+    ))
 }
 
 /// Like [`read_devtools_active_port`] but for an explicit file path.
-fn read_devtools_active_port_file(path: &Path) -> Option<(u16, String)> {
+fn read_devtools_active_port_file(path: &Path) -> Option<(u16, Option<String>)> {
     let content = std::fs::read_to_string(path).ok()?;
     let mut lines = content.lines();
     let port: u16 = lines.next()?.trim().parse().ok()?;
     let ws_path = lines
         .next()
-        .unwrap_or("/devtools/browser")
-        .trim()
-        .to_string();
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned);
     Some((port, ws_path))
 }
 
@@ -1708,8 +1712,8 @@ pub fn devtools_file_names_port(path: &Path, port: u16) -> bool {
 /// connection to a reachable candidate.
 #[derive(Debug, Clone)]
 pub struct AutoConnectCandidate {
-    /// Fully-formed `ws://host:port/path` URL to connect to.
-    pub ws_url: String,
+    /// Exact profile URL, or None if the port needs HTTP discovery.
+    pub ws_url: Option<String>,
     /// Host for the TCP reachability check that guards pruning of
     /// `stale_devtools_file` (e.g. `127.0.0.1`).
     pub host: String,
@@ -1725,62 +1729,63 @@ pub struct AutoConnectCandidate {
 /// `DevToolsActivePort` candidates.
 pub const AUTO_CONNECT_COMMON_PORTS: [u16; 2] = [9222, 9229];
 
-/// Exact `DevToolsActivePort` candidates from known Chrome/Chromium/Brave
-/// user-data directories, deduplicated by port so one Chrome instance is
-/// contacted once. Chrome 144+ UI remote debugging writes these files with a
-/// dynamic port and the exact browser WebSocket path. Reading them needs no
-/// network access, so these candidates are tried before any port discovery.
+/// Read profile candidates without contacting the browser. The caller
+/// deduplicates these and the common ports before attempting any connection.
 pub fn auto_connect_profile_candidates() -> Vec<AutoConnectCandidate> {
-    let mut candidates: Vec<AutoConnectCandidate> = Vec::new();
-    let mut seen_ports: std::collections::HashSet<u16> = std::collections::HashSet::new();
-
-    for dir in get_chrome_user_data_dirs() {
-        if let Some((port, ws_path)) = read_devtools_active_port(&dir) {
-            if seen_ports.insert(port) {
-                candidates.push(AutoConnectCandidate {
-                    ws_url: format!("ws://127.0.0.1:{}{}", port, ws_path),
-                    host: "127.0.0.1".to_string(),
-                    port,
-                    stale_devtools_file: Some(dir.join("DevToolsActivePort")),
-                });
-            }
-        }
-    }
-
-    candidates
+    get_chrome_user_data_dirs()
+        .iter()
+        .filter_map(|dir| AutoConnectCandidate::from_profile(dir))
+        .collect()
 }
 
-/// Resolve the auto-connect candidate for one common `port` without opening
-/// any WebSocket connection. Returns `None` only when `deadline` has passed.
-///
-/// HTTP discovery (`/json/version`, `/json/list`) is plain HTTP and never
-/// triggers the approval prompt. When it fails, the candidate is the generic
-/// `/devtools/browser` URL, used when Chrome 136+ exposes CDP over WebSocket
-/// but serves no HTTP discovery endpoints. Both discovery requests share the
-/// remaining time to `deadline`.
-pub async fn auto_connect_port_candidate(
+impl AutoConnectCandidate {
+    pub fn from_profile(dir: &Path) -> Option<Self> {
+        let file = dir.join("DevToolsActivePort");
+        let (port, ws_path) = read_devtools_active_port_file(&file)?;
+        Some(Self {
+            ws_url: ws_path.map(|path| format!("ws://127.0.0.1:{port}{path}")),
+            stale_devtools_file: Some(file),
+            ..Self::from_port(port)
+        })
+    }
+
+    pub fn from_port(port: u16) -> Self {
+        Self {
+            ws_url: None,
+            host: "127.0.0.1".to_owned(),
+            port,
+            stale_devtools_file: None,
+        }
+    }
+}
+
+/// Bound both HTTP requests together. A stalled service is not a pending
+/// approval: skip it rather than spending the WebSocket budget on that port.
+/// Discovery itself selects the generic URL for WebSocket-only browsers.
+pub async fn auto_connect_port_url(
     port: u16,
     deadline: tokio::time::Instant,
-) -> Option<AutoConnectCandidate> {
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if remaining.is_zero() {
-        return None;
+) -> Result<Option<String>, String> {
+    let now = tokio::time::Instant::now();
+    if now >= deadline {
+        return Ok(None);
     }
-    let discovered = tokio::time::timeout(
-        remaining,
-        discover_cdp_url_http_with_timeout("127.0.0.1", port, None, remaining),
+    match tokio::time::timeout_at(
+        deadline.min(now + DEFAULT_DISCOVERY_TIMEOUT),
+        discover_cdp_target_with_tls(
+            "127.0.0.1",
+            port,
+            None,
+            &[],
+            false,
+            &crate::tls::TrustOptions::default(),
+        ),
     )
-    .await;
-    let ws_url = match discovered {
-        Ok(Ok(ws_url)) => ws_url,
-        _ => format!("ws://127.0.0.1:{}/devtools/browser", port),
-    };
-    Some(AutoConnectCandidate {
-        ws_url,
-        host: "127.0.0.1".to_string(),
-        port,
-        stale_devtools_file: None,
-    })
+    .await
+    {
+        Ok(result) => result.map(Some),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Returns the default Chrome user-data directory paths for the current platform.
