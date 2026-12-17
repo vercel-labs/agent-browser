@@ -6155,7 +6155,6 @@ Options:
                              On a running CDP session it starts capture in place, without relaunching the browser
                              Flow capture needs a CDP session; Firefox, Safari, Ladybird, iOS, and WebDriver sessions are not supported
   --action-policy <path>     Action policy JSON file (or AGENT_BROWSER_ACTION_POLICY)
-                             Supports per-origin `origins` rules; unknown keys or invalid origin patterns fail closed as a load error
   --confirm-actions <list>   Categories requiring confirmation (or AGENT_BROWSER_CONFIRM_ACTIONS)
   --confirm-interactive      Interactive confirmation prompts; auto-denies if stdin is not a TTY (or AGENT_BROWSER_CONFIRM_INTERACTIVE)
   --idle-timeout <time>      Shut down daemon after inactivity: 10s, 3m, 1h, or raw ms

@@ -127,6 +127,64 @@ fn assert_mcp_session(result: &Value, session: &str) {
     assert_eq!(response["data"]["session"], session, "{result}");
 }
 
+/// A policy file the daemon cannot load fails MCP tool calls with the action policy load error.
+#[test]
+fn action_policy_unknown_key_fails_closed_in_mcp() {
+    let home = tempfile::tempdir().unwrap();
+    let policy = home.path().join("policy.json");
+    std::fs::write(&policy, r#"{"default":"allow","unknown":["click"]}"#).unwrap();
+
+    let requests = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "policy-tests", "version": "1"}
+            }
+        }),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "agent_browser_state_list", "arguments": {}}
+        }),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "shutdown"}),
+    ];
+    let input: String = requests
+        .iter()
+        .map(|request| format!("{request}\n"))
+        .collect();
+    let output = run(
+        command(&home)
+            .env("AGENT_BROWSER_ACTION_POLICY", &policy)
+            .args(["mcp", "--tools", "state"]),
+        &input,
+    );
+    assert!(output.status.success(), "{output:?}");
+    let responses: Vec<Value> = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(responses.len(), 3, "{responses:?}");
+    assert_eq!(responses[0]["id"], 0, "{:?}", responses[0]);
+    let call = &responses[1];
+    assert_eq!(call["id"], 1, "{call}");
+    let result = &call["result"];
+    assert_eq!(result["isError"], true, "{result}");
+    let error = result["structuredContent"]["response"]["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{result}"));
+    assert!(error.contains("denied by policy"), "{error}");
+    assert!(error.contains("failed to load"), "{error}");
+    assert!(error.contains("unknown"), "{error}");
+    assert_eq!(responses[2]["id"], 2, "{:?}", responses[2]);
+}
+
 #[test]
 fn mcp_call_prints_the_tool_result_and_version() {
     let (code, result) = mcp_call(&["agent_browser_tools_profiles"], None);
