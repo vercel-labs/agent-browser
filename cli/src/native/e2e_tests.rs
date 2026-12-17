@@ -11084,7 +11084,7 @@ async fn e2e_refs_after_undriven_reload() {
     );
     let snap = ref_cmd(&mut state, json!({ "id": "s2", "action": "snapshot" })).await;
     assert_success(&ref_click(&mut state, &snapshot_ref(&snap, "\"Act\"")).await);
-    ref_wait_until(&mut state, "document.title === 'FA-OK'").await;
+    ref_wait_until(&mut state, "parent.document.title === 'FA-OK'").await;
 
     assert_success(&ref_cmd(&mut state, json!({ "id": "x", "action": "close" })).await);
     server.abort();

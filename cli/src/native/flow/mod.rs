@@ -1620,7 +1620,6 @@ pub fn dependencies(flow: &Flow, id: &str) -> Vec<String> {
             })
             .unwrap_or_default()
     };
-    let mut needed = vec![id.to_string()];
     let expand = |needed: &mut Vec<String>| {
         let mut i = 0;
         while i < needed.len() {
@@ -1632,24 +1631,51 @@ pub fn dependencies(flow: &Flow, id: &str) -> Vec<String> {
             i += 1;
         }
     };
-    expand(&mut needed);
+    let mut needed = vec![id.to_string()];
     // A site keeps what a write changed in its session, not only in a value a
     // later request reads back, so every kept write before the output request
-    // is a prerequisite the run sends first. When a request this run needs
-    // already starts at replay, the replay repeats the recorded steps and
-    // sends those writes itself: sending an earlier one over HTTP first makes
-    // that replay refuse to repeat it.
-    let any_starts_at_replay = needed.iter().any(|dep| send::starts_at_replay(flow, dep));
+    // is a prerequisite the run sends first. When a request this run needs,
+    // the output's own dependencies included, already starts at replay, the
+    // replay repeats the recorded steps and sends those writes itself: sending
+    // an earlier unpinned write over HTTP first makes that replay refuse to
+    // repeat it.
     if let Some(at) = flow.requests().position(|r| r.id == id) {
-        for req in flow.requests().take(at) {
-            if flow.write(&req.id).is_some()
-                && (!any_starts_at_replay || send::starts_at_replay(flow, &req.id))
-            {
-                needed.push(req.id.clone());
+        let mut prereqs: Vec<String> = flow
+            .requests()
+            .take(at)
+            .filter(|r| flow.write(&r.id).is_some())
+            .map(|r| r.id.clone())
+            .collect();
+        loop {
+            let mut candidate = needed.clone();
+            candidate.extend(prereqs.iter().cloned());
+            expand(&mut candidate);
+            let replay_pins: Vec<String> = candidate
+                .iter()
+                .filter(|req| send::starts_at_replay(flow, req))
+                .cloned()
+                .collect();
+            let kept: Vec<String> = prereqs
+                .iter()
+                .filter(|req| replay_pins.is_empty() || send::starts_at_replay(flow, req))
+                .cloned()
+                .collect();
+            let mut next = needed.clone();
+            for pin in &replay_pins {
+                if !next.contains(pin) {
+                    next.push(pin.clone());
+                }
             }
+            if kept.len() == prereqs.len() && next.len() == needed.len() {
+                needed = candidate;
+                break;
+            }
+            needed = next;
+            prereqs = kept;
         }
+    } else {
+        expand(&mut needed);
     }
-    expand(&mut needed);
     flow.requests()
         .map(|r| r.id.clone())
         .filter(|r| needed.iter().any(|n| n == r))
@@ -7111,6 +7137,31 @@ mod tests {
         let results = block_on(run_requests(&flow, &requests, &mut senders, &|_| Ok(()))).unwrap();
         assert!(results.iter().all(|r| r.ok));
         assert_eq!(senders.sent, vec![(Tier::Replay, "s2r1".to_string())]);
+        assert_eq!(senders.times("s1r1"), 0);
+    }
+
+    #[test]
+    fn a_pruned_write_keeps_the_replay_that_carries_its_mutation() {
+        use memory::{MemorySenders, Scripted};
+        let (flow, requests) = run_flow(json!({
+            "output": "s2r1",
+            "writes": [{ "id": "s1r1", "method": "POST", "kind": "explicit" }],
+            "steps": [
+                { "command": {}, "requests": [{ "id": "s0r1", "method": "GET", "url": "https://a.test/api/session", "tier": "replay", "expect": ok_expect() }] },
+                { "command": {}, "requests": [{ "id": "s1r1", "method": "POST", "url": "https://a.test/api/cart?token={{@s0r1.token}}", "expect": ok_expect() }] },
+                { "command": {}, "requests": [{ "id": "s2r1", "method": "GET", "url": "https://a.test/api/order", "expect": ok_expect() }] }
+            ]
+        }));
+        assert_eq!(
+            requests.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["s0r1", "s2r1"],
+            "the replay-pinned read stays as the trigger; the unpinned write it feeds is not sent over HTTP"
+        );
+        let mut senders = MemorySenders::default()
+            .answer(Tier::Replay, "s0r1", Scripted::json(200, OK_JSON))
+            .answer(Tier::Http, "s2r1", Scripted::json(200, OK_JSON));
+        let results = block_on(run_requests(&flow, &requests, &mut senders, &|_| Ok(()))).unwrap();
+        assert!(results.iter().all(|r| r.ok));
         assert_eq!(senders.times("s1r1"), 0);
     }
 
