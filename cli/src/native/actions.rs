@@ -5626,6 +5626,17 @@ async fn execute_command_inner(
         return resp;
     }
 
+    if cmd.get("locator").is_some_and(|v| !v.is_null())
+        && !super::flow::LOCATOR_ACTIONS.contains(&action)
+    {
+        let mut resp = error_response(
+            &id,
+            &format!("`{action}` does not accept a semantic locator"),
+        );
+        attach_settings_outcome(&mut resp, &settings_outcome);
+        return resp;
+    }
+
     let must_prepare = launches
         && (needs_launch
             || launch_plan.is_some()
@@ -5849,14 +5860,6 @@ async fn execute_command_inner(
 
     let mut located: Option<(Value, String)> = None;
     if cmd.get("locator").is_some_and(|v| !v.is_null()) {
-        if !super::flow::LOCATOR_ACTIONS.contains(&action) {
-            let mut resp = error_response(
-                &id,
-                &format!("`{action}` does not accept a semantic locator"),
-            );
-            attach_settings_outcome(&mut resp, &settings_outcome);
-            return resp;
-        }
         match resolve_command_locator(cmd, state).await {
             Ok(Some((selector, temp_ref))) => {
                 let mut owned = cmd.clone();
@@ -15184,15 +15187,8 @@ async fn handle_react_suspense(cmd: &Value, state: &DaemonState) -> Result<Value
         // When only-dynamic is set, filter the JSON payload too so callers
         // get consistent output regardless of format choice.
         if only_dynamic {
-            let filtered: Vec<&react::Boundary> = boundaries
-                .iter()
-                .filter(|b| {
-                    b.parent_id != 0
-                        && (b.is_suspended
-                            || !b.suspended_by.is_empty()
-                            || b.unknown_suspenders.is_some())
-                })
-                .collect();
+            let filtered: Vec<&react::Boundary> =
+                boundaries.iter().filter(|b| b.is_dynamic_hole()).collect();
             Ok(json!({ "boundaries": filtered }))
         } else {
             Ok(json!({ "boundaries": boundaries_json }))

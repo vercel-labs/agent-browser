@@ -945,7 +945,7 @@ pub(super) async fn capture(
         Ok(c) => c,
         Err(reason) => return Err(Ok(reason)),
     };
-    if let Err(reason) = check_write_targets(flow, &commands) {
+    if let Err(reason) = check_replay_commands(flow, &commands, None) {
         return Err(Ok(reason));
     }
     browser.ensure_browser().await.map_err(Err)?;
