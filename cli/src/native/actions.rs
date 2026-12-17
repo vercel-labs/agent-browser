@@ -18387,15 +18387,12 @@ fn uncovered_flow_writes<'a>(
 /// The refusal a run with uncovered writes gets: one message naming every
 /// write it would send, so an agent does not discover them one run at a time.
 fn writes_refusal(name: &str, writes: &[&super::flow::Write]) -> String {
-    let listed: Vec<String> = writes
-        .iter()
-        .map(|w| format!("{} {} ({})", w.method, w.url, w.id))
-        .collect();
+    let listed = super::flow::listed_writes(writes);
     let ids: Vec<&str> = writes.iter().map(|w| w.id.as_str()).collect();
     format!(
         "flow '{}' sends {}; rerun with --allow-write {} to send {}",
         name,
-        listed.join(", "),
+        listed,
         ids.join(","),
         if ids.len() == 1 { "it" } else { "them" }
     )
