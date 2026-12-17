@@ -44,6 +44,7 @@ use super::forms;
 use super::inspect_server::InspectServer;
 use super::interaction;
 use super::network::{self, DomainFilter, EventTracker};
+use super::origin_policy::{self, OriginPolicyDecision};
 use super::pointer::{ClickPlan, ClickSpec, MouseButton};
 use super::policy::{ActionPolicy, ConfirmActions, PolicyResult};
 use super::providers;
@@ -966,7 +967,7 @@ pub struct DaemonState {
     /// a pending security check can be retried without asking again.
     browser_product: Option<String>,
     /// Actions already approved while replaying a confirmed command.
-    confirmed_policy_actions: HashSet<String>,
+    pub(crate) confirmed_policy_actions: HashSet<String>,
     /// Strict session-to-tab binding (`--pin-tab` / AGENT_BROWSER_PIN_TAB).
     /// Sticky per session: persisted in the binding file so later commands
     /// and daemon restarts keep the strict semantics.
@@ -5237,6 +5238,77 @@ async fn current_browser_product(state: &mut DaemonState) -> Option<String> {
     Some(product)
 }
 
+/// Parks a confirmation discovered inside a handler and returns its response `data` object.
+fn park_handler_confirmation(
+    cmd: &Value,
+    state: &mut DaemonState,
+    policy_action: String,
+    frame: Option<String>,
+    origin: Option<String>,
+) -> Value {
+    let confirm_id = cmd
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    state.pending_confirmation = Some(PendingConfirmation {
+        action: policy_action.clone(),
+        cmd: parked_confirmation_cmd(cmd),
+        approved_actions: state.confirmed_policy_actions.iter().cloned().collect(),
+        flow: None,
+    });
+    let mut data = json!({
+        "confirmation_required": true,
+        "confirmation_id": confirm_id,
+        "action": policy_action,
+    });
+    if let Some(frame) = frame {
+        data["frame"] = json!(frame);
+    }
+    if let Some(origin) = origin {
+        data["origin"] = json!(origin);
+    }
+    data
+}
+
+/// Parks a command awaiting policy confirmation and builds the daemon reply.
+#[allow(clippy::too_many_arguments)]
+fn park_policy_confirmation(
+    id: &str,
+    cmd: &Value,
+    policy_action: String,
+    frame: Option<String>,
+    origin: Option<String>,
+    run_flow: Option<Box<super::flow::Flow>>,
+    state: &mut DaemonState,
+    settings_outcome: &SettingsOutcome,
+) -> Value {
+    state.pending_confirmation = Some(PendingConfirmation {
+        action: policy_action.clone(),
+        cmd: parked_confirmation_cmd(cmd),
+        approved_actions: state.confirmed_policy_actions.iter().cloned().collect(),
+        flow: run_flow,
+    });
+    let mut data = json!({
+        "confirmation_required": true,
+        "confirmation_id": id,
+        "action": policy_action,
+    });
+    if let Some(frame) = frame {
+        data["frame"] = json!(frame);
+    }
+    if let Some(origin) = origin {
+        data["origin"] = json!(origin);
+    }
+    let mut resp = json!({
+        "id": id,
+        "success": true,
+        "data": data,
+    });
+    attach_settings_outcome(&mut resp, settings_outcome);
+    resp
+}
+
 async fn execute_command_inner(
     cmd: &Value,
     state: &mut DaemonState,
@@ -5515,48 +5587,28 @@ async fn execute_command_inner(
         }
     }
 
-    // Hot-reload and check action policy
-    if let Some(ref mut policy) = state.policy {
-        policy.reload();
-        let mut confirmation_required: Option<String> = None;
-        for policy_action in &policy_actions {
-            match policy.check(policy_action) {
-                PolicyResult::Allow => {}
-                PolicyResult::Deny(reason) => {
-                    let mut resp = error_response(
-                        &id,
-                        &format!("Action '{}' denied by policy: {}", policy_action, reason),
-                    );
-                    attach_settings_outcome(&mut resp, &settings_outcome);
-                    return resp;
-                }
-                PolicyResult::RequiresConfirmation => {
-                    if !state.confirmed_policy_actions.contains(policy_action)
-                        && confirmation_required.is_none()
-                    {
-                        confirmation_required = Some(policy_action.to_string());
-                    }
-                }
-            }
-        }
-        if let Some(policy_action) = confirmation_required {
-            state.pending_confirmation = Some(PendingConfirmation {
-                action: policy_action.clone(),
-                cmd: parked_confirmation_cmd(cmd),
-                approved_actions: state.confirmed_policy_actions.iter().cloned().collect(),
-                flow: run_flow.clone(),
-            });
-            let mut resp = json!({
-                "id": id,
-                "success": true,
-                "data": {
-                    "confirmation_required": true,
-                    "confirmation_id": id,
-                    "action": policy_action
-                },
-            });
+    match origin_policy::check_before_launch(state, action, cmd, &policy_actions) {
+        OriginPolicyDecision::Allow => {}
+        OriginPolicyDecision::Deny(reason) => {
+            let mut resp = error_response(&id, &reason);
             attach_settings_outcome(&mut resp, &settings_outcome);
             return resp;
+        }
+        OriginPolicyDecision::RequiresConfirmation {
+            action: policy_action,
+            frame,
+            origin,
+        } => {
+            return park_policy_confirmation(
+                &id,
+                cmd,
+                policy_action,
+                frame,
+                origin,
+                run_flow.clone(),
+                state,
+                &settings_outcome,
+            );
         }
     }
 
@@ -5874,6 +5926,38 @@ async fn execute_command_inner(
                 attach_settings_outcome(&mut resp, &settings_outcome);
                 return resp;
             }
+        }
+    }
+
+    let dispatch_cmd = located.as_ref().map(|(cmd, _)| cmd).unwrap_or(cmd);
+    match origin_policy::check_at_dispatch(state, action, dispatch_cmd, &policy_actions).await {
+        OriginPolicyDecision::Allow => {}
+        OriginPolicyDecision::Deny(reason) => {
+            if let Some((_, temp_ref)) = located.take() {
+                state.ref_map.remove(&temp_ref);
+            }
+            let mut resp = error_response(&id, &reason);
+            attach_settings_outcome(&mut resp, &settings_outcome);
+            return resp;
+        }
+        OriginPolicyDecision::RequiresConfirmation {
+            action: policy_action,
+            frame,
+            origin,
+        } => {
+            if let Some((_, temp_ref)) = located.take() {
+                state.ref_map.remove(&temp_ref);
+            }
+            return park_policy_confirmation(
+                &id,
+                cmd,
+                policy_action,
+                frame,
+                origin,
+                run_flow.clone(),
+                state,
+                &settings_outcome,
+            );
         }
     }
 
@@ -11783,6 +11867,24 @@ async fn handle_click(
                 })?
                 .to_string();
 
+            match origin_policy::check_url(state, "click", "navigate", &href) {
+                OriginPolicyDecision::Allow => {}
+                OriginPolicyDecision::Deny(reason) => return Err(reason),
+                OriginPolicyDecision::RequiresConfirmation {
+                    action: confirm_action,
+                    frame,
+                    origin,
+                } => {
+                    return Ok(park_handler_confirmation(
+                        cmd,
+                        state,
+                        confirm_action,
+                        frame,
+                        origin,
+                    ));
+                }
+            }
+
             let domain_filter = state.domain_filter.read().await.clone();
             let has_proxy_creds = state.proxy_credentials.read().await.is_some();
             let defer_url_until_controls = should_defer_url_until_network_controls(
@@ -16558,6 +16660,36 @@ async fn execute_subaction(
             subaction,
             FIND_ACTIONS.join(", ")
         ));
+    }
+
+    let policy_action = if subaction == "text" {
+        "gettext"
+    } else {
+        subaction
+    };
+    match origin_policy::check_selector(
+        state,
+        policy_action,
+        selector,
+        matches!(subaction, "click" | "hover"),
+    )
+    .await
+    {
+        OriginPolicyDecision::Allow => {}
+        OriginPolicyDecision::Deny(reason) => return Err(reason),
+        OriginPolicyDecision::RequiresConfirmation {
+            action: confirm_action,
+            frame,
+            origin,
+        } => {
+            return Ok(park_handler_confirmation(
+                cmd,
+                state,
+                confirm_action,
+                frame,
+                origin,
+            ));
+        }
     }
 
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;

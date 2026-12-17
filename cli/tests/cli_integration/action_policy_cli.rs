@@ -454,3 +454,16 @@ fn invalid_origin_pattern_fails_closed() {
     assert!(!out.contains(DENIED), "close must stay allowed: {out}");
     assert!(out.contains("\"closed\":true"), "{out}");
 }
+
+/// An origin rule that denies navigation only blocks URLs on that origin.
+#[test]
+fn origin_scoped_navigate_decides_by_url_origin() {
+    let session = Session::new(r#"{"origins":{"https://pay.example":{"deny":["navigate"]}}}"#);
+    let out = text(&session.command(&[], &["open", "https://pay.example/card"]));
+    assert!(out.contains(DENIED), "{out}");
+    assert!(out.contains("https://pay.example"), "{out}");
+
+    let out = text(&session.command(&[], &["open", "https://shop.example/cart"]));
+    assert!(!out.contains(DENIED), "{out}");
+    assert!(out.contains(LAUNCH_FAILED), "{out}");
+}

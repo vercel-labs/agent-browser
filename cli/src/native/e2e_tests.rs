@@ -41600,3 +41600,698 @@ async fn e2e_observe_frame_drops_tab_baseline_selector() {
 
     assert_success(&execute_command(&json!({ "id": "9", "action": "close" }), &mut state).await);
 }
+
+/// Serves a top frame on `127.0.0.1` and a cross-origin payment iframe on `localhost`.
+async fn start_origin_policy_fixture_server() -> (u16, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        for _ in 0..400 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = match path {
+                    "/" => format!(
+                        "<!doctype html><html><body style='margin:0'>\
+                         <div style='height:120px;padding:12px'>\
+                         <input id='note' aria-label='Top Note' style='width:180px;height:30px'>\
+                         <button id='top-btn' onclick='window.__topClicked=true'>Save Note</button>\
+                         </div>\
+                         <iframe id='pay' src='http://localhost:{port}/pay.html' \
+                         style='position:fixed;left:40px;top:160px;width:400px;height:200px;border:0'></iframe>\
+                         </body></html>"
+                    ),
+                    "/sandbox" => format!(
+                        "<!doctype html><html><body style='margin:0'>\
+                         <div style='height:120px;padding:12px'>\
+                         <input id='note' aria-label='Top Note' style='width:180px;height:30px'>\
+                         </div>\
+                         <iframe id='pay' sandbox='allow-forms' src='http://localhost:{port}/pay.html' \
+                         style='position:fixed;left:40px;top:160px;width:400px;height:200px;border:0'></iframe>\
+                         </body></html>"
+                    ),
+                    "/scrolled" => format!(
+                        "<!doctype html><html><body style='margin:0;height:2400px'>\
+                         <div style='height:1000px'></div>\
+                         <iframe id='pay' src='http://localhost:{port}/pay.html' \
+                         style='display:block;margin-left:40px;width:400px;height:200px;border:0'></iframe>\
+                         </body></html>"
+                    ),
+                    "/pay.html" => concat!(
+                        "<!doctype html><html><body style='margin:0'>",
+                        "<input id='card' aria-label='Card Number' style='position:fixed;left:20px;top:20px;width:240px;height:36px'>",
+                        "<button id='pay-btn' style='position:fixed;left:20px;top:80px;width:120px;height:40px' ",
+                        "onclick='window.__paid=true;this.textContent=\"Paid\"'>Pay Now</button>",
+                        "<button id='replace-card' style='position:fixed;left:160px;top:80px;width:120px;height:40px' ",
+                        "onclick='const c=document.getElementById(\"card\");if(c)c.remove();'>Drop</button>",
+                        "</body></html>"
+                    )
+                    .to_string(),
+                    _ => "not found".to_string(),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    (port, handle)
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_origin_policy_enforces_refs_coords_keyboard_eval_and_stale_refs() {
+    let (port, server) = start_origin_policy_fixture_server().await;
+    let top_url = format!("http://127.0.0.1:{port}/");
+    let pay_origin = format!("http://localhost:{port}");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let policy_path = tmp.path().join("policy.json");
+    let policy_json = json!({
+        "origins": {
+            pay_origin.clone(): {
+                "deny": ["fill", "click", "interact", "eval"]
+            }
+        }
+    });
+    std::fs::write(&policy_path, serde_json::to_string(&policy_json).unwrap()).unwrap();
+
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": top_url }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let snap = execute_command(&json!({ "id": "3", "action": "snapshot" }), &mut state).await;
+    assert_success(&snap);
+    let find_ref = |snapshot: &Value, name: &str| {
+        get_data(snapshot)["refs"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(_, node)| node["name"] == name)
+            .unwrap_or_else(|| panic!("missing ref '{name}' in {snapshot}"))
+            .0
+            .clone()
+    };
+    let top_note = format!("@{}", find_ref(&snap, "Top Note"));
+    let top_btn = format!("@{}", find_ref(&snap, "Save Note"));
+    let pay_card = format!("@{}", find_ref(&snap, "Card Number"));
+    let pay_btn = format!("@{}", find_ref(&snap, "Pay Now"));
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "4", "action": "focus", "selector": pay_card }),
+            &mut state,
+        )
+        .await,
+    );
+
+    state.policy = Some(crate::native::policy::ActionPolicy::from_path(
+        policy_path.to_str().unwrap(),
+    ));
+
+    let kbd_denied = execute_command(
+        &json!({ "id": "5", "action": "keyboard", "subaction": "type", "text": "4111" }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(kbd_denied["success"], false, "{kbd_denied}");
+    let kbd_err = kbd_denied["error"].as_str().unwrap_or("");
+    assert!(kbd_err.contains("denied by policy"), "{kbd_err}");
+    assert!(kbd_err.contains("frame '"), "{kbd_err}");
+    assert!(kbd_err.contains(&pay_origin), "{kbd_err}");
+
+    let press_denied = execute_command(
+        &json!({ "id": "6", "action": "press", "key": "Enter" }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(press_denied["success"], false, "{press_denied}");
+    assert!(
+        press_denied["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&pay_origin),
+        "{press_denied}"
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "7", "action": "fill", "selector": top_note, "value": "safe" }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "8", "action": "click", "selector": top_btn }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "9", "action": "focus", "selector": top_note }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "10", "action": "keyboard", "subaction": "type", "text": "!" }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let fill_denied = execute_command(
+        &json!({ "id": "11", "action": "fill", "selector": pay_card, "value": "4111" }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(fill_denied["success"], false, "{fill_denied}");
+    let fill_err = fill_denied["error"].as_str().unwrap_or("");
+    assert!(fill_err.contains("denied by policy"), "{fill_err}");
+    assert!(fill_err.contains("frame '"), "{fill_err}");
+    assert!(fill_err.contains(&pay_origin), "{fill_err}");
+
+    let click_denied = execute_command(
+        &json!({ "id": "12", "action": "click", "selector": pay_btn }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(click_denied["success"], false, "{click_denied}");
+    assert!(
+        click_denied["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&pay_origin),
+        "{click_denied}"
+    );
+
+    let coord_denied = execute_command(
+        &json!({
+            "id": "13",
+            "action": "mouse",
+            "eventType": "mousePressed",
+            "x": 100,
+            "y": 260,
+            "button": "left"
+        }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(coord_denied["success"], false, "{coord_denied}");
+    assert!(
+        coord_denied["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&pay_origin),
+        "{coord_denied}"
+    );
+
+    let coord_allowed = execute_command(
+        &json!({
+            "id": "14",
+            "action": "mouse",
+            "eventType": "mousePressed",
+            "x": 50,
+            "y": 25,
+            "button": "left"
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&coord_allowed);
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "15", "action": "frame", "selector": "#pay" }),
+            &mut state,
+        )
+        .await,
+    );
+    let eval_denied = execute_command(
+        &json!({ "id": "16", "action": "evaluate", "script": "document.title" }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(eval_denied["success"], false, "{eval_denied}");
+    assert!(
+        eval_denied["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&pay_origin),
+        "{eval_denied}"
+    );
+
+    assert_success(
+        &execute_command(&json!({ "id": "17", "action": "mainframe" }), &mut state).await,
+    );
+    let top_eval = execute_command(
+        &json!({ "id": "18", "action": "evaluate", "script": "window.__topClicked === true" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&top_eval);
+    assert_eq!(get_data(&top_eval)["result"], json!(true));
+
+    let card_val = execute_command(
+        &json!({ "id": "19", "action": "inputvalue", "selector": pay_card }),
+        &mut state,
+    )
+    .await;
+    assert_success(&card_val);
+    assert_eq!(get_data(&card_val)["value"], json!(""));
+
+    let pay_text = execute_command(
+        &json!({ "id": "20", "action": "gettext", "selector": pay_btn }),
+        &mut state,
+    )
+    .await;
+    assert_success(&pay_text);
+    assert_eq!(get_data(&pay_text)["text"], json!("Pay Now"));
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "21", "action": "evaluate", "script": "document.getElementById('pay').remove(); true" }),
+            &mut state,
+        )
+        .await,
+    );
+    let stale_denied = execute_command(
+        &json!({ "id": "22", "action": "fill", "selector": pay_card, "value": "4111" }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(stale_denied["success"], false, "{stale_denied}");
+    let stale_err = stale_denied["error"].as_str().unwrap_or("");
+    assert!(stale_err.contains("denied by policy"), "{stale_err}");
+    assert!(stale_err.contains("stale ref"), "{stale_err}");
+    assert!(stale_err.contains("frame '"), "{stale_err}");
+
+    state.policy = None;
+    assert_success(&execute_command(&json!({ "id": "23", "action": "close" }), &mut state).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_origin_policy_sandboxed_iframe_falls_back_to_url_origin() {
+    let (port, server) = start_origin_policy_fixture_server().await;
+    let top_url = format!("http://127.0.0.1:{port}/sandbox");
+    let pay_origin = format!("http://localhost:{port}");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let policy_path = tmp.path().join("policy.json");
+    let policy_json = json!({
+        "origins": {
+            pay_origin.clone(): {
+                "deny": ["fill", "click"]
+            }
+        }
+    });
+    std::fs::write(&policy_path, serde_json::to_string(&policy_json).unwrap()).unwrap();
+
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": top_url }),
+            &mut state,
+        )
+        .await,
+    );
+    let snap = execute_command(&json!({ "id": "3", "action": "snapshot" }), &mut state).await;
+    assert_success(&snap);
+    let find_ref = |snapshot: &Value, name: &str| {
+        get_data(snapshot)["refs"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(_, node)| node["name"] == name)
+            .unwrap_or_else(|| panic!("missing ref '{name}' in {snapshot}"))
+            .0
+            .clone()
+    };
+    let top_note = format!("@{}", find_ref(&snap, "Top Note"));
+    let pay_card = format!("@{}", find_ref(&snap, "Card Number"));
+    let pay_btn = format!("@{}", find_ref(&snap, "Pay Now"));
+
+    state.policy = Some(crate::native::policy::ActionPolicy::from_path(
+        policy_path.to_str().unwrap(),
+    ));
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "4", "action": "fill", "selector": top_note, "value": "ok" }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let fill_denied = execute_command(
+        &json!({ "id": "5", "action": "fill", "selector": pay_card, "value": "4111" }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(fill_denied["success"], false, "{fill_denied}");
+    let fill_err = fill_denied["error"].as_str().unwrap_or("");
+    assert!(fill_err.contains("denied by policy"), "{fill_err}");
+    assert!(fill_err.contains(&pay_origin), "{fill_err}");
+
+    let click_denied = execute_command(
+        &json!({ "id": "6", "action": "click", "selector": pay_btn }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(click_denied["success"], false, "{click_denied}");
+    assert!(
+        click_denied["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&pay_origin),
+        "{click_denied}"
+    );
+
+    state.policy = None;
+    assert_success(&execute_command(&json!({ "id": "7", "action": "close" }), &mut state).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_origin_policy_scrolled_oopif_coords_confirm_and_detached_node() {
+    let (port, server) = start_origin_policy_fixture_server().await;
+    let scrolled_url = format!("http://127.0.0.1:{port}/scrolled");
+    let pay_origin = format!("http://localhost:{port}");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let policy_path = tmp.path().join("policy.json");
+    let policy_json = json!({
+        "origins": {
+            pay_origin.clone(): {
+                "deny": ["fill", "interact"],
+                "confirm": ["click"]
+            }
+        }
+    });
+    std::fs::write(&policy_path, serde_json::to_string(&policy_json).unwrap()).unwrap();
+
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": scrolled_url }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "3", "action": "evaluate", "script": "window.scrollTo(0, 900); window.scrollY" }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let snap = execute_command(&json!({ "id": "4", "action": "snapshot" }), &mut state).await;
+    assert_success(&snap);
+    let find_ref = |snapshot: &Value, name: &str| {
+        get_data(snapshot)["refs"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(_, node)| node["name"] == name)
+            .unwrap_or_else(|| panic!("missing ref '{name}' in {snapshot}"))
+            .0
+            .clone()
+    };
+    let pay_card = format!("@{}", find_ref(&snap, "Card Number"));
+    let drop_btn = format!("@{}", find_ref(&snap, "Drop"));
+
+    state.policy = Some(crate::native::policy::ActionPolicy::from_path(
+        policy_path.to_str().unwrap(),
+    ));
+
+    let scrolled_coord_denied = execute_command(
+        &json!({
+            "id": "5",
+            "action": "mouse",
+            "eventType": "mousePressed",
+            "x": 100,
+            "y": 150,
+            "button": "left"
+        }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        scrolled_coord_denied["success"], false,
+        "{scrolled_coord_denied}"
+    );
+    assert!(
+        scrolled_coord_denied["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&pay_origin),
+        "{scrolled_coord_denied}"
+    );
+
+    let confirm_needed = execute_command(
+        &json!({ "id": "6", "action": "click", "selector": drop_btn }),
+        &mut state,
+    )
+    .await;
+    assert_success(&confirm_needed);
+    assert_eq!(
+        get_data(&confirm_needed)["confirmation_required"],
+        json!(true)
+    );
+    assert_eq!(get_data(&confirm_needed)["origin"], json!(pay_origin));
+
+    let confirmed = execute_command(&json!({ "id": "7", "action": "confirm" }), &mut state).await;
+    assert_success(&confirmed);
+    assert_eq!(get_data(&confirmed)["result"]["success"], json!(true));
+
+    let detached_denied = execute_command(
+        &json!({ "id": "8", "action": "fill", "selector": pay_card, "value": "4111" }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(detached_denied["success"], false, "{detached_denied}");
+    let err = detached_denied["error"].as_str().unwrap_or("");
+    assert!(err.contains("denied by policy"), "{err}");
+    assert!(err.contains("stale ref"), "{err}");
+    assert!(err.contains("frame '"), "{err}");
+    assert!(err.contains(&pay_origin), "{err}");
+
+    state.policy = None;
+    assert_success(&execute_command(&json!({ "id": "9", "action": "close" }), &mut state).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires FIREFOX_BIN; run serially"]
+async fn e2e_firefox_origin_policy_enforces_cross_origin_iframe() {
+    required_firefox_binary();
+    let (port, server) = start_origin_policy_fixture_server().await;
+    let top_url = format!("http://127.0.0.1:{port}/");
+    let pay_origin = format!("http://localhost:{port}");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let _env = firefox_test_environment(tmp.path());
+    let policy_path = tmp.path().join("policy.json");
+    let policy_json = json!({
+        "origins": {
+            pay_origin.clone(): {
+                "deny": ["fill", "click", "interact", "eval"]
+            }
+        }
+    });
+    std::fs::write(&policy_path, serde_json::to_string(&policy_json).unwrap()).unwrap();
+
+    let mut state = DaemonState::new();
+    launch_firefox(&mut state, json!({})).await;
+    firefox_open(&mut state, &top_url).await;
+
+    let snap = firefox_command(&mut state, json!({ "id": "3", "action": "snapshot" })).await;
+    assert_success(&snap);
+    let find_ref = |snapshot: &Value, name: &str| {
+        get_data(snapshot)["refs"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(_, node)| node["name"] == name)
+            .unwrap_or_else(|| panic!("missing ref '{name}' in {snapshot}"))
+            .0
+            .clone()
+    };
+    let top_note = format!("@{}", find_ref(&snap, "Top Note"));
+    let pay_card = format!("@{}", find_ref(&snap, "Card Number"));
+    let pay_btn = format!("@{}", find_ref(&snap, "Pay Now"));
+
+    assert_success(
+        &firefox_command(
+            &mut state,
+            json!({ "id": "4", "action": "focus", "selector": pay_card }),
+        )
+        .await,
+    );
+
+    state.policy = Some(crate::native::policy::ActionPolicy::from_path(
+        policy_path.to_str().unwrap(),
+    ));
+
+    let kbd_denied = firefox_command(
+        &mut state,
+        json!({ "id": "5", "action": "keyboard", "subaction": "type", "text": "4111" }),
+    )
+    .await;
+    assert_eq!(kbd_denied["success"], false, "{kbd_denied}");
+    assert!(
+        kbd_denied["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&pay_origin),
+        "{kbd_denied}"
+    );
+
+    assert_success(
+        &firefox_command(
+            &mut state,
+            json!({ "id": "6", "action": "fill", "selector": top_note, "value": "safe" }),
+        )
+        .await,
+    );
+
+    let fill_denied = firefox_command(
+        &mut state,
+        json!({ "id": "7", "action": "fill", "selector": pay_card, "value": "4111" }),
+    )
+    .await;
+    assert_eq!(fill_denied["success"], false, "{fill_denied}");
+    assert!(
+        fill_denied["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&pay_origin),
+        "{fill_denied}"
+    );
+
+    let click_denied = firefox_command(
+        &mut state,
+        json!({ "id": "8", "action": "click", "selector": pay_btn }),
+    )
+    .await;
+    assert_eq!(click_denied["success"], false, "{click_denied}");
+    assert!(
+        click_denied["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&pay_origin),
+        "{click_denied}"
+    );
+
+    let coord_denied = firefox_command(
+        &mut state,
+        json!({
+            "id": "9",
+            "action": "mouse",
+            "eventType": "mousePressed",
+            "x": 100,
+            "y": 260,
+            "button": "left"
+        }),
+    )
+    .await;
+    assert_eq!(coord_denied["success"], false, "{coord_denied}");
+    assert!(
+        coord_denied["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&pay_origin),
+        "{coord_denied}"
+    );
+
+    assert_success(
+        &firefox_command(
+            &mut state,
+            json!({ "id": "10", "action": "frame", "selector": "#pay" }),
+        )
+        .await,
+    );
+    let eval_denied = firefox_command(
+        &mut state,
+        json!({ "id": "11", "action": "evaluate", "script": "document.title" }),
+    )
+    .await;
+    assert_eq!(eval_denied["success"], false, "{eval_denied}");
+    assert!(
+        eval_denied["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&pay_origin),
+        "{eval_denied}"
+    );
+
+    assert_success(
+        &firefox_command(&mut state, json!({ "id": "12", "action": "mainframe" })).await,
+    );
+    assert_success(
+        &firefox_command(
+            &mut state,
+            json!({ "id": "13", "action": "evaluate", "script": "document.getElementById('pay').remove(); true" }),
+        )
+        .await,
+    );
+    let stale_denied = firefox_command(
+        &mut state,
+        json!({ "id": "14", "action": "fill", "selector": pay_card, "value": "4111" }),
+    )
+    .await;
+    assert_eq!(stale_denied["success"], false, "{stale_denied}");
+    let stale_err = stale_denied["error"].as_str().unwrap_or("");
+    assert!(stale_err.contains("denied by policy"), "{stale_err}");
+    assert!(stale_err.contains("stale ref"), "{stale_err}");
+
+    state.policy = None;
+    assert_success(&firefox_command(&mut state, json!({ "id": "15", "action": "close" })).await);
+    server.abort();
+}

@@ -294,6 +294,26 @@ A `wait` that runs page script is checked as `eval` as well as `wait`, so `wait 
 
 Auth vault operations keep secrets out of normal command output and LLM context. Domain allowlist restrictions still apply to `auth login` navigations. Plugin-backed logins also expose the capability action `plugin:<name>:credential.read` for policy and confirmation gates.
 
+### Origin-Scoped Rules
+
+An `origins` object in the policy file applies rules to specific origins. Each key is an origin pattern and each value accepts `allow`, `deny`, and `confirm` arrays. The top-level `default`, `allow`, `deny`, and `confirm` settings still apply everywhere else.
+
+```json
+{
+  "default": "allow",
+  "origins": {
+    "https://pay.example": { "deny": ["fill", "click"] },
+    "https://*.stripe.com": { "confirm": ["fill"] }
+  }
+}
+```
+
+Supported origin patterns are `https://host`, `http://host:port`, `https://*.domain`, `http://host:*`, scheme-less `domain` and `*.domain`, `file://`, and `*`. A pattern with a path, query, or fragment is rejected. Unknown keys at the top level or inside an origin rule, invalid `default` values, and invalid origin patterns make the file a load error, which blocks every command except `close`.
+
+Precedence follows the action and origin: a global `deny` always wins, and a matching origin `deny` overrides a global `allow`. A matching origin `confirm` prompts for confirmation. With a permissive global default, an origin `allow` list restricts that origin to the listed actions. Under `"default": "deny"`, an origin `allow` list grants those actions on that origin.
+
+Dispatch-time enforcement runs across all supported browser engines: Chromium over CDP, Lightpanda, Obscura, Firefox over WebDriver BiDi, and Safari, iOS, and Ladybird over WebDriver Classic. Refs resolve through the live node's owner document, and a stale ref is denied with the frame name rather than falling back to another frame. Coordinate commands hit-test through cross-origin iframes, using CDP hit-testing on Chromium, BiDi browsing-context traversal on Firefox, and DOM hit-testing with iframe URL fallback on WebDriver Classic, while keyboard commands follow the focus chain into iframes. Rules match the frame's real security origin and fall back to the URL origin when the frame is sandboxed.
+
 ## Action Confirmation
 
 For actions that require explicit approval, use `--confirm-actions` to specify categories that require confirmation:

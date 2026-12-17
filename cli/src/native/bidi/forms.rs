@@ -101,7 +101,7 @@ fn require<'a>(cmd: &'a Value, key: &str) -> Result<&'a str, String> {
 
 /// Walks focused child frames from `start` inside the BiDi sandbox and fails closed
 /// when a focused iframe cannot be resolved to a child browsing context.
-pub(super) async fn focused_context(
+pub(crate) async fn focused_context(
     bidi: &BidiClient,
     start: &str,
     timeout: Option<Duration>,
