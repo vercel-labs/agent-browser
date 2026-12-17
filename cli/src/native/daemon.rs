@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::signal;
-use tokio::sync::{Notify, RwLock};
+use tokio::sync::{Mutex, MutexGuard, Notify, RwLock};
 
 use super::actions::{
     auto_save_restore_state, close_all_browser_backends, execute_command,
@@ -380,6 +380,8 @@ async fn run_socket_server(
     // leave Chrome processes orphaned (issue #1113).
     let close = Arc::new(CloseHandshake::default());
     let mut closed_by_command = false;
+    let browser_changed = Arc::new(Notify::new());
+    let mut disconnect_wait = Box::pin(wait_for_disconnected_attachment(&state, &browser_changed));
 
     let mut drain_interval = tokio::time::interval(Duration::from_millis(100));
     drain_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -398,8 +400,9 @@ async fn run_socket_server(
                         let state = state.clone();
                         let idle_activity = idle_activity.clone();
                         let close = close.clone();
+                        let browser_changed = browser_changed.clone();
                         tokio::spawn(async move {
-                            handle_connection(stream, state, idle_activity, close).await;
+                            handle_connection(stream, state, idle_activity, close, browser_changed).await;
                         });
                     }
                     Err(e) => {
@@ -409,6 +412,10 @@ async fn run_socket_server(
             }
             _ = drain_interval.tick() => {
                 spawn_background_tick_if_idle(state.clone(), autosave_interval_ms);
+            }
+            mut s = &mut disconnect_wait => {
+                let _ = close_all_browser_backends(&mut s).await;
+                break;
             }
             _ = async {
                 match idle_sleep_pin {
@@ -470,6 +477,8 @@ async fn run_socket_server(
                 break;
             }
             _ = shutdown_signal() => {
+                // Release any place the disconnect watcher has in the lock queue.
+                drop(disconnect_wait);
                 // An armed idle lock already holds a place in the lock queue;
                 // await it rather than queueing behind it.
                 let mut s = match idle_lock.take() {
@@ -530,6 +539,8 @@ async fn run_socket_server(
 
     let close = Arc::new(CloseHandshake::default());
     let mut closed_by_command = false;
+    let browser_changed = Arc::new(Notify::new());
+    let mut disconnect_wait = Box::pin(wait_for_disconnected_attachment(&state, &browser_changed));
 
     let idle_sleep = idle_timeout_ms.map(|ms| tokio::time::sleep(Duration::from_millis(ms)));
     let mut idle_sleep_pin = idle_sleep.map(Box::pin);
@@ -551,8 +562,9 @@ async fn run_socket_server(
                         let state = state.clone();
                         let idle_activity = idle_activity.clone();
                         let close = close.clone();
+                        let browser_changed = browser_changed.clone();
                         tokio::spawn(async move {
-                            handle_connection(stream, state, idle_activity, close).await;
+                            handle_connection(stream, state, idle_activity, close, browser_changed).await;
                         });
                     }
                     Err(e) => {
@@ -562,6 +574,10 @@ async fn run_socket_server(
             }
             _ = drain_interval.tick() => {
                 spawn_background_tick_if_idle(state.clone(), autosave_interval_ms);
+            }
+            mut s = &mut disconnect_wait => {
+                let _ = close_all_browser_backends(&mut s).await;
+                break;
             }
             _ = async {
                 match idle_sleep_pin {
@@ -617,6 +633,8 @@ async fn run_socket_server(
                 break;
             }
             _ = shutdown_signal() => {
+                // Release any place the disconnect watcher has in the lock queue.
+                drop(disconnect_wait);
                 // An armed idle lock already holds a place in the lock queue;
                 // await it rather than queueing behind it.
                 let mut s = match idle_lock.take() {
@@ -640,6 +658,44 @@ async fn run_socket_server(
 type IdleLock = std::pin::Pin<
     Box<dyn std::future::Future<Output = tokio::sync::OwnedMutexGuard<DaemonState>> + Send>,
 >;
+
+async fn wait_for_disconnected_attachment<'a>(
+    state: &'a Mutex<DaemonState>,
+    browser_changed: &Notify,
+) -> MutexGuard<'a, DaemonState> {
+    loop {
+        // Register before reading the browser so a concurrent attach cannot be missed.
+        let notified = browser_changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let closed = {
+            let guard = state.lock().await;
+            guard.external_browser().map(|mgr| mgr.disconnect_signal())
+        };
+        let Some(mut closed) = closed else {
+            notified.await;
+            continue;
+        };
+        tokio::select! {
+            result = closed.wait_for(|&closed| closed) => {
+                if result.is_err() {
+                    continue;
+                }
+            }
+            _ = notified => continue,
+        }
+
+        // A command may have replaced the browser. Check the current transport
+        // under the lock and keep it through shutdown.
+        let guard = state.lock().await;
+        if guard
+            .external_browser()
+            .is_some_and(|mgr| !mgr.client.is_transport_open())
+        {
+            return guard;
+        }
+    }
+}
 
 /// Run the periodic browser maintenance tick in the background, skipping it
 /// when a command holds the state lock. A skipped tick loses nothing: CDP
@@ -708,6 +764,7 @@ async fn handle_connection<S>(
     state: std::sync::Arc<tokio::sync::Mutex<DaemonState>>,
     idle_activity: Arc<IdleActivity>,
     close: Arc<CloseHandshake>,
+    browser_changed: Arc<Notify>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -760,6 +817,8 @@ async fn handle_connection<S>(
                     idle_activity.mark();
                     response
                 };
+
+                browser_changed.notify_waiters();
 
                 let closing = close_completed_response(&action, &response);
                 if closing {
@@ -883,6 +942,7 @@ fn get_port_for_session(session: &str) -> u16 {
 mod tests {
     #[allow(unused_imports)]
     use super::*;
+    use crate::native::{actions::tests::mock_cdp, browser::BrowserManager};
     use crate::session_settings::{resolve_idle_timeout, IdleTimeout, MemStore};
 
     #[cfg(unix)]
@@ -1108,6 +1168,66 @@ mod tests {
             &direct
         ));
         assert!(close_completed_response("confirm", &confirmed));
+    }
+
+    async fn external_browser() -> BrowserManager {
+        let (client, _) = mock_cdp(|_| Ok(Value::Null)).await;
+        BrowserManager::for_test(client, String::new())
+    }
+
+    #[tokio::test]
+    async fn disconnect_wait_follows_the_first_attachment_without_a_tick() {
+        let state = Mutex::new(DaemonState::new());
+        let changed = Notify::new();
+        let mut disconnect = std::pin::pin!(wait_for_disconnected_attachment(&state, &changed));
+        assert!(futures_util::poll!(&mut disconnect).is_pending());
+
+        let browser = external_browser().await;
+        let client = browser.client.clone();
+        state.try_lock().unwrap().browser = Some(browser);
+        changed.notify_waiters();
+        assert!(futures_util::poll!(&mut disconnect).is_pending());
+        client.close().await;
+        assert!(futures_util::poll!(disconnect).is_ready());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn owned_browser_disconnect_waits_for_process_exit() {
+        use crate::native::{browser::BrowserProcess, cdp::chrome::ChromeProcess};
+
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let process = BrowserProcess::Chrome(ChromeProcess::for_test(child));
+        let (client, _) = mock_cdp(|_| Ok(Value::Null)).await;
+        client.close().await;
+        let state = Mutex::new(DaemonState::new());
+        let browser = BrowserManager::for_test_with_process(client, String::new(), process);
+        state.lock().await.browser = Some(browser);
+        let changed = Notify::new();
+        let mut disconnect = std::pin::pin!(wait_for_disconnected_attachment(&state, &changed));
+        assert!(futures_util::poll!(&mut disconnect).is_pending());
+        let mut guard = state.try_lock().unwrap();
+        assert!(!guard.browser.as_mut().unwrap().has_process_exited());
+    }
+
+    #[tokio::test]
+    async fn disconnect_of_replaced_client_does_not_retire_attachment() {
+        let state = Mutex::new(DaemonState::new());
+        let changed = Notify::new();
+        state.lock().await.browser = Some(external_browser().await);
+        let mut disconnect = std::pin::pin!(wait_for_disconnected_attachment(&state, &changed));
+        assert!(futures_util::poll!(&mut disconnect).is_pending());
+
+        let second = external_browser().await;
+        let current = second.client.clone();
+        let old = state.try_lock().unwrap().browser.replace(second).unwrap();
+        old.client.close().await;
+        assert!(futures_util::poll!(&mut disconnect).is_pending());
+        current.close().await;
+        assert!(futures_util::poll!(disconnect).is_ready());
     }
 
     #[tokio::test]

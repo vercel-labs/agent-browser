@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, mpsc, Mutex};
+use tokio::sync::{broadcast, mpsc, watch, Mutex};
 
 use super::cdp::chrome::{
     auto_connect_cdp, launch_chrome, ChromeProcess, LaunchOptions, CHROME_STARTUP_BUDGET,
@@ -2590,6 +2590,10 @@ impl BrowserManager {
                 .await;
         }
         liveness_verdict(answer, external, self.client.is_transport_open())
+    }
+
+    pub fn disconnect_signal(&self) -> watch::Receiver<bool> {
+        self.client.disconnect_signal()
     }
 
     /// Non-blocking check whether the locally-launched browser process has exited

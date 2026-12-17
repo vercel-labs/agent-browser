@@ -544,10 +544,9 @@ async fn release_crashed_session(
 pub struct CdpClient {
     ws_tx: WsTx,
     socket: socket2::Socket,
-    closed: Arc<AtomicBool>,
+    closed: watch::Sender<bool>,
     close_complete: AtomicBool,
     close_lock: Mutex<()>,
-    cancel_tx: watch::Sender<bool>,
     next_id: AtomicU64,
     pending: PendingMap,
     raw_pending: RawPendingMap,
@@ -786,7 +785,7 @@ impl CdpClient {
         let (event_tx, _) = broadcast::channel(4096);
         let (raw_tx, _) = broadcast::channel(4096);
         let (pong_tx, _) = broadcast::channel(16);
-        let closed = Arc::new(AtomicBool::new(false));
+        let (closed, mut closed_rx) = watch::channel(false);
 
         let private_sessions: PrivateSessions = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let method_taps: MethodTaps = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -808,10 +807,6 @@ impl CdpClient {
         let taps_clone = method_taps.clone();
         let detached_clone = detached_sessions.clone();
         let crashed_clone = crashed_sessions.clone();
-
-        // Notify used to stop the keepalive task when the reader loop exits.
-        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
-        let reader_cancel_tx = cancel_tx.clone();
 
         let reader_handle = tokio::spawn(async move {
             let mut parents = SessionParents::default();
@@ -1046,15 +1041,12 @@ impl CdpClient {
             // Reader loop exited (connection closed or error). Drop all pending
             // command senders so callers get an immediate channel-closed error
             // instead of waiting for the 30-second timeout.
-            closed_reader.store(true, Ordering::SeqCst);
+            closed_reader.send_replace(true);
             // Every tap ends with the reader, so a consumer waiting on one sees
             // the end now instead of waiting out its own deadline.
             taps_clone.lock().unwrap_or_else(|e| e.into_inner()).clear();
             pending_clone.lock().await.clear();
             raw_pending_clone.lock().await.clear();
-
-            // Stop the keepalive task because the connection is gone.
-            let _ = reader_cancel_tx.send(true);
         });
 
         // Spawn a keepalive task that sends WebSocket Ping frames at a regular
@@ -1069,14 +1061,14 @@ impl CdpClient {
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep(interval) => {}
-                    _ = cancel_rx.changed() => break,
+                    _ = closed_rx.changed() => break,
                 }
                 let mut tx = keepalive_tx.lock().await;
-                if closed_keepalive.load(Ordering::SeqCst) {
+                if *closed_rx.borrow() {
                     break;
                 }
                 if tx.send(Message::Ping(Vec::new())).await.is_err() {
-                    closed_keepalive.store(true, Ordering::SeqCst);
+                    closed_keepalive.send_replace(true);
                     break;
                 }
             }
@@ -1088,7 +1080,6 @@ impl CdpClient {
             closed,
             close_complete: AtomicBool::new(false),
             close_lock: Mutex::new(()),
-            cancel_tx,
             next_id: AtomicU64::new(1),
             pending,
             raw_pending,
@@ -1187,7 +1178,7 @@ impl CdpClient {
     }
 
     fn ensure_open(&self) -> Result<(), String> {
-        if self.closed.load(Ordering::SeqCst) {
+        if !self.is_transport_open() {
             Err(CONNECTION_CLOSED_ERROR.to_string())
         } else {
             Ok(())
@@ -1198,7 +1189,12 @@ impl CdpClient {
     /// protocol error does not close it: only an observed EOF/close, a failed
     /// keepalive Ping, or a failed probe Ping does.
     pub fn is_transport_open(&self) -> bool {
-        !self.closed.load(Ordering::SeqCst)
+        !*self.closed.borrow()
+    }
+
+    /// The closed state is retained even for subscribers that arrive after EOF.
+    pub fn disconnect_signal(&self) -> watch::Receiver<bool> {
+        self.closed.subscribe()
     }
 
     /// Proves the socket still round-trips by sending a WebSocket Ping with a
@@ -1228,11 +1224,11 @@ impl CdpClient {
         let mut pongs = self.pong_tx.subscribe();
         {
             let mut ws_tx = self.ws_tx.lock().await;
-            if self.closed.load(Ordering::SeqCst) {
+            if !self.is_transport_open() {
                 return false;
             }
             if ws_tx.send(Message::Ping(payload.clone())).await.is_err() {
-                self.closed.store(true, Ordering::SeqCst);
+                self.closed.send_replace(true);
                 return false;
             }
         }
@@ -1260,9 +1256,7 @@ impl CdpClient {
         if self.close_complete.load(Ordering::SeqCst) {
             return;
         }
-        self.closed.store(true, Ordering::SeqCst);
-
-        let _ = self.cancel_tx.send(true);
+        self.closed.send_replace(true);
         Self::abort_task(&self.keepalive_handle).await;
 
         let _ = tokio::time::timeout(TRANSPORT_CLOSE_TIMEOUT, async {
@@ -1450,10 +1444,9 @@ impl CdpClient {
         let dropped = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel(capacity.max(1));
         let mut taps = self.method_taps.lock().unwrap_or_else(|e| e.into_inner());
-        // Check `closed` under the tap mutex so shutdown (`closed.store(true)`
-        // followed by `method_taps.lock().clear()`) cannot interleave and leave
-        // a sender registered after the reader has exited.
-        if self.closed.load(Ordering::SeqCst) {
+        // Check under the tap mutex so shutdown cannot clear the taps and
+        // then leave a sender registered after the reader has exited.
+        if !self.is_transport_open() {
             return (rx, dropped);
         }
         taps.retain(|(_, existing)| !existing.is_closed());
@@ -1691,13 +1684,13 @@ impl CdpClient {
 pub struct InspectProxyHandle {
     ws_tx: WsTx,
     raw_tx: broadcast::Sender<RawCdpMessage>,
-    closed: Arc<AtomicBool>,
+    closed: watch::Sender<bool>,
 }
 
 impl InspectProxyHandle {
     pub async fn send_raw(&self, json: String) -> Result<(), String> {
         let mut ws_tx = self.ws_tx.lock().await;
-        if self.closed.load(Ordering::SeqCst) {
+        if *self.closed.borrow() {
             return Err(CONNECTION_CLOSED_ERROR.to_string());
         }
         ws_tx
@@ -2964,6 +2957,29 @@ mod tests {
         assert_eq!(client.raw_pending_len().await, 0);
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn peer_close_notifies_current_and_late_subscribers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (client, mut peer) = tokio::join!(CdpClient::connect(&url), async {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(stream).await.unwrap()
+        });
+        let client = client.unwrap();
+        let mut closed = client.disconnect_signal();
+        assert!(!*closed.borrow());
+        peer.close(None).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), closed.wait_for(|&closed| closed))
+            .await
+            .expect("peer close should wake subscribers")
+            .unwrap();
+        assert!(!client.is_transport_open());
+        let mut late = client.disconnect_signal();
+        let wait = std::pin::pin!(late.wait_for(|&closed| closed));
+        assert!(futures_util::poll!(wait).is_ready());
     }
 
     #[tokio::test]
