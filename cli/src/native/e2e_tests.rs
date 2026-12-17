@@ -3932,6 +3932,75 @@ lb.querySelectorAll('[role=option]').forEach(function(o){o.addEventListener('cli
     assert_success(&resp);
 }
 
+// Stealth attach never enables Runtime, so a ref inside a same-process iframe
+// must be resolved into a world of that iframe: in the top frame's world the
+// combobox's popup lookup would search the parent document and find nothing.
+#[tokio::test]
+#[ignore]
+async fn e2e_stealth_attach_selects_aria_combobox_in_same_process_iframe() {
+    let (guard, _dir) = binding_test_env();
+    let (mut host, ws_url) = launch_binding_host(&guard).await;
+
+    guard.set("AGENT_BROWSER_SESSION", "e2e-stealth-iframe-client");
+    let mut state = DaemonState::new();
+    let resp = execute_command(
+        &json!({
+            "id": "1",
+            "action": "navigate",
+            "url": "about:blank",
+            "settings": { "cdp": ws_url, "stealth-attach": true }
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let child = r#"<div role="combobox" aria-label="Fruit" tabindex="0" aria-expanded="false" aria-controls="lb">Choose</div><ul role="listbox" id="lb" style="display:none"><li role="option">Apple</li><li role="option">Banana</li></ul><output id="result">none</output><script>var cb=document.querySelector('[role=combobox]'),lb=document.getElementById('lb');cb.addEventListener('click',function(){var open=lb.style.display==='none';lb.style.display=open?'block':'none';cb.setAttribute('aria-expanded',String(open));});lb.querySelectorAll('[role=option]').forEach(function(o){o.addEventListener('click',function(){document.getElementById('result').textContent=o.textContent;});});</script>"#;
+    let resp = execute_command(
+        &json!({
+            "id": "2",
+            "action": "setcontent",
+            "html": "<p>Parent</p><iframe id='child'></iframe>"
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let load = format!(
+        "new Promise(resolve => {{ const f = document.getElementById('child'); f.onload = () => resolve(true); f.srcdoc = {}; }})",
+        serde_json::to_string(child).unwrap()
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "3", "action": "evaluate", "script": load }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let snapshot = execute_command(&json!({ "id": "4", "action": "snapshot" }), &mut state).await;
+    assert_success(&snapshot);
+    let combobox = get_data(&snapshot)["refs"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(_, node)| node["name"] == "Fruit")
+        .map(|(id, _)| format!("@{id}"))
+        .unwrap_or_else(|| panic!("no ref for the iframe combobox: {snapshot}"));
+
+    let resp = select_values(&mut state, "5", &combobox, &["Banana"]).await;
+    assert_success(&resp);
+    assert_evaluate(
+        &mut state,
+        "6",
+        "document.getElementById('child').contentDocument.getElementById('result').textContent",
+        json!("Banana"),
+    )
+    .await;
+
+    let _ = execute_command(&json!({ "id": "98", "action": "close" }), &mut state).await;
+    let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut host).await;
+}
+
 // A combobox whose popup mounts a tick after aria-controls is set must wait for
 // that popup, not pick up options from another listbox that is already visible.
 #[tokio::test]
