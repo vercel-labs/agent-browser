@@ -66,10 +66,8 @@ impl Grants {
     }
 
     /// Takes back every grant and forgets the granted names, so a browser the session does not
-    /// own keeps none of them. Flushes top-level contexts so cross-origin child frames observe
-    /// the updated delegated permissions before the session detaches.
-    pub async fn revoke(&mut self, bidi: &BidiClient, top_contexts: &[String], timeout: Duration) {
-        let had_grants = !self.held.is_empty();
+    /// own keeps none of them.
+    pub async fn revoke(&mut self, bidi: &BidiClient, timeout: Duration) {
         for (origin, name) in self.held.drain() {
             let _ = bidi
                 .send_timeout(
@@ -80,17 +78,6 @@ impl Grants {
                 .await;
         }
         self.names.clear();
-        if had_grants {
-            for id in top_contexts {
-                let _ = bidi
-                    .send_timeout(
-                        "script.getRealms",
-                        json!({ "context": id, "type": "window" }),
-                        timeout,
-                    )
-                    .await;
-            }
-        }
     }
 }
 
@@ -103,34 +90,6 @@ fn collect_context_urls(urls: &mut Vec<String>, contexts: &[Value]) {
             collect_context_urls(urls, children);
         }
     }
-}
-
-/// Flushes Firefox's Fission permission delegation from each open top-level document through
-/// the parent process so cross-origin child frames see the new state on the next command.
-async fn sync_delegated_permissions(
-    bidi: &BidiClient,
-    top_contexts: &[Value],
-) -> Result<(), String> {
-    for context in top_contexts {
-        let Some(id) = context["context"].as_str() else {
-            continue;
-        };
-        if context["url"].as_str().and_then(grantable_origin).is_none() {
-            continue;
-        }
-        if let Err(err) = bidi
-            .send_raw(
-                "script.getRealms",
-                json!({ "context": id, "type": "window" }),
-            )
-            .await
-        {
-            if err.code.as_deref() != Some("no such frame") {
-                return Err(err.to_string());
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Grants the requested permissions to the open tabs and to every origin a tab loads later.
@@ -156,14 +115,11 @@ pub async fn grant(cmd: &Value, state: &mut DaemonState) -> Result<Value, String
 
     let tree = ff.bidi.send("browsingContext.getTree", json!({})).await?;
     let mut urls = Vec::new();
-    let contexts = tree["contexts"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    collect_context_urls(&mut urls, contexts);
+    if let Some(contexts) = tree["contexts"].as_array() {
+        collect_context_urls(&mut urls, contexts);
+    }
 
     grants.grant(&ff.bidi, &names, &urls).await?;
-    sync_delegated_permissions(&ff.bidi, contexts).await?;
     Ok(json!({ "granted": names }))
 }
 
@@ -473,84 +429,5 @@ mod tests {
         assert_eq!(grantable_origin("about:blank"), None);
         assert_eq!(grantable_origin("data:text/html,x"), None);
         assert_eq!(grantable_origin("not a url"), None);
-    }
-
-    #[tokio::test]
-    async fn grant_flushes_top_level_contexts_and_propagates_non_frame_errors() {
-        let sent: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
-        let fail_top = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let log = sent.clone();
-        let fail = fail_top.clone();
-        let (ff, _, _) = fake_session_with_replies(move |v: &Value| {
-            log.lock().unwrap().push(v.clone());
-            if v["method"] == "browsingContext.getTree" {
-                return FakeReply::Result(json!({"contexts": [
-                    {
-                        "context": "ctx-top",
-                        "url": "https://top.example/page",
-                        "children": [{"context": "ctx-child", "url": "https://child.example/frame"}]
-                    },
-                    {
-                        "context": "ctx-gone",
-                        "url": "https://gone.example/page"
-                    },
-                    {
-                        "context": "ctx-blank",
-                        "url": "about:blank"
-                    }
-                ]}));
-            }
-            if v["method"] == "script.getRealms" && v["params"]["context"] == "ctx-gone" {
-                return FakeReply::Error {
-                    error: "no such frame",
-                    message: "BrowsingContext does no longer exist",
-                };
-            }
-            if v["method"] == "script.getRealms"
-                && v["params"]["context"] == "ctx-top"
-                && fail.load(std::sync::atomic::Ordering::Relaxed)
-            {
-                return FakeReply::Error {
-                    error: "unknown error",
-                    message: "realm query failed",
-                };
-            }
-            FakeReply::Result(json!({"realms": []}))
-        })
-        .await;
-        let mut state = state_with(ff);
-
-        grant(&json!({"permissions": ["geolocation"]}), &mut state)
-            .await
-            .unwrap();
-
-        let first = sent.lock().unwrap().clone();
-        let last_set = first
-            .iter()
-            .rposition(|m| m["method"] == "permissions.setPermission")
-            .unwrap();
-        let realms: Vec<(usize, &Value)> = first
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| m["method"] == "script.getRealms")
-            .collect();
-        assert_eq!(realms.len(), 2, "{first:?}");
-        assert!(realms.iter().all(|(idx, _)| *idx > last_set), "{first:?}");
-        assert_eq!(
-            realms
-                .iter()
-                .map(|(_, m)| (&m["params"]["context"], &m["params"]["type"]))
-                .collect::<Vec<_>>(),
-            vec![
-                (&json!("ctx-top"), &json!("window")),
-                (&json!("ctx-gone"), &json!("window")),
-            ]
-        );
-
-        fail_top.store(true, std::sync::atomic::Ordering::Relaxed);
-        let err = grant(&json!({"permissions": ["geolocation"]}), &mut state)
-            .await
-            .unwrap_err();
-        assert!(err.contains("unknown error"), "{err}");
     }
 }
