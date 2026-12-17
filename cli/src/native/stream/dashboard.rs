@@ -47,6 +47,8 @@ impl DashboardProxyError {
 }
 
 const PROXY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const PROXY_MAX_RESPONSE_SIZE: u64 = 16 * 1024 * 1024;
 const DASHBOARD_ACCESS_TOKEN_COOKIE: &str = "__Host-agent-browser-dashboard-token";
 
@@ -570,19 +572,42 @@ async fn run_dashboard_listener(listener: TcpListener) {
     }
 }
 
-async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
-    let mut buf = vec![0u8; 8192];
+enum HeaderRead {
+    Complete { header_end: usize, total: usize },
+    TooLarge,
+    Closed,
+}
+
+async fn read_request_headers(stream: &mut tokio::net::TcpStream, buf: &mut [u8]) -> HeaderRead {
     let mut n: usize = 0;
-    let header_end = loop {
+    loop {
         let start = n.saturating_sub(3);
         match stream.read(&mut buf[n..]).await {
-            Ok(0) | Err(_) => return,
+            Ok(0) | Err(_) => return HeaderRead::Closed,
             Ok(count) => n += count,
         }
         if let Some(end) = super::http::find_header_end(&buf[start..n]) {
-            break start + end;
+            return HeaderRead::Complete {
+                header_end: start + end,
+                total: n,
+            };
         }
         if n == buf.len() {
+            return HeaderRead::TooLarge;
+        }
+    }
+}
+
+async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
+    let mut buf = vec![0u8; 8192];
+    let (header_end, n) = match tokio::time::timeout(
+        HEADER_READ_TIMEOUT,
+        read_request_headers(&mut stream, &mut buf),
+    )
+    .await
+    {
+        Ok(HeaderRead::Complete { header_end, total }) => (header_end, total),
+        Ok(HeaderRead::TooLarge) => {
             write_json_error_response_no_cors(
                 &mut stream,
                 "431 Request Header Fields Too Large",
@@ -591,6 +616,7 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
             .await;
             return;
         }
+        Ok(HeaderRead::Closed) | Err(_) => return,
     };
     let request = String::from_utf8_lossy(&buf[..header_end]);
     let (method, path) = parse_request_method_and_path(&request);
@@ -675,7 +701,10 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
     }
 
     if method == "POST" && path == "/api/chat" {
-        let body_str = read_post_body(&mut stream, &request, &buf[header_end..n]).await;
+        let Some(body_str) = read_post_body(&mut stream, &request, &buf[header_end..n]).await
+        else {
+            return;
+        };
         handle_chat_request(&mut stream, &body_str).await;
         return;
     }
@@ -686,7 +715,10 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
     }
 
     if method == "POST" && (path == "/api/sessions" || path == "/api/exec" || path == "/api/kill") {
-        let body_str = read_post_body(&mut stream, &request, &buf[header_end..n]).await;
+        let Some(body_str) = read_post_body(&mut stream, &request, &buf[header_end..n]).await
+        else {
+            return;
+        };
         let result = if path == "/api/exec" {
             exec_cli(&body_str).await
         } else if path == "/api/kill" {
@@ -743,11 +775,11 @@ async fn read_post_body(
     stream: &mut tokio::net::TcpStream,
     headers: &str,
     read_body: &[u8],
-) -> String {
+) -> Option<String> {
     let content_length = super::http::parse_content_length(headers).unwrap_or(0);
 
     if content_length == 0 {
-        return String::new();
+        return Some(String::new());
     }
 
     let already_read = read_body.len().min(content_length);
@@ -758,12 +790,13 @@ async fn read_post_body(
     let remaining = content_length - already_read;
     if remaining > 0 {
         let mut rest = vec![0u8; remaining];
-        if stream.read_exact(&mut rest).await.is_ok() {
-            body.extend_from_slice(&rest);
+        match tokio::time::timeout(BODY_READ_TIMEOUT, stream.read_exact(&mut rest)).await {
+            Ok(Ok(_)) => body.extend_from_slice(&rest),
+            Ok(Err(_)) | Err(_) => return None,
         }
     }
 
-    String::from_utf8(body).unwrap_or_default()
+    Some(String::from_utf8(body).unwrap_or_default())
 }
 
 async fn exec_cli(body: &str) -> Result<String, String> {
@@ -986,6 +1019,81 @@ mod tests {
         request.push_str("\r\n\r\n");
         let response = send_request_to_dashboard_handler(&request).await;
         assert!(response.starts_with("HTTP/1.1 200"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dashboard_closes_stalled_headers_after_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Stall: a")
+            .await
+            .unwrap();
+        stream.readable().await.unwrap();
+        let handler = handle_dashboard_connection(stream);
+        tokio::pin!(handler);
+        assert!(futures_util::poll!(&mut handler).is_pending());
+
+        tokio::time::advance(HEADER_READ_TIMEOUT / 2).await;
+        client.write_all(b"b\r\n").await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(1), &mut handler)
+                .await
+                .is_err(),
+            "handler completed before the header deadline"
+        );
+
+        tokio::time::advance(HEADER_READ_TIMEOUT / 2 + std::time::Duration::from_millis(1)).await;
+        assert!(futures_util::poll!(&mut handler).is_ready());
+
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        assert!(
+            response.is_empty(),
+            "unexpected response: {}",
+            String::from_utf8_lossy(&response)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dashboard_closes_stalled_body_after_deadline() {
+        let _guard = EnvGuard::new(&[]);
+        EXEC_CLI_INVOCATIONS.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        client
+            .write_all(
+                b"POST /api/exec HTTP/1.1\r\nHost: localhost:4848\r\nOrigin: http://localhost:4848\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"args\":[",
+            )
+            .await
+            .unwrap();
+        stream.readable().await.unwrap();
+        let handler = handle_dashboard_connection(stream);
+        tokio::pin!(handler);
+        assert!(futures_util::poll!(&mut handler).is_pending());
+
+        tokio::time::advance(BODY_READ_TIMEOUT).await;
+        assert!(futures_util::poll!(&mut handler).is_ready());
+        assert_eq!(
+            EXEC_CLI_INVOCATIONS.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "stalled request reached exec_cli"
+        );
+
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        assert!(
+            response.is_empty(),
+            "unexpected response: {}",
+            String::from_utf8_lossy(&response)
+        );
     }
 
     fn dashboard_request(method: &str, path: &str, headers: &str, body: &str) -> String {
