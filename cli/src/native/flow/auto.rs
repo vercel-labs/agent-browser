@@ -129,7 +129,7 @@ fn build_from(input: &AutoInput<'_>, from: u64) -> Option<Flow> {
     // A typed value that reached no saved request fills nothing, so a run
     // would send the recorded value and the flow would answer with traffic the
     // session never made. The recording is skipped instead.
-    if !every_typed_param_reaches_a_request(&flow) {
+    if !every_typed_param_reaches_a_request(&flow, &input.recorder.typed) {
         return None;
     }
     // An answer that says the call failed is an outage or a rejected input,
@@ -181,10 +181,22 @@ fn is_soft_failure(body: &str) -> bool {
 /// request the flow sends: its URL, body, or a header that is not the page's
 /// own `Referer` or `Origin`. A param that reaches none would be dropped from
 /// a run, leaving the recorded value behind.
-fn every_typed_param_reaches_a_request(flow: &Flow) -> bool {
+///
+/// A value shorter than [`MIN_TEMPLATED_VALUE_CHARS`] is left literal in the
+/// requests on purpose (it is too common to replace safely), so its param never
+/// appears as a placeholder there and the question does not apply to it: a
+/// quantity or a state code typed into a field would otherwise keep a whole
+/// workflow from being saved.
+fn every_typed_param_reaches_a_request(flow: &Flow, typed: &[(String, String, u64)]) -> bool {
+    let too_short_to_template: Vec<&str> = typed
+        .iter()
+        .filter(|(_, value, _)| value.chars().count() < super::MIN_TEMPLATED_VALUE_CHARS)
+        .map(|(name, _, _)| name.as_str())
+        .collect();
     flow.params
         .iter()
         .filter(|param| param.source == super::ParamSource::Typed)
+        .filter(|param| !too_short_to_template.contains(&param.name.as_str()))
         .all(|param| {
             let placeholder = format!("{{{{{}}}}}", param.name);
             flow.requests().any(|req| {
@@ -322,20 +334,28 @@ fn same_shape(a: &Flow, b: &Flow) -> bool {
             })
             .collect();
         let params: Vec<String> = flow.params.iter().map(|p| p.name.clone()).collect();
-        let expected = flow.request(&flow.output).map(|req| {
+        // What the output request is, by what it sends rather than by the
+        // position it happened to have: repeating the same task with one extra
+        // `snapshot` or `wait` renumbers the steps, and the answer a run checks
+        // is the same one either way.
+        let output = flow.request(&flow.output).map(|req| {
             json!({
+                "method": req.method,
+                "url": req.url,
+                "body": req.body,
                 "signature": req.expect.signature,
                 "list": req.expect.list,
                 "okFlags": req.expect.ok_flags,
             })
             .to_string()
         });
+        // The same for the writes, which carry positional ids too.
         let writes: Vec<String> = flow
             .writes
             .iter()
-            .map(|write| format!("{} {} {}", write.method, write.url, write.id))
+            .map(|write| format!("{} {} {:?}", write.method, write.url, write.kind))
             .collect();
-        (flow.output.clone(), params, requests, expected, writes)
+        (output, params, requests, writes)
     };
     shape(a) == shape(b)
 }
@@ -833,6 +853,88 @@ mod tests {
         );
         assert_eq!(path_label("https://shop.test/"), None);
         assert_eq!(slug("Merry-Go Round"), "merry-go-round");
+    }
+
+    /// A quantity or a state code is one or two characters, which is too short
+    /// to replace inside a request. The value stays literal there and the
+    /// command keeps the placeholder, so the flow is complete: refusing to save
+    /// it would drop every workflow that types such a value.
+    #[test]
+    fn a_short_typed_value_does_not_keep_the_flow_from_saving() {
+        let (_guard, dir) = watch_flows();
+        let mut s = Session::new();
+        s.step(
+            "navigate",
+            json!({ "action": "navigate", "url": "https://shop.test/checkout/" }),
+        );
+        s.fill("#qty", "2", "quantity").made(post(
+            "order",
+            "https://shop.test/api/order?qty=2",
+            r#"{"qty":2}"#,
+            r#"{"orderId":"ord-1"}"#,
+        ));
+        let (name, _path) = s.save().expect("a flow that types a short value");
+        assert_eq!(name, "checkout-order");
+        let flow = written(dir.path(), "checkout-order");
+        // The command names the param; the request keeps the short value.
+        assert_eq!(flow["params"][0]["name"], "quantity");
+        assert_eq!(
+            flow["steps"][1]["command"]["value"], "{{quantity}}",
+            "{}",
+            flow["steps"][1]["command"]
+        );
+        assert!(
+            flow["steps"][1]["requests"][0]["url"]
+                .as_str()
+                .unwrap()
+                .ends_with("?qty=2"),
+            "{}",
+            flow["steps"][1]["requests"][0]
+        );
+    }
+
+    /// The same task with one extra read-only command is the same flow: the
+    /// steps are numbered differently, which must not rewrite the file or drop
+    /// the stamp that says a run earned the flow.
+    #[test]
+    fn an_extra_read_step_keeps_the_verified_flow() {
+        let (_guard, dir) = watch_flows();
+        table_session().save().expect("a flow");
+        let path = dir.path().join("shop.test").join("table-rows.json");
+        let mut flow: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        flow["verifiedAt"] = json!("2026-12-12T01:00:00Z");
+        std::fs::write(&path, flow.to_string()).unwrap();
+        // The same page and request, with a snapshot in the middle.
+        let mut s = Session::new();
+        s.step(
+            "navigate",
+            json!({ "action": "navigate", "url": "https://shop.test/table/" }),
+        )
+        .made(entry(
+            "doc",
+            "https://shop.test/table/",
+            "Document",
+            "text/html",
+            "<html></html>",
+        ));
+        s.step("snapshot", json!({ "action": "snapshot" }));
+        s.fill("#search", "Kettle", "search items").made(entry(
+            "rows",
+            "https://shop.test/table/api/rows?q=Kettle",
+            "Fetch",
+            "application/json",
+            r#"{"rows":[{"id":1,"name":"Kettle"}],"total":1}"#,
+        ));
+        s.step("wait", json!({ "action": "wait", "ms": 300 }));
+        let (name, saved) = s.save().expect("the same flow");
+        assert_eq!(name, "table-rows");
+        assert_eq!(saved, path, "the file is reused, not rewritten");
+        let flow: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            flow["verifiedAt"], "2026-12-12T01:00:00Z",
+            "an extra read step does not unverify the flow"
+        );
     }
 
     #[test]

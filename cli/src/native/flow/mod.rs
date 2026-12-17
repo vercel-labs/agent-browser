@@ -45,6 +45,12 @@ pub use template::{Body, Parts, Slot};
 // Request selection
 // ---------------------------------------------------------------------------
 
+/// Shortest typed value that is templated into a request. A shorter one is not
+/// distinctive enough to replace safely (a bare digit turns up in paths, ids,
+/// and unrelated fields), so it stays literal in the requests, and only the
+/// recorded command carries its placeholder.
+const MIN_TEMPLATED_VALUE_CHARS: usize = 3;
+
 const TELEMETRY_PATH_MARKERS: &[&str] = &[
     "/collect",
     "/track",
@@ -59,7 +65,7 @@ const TELEMETRY_PATH_MARKERS: &[&str] = &[
 ];
 
 /// How a recorded request header is treated.
-#[derive(PartialEq)]
+#[derive(Debug, PartialEq)]
 enum HeaderClass {
     /// Carries a credential the session supplies at run time. Never saved; a
     /// request recorded with one may get a 401 or 403 over HTTP.
@@ -81,11 +87,27 @@ fn header_slot(lower: &str) -> Slot {
     }
 }
 
+/// API-key headers a site hands every visitor, so a flow sends them as
+/// recorded: Algolia's searchable key rides in a header the same way it rides
+/// in a query, which is why `is_credential_param` leaves the name alone too.
+/// Any other API-key header is treated as a credential, because a key a page
+/// sends can be a secret and dropping it fails a run where leaking it does not.
+const PUBLISHABLE_KEY_HEADERS: &[&str] = &["x-algolia-api-key"];
+
 fn classify_header(name: &str) -> HeaderClass {
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
         "authorization" | "proxy-authorization" => HeaderClass::Credential,
+        // Kept in step with `is_credential_header` in `actions.rs`, which asks
+        // the same question of the headers a command sets: a page that sends an
+        // `X-Api-Key` on a first-party call carries a credential there too, and
+        // a saved flow must not keep it.
         _ if lower.contains("token") || lower.contains("csrf") => HeaderClass::Credential,
+        _ if (lower.contains("api-key") || lower.contains("apikey"))
+            && !PUBLISHABLE_KEY_HEADERS.contains(&lower.as_str()) =>
+        {
+            HeaderClass::Credential
+        }
         "cookie" | "host" | "content-length" | "connection" | "accept-encoding" => {
             HeaderClass::Dropped
         }
@@ -875,7 +897,7 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
     explicit_and_typed.extend(
         typed
             .iter()
-            .filter(|(_, v)| v.chars().count() >= 3)
+            .filter(|(_, v)| v.chars().count() >= MIN_TEMPLATED_VALUE_CHARS)
             .cloned(),
     );
     let mut given = with_page_query_params(&start, &policy, &explicit_and_typed, input.entries);
@@ -6267,6 +6289,71 @@ mod tests {
     /// only the JSON calls a flow replays, so a native form POST, a beacon, or a
     /// write to another origin is in none of them, and replaying the recorded
     /// step sends it again.
+    /// A first-party call that carries an API key keeps it out of the file,
+    /// the same as an authorization or token header: passive recording is on by
+    /// default, so the flow would otherwise hold the credential in plain text.
+    #[test]
+    fn an_api_key_header_is_never_saved_in_a_flow() {
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://www.example.com.ar/" }),
+            None,
+            None,
+        );
+        r.begin_command(
+            "fill",
+            &json!({ "action": "fill", "selector": "#q", "value": "kettle" }),
+            None,
+            None,
+        );
+        let mut call = entry(
+            "call",
+            "https://www.example.com.ar/api/rows?q=kettle",
+            "Fetch",
+            "application/json",
+            r#"{"rows":[]}"#,
+        );
+        call.request_headers = vec![
+            ("X-Api-Key".to_string(), "k-123".to_string()),
+            ("apikey".to_string(), "k-456".to_string()),
+            ("Accept".to_string(), "application/json".to_string()),
+        ];
+        r.tag_now("call");
+        let entries = vec![call];
+        let (flow, _) = build_flow_value(SaveInput {
+            name: "w",
+            recorder: &r,
+            commands: &r.commands,
+            description: None,
+            entries: &entries,
+            params: &[],
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap();
+        let text = flow.to_string();
+        assert!(!text.contains("k-123"), "{text}");
+        assert!(!text.contains("k-456"), "{text}");
+        let saved = &flow["steps"][1]["requests"][0]["headers"];
+        assert!(saved["X-Api-Key"].is_null(), "{saved}");
+        assert!(saved["apikey"].is_null(), "{saved}");
+        assert_eq!(saved["Accept"], "application/json");
+    }
+
+    /// The one API-key header a site ships to every visitor still rides along,
+    /// so a flow for a page that searches with a public key keeps working.
+    #[test]
+    fn a_publishable_api_key_header_is_sent_as_recorded() {
+        assert_eq!(classify_header("x-algolia-api-key"), HeaderClass::Kept);
+        for secret in ["X-Api-Key", "x-apikey", "X-Goog-Api-Key"] {
+            assert_eq!(classify_header(secret), HeaderClass::Credential, "{secret}");
+        }
+    }
+
     #[test]
     fn a_write_no_kept_request_stands_for_is_still_a_write() {
         let page = Some("https://www.example.com.ar/checkout/");
