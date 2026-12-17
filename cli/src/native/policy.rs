@@ -435,11 +435,9 @@ mod tests {
     /// protocol dispatch match, so a new action cannot skip classification. The
     /// BiDi dispatch is a macro invocation, so its literal arms are read there.
     fn dispatched_actions() -> Vec<String> {
-        let mut actions: Vec<String> = include_str!("command_spec.rs")
-            .lines()
-            .filter_map(|line| line.trim_start().strip_prefix("command!(\""))
-            .filter_map(|rest| rest.split('"').next())
-            .map(str::to_string)
+        let mut actions: Vec<String> = crate::native::command_spec::SPECS
+            .iter()
+            .map(|entry| entry.action.to_string())
             .collect();
         for (source, function, scrutinee) in [
             (
