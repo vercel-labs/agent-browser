@@ -509,6 +509,7 @@ pub struct DaemonOptions<'a> {
     pub pin_tab: bool,
     pub idle_timeout: Option<&'a str>,
     pub default_timeout: Option<u64>,
+    pub auto_connect_timeout: Option<u64>,
     pub no_auto_dialog: bool,
     pub plugins: Option<&'a str>,
     /// Ceiling on live session daemons in the socket directory. `None` and
@@ -559,6 +560,7 @@ impl DaemonOptions<'static> {
             pin_tab: false,
             idle_timeout: None,
             default_timeout: None,
+            auto_connect_timeout: None,
             no_auto_dialog: false,
             plugins: None,
             max_sessions: None,
@@ -688,6 +690,9 @@ fn apply_daemon_env(cmd: &mut Command, session: &str, opts: &DaemonOptions) {
     }
     if let Some(timeout) = opts.default_timeout {
         cmd.env("AGENT_BROWSER_DEFAULT_TIMEOUT", timeout.to_string());
+    }
+    if let Some(timeout) = opts.auto_connect_timeout {
+        cmd.env("AGENT_BROWSER_AUTO_CONNECT_TIMEOUT", timeout.to_string());
     }
     set_daemon_flag_env(cmd, "AGENT_BROWSER_NO_AUTO_DIALOG", opts.no_auto_dialog);
     if let Some(plugins) = opts.plugins {
@@ -1593,6 +1598,17 @@ fn cold_starts_browser(action: &str) -> bool {
         || crate::native::command_spec::spec(action).is_some_and(|spec| spec.launches)
 }
 
+/// Whether the daemon can run an auto-connect attempt, and so wait for the
+/// Chrome remote-debugging approval, while handling `cmd`: a command that
+/// launches or recovers the browser itself, a `confirm` that replays one, or a
+/// `flow_run` that launches mid-run. `close`, `deny` and other commands never
+/// connect, so the `autoConnectTimeout` they carry does not extend their wait.
+fn can_auto_connect(cmd: &Value, action: &str) -> bool {
+    matches!(action, "confirm" | "flow_run")
+        || (crate::native::command_spec::spec(action).is_some()
+            && crate::native::actions::command_launches_browser(cmd))
+}
+
 /// Socket read timeout for one request. Ordinary commands get a 30s floor.
 /// Commands carrying an operation timeout (the wait family, which
 /// parse_command stamps with AGENT_BROWSER_DEFAULT_TIMEOUT when no explicit
@@ -1603,24 +1619,34 @@ fn cold_starts_browser(action: &str) -> bool {
 /// A command that can cold-start a browser also waits out the daemon's bounded
 /// Chrome startup and its navigation budget, which run in the same request.
 ///
-/// The env var is deliberately NOT consulted here. Reading it would apply a
-/// long wait budget to every command, so a genuinely hung daemon on a simple
-/// `url`/`title`/`snapshot` call would take the full budget to surface
-/// instead of 30s. Only commands that actually carry a `timeout` field get
-/// the extended budget, and that field is set client-side per invocation,
-/// avoiding the daemon's spawn-time env snapshot drifting from the client.
+/// Use the command's settings and the running session's load wait, not
+/// the daemon's startup environment. Commands that cannot launch or recover
+/// a browser keep their own operation budget.
 pub(crate) fn read_timeout_for(cmd: &Value, session: &str) -> Duration {
     let action = cmd
         .get("action")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let mut op_ms = cmd.get("timeout").and_then(|v| v.as_u64()).unwrap_or(0);
-    if action == "mousemove" {
-        op_ms = op_ms.max(cmd.get("duration").and_then(Value::as_u64).unwrap_or(0));
-    }
-    let mut budget = Duration::from_millis(op_ms.saturating_add(10_000).max(30_000));
+    let op_ms = operation_ms(cmd, action);
+    // `autoConnectTimeout` rides on every command, but only a command that can
+    // launch or recover the browser first runs an auto-connect attempt,
+    // bounded by that budget, and then its own operation. The two waits run in
+    // sequence, so they add.
+    let auto_connect_ms = if can_auto_connect(cmd, action) {
+        cmd.get("autoConnectTimeout")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let mut budget = Duration::from_millis(
+        op_ms
+            .saturating_add(auto_connect_ms)
+            .saturating_add(10_000)
+            .max(30_000),
+    );
     if cold_starts_browser(action) {
-        budget = budget.max(cold_start_budget(cmd, session, op_ms));
+        budget = budget.max(cold_start_budget(cmd, session, op_ms, auto_connect_ms));
     }
     if cmd.get("observe").and_then(Value::as_bool) == Some(true) {
         // The observation takes its own bounded snapshot after the action, so
@@ -1637,20 +1663,22 @@ pub(crate) fn read_timeout_for(cmd: &Value, session: &str) -> Duration {
 }
 
 /// Client budget for a command that can cold-start a browser: the daemon's
-/// bounded launch plus the command's own timeout or navigation budgets.
-fn cold_start_budget(cmd: &Value, session: &str, op_ms: u64) -> Duration {
-    let load_wait_ms = wire_default_timeout(cmd)
-        .or_else(|| running_daemon_default_timeout(session))
-        .unwrap_or(crate::session_settings::DEFAULT_TIMEOUT_MS);
-    let navigations = if cmd.get("action").and_then(Value::as_str) == Some("diff_url") {
-        2
-    } else {
-        1
-    };
-    let work_ms = op_ms.max(load_wait_ms.saturating_mul(navigations));
-    crate::native::cdp::chrome::CHROME_STARTUP_BUDGET
+/// bounded connect step, then the command's own timeout or navigation budgets.
+/// The connect step either launches Chrome or runs one auto-connect attempt
+/// (discovery and the approval wait), never both, so it takes the larger of
+/// the two bounds instead of their sum.
+fn cold_start_budget(cmd: &Value, session: &str, op_ms: u64, auto_connect_ms: u64) -> Duration {
+    let load_wait_ms = effective_load_wait(cmd, session);
+    let work_ms = op_ms.max(navigation_ms(cmd["action"] == "diff_url", load_wait_ms));
+    crate::native::cdp::chrome::CHROME_STARTUP_BUDGET.max(Duration::from_millis(auto_connect_ms))
         + Duration::from_millis(work_ms)
         + COLD_START_MARGIN
+}
+
+fn effective_load_wait(cmd: &Value, session: &str) -> u64 {
+    wire_default_timeout(cmd)
+        .or_else(|| running_daemon_default_timeout(session))
+        .unwrap_or(crate::session_settings::DEFAULT_TIMEOUT_MS)
 }
 
 /// The load wait this invocation set, so the first command for a session waits
@@ -1662,6 +1690,80 @@ fn wire_default_timeout(cmd: &Value) -> Option<u64> {
         .and_then(Value::as_u64)
 }
 
+fn operation_ms(cmd: &Value, action: &str) -> u64 {
+    let mut op_ms = cmd.get("timeout").and_then(|v| v.as_u64()).unwrap_or(0);
+    if action == "mousemove" {
+        op_ms = op_ms.max(cmd.get("duration").and_then(Value::as_u64).unwrap_or(0));
+    }
+    op_ms
+}
+
+fn navigation_ms(double_navigation: bool, load_wait_ms: u64) -> u64 {
+    if double_navigation {
+        load_wait_ms.saturating_mul(2)
+    } else {
+        load_wait_ms
+    }
+}
+
+/// A later `confirm` can come from another client. Publish only timing
+/// information, never the URL, script or credentials. An omitted load wait
+/// is inherited at replay time, not when the command is parked.
+#[derive(Serialize, Deserialize)]
+struct ConfirmationWork {
+    operation_ms: u64,
+    explicit_load_ms: Option<u64>,
+    double_navigation: bool,
+}
+
+pub(crate) fn record_confirmation_work(session: &str, cmd: &Value) -> Result<(), String> {
+    let action = cmd
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let work = ConfirmationWork {
+        operation_ms: operation_ms(cmd, action),
+        explicit_load_ms: wire_default_timeout(cmd),
+        double_navigation: action == "diff_url",
+    };
+    let dir = get_socket_dir();
+    let path = SessionFile::ConfirmationWork.path_in(&dir, session);
+    let write = || -> std::io::Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+        serde_json::to_writer(&mut file, &work)?;
+        file.persist(&path)?;
+        Ok(())
+    };
+    write().map_err(|error| format!("Cannot record confirmation timeout: {error}"))
+}
+
+fn request_timeout(cmd: &Value, session: &str) -> Result<Duration, String> {
+    if cmd.get("action").and_then(Value::as_str) != Some("confirm") {
+        return Ok(read_timeout_for(cmd, session));
+    }
+    let raw = match fs::read_to_string(SessionFile::ConfirmationWork.path(session)) {
+        Ok(raw) => raw,
+        // No pending command, or a daemon that predates replay budgeting.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(read_timeout_for(cmd, session))
+        }
+        Err(error) => return Err(format!("Cannot read confirmation timeout: {error}")),
+    };
+    let work: ConfirmationWork = serde_json::from_str(&raw)
+        .map_err(|error| format!("Invalid confirmation timing data: {error}"))?;
+    let load_ms = work
+        .explicit_load_ms
+        .unwrap_or_else(|| effective_load_wait(cmd, session));
+    let work_ms = work
+        .operation_ms
+        .max(navigation_ms(work.double_navigation, load_ms));
+    // Only the socket deadline needs this value. The daemon replays the
+    // original command with the confirming invocation's auto-connect budget.
+    let mut budget = cmd.clone();
+    budget["timeout"] = json!(work_ms.max(operation_ms(cmd, "confirm")));
+    Ok(read_timeout_for(&budget, session))
+}
+
 fn send_command_once(cmd: &Value, session: &str) -> Result<Response, SendError> {
     let mut json_str = serde_json::to_string(cmd).map_err(|e| SendError::NotSent(e.to_string()))?;
     json_str.push('\n');
@@ -1669,8 +1771,10 @@ fn send_command_once(cmd: &Value, session: &str) -> Result<Response, SendError> 
     let stream = connect(session).map_err(SendError::NotSent)?;
 
     stream
-        .set_read_timeout(Some(read_timeout_for(cmd, session)))
-        .ok();
+        .set_read_timeout(Some(
+            request_timeout(cmd, session).map_err(SendError::NotSent)?,
+        ))
+        .map_err(|error| SendError::NotSent(format!("Cannot set command read timeout: {error}")))?;
     stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
 
     exchange(stream, json_str.as_bytes())
@@ -2258,6 +2362,7 @@ mod tests {
             pin_tab: false,
             idle_timeout,
             default_timeout: None,
+            auto_connect_timeout: None,
             no_auto_dialog,
             plugins: None,
             max_sessions: None,
@@ -2266,16 +2371,246 @@ mod tests {
     }
 
     #[test]
+    fn test_read_timeout_tracks_auto_connect_timeout() {
+        let cmd = json!({
+            "action": "launch",
+            "autoConnect": true,
+            "autoConnectTimeout": 120000
+        });
+
+        // Larger than the Chrome startup budget, so the auto-connect attempt
+        // bounds the connect step, followed by the launch's load wait.
+        assert_eq!(
+            read_timeout_for(&cmd, "auto-connect-read-timeout"),
+            Duration::from_millis(120_000 + crate::session_settings::DEFAULT_TIMEOUT_MS)
+                + COLD_START_MARGIN
+        );
+    }
+
+    /// An auto-connect launch waits for the approval prompt and
+    /// then navigates, so the client deadline is the approval budget plus the
+    /// effective load wait, not the larger of the two.
+    #[test]
+    fn auto_connect_approval_and_navigation_run_in_sequence() {
+        let margin = COLD_START_MARGIN;
+        let load = |ms: u64| Duration::from_millis(ms);
+        // Default load wait.
+        assert_eq!(
+            read_timeout_for(
+                &json!({"action": "navigate", "url": "https://example.com", "autoConnectTimeout": 120_000}),
+                "auto-connect-sequence"
+            ),
+            load(120_000) + load(crate::session_settings::DEFAULT_TIMEOUT_MS) + margin
+        );
+        // Load wait explicitly set by this invocation.
+        assert_eq!(
+            read_timeout_for(
+                &json!({
+                    "action": "navigate",
+                    "url": "https://example.com",
+                    "autoConnectTimeout": 90_000,
+                    "settings": { "default-timeout": 60_000 }
+                }),
+                "auto-connect-sequence"
+            ),
+            load(90_000) + load(60_000) + margin
+        );
+        // diff_url navigates twice after the approval.
+        assert_eq!(
+            read_timeout_for(
+                &json!({
+                    "action": "diff_url",
+                    "url1": "https://a.example",
+                    "url2": "https://b.example",
+                    "autoConnectTimeout": 60_000,
+                    "settings": { "default-timeout": 40_000 }
+                }),
+                "auto-connect-sequence"
+            ),
+            load(60_000) + load(80_000) + margin
+        );
+    }
+
+    #[test]
+    fn auto_connect_approval_precedes_the_configured_load_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+        ]);
+        _guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        _guard.remove("XDG_RUNTIME_DIR");
+        _guard.remove("AGENT_BROWSER_NAMESPACE");
+        let session = "auto-connect-configured-load";
+        let mut started = test_daemon_options(None, false, None);
+        started.default_timeout = Some(70_000);
+        write_daemon_config(session, &started);
+        assert_eq!(
+            read_timeout_for(
+                &json!({"action": "navigate", "url": "https://example.com", "autoConnectTimeout": 50_000}),
+                session
+            ),
+            crate::native::cdp::chrome::CHROME_STARTUP_BUDGET.max(Duration::from_millis(50_000))
+                + Duration::from_millis(70_000)
+                + COLD_START_MARGIN
+        );
+    }
+
+    /// An auto-connect attempt replaces the Chrome launch instead of following
+    /// it, so a short approval budget is not added on top of the startup budget.
+    #[test]
+    fn auto_connect_budget_is_not_counted_twice() {
+        assert_eq!(
+            read_timeout_for(
+                &json!({"action": "navigate", "url": "https://example.com", "autoConnectTimeout": 20_000}),
+                "auto-connect-sequence"
+            ),
+            crate::native::cdp::chrome::CHROME_STARTUP_BUDGET
+                + Duration::from_millis(crate::session_settings::DEFAULT_TIMEOUT_MS)
+                + COLD_START_MARGIN
+        );
+    }
+
+    /// Only a command that can launch or recover the browser,
+    /// directly, through a flow run, or through a confirmed replay, waits for
+    /// an auto-connect approval. Others keep their own deadline.
+    #[test]
+    fn only_launching_or_recovering_commands_get_the_auto_connect_budget() {
+        let ac = 120_000;
+        for action in ["close", "deny", "auth_list", "unknown_future_action"] {
+            assert_eq!(
+                read_timeout_for(
+                    &json!({ "action": action, "autoConnectTimeout": ac }),
+                    "auto-connect-scope"
+                ),
+                Duration::from_secs(30),
+                "{action} cannot launch or recover a browser"
+            );
+        }
+        // flow_save never launches; its own timeout keeps its deadline.
+        assert_eq!(
+            read_timeout_for(
+                &json!({ "action": "flow_save", "timeout": 40_000, "autoConnectTimeout": ac }),
+                "auto-connect-scope"
+            ),
+            Duration::from_millis(50_000)
+        );
+        // auth login --no-navigate attaches nothing.
+        assert_eq!(
+            read_timeout_for(
+                &json!({ "action": "auth_login", "noNavigate": true, "autoConnectTimeout": ac }),
+                "auto-connect-scope"
+            ),
+            Duration::from_secs(60)
+        );
+        // A flow run can launch mid-run before its own timeout runs out.
+        assert_eq!(
+            read_timeout_for(
+                &json!({ "action": "flow_run", "timeout": 25_000, "autoConnectTimeout": ac }),
+                "auto-connect-scope"
+            ),
+            Duration::from_millis(25_000 + ac + 10_000)
+        );
+        // A confirmation replays a parked command that may launch and navigate.
+        assert_eq!(
+            read_timeout_for(
+                &json!({ "action": "confirm", "confirmationId": "c1", "autoConnectTimeout": ac }),
+                "auto-connect-scope"
+            ),
+            Duration::from_millis(ac + crate::session_settings::DEFAULT_TIMEOUT_MS)
+                + COLD_START_MARGIN
+        );
+    }
+
+    #[test]
+    fn auto_connect_confirmation_covers_the_parked_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "AGENT_BROWSER_NAMESPACE"]);
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        guard.remove("AGENT_BROWSER_NAMESPACE");
+        let session = "confirm-work";
+        let confirm = json!({"action":"confirm","confirmationId":"c1","autoConnectTimeout":60_000});
+        for (parked, work_ms) in [
+            (
+                json!({"action":"diff_url","settings":{"default-timeout":40_000}}),
+                80_000,
+            ),
+            (json!({"action":"wait","timeout":120_000}), 120_000),
+        ] {
+            record_confirmation_work(session, &parked).unwrap();
+            let timeout = request_timeout(&confirm, session).unwrap();
+            assert!(
+                timeout >= Duration::from_millis(60_000 + work_ms) + COLD_START_MARGIN,
+                "{timeout:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_connect_confirmation_uses_the_load_wait_at_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "AGENT_BROWSER_NAMESPACE"]);
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        guard.remove("AGENT_BROWSER_NAMESPACE");
+        let session = "confirm-timeout-change";
+        let mut started = test_daemon_options(None, false, None);
+        started.default_timeout = Some(1_000);
+        write_daemon_config(session, &started);
+        record_confirmation_work(session, &json!({"action":"diff_url"})).unwrap();
+
+        record_daemon_default_timeout(session, Some(120_000));
+        let mut confirm = json!({"action":"confirm","autoConnectTimeout":60_000});
+        let deadline = request_timeout(&confirm, session).unwrap();
+        assert!(
+            deadline >= Duration::from_secs(60 + 2 * 120) + COLD_START_MARGIN,
+            "{deadline:?}"
+        );
+
+        confirm["settings"] = json!({"default-timeout":180_000});
+        let deadline = request_timeout(&confirm, session).unwrap();
+        assert!(
+            deadline >= Duration::from_secs(60 + 2 * 180) + COLD_START_MARGIN,
+            "{deadline:?}"
+        );
+    }
+
+    #[test]
+    fn test_read_timeout_covers_recovery_and_operation_budgets() {
+        // The client attaches autoConnectTimeout to every command, so one
+        // command can run an implicit auto-connect recovery and then its own
+        // operation. The read budget must cover both waits in sequence.
+        let cmd = json!({
+            "action": "wait",
+            "timeout": 25000,
+            "autoConnectTimeout": 60000
+        });
+
+        // Large enough that the sum exceeds the cold-start budget `wait` gets.
+        assert_eq!(
+            read_timeout_for(&cmd, "auto-connect-read-timeout"),
+            Duration::from_millis(95_000)
+        );
+    }
+
+    #[test]
     fn test_daemon_config_fingerprint_tracks_daemon_owned_options() {
         let domains = vec!["example.com".to_string()];
         let base = test_daemon_options(None, false, None);
         let idle_changed = test_daemon_options(Some("1000"), false, None);
+        let mut auto_connect_timeout_changed = test_daemon_options(None, false, None);
+        auto_connect_timeout_changed.auto_connect_timeout = Some(12000);
         let dialog_changed = test_daemon_options(None, true, None);
         let domains_changed = test_daemon_options(None, false, Some(&domains));
 
         assert_ne!(
             daemon_config_fingerprint(&base),
             daemon_config_fingerprint(&idle_changed)
+        );
+        assert_eq!(
+            daemon_config_fingerprint(&base),
+            daemon_config_fingerprint(&auto_connect_timeout_changed),
+            "auto-connect timeout is per-connection launch input, not daemon identity"
         );
         assert_ne!(
             daemon_config_fingerprint(&base),
@@ -2531,6 +2866,7 @@ mod tests {
         changed.default_timeout = Some(5_000);
         changed.action_policy = Some("/tmp/other.json");
         changed.confirm_actions = Some("click");
+        changed.auto_connect_timeout = Some(45_000);
         assert!(daemon_config_compatible(&stored, &changed));
         assert!(daemon_config_compatible(
             &stored,

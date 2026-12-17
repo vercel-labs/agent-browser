@@ -23,6 +23,8 @@ pub enum SessionFile {
     Version,
     /// Fingerprint of the options the daemon was started with.
     Config,
+    /// Work time for the parked command. No arguments or credentials.
+    ConfirmationWork,
     /// Port of the stream server.
     Stream,
     /// Browser engine, read by dashboard discovery.
@@ -64,6 +66,7 @@ impl SessionFile {
         SessionFile::Pid,
         SessionFile::Version,
         SessionFile::Config,
+        SessionFile::ConfirmationWork,
         SessionFile::Stream,
         SessionFile::Engine,
         SessionFile::Provider,
@@ -84,6 +87,7 @@ impl SessionFile {
             SessionFile::Pid => "pid",
             SessionFile::Version => "version",
             SessionFile::Config => "config",
+            SessionFile::ConfirmationWork => "confirmation-work",
             SessionFile::Stream => "stream",
             SessionFile::Engine => "engine",
             SessionFile::Provider => "provider",
@@ -106,6 +110,7 @@ impl SessionFile {
             | SessionFile::Pid
             | SessionFile::Version
             | SessionFile::Config
+            | SessionFile::ConfirmationWork
             | SessionFile::Stream
             | SessionFile::Engine
             | SessionFile::Provider

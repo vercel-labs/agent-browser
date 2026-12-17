@@ -883,7 +883,7 @@ fn format_transport(error: &reqwest::Error, target: &str, tls_target: &str) -> S
     }
 }
 
-fn tls_cause(error: &reqwest::Error) -> Option<&rustls::Error> {
+pub(super) fn tls_cause(error: &reqwest::Error) -> Option<&rustls::Error> {
     let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(current) = cause {
         if let Some(tls) = current.downcast_ref::<rustls::Error>() {

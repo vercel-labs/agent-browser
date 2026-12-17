@@ -90,10 +90,12 @@ AGENT_BROWSER_AUTO_CONNECT=1 agent-browser snapshot
 
 Auto-connect discovers Chrome by:
 
-1. Reading Chrome's `DevToolsActivePort` file from the default user data directory and connecting to its WebSocket endpoint, then HTTP discovery (`/json/version`, `/json/list`) for older Chrome versions
-2. Falling back to probing common debugging ports (9222, 9229)
+1. Reading Chrome's `DevToolsActivePort` file and connecting to the WebSocket path it lists. If the file contains only a port or Chrome returns HTTP 404 for the path, agent-browser checks `/json/version` and `/json/list` on that port.
+2. Checking common debugging ports (9222, 9229) that it hasn't already tried.
 
-Chrome 144+ shows a remote-debugging permission prompt on the first connection. Auto-connect waits up to 20 seconds for approval. If the prompt is still open after that, the command fails with a message asking you to approve it and retry, without opening a second prompt.
+Chrome 144+ can ask you to approve remote debugging. Auto-connect keeps the first connection and doesn't retry a pending or denied request. If the WebSocket opens but Chrome doesn't finish setting up CDP in time, the command reports a setup timeout instead of asking you to approve the connection again.
+
+Discovery, approval, and CDP setup share a 20000ms timeout by default, including when a command reconnects after a disconnect. To change it, set `autoConnectTimeout` in your user config or `AGENT_BROWSER_AUTO_CONNECT_TIMEOUT` in the environment to a positive integer in milliseconds, such as `30000`. Changing or omitting the timeout reuses the current daemon and browser connection. Navigation has a separate timeout.
 
 This is useful when:
 
@@ -180,6 +182,7 @@ This enables control of:
     <tr><td><code>--no-auto-connect</code></td><td>Return a session attached with <code>--auto-connect</code> to a local launch; also <code>--auto-connect false</code>. Overrides <code>AGENT_BROWSER_AUTO_CONNECT</code> and config <code>autoConnect</code></td></tr>
     <tr><td><code>--pin-tab</code></td><td>Pin the session to its bound tab (CDP, owned Firefox/BiDi and local Classic launches; rejected on attached external BiDi or WebDriver sessions)</td></tr>
     <tr><td><code>--no-pin-tab</code></td><td>Disable a sticky pin previously enabled with <code>--pin-tab</code></td></tr>
+    <tr><td><code>autoConnectTimeout</code></td><td>Timeout for discovery, approval, and CDP setup in milliseconds (positive integer, default 20000). Set it in user config or the environment.</td></tr>
     <tr><td><code>--color-scheme &lt;scheme&gt;</code></td><td>Persistent color scheme (<code>dark</code>, <code>light</code>, <code>no-preference</code>)</td></tr>
     <tr><td><code>--debug</code></td><td>Debug output</td></tr>
   </tbody>

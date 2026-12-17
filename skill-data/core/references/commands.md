@@ -772,6 +772,7 @@ AGENT_BROWSER_CONFIG="./agent-browser.json"  # Custom config file
 AGENT_BROWSER_CDP="9222"                     # Connect daemon to CDP port or WebSocket URL
 AGENT_BROWSER_CAPABILITIES='{"browserName":"firefox"}' # W3C WebDriver capabilities for the default --cdp or --provider endpoint; a connect <target> needs --capabilities
 AGENT_BROWSER_ALLOWED_DOMAINS="example.com"  # Restrict network domains; requires a fresh controllable browser context without profile/session startup args, restore/state replay, or direct-page provider plugins
+AGENT_BROWSER_AUTO_CONNECT_TIMEOUT="25000"   # Discovery, approval, and CDP setup timeout in ms (positive integer); omission uses 20000ms, including implicit recovery; later changes reuse an existing connection
 AGENT_BROWSER_PLUGINS='[{"name":"vault","command":"agent-browser-plugin-vault","capabilities":["credential.read"]},{"name":"stealth","command":"agent-browser-plugin-stealth","capabilities":["launch.mutate"]}]'
 ```
 
