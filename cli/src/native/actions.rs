@@ -221,16 +221,19 @@ pub(crate) enum FlowAutoMode {
 
 impl FlowAutoMode {
     /// The mode the environment asks for, or nothing when it opts out. An
-    /// unset or blank variable asks for the default.
+    /// unset or blank variable asks for the default. A value this build does
+    /// not know is not a value to guess at: it may be a typo for `off`, so it
+    /// records nothing, the same as an explicit opt-out.
     fn from_env() -> Option<FlowAutoMode> {
         let Ok(value) = std::env::var(FLOW_AUTO_ENV) else {
             return Some(FlowAutoMode::Default);
         };
         match value.trim().to_ascii_lowercase().as_str() {
-            "0" | "false" | "off" => None,
+            "0" | "false" | "off" | "no" => None,
             "1" | "true" | "on" | "yes" => Some(FlowAutoMode::Always),
             "read" => Some(FlowAutoMode::Read),
-            _ => Some(FlowAutoMode::Default),
+            "" | "default" => Some(FlowAutoMode::Default),
+            _ => None,
         }
     }
 
@@ -3102,83 +3105,14 @@ impl DaemonState {
         // The same for a passive recording, under its own small budget: only
         // the JSON answers a flow replay reads back are worth a round trip.
         if self.flow_passive && !drained.passive_finished_requests.is_empty() {
-            let mut to_fetch: Vec<(String, Option<String>)> = Vec::new();
-            for (request_id, session_id) in &drained.passive_finished_requests {
-                let Some(entry) = self
-                    .passive_entries
-                    .iter()
-                    .rev()
-                    .find(|e| &e.request_id == request_id)
-                else {
-                    continue;
-                };
-                if entry.response_body.is_some() {
-                    continue;
-                }
-                let size = entry.response_body_size.max(0) as usize;
-                if size > PASSIVE_MAX_BODY_BYTES
-                    || self.passive_body_bytes + size > PASSIVE_MAX_TOTAL_BODY_BYTES
-                {
-                    // A body the budget cannot hold leaves the flow without
-                    // the answer a run checks, so the session saves nothing.
-                    self.passive_overflow = true;
-                    continue;
-                }
-                to_fetch.push((request_id.clone(), session_id.clone()));
-            }
-
-            let mut fetched: Vec<(String, String, bool)> = Vec::new();
-            if let Some(ref mgr) = self.browser {
-                let active_sid = mgr.active_session_id().ok().map(String::from);
-                for (request_id, event_sid) in to_fetch {
-                    let Some(sid) = event_sid.or_else(|| active_sid.clone()) else {
-                        continue;
-                    };
-                    let Ok(result) = mgr
-                        .client
-                        .send_command(
-                            "Network.getResponseBody",
-                            Some(json!({ "requestId": &request_id })),
-                            Some(&sid),
-                        )
-                        .await
-                    else {
-                        continue;
-                    };
-                    let base64_encoded = result
-                        .get("base64Encoded")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    if let Some(body) = result.get("body").and_then(|v| v.as_str()) {
-                        if !body.is_empty() {
-                            if body.len() <= PASSIVE_MAX_BODY_BYTES
-                                && self.passive_body_bytes + body.len()
-                                    <= PASSIVE_MAX_TOTAL_BODY_BYTES
-                            {
-                                self.passive_body_bytes += body.len();
-                                fetched.push((request_id, body.to_string(), base64_encoded));
-                            } else {
-                                // The body arrived but the budget it must fit
-                                // in refused it, so the traffic a flow would
-                                // check is incomplete.
-                                self.passive_overflow = true;
-                            }
-                        }
-                    }
-                }
-            }
-
-            for (request_id, body, base64_encoded) in fetched {
-                if let Some(entry) = self
-                    .passive_entries
-                    .iter_mut()
-                    .rev()
-                    .find(|e| e.request_id == request_id)
-                {
-                    entry.response_body = Some(body);
-                    entry.response_body_base64 = base64_encoded;
-                }
-            }
+            fetch_passive_bodies(
+                self.browser.as_ref(),
+                &mut self.passive_entries,
+                &mut self.passive_body_bytes,
+                &mut self.passive_overflow,
+                &drained.passive_finished_requests,
+            )
+            .await;
         }
 
         // Popups and externally closed pages can change the active top-level
@@ -3746,9 +3680,12 @@ impl DaemonState {
                                     record_passive_request(
                                         &mut self.flow,
                                         interactive,
-                                        self.passive_page.as_deref(),
-                                        &mut self.passive_entries,
-                                        &mut self.passive_overflow,
+                                        &mut PassiveSink {
+                                            page: self.passive_page.as_deref(),
+                                            entries: &mut self.passive_entries,
+                                            body_bytes: &mut self.passive_body_bytes,
+                                            overflow: &mut self.passive_overflow,
+                                        },
                                         &request_id,
                                         entry,
                                     );
@@ -6044,12 +5981,22 @@ async fn execute_command_inner(
         if action == "navigate" {
             state.passive_page = cmd.get("url").and_then(Value::as_str).map(String::from);
         }
+        // A step that writes a field a selector names is read before it runs:
+        // that read follows the selector into a frame and needs no focus, so a
+        // password field there is recognized as one and the flow fails closed.
+        // A step that writes whatever has focus keeps its read after the step,
+        // which fails closed when it cannot tell.
+        let traits = if passive_reads_selector_field(action) {
+            flow_field_traits(action, cmd, state).await
+        } else {
+            None
+        };
         state.flow.begin(
             action,
             cmd,
             &state.ref_map,
             None,
-            None,
+            traits.as_ref(),
             state.mouse_state.modifiers,
         );
     }
@@ -9190,6 +9137,24 @@ fn reconcile_passive_flow(state: &mut DaemonState) -> bool {
     }
 }
 
+/// What a passive recording keeps of the traffic it sees: the entries a flow
+/// can replay, the bytes of bodies it holds, and whether it lost traffic a flow
+/// needed. The pieces are borrowed apart from the state so the CDP event loop
+/// can keep its receiver borrowed.
+struct PassiveSink<'a> {
+    page: Option<&'a str>,
+    entries: &'a mut Vec<HarEntry>,
+    body_bytes: &'a mut usize,
+    overflow: &'a mut bool,
+}
+
+impl PassiveSink<'_> {
+    /// Mark the recording as one that dropped traffic a flow would have used.
+    fn lost(&mut self) {
+        *self.overflow = true;
+    }
+}
+
 /// Records a request while passive recording is on: only a first-party
 /// `XHR`/`Fetch`, never before the user has acted on the page, and never more
 /// than [`PASSIVE_MAX_ENTRIES`]. Returns whether the entry was kept, so the
@@ -9200,9 +9165,7 @@ fn reconcile_passive_flow(state: &mut DaemonState) -> bool {
 fn keep_passive_request(
     recording: bool,
     interactive: bool,
-    page: Option<&str>,
-    entries: &mut Vec<HarEntry>,
-    overflow: &mut bool,
+    sink: &mut PassiveSink<'_>,
     entry: HarEntry,
 ) -> bool {
     if !recording || !interactive {
@@ -9211,17 +9174,26 @@ fn keep_passive_request(
     if !matches!(entry.resource_type.as_str(), "XHR" | "Fetch") {
         return false;
     }
-    let Some(page) = page else {
+    let Some(page) = sink.page else {
         return false;
     };
     if !super::flow::HostPolicy::from_start(page).allows_url(&entry.url) {
         return false;
     }
-    if entries.len() >= PASSIVE_MAX_ENTRIES {
-        *overflow = true;
+    if sink.entries.len() >= PASSIVE_MAX_ENTRIES {
+        sink.lost();
         return false;
     }
-    entries.push(entry);
+    // A request body is held as well as the response: a large upload must not
+    // grow daemon memory, and a body the caps refuse leaves the flow without
+    // the values a run would send, so the session saves nothing.
+    let sent = entry.post_data.as_ref().map(String::len).unwrap_or(0);
+    if sent > PASSIVE_MAX_BODY_BYTES || *sink.body_bytes + sent > PASSIVE_MAX_TOTAL_BODY_BYTES {
+        sink.lost();
+        return false;
+    }
+    *sink.body_bytes += sent;
+    sink.entries.push(entry);
     true
 }
 
@@ -9236,23 +9208,122 @@ fn keep_passive_request(
 fn record_passive_request(
     recorder: &mut super::flow::FlowRecorder,
     interactive: bool,
-    page: Option<&str>,
-    entries: &mut Vec<HarEntry>,
-    overflow: &mut bool,
+    sink: &mut PassiveSink<'_>,
     request_id: &str,
     entry: HarEntry,
 ) -> bool {
     let wall_time = entry.wall_time;
     let method = entry.method.clone();
     let url = entry.url.clone();
-    let unkept_write = super::flow::is_unkept_write(page, &method, &url, &entry.resource_type);
-    let kept = keep_passive_request(true, interactive, page, entries, overflow, entry);
+    let unkept_write = super::flow::is_unkept_write(sink.page, &method, &url, &entry.resource_type);
+    let kept = keep_passive_request(true, interactive, sink, entry);
     if kept {
         recorder.tag(request_id, wall_time);
     } else if unkept_write {
         recorder.note_unkept_write(wall_time, &method, &url);
     }
     kept
+}
+
+/// Fetches the response bodies a passive flow reads back, under its own small
+/// budget, and keeps the recording honest: an answer the recording had to have
+/// and could not read leaves the session saving nothing, because a flow whose
+/// expected answer is missing would be written without the check a run makes,
+/// and a failure envelope could hide in the gap. The pieces are passed apart
+/// from the state so the CDP event loop can keep its receiver borrowed.
+async fn fetch_passive_bodies(
+    browser: Option<&super::browser::BrowserManager>,
+    entries: &mut [HarEntry],
+    body_bytes: &mut usize,
+    overflow: &mut bool,
+    requests: &[(String, Option<String>)],
+) {
+    let mut to_fetch: Vec<(String, Option<String>)> = Vec::new();
+    for (request_id, session_id) in requests {
+        let Some(entry) = entries.iter().rev().find(|e| &e.request_id == request_id) else {
+            continue;
+        };
+        if entry.response_body.is_some() {
+            continue;
+        }
+        let size = entry.response_body_size.max(0) as usize;
+        if size > PASSIVE_MAX_BODY_BYTES || *body_bytes + size > PASSIVE_MAX_TOTAL_BODY_BYTES {
+            // A body the budget cannot hold leaves the flow without the answer
+            // a run checks, so the session saves nothing.
+            *overflow = true;
+            continue;
+        }
+        to_fetch.push((request_id.clone(), session_id.clone()));
+    }
+
+    let wanted = to_fetch.len();
+    let mut fetched: Vec<(String, String, bool)> = Vec::new();
+    let mut lost = 0usize;
+    match browser {
+        Some(mgr) => {
+            let active_sid = mgr.active_session_id().ok().map(String::from);
+            for (request_id, event_sid) in to_fetch {
+                let Some(sid) = event_sid.or_else(|| active_sid.clone()) else {
+                    lost += 1;
+                    continue;
+                };
+                let Ok(result) = mgr
+                    .client
+                    .send_command(
+                        "Network.getResponseBody",
+                        Some(json!({ "requestId": &request_id })),
+                        Some(&sid),
+                    )
+                    .await
+                else {
+                    lost += 1;
+                    continue;
+                };
+                let base64_encoded = result
+                    .get("base64Encoded")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                match result.get("body").and_then(|v| v.as_str()) {
+                    // An answer with no bytes has nothing a run can check, and
+                    // no flow request either.
+                    Some("") => {}
+                    Some(body) => {
+                        if body.len() <= PASSIVE_MAX_BODY_BYTES
+                            && *body_bytes + body.len() <= PASSIVE_MAX_TOTAL_BODY_BYTES
+                        {
+                            *body_bytes += body.len();
+                            fetched.push((request_id, body.to_string(), base64_encoded));
+                        } else {
+                            // The body arrived but the budget it must fit in
+                            // refused it, so the traffic a flow would check is
+                            // incomplete.
+                            *overflow = true;
+                        }
+                    }
+                    None => lost += 1,
+                }
+            }
+        }
+        None => lost = wanted,
+    }
+
+    // Every answer the recording asked for either landed or the session saves
+    // nothing: a body the daemon could not read is not evidence of a healthy
+    // task.
+    if lost > 0 {
+        *overflow = true;
+    }
+
+    for (request_id, body, base64_encoded) in fetched {
+        if let Some(entry) = entries
+            .iter_mut()
+            .rev()
+            .find(|e| e.request_id == request_id)
+        {
+            entry.response_body = Some(body);
+            entry.response_body_base64 = base64_encoded;
+        }
+    }
 }
 
 /// Why a non-CDP backend cannot record a flow.
@@ -19141,7 +19212,16 @@ async fn flow_active_field_traits(state: &DaemonState) -> Option<super::flow::Fi
     (!value.is_null()).then(|| super::flow::FieldTraits::from_value(&value))
 }
 
-/// The page's own description of the field a `fill` or `type` writes to.
+/// Whether a passive step writes a field a selector names, so the field can be
+/// read before the step runs: the read follows the frame the selector resolves
+/// in, independent of focus. A step that types into whatever has focus cannot be
+/// read that way, so it keeps its after-the-step read.
+fn passive_reads_selector_field(action: &str) -> bool {
+    matches!(action, "fill" | "type" | "setvalue")
+}
+
+/// The page's own description of the field a `fill`, `type`, or `setvalue`
+/// writes to.
 async fn flow_field_traits(
     action: &str,
     cmd: &Value,
@@ -19155,7 +19235,7 @@ async fn flow_field_traits(
     if is_text_entry {
         return flow_active_field_traits(state).await;
     }
-    if !matches!(action, "fill" | "type") {
+    if !matches!(action, "fill" | "type" | "setvalue") {
         return None;
     }
     let selector = cmd.get("selector").and_then(|v| v.as_str())?;
@@ -44749,6 +44829,16 @@ mod passive_flow_tests {
         guard.set(FLOW_AUTO_ENV, "read");
         assert_eq!(FlowAutoMode::from_env(), Some(FlowAutoMode::Read));
         assert!(FlowAutoMode::Read.read_only());
+        // `no` is how the other flags say off, and a value this build does not
+        // know may be a typo for one: neither may leave recording on.
+        for off in ["no", "NO", "nope", "disabled", "readonly", "2"] {
+            guard.set(FLOW_AUTO_ENV, off);
+            assert_eq!(FlowAutoMode::from_env(), None, "{off}");
+        }
+        guard.set(FLOW_AUTO_ENV, "");
+        assert_eq!(FlowAutoMode::from_env(), Some(FlowAutoMode::Default));
+        guard.set(FLOW_AUTO_ENV, "default");
+        assert_eq!(FlowAutoMode::from_env(), Some(FlowAutoMode::Default));
         guard.remove(FLOW_AUTO_ENV);
         assert_eq!(FlowAutoMode::from_env(), Some(FlowAutoMode::Default));
     }
@@ -44848,6 +44938,7 @@ mod passive_flow_tests {
     #[test]
     fn a_passive_recording_keeps_only_a_late_first_party_json_answer() {
         let mut entries = Vec::new();
+        let mut bytes = 0usize;
         let mut overflow = false;
         let page = Some("https://shop.test/table/");
 
@@ -44855,9 +44946,12 @@ mod passive_flow_tests {
         assert!(!keep_passive_request(
             true,
             false,
-            page,
-            &mut entries,
-            &mut overflow,
+            &mut PassiveSink {
+                page,
+                entries: &mut entries,
+                body_bytes: &mut bytes,
+                overflow: &mut overflow,
+            },
             entry("early", "https://shop.test/table/api/rows", "Fetch")
         ));
 
@@ -44874,9 +44968,12 @@ mod passive_flow_tests {
                 !keep_passive_request(
                     true,
                     true,
-                    page,
-                    &mut entries,
-                    &mut overflow,
+                    &mut PassiveSink {
+                        page,
+                        entries: &mut entries,
+                        body_bytes: &mut bytes,
+                        overflow: &mut overflow,
+                    },
                     entry(id, "https://shop.test/table/x", rtype)
                 ),
                 "{rtype}"
@@ -44887,9 +44984,12 @@ mod passive_flow_tests {
         assert!(!keep_passive_request(
             true,
             true,
-            page,
-            &mut entries,
-            &mut overflow,
+            &mut PassiveSink {
+                page,
+                entries: &mut entries,
+                body_bytes: &mut bytes,
+                overflow: &mut overflow,
+            },
             entry("ga", "https://www.google-analytics.com/collect", "XHR")
         ));
 
@@ -44897,9 +44997,12 @@ mod passive_flow_tests {
         assert!(!keep_passive_request(
             false,
             true,
-            page,
-            &mut entries,
-            &mut overflow,
+            &mut PassiveSink {
+                page,
+                entries: &mut entries,
+                body_bytes: &mut bytes,
+                overflow: &mut overflow,
+            },
             entry("rows", "https://shop.test/table/api/rows", "Fetch")
         ));
         assert!(!overflow, "a skipped request is not a budget overflow");
@@ -44907,9 +45010,12 @@ mod passive_flow_tests {
         assert!(keep_passive_request(
             true,
             true,
-            page,
-            &mut entries,
-            &mut overflow,
+            &mut PassiveSink {
+                page,
+                entries: &mut entries,
+                body_bytes: &mut bytes,
+                overflow: &mut overflow,
+            },
             entry("rows", "https://shop.test/table/api/rows", "Fetch")
         ));
         assert_eq!(entries.len(), 1);
@@ -44919,12 +45025,16 @@ mod passive_flow_tests {
             .map(|i| entry(&format!("r{i}"), "https://shop.test/table/api/rows", "XHR"))
             .collect();
         let mut full_overflow = false;
+        let mut full_bytes = 0usize;
         assert!(!keep_passive_request(
             true,
             true,
-            page,
-            &mut full,
-            &mut full_overflow,
+            &mut PassiveSink {
+                page,
+                entries: &mut full,
+                body_bytes: &mut full_bytes,
+                overflow: &mut full_overflow,
+            },
             entry("extra", "https://shop.test/table/api/rows", "XHR")
         ));
         assert_eq!(full.len(), PASSIVE_MAX_ENTRIES);
@@ -45218,6 +45328,114 @@ mod passive_flow_tests {
     /// keeps no request for. Replaying the click that submitted it sends the
     /// form again, so the flow has to list the write: a read-only session saves
     /// no such flow, and a saved one demands approval for the step.
+    /// A header that carries an API key is a credential, so a command that
+    /// sets one signs the session in, the same as an authorization header.
+    #[test]
+    fn an_api_key_header_is_a_credential_too() {
+        for name in ["X-Api-Key", "x-apikey", "X-API-KEY"] {
+            assert!(is_credential_header(name), "{name}");
+        }
+        for name in ["X-Key-Id", "sec-ch-ua", "Accept-Language"] {
+            assert!(!is_credential_header(name), "{name}");
+        }
+        let cmd = json!({ "action": "headers", "headers": { "X-Api-Key": "k-123" } });
+        assert!(command_uses_credentials("headers", &cmd));
+    }
+
+    /// A request body is held in memory like a response body: an upload the
+    /// caps refuse is not kept, and the session says so instead of saving a
+    /// flow whose request it cannot send whole.
+    #[test]
+    fn a_request_body_over_the_cap_leaves_the_recording_overflowing() {
+        let page = Some("https://shop.test/table/");
+        let mut entries: Vec<HarEntry> = Vec::new();
+        let mut bytes = 0usize;
+        let mut overflow = false;
+        let mut upload = entry("up", "https://shop.test/table/api/import", "XHR");
+        upload.method = "POST".to_string();
+        upload.post_data = Some("x".repeat(PASSIVE_MAX_BODY_BYTES + 1));
+        assert!(!keep_passive_request(
+            true,
+            true,
+            &mut PassiveSink {
+                page,
+                entries: &mut entries,
+                body_bytes: &mut bytes,
+                overflow: &mut overflow,
+            },
+            upload
+        ));
+        assert!(entries.is_empty());
+        assert!(overflow, "a body the cap refuses is a budget overflow");
+        assert_eq!(bytes, 0);
+
+        // A body that fits is kept and counted against the same budget.
+        let mut overflow = false;
+        let mut small = entry("small", "https://shop.test/table/api/save", "XHR");
+        small.method = "POST".to_string();
+        small.post_data = Some("q=Kettle".to_string());
+        assert!(keep_passive_request(
+            true,
+            true,
+            &mut PassiveSink {
+                page,
+                entries: &mut entries,
+                body_bytes: &mut bytes,
+                overflow: &mut overflow,
+            },
+            small
+        ));
+        assert!(!overflow);
+        assert_eq!(bytes, "q=Kettle".len());
+    }
+
+    /// A response body the recording needed and could not read leaves the
+    /// session saving nothing: a flow written without it would be checked
+    /// against an answer nobody saw, and a failure could hide in the gap.
+    #[tokio::test]
+    async fn a_response_body_the_daemon_could_not_read_saves_nothing() {
+        let mut entries = vec![entry("rows", "https://shop.test/table/api/rows", "Fetch")];
+        entries[0].response_body_size = 12;
+        let mut bytes = 0usize;
+        let mut overflow = false;
+        // No browser to ask, which is the same shape as a read that fails.
+        fetch_passive_bodies(
+            None,
+            &mut entries,
+            &mut bytes,
+            &mut overflow,
+            &[("rows".to_string(), None)],
+        )
+        .await;
+        assert!(
+            overflow,
+            "a body that never arrived is not a healthy answer"
+        );
+        assert!(entries[0].response_body.is_none());
+        assert_eq!(bytes, 0);
+    }
+
+    /// The passive recorder reads the field a selector names before the step
+    /// runs, so a password inside a frame is recognized without focus. A step
+    /// that types into whatever has focus keeps failing closed after the step.
+    #[test]
+    fn only_a_selector_addressed_write_is_read_before_its_step() {
+        for action in ["fill", "type", "setvalue"] {
+            assert!(passive_reads_selector_field(action), "{action}");
+        }
+        for action in [
+            "press",
+            "keydown",
+            "keyup",
+            "inserttext",
+            "keyboard",
+            "clipboard",
+            "click",
+        ] {
+            assert!(!passive_reads_selector_field(action), "{action}");
+        }
+    }
+
     #[tokio::test]
     async fn a_form_a_click_submits_makes_the_flow_a_write() {
         let (guard, flows) = watch_flows();
@@ -45246,9 +45464,12 @@ mod passive_flow_tests {
         let kept = record_passive_request(
             &mut state.flow,
             interactive,
-            state.passive_page.as_deref(),
-            &mut state.passive_entries,
-            &mut state.passive_overflow,
+            &mut PassiveSink {
+                page: state.passive_page.as_deref(),
+                entries: &mut state.passive_entries,
+                body_bytes: &mut state.passive_body_bytes,
+                overflow: &mut state.passive_overflow,
+            },
             "order",
             form,
         );
@@ -45301,9 +45522,12 @@ mod passive_flow_tests {
         assert!(!keep_passive_request(
             true,
             true,
-            state.passive_page.as_deref(),
-            &mut state.passive_entries,
-            &mut state.passive_overflow,
+            &mut PassiveSink {
+                page: state.passive_page.as_deref(),
+                entries: &mut state.passive_entries,
+                body_bytes: &mut state.passive_body_bytes,
+                overflow: &mut state.passive_overflow,
+            },
             entry(
                 "extra",
                 "https://shop.test/table/api/rows?q=Kettle",
