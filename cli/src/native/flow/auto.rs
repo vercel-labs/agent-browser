@@ -129,7 +129,7 @@ fn build_from(input: &AutoInput<'_>, from: u64) -> Option<Flow> {
     // A typed value that reached no saved request fills nothing, so a run
     // would send the recorded value and the flow would answer with traffic the
     // session never made. The recording is skipped instead.
-    if !every_typed_param_reaches_a_request(&flow, &input.recorder.typed) {
+    if !every_typed_param_reaches_a_request(&flow) {
         return None;
     }
     // An answer that says the call failed is an outage or a rejected input,
@@ -180,23 +180,12 @@ fn is_soft_failure(body: &str) -> bool {
 /// Whether every param the recording read from a field lands in at least one
 /// request the flow sends: its URL, body, or a header that is not the page's
 /// own `Referer` or `Origin`. A param that reaches none would be dropped from
-/// a run, leaving the recorded value behind.
-///
-/// A value shorter than [`MIN_TEMPLATED_VALUE_CHARS`] is left literal in the
-/// requests on purpose (it is too common to replace safely), so its param never
-/// appears as a placeholder there and the question does not apply to it: a
-/// quantity or a state code typed into a field would otherwise keep a whole
-/// workflow from being saved.
-fn every_typed_param_reaches_a_request(flow: &Flow, typed: &[(String, String, u64)]) -> bool {
-    let too_short_to_template: Vec<&str> = typed
-        .iter()
-        .filter(|(_, value, _)| value.chars().count() < super::MIN_TEMPLATED_VALUE_CHARS)
-        .map(|(name, _, _)| name.as_str())
-        .collect();
+/// a run, leaving the recorded value behind in the request it belongs to, so
+/// the flow is not saved.
+fn every_typed_param_reaches_a_request(flow: &Flow) -> bool {
     flow.params
         .iter()
         .filter(|param| param.source == super::ParamSource::Typed)
-        .filter(|param| !too_short_to_template.contains(&param.name.as_str()))
         .all(|param| {
             let placeholder = format!("{{{{{}}}}}", param.name);
             flow.requests().any(|req| {
@@ -856,11 +845,59 @@ mod tests {
     }
 
     /// A quantity or a state code is one or two characters, which is too short
-    /// to replace inside a request. The value stays literal there and the
-    /// command keeps the placeholder, so the flow is complete: refusing to save
-    /// it would drop every workflow that types such a value.
+    /// to replace inside a request. The value stays literal there and the step
+    /// keeps the recorded value, and the flow exposes no param for it: a param
+    /// a run could change would fill nothing, so the run would send the
+    /// recorded value and an approved write would carry the old one while the
+    /// page showed the new one.
     #[test]
-    fn a_short_typed_value_does_not_keep_the_flow_from_saving() {
+    fn a_short_typed_value_is_not_a_param() {
+        let (_guard, dir) = watch_flows();
+        let mut s = Session::new();
+        s.step(
+            "navigate",
+            json!({ "action": "navigate", "url": "https://shop.test/checkout/" }),
+        );
+        s.fill("#name", "Ana", "name");
+        s.fill("#qty", "2", "quantity").made(post(
+            "order",
+            "https://shop.test/api/order",
+            r#"{"name":"Ana","qty":2}"#,
+            r#"{"orderId":"ord-1"}"#,
+        ));
+        let (name, _path) = s.save().expect("a flow that types a short value");
+        assert_eq!(name, "checkout-order");
+        let flow = written(dir.path(), "checkout-order");
+        let params: Vec<&str> = flow["params"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            params,
+            vec!["name"],
+            "a param the requests do not fill is not exposed: {}",
+            flow["params"]
+        );
+        // The step fills the recorded value, which is what the write carries.
+        assert_eq!(
+            flow["steps"][2]["command"]["value"], "2",
+            "{}",
+            flow["steps"][2]["command"]
+        );
+        let body = flow["steps"][2]["requests"][0]["body"].as_str().unwrap();
+        assert!(body.contains("\"qty\":2"), "{body}");
+        assert!(body.contains("\"name\":\"{{name}}\""), "{body}");
+        assert_eq!(flow["writes"][0]["method"], "POST");
+        assert_eq!(flow["writes"][0]["url"], "https://shop.test/api/order");
+    }
+
+    /// A short value alone leaves the flow with no param a run can change, so
+    /// there is nothing to retarget and nothing is saved: a flow that quietly
+    /// sends the recorded value is worse than no flow.
+    #[test]
+    fn a_short_typed_value_alone_saves_no_flow() {
         let (_guard, dir) = watch_flows();
         let mut s = Session::new();
         s.step(
@@ -873,24 +910,8 @@ mod tests {
             r#"{"qty":2}"#,
             r#"{"orderId":"ord-1"}"#,
         ));
-        let (name, _path) = s.save().expect("a flow that types a short value");
-        assert_eq!(name, "checkout-order");
-        let flow = written(dir.path(), "checkout-order");
-        // The command names the param; the request keeps the short value.
-        assert_eq!(flow["params"][0]["name"], "quantity");
-        assert_eq!(
-            flow["steps"][1]["command"]["value"], "{{quantity}}",
-            "{}",
-            flow["steps"][1]["command"]
-        );
-        assert!(
-            flow["steps"][1]["requests"][0]["url"]
-                .as_str()
-                .unwrap()
-                .ends_with("?qty=2"),
-            "{}",
-            flow["steps"][1]["requests"][0]
-        );
+        assert!(s.save().is_none());
+        assert!(!dir.path().join("shop.test").exists());
     }
 
     /// The same task with one extra read-only command is the same flow: the

@@ -17,6 +17,18 @@ use crate::native::interaction::{
 /// Values `--capture` accepts.
 pub const CAPTURE_MODES: &[&str] = &["flow"];
 
+/// Most writes a recording notes that it keeps no request for. Nothing on the
+/// page bounds them: a page that posts to its own origin on a timer sends one
+/// per tick with no user action, and every one of them is a write a flow
+/// distils into its write list. The list stops at the same size as a passive
+/// recording's requests, and the recording then counts as overflowing, so
+/// nothing is saved from it.
+const MAX_UNKEPT_WRITES: usize = 200;
+
+/// Total URL bytes the noted writes keep. A single long URL (a page that posts
+/// its whole state back as a query string) must not fill memory either.
+const MAX_UNKEPT_WRITE_URL_BYTES: usize = 256 * 1024;
+
 /// Check a `--capture` value list; only `flow` is supported.
 pub fn parse_capture(values: &[String]) -> Result<(), String> {
     for v in values {
@@ -104,6 +116,12 @@ pub struct FlowRecorder {
     /// without these a flow distilled from the session would replay the step
     /// that sends the write without listing it, and no approval would cover it.
     pub(super) unkept_writes: Vec<(u64, String, String)>,
+    /// Bytes of the URLs in `unkept_writes`, held to
+    /// [`MAX_UNKEPT_WRITE_URL_BYTES`].
+    unkept_write_bytes: usize,
+    /// The step of the first write [`MAX_UNKEPT_WRITES`] or the URL budget
+    /// refused, so a save covering it knows the recording dropped a write.
+    unkept_overflow: Option<u64>,
     /// Sequence number of the last step covered by a save.
     pub(super) last_save_seq: u64,
     /// Flows saved during this session, as (origin, name).
@@ -264,6 +282,18 @@ impl FlowRecorder {
     /// Save a range of the recording as a flow and write it. Capture goes on.
     pub fn save(&mut self, args: SaveArgs<'_>) -> Result<Value, String> {
         let (first, last) = self.resolve_range(args.from, args.to)?;
+        // A step in this range sent a write the list had no room for, so the
+        // flow would send a write it does not list: nothing is saved.
+        if self
+            .unkept_overflow
+            .is_some_and(|at| at >= first && at <= last)
+        {
+            return Err(format!(
+                "the recording sent more than {MAX_UNKEPT_WRITES} writes a flow can list, \
+                 or a write with a URL longer than the record keeps, so it dropped some; \
+                 nothing was saved. Save a shorter range"
+            ));
+        }
         let commands: Vec<(u64, Value)> = self
             .commands
             .iter()
@@ -522,15 +552,29 @@ impl FlowRecorder {
     /// A form a click submits, a beacon, or a write to another origin leaves no
     /// entry of its own, and replaying the recorded command sends it again: the
     /// flow has to carry the write, or the step goes out unapproved.
-    pub fn note_unkept_write(&mut self, started_at: f64, method: &str, url: &str) {
+    ///
+    /// The list is bounded by [`MAX_UNKEPT_WRITES`] and
+    /// [`MAX_UNKEPT_WRITE_URL_BYTES`], because a page can send writes without
+    /// a user action. A write the bound refuses is not noted: the recording
+    /// counts as overflowing instead, and the caller saves nothing from it.
+    /// Returns whether the bound refused this write.
+    pub fn note_unkept_write(&mut self, started_at: f64, method: &str, url: &str) -> bool {
         if !(self.active() || self.passive) || self.suspended {
-            return;
+            return false;
         }
         let Some(seq) = self.window_seq(started_at) else {
-            return;
+            return false;
         };
+        if self.unkept_writes.len() >= MAX_UNKEPT_WRITES
+            || self.unkept_write_bytes + url.len() > MAX_UNKEPT_WRITE_URL_BYTES
+        {
+            self.unkept_overflow.get_or_insert(seq);
+            return true;
+        }
+        self.unkept_write_bytes += url.len();
         self.unkept_writes
             .push((seq, method.to_string(), url.to_string()));
+        false
     }
 
     /// The writes this recording keeps no request for, as (seq, method, url).
@@ -1248,5 +1292,102 @@ mod tests {
             flow.steps[0].command["headers"]["X-Trace"],
             json!("ordinary-arg")
         );
+    }
+
+    fn begin_passive_click(recorder: &mut FlowRecorder) -> u64 {
+        recorder
+            .begin_command(
+                "click",
+                &json!({ "action": "click", "selector": "#go" }),
+                None,
+                None,
+            )
+            .expect("a passive step")
+    }
+
+    /// A page that keeps posting to its own origin sends a write per tick with
+    /// no user action, and a form post or a beacon is no request a flow
+    /// replays: the list of noted writes must not grow with the page.
+    #[test]
+    fn a_page_that_keeps_posting_runs_out_of_noted_writes() {
+        let mut recorder = FlowRecorder::default();
+        recorder.begin_passive(None);
+        let seq = begin_passive_click(&mut recorder);
+        for index in 0..MAX_UNKEPT_WRITES {
+            let url = format!("https://shop.test/orders/{index}");
+            assert!(
+                !recorder.note_unkept_write(now(), "POST", &url),
+                "{url} still fits"
+            );
+        }
+        assert_eq!(recorder.unkept_writes().len(), MAX_UNKEPT_WRITES);
+        // The next write is refused instead of held, and the recording keeps
+        // the step whose write it dropped, so a save knows it lost one.
+        assert!(recorder.note_unkept_write(now(), "POST", "https://shop.test/orders/more"));
+        assert_eq!(recorder.unkept_writes().len(), MAX_UNKEPT_WRITES);
+        assert_eq!(recorder.unkept_overflow, Some(seq));
+        assert!(recorder.unkept_write_bytes <= MAX_UNKEPT_WRITE_URL_BYTES);
+    }
+
+    /// One long URL is no more room than many short ones: a page that posts its
+    /// whole state back must not fill the list by itself.
+    #[test]
+    fn a_single_long_write_url_does_not_fill_the_noted_writes() {
+        let mut recorder = FlowRecorder::default();
+        recorder.begin_passive(None);
+        let seq = begin_passive_click(&mut recorder);
+        let url = format!(
+            "https://shop.test/orders?state={}",
+            "a".repeat(MAX_UNKEPT_WRITE_URL_BYTES)
+        );
+        assert!(recorder.note_unkept_write(now(), "POST", &url));
+        assert!(recorder.unkept_writes().is_empty());
+        assert_eq!(recorder.unkept_overflow, Some(seq));
+        // What still fits is still noted.
+        assert!(!recorder.note_unkept_write(now(), "POST", "https://shop.test/orders"));
+        assert_eq!(recorder.unkept_writes().len(), 1);
+    }
+
+    /// A flow that lists no write for a step that sends one would go out
+    /// unapproved, so a save covering a dropped write refuses instead.
+    #[test]
+    fn a_save_over_a_dropped_write_writes_nothing() {
+        let mut recorder = FlowRecorder::default();
+        recorder.begin_capture(Some("https://shop.test/".to_string()));
+        let seq = recorder
+            .begin(
+                "navigate",
+                &json!({ "action": "navigate", "url": "https://shop.test/" }),
+                &RefMap::new(),
+                None,
+                None,
+                0,
+            )
+            .expect("a step");
+        recorder.end(
+            seq,
+            true,
+            Some("https://shop.test/".to_string()),
+            None,
+            None,
+        );
+        for _ in 0..MAX_UNKEPT_WRITES {
+            recorder.note_unkept_write(now(), "POST", "https://shop.test/orders");
+        }
+        assert!(recorder.note_unkept_write(now(), "POST", "https://shop.test/orders"));
+        let err = recorder
+            .save(SaveArgs {
+                name: "t",
+                from: None,
+                to: None,
+                description: None,
+                params: &[],
+                output: None,
+                entries: &[],
+                login_wall: false,
+                local_names: &[],
+            })
+            .unwrap_err();
+        assert!(err.contains("nothing was saved"), "{err}");
     }
 }

@@ -47,8 +47,9 @@ pub use template::{Body, Parts, Slot};
 
 /// Shortest typed value that is templated into a request. A shorter one is not
 /// distinctive enough to replace safely (a bare digit turns up in paths, ids,
-/// and unrelated fields), so it stays literal in the requests, and only the
-/// recorded command carries its placeholder.
+/// and unrelated fields), so it is no param at all: it stays literal in the
+/// requests, and the recorded command keeps the value instead of its
+/// placeholder.
 const MIN_TEMPLATED_VALUE_CHARS: usize = 3;
 
 const TELEMETRY_PATH_MARKERS: &[&str] = &[
@@ -779,7 +780,10 @@ fn unreached_param(
         });
     }
     for (name, value) in typed {
-        if value.chars().count() < 3 {
+        // A value shorter than [`MIN_TEMPLATED_VALUE_CHARS`] is never a param:
+        // it is too common to replace inside a request, so its requests keep it
+        // literal and the step keeps the recorded value. Nothing to check.
+        if value.chars().count() < MIN_TEMPLATED_VALUE_CHARS {
             continue;
         }
         let placeholder = format!("{{{{{}}}}}", name);
@@ -849,8 +853,15 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
     // placeholder, and a `--param` with the same value names it. `all_typed`
     // keeps every typed value in the saved range (even when `--param` also
     // names it) so residual-literal checks cover every typed input.
+    //
+    // A value shorter than [`MIN_TEMPLATED_VALUE_CHARS`] is not a param: it is
+    // too common to replace inside a request, so the requests keep it literal,
+    // and a param that fills nothing would let a run name a value the flow
+    // keeps sending the recorded one for. Such a step keeps the recorded value
+    // instead, which is what the request carries.
     let mut typed: Vec<(String, String)> = Vec::new();
     let mut all_typed: Vec<(String, String)> = Vec::new();
+    let mut literal_typed: Vec<(String, String)> = Vec::new();
     let mut renames: Vec<(String, String)> = Vec::new();
     for (name, value, seq) in &input.recorder.typed {
         if !input.commands.iter().any(|(s, _)| s == seq) {
@@ -871,7 +882,11 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
             renames.push((name, renamed.clone()));
             name = renamed;
         }
-        if !typed.iter().any(|(n, _)| *n == name) {
+        if value.chars().count() < MIN_TEMPLATED_VALUE_CHARS {
+            if !literal_typed.iter().any(|(n, _)| *n == name) {
+                literal_typed.push((name.clone(), value.clone()));
+            }
+        } else if !typed.iter().any(|(n, _)| *n == name) {
             typed.push((name.clone(), value.clone()));
         }
         if !all_typed.iter().any(|(n, v)| *n == name && v == value) {
@@ -885,6 +900,9 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
             let mut cmd = cmd.clone();
             let _ = map_strings(&mut cmd, &|text| {
                 let mut text = text.to_string();
+                for (name, value) in &literal_typed {
+                    text = text.replace(&format!("{{{{{}}}}}", name), value);
+                }
                 for (from, to) in &renames {
                     text = text.replace(&format!("{{{{{}}}}}", from), &format!("{{{{{}}}}}", to));
                 }
@@ -894,12 +912,7 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
         })
         .collect();
     let mut explicit_and_typed = input.params.to_vec();
-    explicit_and_typed.extend(
-        typed
-            .iter()
-            .filter(|(_, v)| v.chars().count() >= MIN_TEMPLATED_VALUE_CHARS)
-            .cloned(),
-    );
+    explicit_and_typed.extend(typed.iter().cloned());
     let mut given = with_page_query_params(&start, &policy, &explicit_and_typed, input.entries);
 
     let mut steps: Vec<Step> = Vec::new();
@@ -7252,7 +7265,13 @@ mod tests {
             local_names: &[],
         })
         .unwrap();
-        assert_eq!(flow["steps"][1]["command"]["value"], "{{q}}");
+        assert_eq!(flow["steps"][1]["command"]["value"], "ab");
+        assert_eq!(
+            flow["params"].as_array().map(Vec::len),
+            Some(0),
+            "a short value is not a param: {}",
+            flow["params"]
+        );
         assert_eq!(
             flow["steps"][1]["requests"][0]["url"],
             "https://api.example.com.ar/s?q=ab"
