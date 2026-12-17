@@ -2881,14 +2881,16 @@ fn collect_writes(
             // when the browser finished receiving a 2xx/3xx response from a
             // non-Ping request, or when a 2xx/3xx response carried `Set-Cookie`
             // (which arrives with headers via `Network.responseReceivedExtraInfo`
-            // even if a `keepalive` fetch never emits `loadingFinished`).
+            // even if a `keepalive` fetch never emits `loadingFinished`, and
+            // even for a one-way `Ping` beacon a site answers with a cookie).
             let sets_cookie = input.recorder.set_cookie_requests.contains(&e.request_id)
                 || e.response_headers
                     .iter()
                     .any(|(k, _)| k.eq_ignore_ascii_case("set-cookie"));
-            let pinning_entry = e.status.is_some_and(|s| (200..400).contains(&s))
-                && e.resource_type != "Ping"
-                && (e.loading_finished_timestamp.is_some() || sets_cookie);
+            let answered = e.status.is_some_and(|s| (200..400).contains(&s));
+            let pinning_entry = answered
+                && ((e.resource_type != "Ping" && e.loading_finished_timestamp.is_some())
+                    || sets_cookie);
             // A repeat that only the replay sends is listed once; a saved
             // request is always listed, or the flow would not load.
             if let Some((_, listed)) = seen.iter().find(|(k, _)| *k == key) {
@@ -5518,6 +5520,88 @@ mod tests {
         bounded.note_set_cookie("r3", 2);
         assert_eq!(bounded.set_cookie_requests.len(), 2);
         assert!(!bounded.set_cookie_requests.contains("r3"));
+    }
+
+    /// A `sendBeacon` the site answers with `Set-Cookie` changes the session a
+    /// later request reads back, so it pins the read to the replay even though
+    /// the browser reads nothing from a `Ping` beacon and the response never
+    /// finishes loading.
+    #[test]
+    fn a_ping_beacon_that_sets_a_cookie_still_pins_to_replay() {
+        let save = |track_cookie: bool| {
+            let mut r = FlowRecorder::default();
+            r.begin_capture(None);
+            r.begin_command(
+                "navigate",
+                &json!({ "action": "navigate", "url": "https://www.example.com.ar/shop" }),
+                None,
+                None,
+            );
+            r.tag_now("beacon");
+            if track_cookie {
+                r.note_set_cookie("beacon", 5000);
+            }
+            r.begin_command(
+                "fill",
+                &json!({ "action": "fill", "selector": "#q", "value": "Kettle" }),
+                None,
+                Some(&traits("text", "", "q")),
+            );
+            r.tag_now("rows");
+            let mut beacon = entry(
+                "beacon",
+                "https://www.example.com.ar/__event",
+                "Ping",
+                "text/plain",
+                "",
+            );
+            beacon.method = "POST".to_string();
+            beacon.post_data = Some("app=rows".to_string());
+            beacon.status = Some(200);
+            beacon.loading_finished_timestamp = None;
+            if !track_cookie {
+                beacon
+                    .response_headers
+                    .push(("Set-Cookie".to_string(), "beacon=1; Path=/".to_string()));
+            }
+            let rows = finished(entry(
+                "rows",
+                "https://www.example.com.ar/api/rows?q=Kettle",
+                "Fetch",
+                "application/json",
+                r#"{"rows":[{"id":1,"name":"Kettle"}]}"#,
+            ));
+            build_flow_value(SaveInput {
+                name: "rows",
+                recorder: &r,
+                commands: &r.commands,
+                description: None,
+                entries: &[beacon, rows],
+                params: &[("q".to_string(), "Kettle".to_string())],
+                output: None,
+                created_at: String::new(),
+                login_wall: false,
+                local_names: &[],
+            })
+            .unwrap()
+        };
+
+        // The recorder saw the cookie in `responseReceivedExtraInfo`.
+        let (flow, report) = save(true);
+        assert_eq!(flow["writes"][0]["id"], "s1w1");
+        assert_eq!(flow["steps"][1]["requests"][0]["tier"], "replay");
+        assert!(
+            report["gaps"].to_string().contains("replay tier"),
+            "{report}"
+        );
+
+        // The recorded headers carry it even without that tracker.
+        let (flow, report) = save(false);
+        assert_eq!(flow["steps"][1]["requests"][0]["tier"], "replay");
+        assert!(
+            report["gaps"].to_string().contains("replay tier"),
+            "{report}"
+        );
     }
 
     /// A write the site answered is a real session change, so the flow still
