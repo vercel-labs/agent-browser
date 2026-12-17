@@ -292,6 +292,8 @@ A `wait` that runs page script is checked as `eval` as well as `wait`, so `wait 
   </tbody>
 </table>
 
+Policy files are strictly validated on load and reload: unknown keys, duplicate keys, invalid `default` values (anything other than `allow` or `deny`), and malformed JSON fail closed as a policy load error rather than silently ignoring rules, while `close` stays allowed so the session can always be stopped. Run `AGENT_BROWSER_ACTION_POLICY=./policy.json agent-browser doctor` to validate a policy file before use.
+
 Auth vault operations keep secrets out of normal command output and LLM context. Domain allowlist restrictions still apply to `auth login` navigations. Plugin-backed logins also expose the capability action `plugin:<name>:credential.read` for policy and confirmation gates.
 
 ### Origin-Scoped Rules

@@ -192,15 +192,51 @@ mod tests {
     fn action_policy_with_valid_schema_passes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("policy.json");
+        fs::write(&path, r#"{"default":"deny","allow":["click"]}"#).unwrap();
+        let result = action_policy_check(Some(path.to_str().unwrap()));
+        assert_eq!(result.status, Status::Pass);
+        assert!(
+            result.message.contains("Action policy:"),
+            "{}",
+            result.message
+        );
+    }
+
+    #[test]
+    fn action_policy_with_origins_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
         fs::write(
             &path,
             r#"{"default":"deny","origins":{"https://pay.example":{"allow":["click"]}}}"#,
         )
         .unwrap();
         let result = action_policy_check(Some(path.to_str().unwrap()));
-        assert_eq!(result.status, Status::Pass);
+        assert_eq!(result.status, Status::Fail);
         assert!(
-            result.message.contains("Action policy:"),
+            result
+                .message
+                .contains("Action policy 'origins' rules are not enforced in this build yet"),
+            "{}",
+            result.message
+        );
+    }
+
+    #[test]
+    fn action_policy_with_duplicate_origin_key_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+        fs::write(
+            &path,
+            r#"{"origins":{"https://pay.example":{"deny":["click"]},"https://pay.example":{"allow":["click"]}}}"#,
+        )
+        .unwrap();
+        let result = action_policy_check(Some(path.to_str().unwrap()));
+        assert_eq!(result.status, Status::Fail);
+        assert!(
+            result
+                .message
+                .contains("duplicate origin pattern 'https://pay.example'"),
             "{}",
             result.message
         );
