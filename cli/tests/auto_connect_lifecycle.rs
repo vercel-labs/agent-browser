@@ -21,31 +21,133 @@ const RECOVERY_TAG: &str = "AUTO_CONNECT_RECOVERY_TRIGGER_7F3A";
 
 const ISOLATION: &[&str] = &["-Urn", "--pid", "--fork", "--mount-proc"];
 
-// Only a kernel refusal can skip a test. An unsuccessful exit from the
-// unshare utility (bad flags, missing helper, etc.) is a test failure.
-fn namespaces_available() -> bool {
+// Called after fork. Open the child's own proc files only after unshare,
+// and submit each mapping in a single write as required by the kernel.
+fn write_mapping(path: &std::ffi::CStr, value: &[u8]) -> std::io::Result<()> {
+    use std::os::fd::FromRawFd;
+
+    // SAFETY: path is NUL-terminated and the new descriptor has one owner.
+    let mut file = unsafe {
+        let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+        if fd == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        fs::File::from_raw_fd(fd)
+    };
+    if file.write(value)? != value.len() {
+        return Err(std::io::Error::from_raw_os_error(libc::EIO));
+    }
+    Ok(())
+}
+
+fn setup_namespaces(uid_map: &[u8], gid_map: &[u8]) -> std::io::Result<()> {
+    let flags = libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWPID | libc::CLONE_NEWNS;
+    // SAFETY: this runs only in the single-threaded probe child.
+    if unsafe { libc::unshare(flags) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    write_mapping(c"/proc/self/uid_map", uid_map)?;
+    // Like unshare -r, continue to gid_map on kernels without setgroups.
+    if let Err(error) = write_mapping(c"/proc/self/setgroups", b"deny") {
+        if error.raw_os_error() != Some(libc::ENOENT) {
+            return Err(error);
+        }
+    }
+    write_mapping(c"/proc/self/gid_map", gid_map)
+}
+
+// Some runners permit unshare(2) but deny the root mapping that -r needs.
+// A private close-on-exec pipe distinguishes a refusal in the setup hook
+// from a failure to spawn or execute the helper, even for the same errno.
+fn namespace_probe() -> (std::process::Command, std::io::PipeReader) {
     use std::os::unix::process::CommandExt;
 
+    let (reader, mut refused) = std::io::pipe().expect("create namespace probe pipe");
     let mut probe = std::process::Command::new("/bin/true");
-    // SAFETY: run the syscall in the single-threaded child only. The hook
-    // uses no locks or allocation between fork and exec.
+    // SAFETY: get the caller's effective IDs before entering the namespace.
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let uid_map = format!("0 {uid} 1");
+    let gid_map = format!("0 {gid} 1");
+    // SAFETY: only the child changes namespaces. Prepare the strings before
+    // fork so the hook needs no locks or allocation before exec.
+    unsafe {
+        probe.pre_exec(move || {
+            let result = setup_namespaces(uid_map.as_bytes(), gid_map.as_bytes());
+            if let Err(error) = &result {
+                if matches!(error.raw_os_error(), Some(libc::EPERM | libc::ENOSYS)) {
+                    refused.write_all(&[1])?;
+                }
+            }
+            result
+        });
+    }
+    (probe, reader)
+}
+
+fn namespaces_available() -> bool {
+    run_probe(namespace_probe()).expect("namespace probe failed")
+}
+
+fn run_probe(
+    (mut command, refused): (std::process::Command, std::io::PipeReader),
+) -> std::io::Result<bool> {
+    let result = command.status();
+    drop(command); // Close the parent's copy of the writer before reading.
+    probe_result(result, refused)
+}
+
+fn probe_result(
+    result: std::io::Result<std::process::ExitStatus>,
+    mut refused: impl std::io::Read,
+) -> std::io::Result<bool> {
+    if result.is_err() && refused.read(&mut [0])? == 1 {
+        return Ok(false);
+    }
+    let status = result?;
+    if !status.success() {
+        return Err(std::io::Error::other(format!(
+            "namespace helper failed: {status}"
+        )));
+    }
+    Ok(true)
+}
+
+#[test]
+fn failure_to_execute_the_probe_is_not_a_namespace_refusal() {
+    for errno in [libc::EPERM, libc::ENOSYS] {
+        let error = std::io::Error::from_raw_os_error(errno);
+        assert_eq!(
+            probe_result(Err(error), std::io::empty())
+                .unwrap_err()
+                .raw_os_error(),
+            Some(errno)
+        );
+    }
+}
+
+#[test]
+fn helper_exit_cannot_signal_unavailable_namespaces() {
+    use std::os::unix::process::ExitStatusExt;
+    let status = std::process::ExitStatus::from_raw(77 << 8);
+    assert!(probe_result(Ok(status), std::io::empty()).is_err());
+}
+
+#[test]
+fn namespace_probe_maps_the_caller_to_root_like_unshare_r() {
+    use std::os::unix::process::CommandExt;
+
+    let (mut probe, refused) = namespace_probe();
+    // SAFETY: this second hook only calls async-signal-safe functions.
     unsafe {
         probe.pre_exec(|| {
-            let flags =
-                libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWPID | libc::CLONE_NEWNS;
-            if libc::unshare(flags) == -1 {
-                return Err(std::io::Error::last_os_error());
+            if libc::geteuid() != 0 || libc::getegid() != 0 {
+                return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
             }
             Ok(())
         });
     }
-    match probe.status() {
-        Ok(status) => {
-            assert!(status.success(), "namespace probe failed: {status}");
-            true
-        }
-        Err(error) if matches!(error.raw_os_error(), Some(libc::EPERM | libc::ENOSYS)) => false,
-        Err(error) => panic!("namespace probe failed: {error}"),
+    if !run_probe((probe, refused)).expect("probe did not map uid and gid to root") {
+        eprintln!("skipped: unprivileged user and network namespaces unavailable");
     }
 }
 
