@@ -6454,11 +6454,17 @@ fn ensure_attached_browser_keeps_its_state(
 const STATE_LOAD_ATTACHED_ERROR: &str =
     "state load is not supported in a session attached to a browser agent-browser did not launch because loading saved state replaces its login; use a session where agent-browser launched the browser";
 
-fn ensure_state_load_target_is_owned(state: &DaemonState) -> Result<(), String> {
-    match state.browser.as_ref() {
-        Some(mgr) if !mgr.owns_browser() => Err(STATE_LOAD_ATTACHED_ERROR.to_string()),
-        _ => Ok(()),
+pub(crate) fn ensure_state_load_target_is_owned(state: &DaemonState) -> Result<(), String> {
+    // BiDi dispatch calls the same guard from `bidi::storage::state_load`, so an
+    // attached Firefox keeps its login like an attached Chrome does.
+    let attached = match state.browser.as_ref() {
+        Some(mgr) => !mgr.owns_browser(),
+        None => state.bidi.as_ref().is_some_and(BidiSession::is_attached),
+    };
+    if attached {
+        return Err(STATE_LOAD_ATTACHED_ERROR.to_string());
     }
+    Ok(())
 }
 
 fn ensure_allowed_domains_supported_for_launch(
@@ -15307,15 +15313,8 @@ async fn handle_react_suspense(cmd: &Value, state: &DaemonState) -> Result<Value
         // When only-dynamic is set, filter the JSON payload too so callers
         // get consistent output regardless of format choice.
         if only_dynamic {
-            let filtered: Vec<&react::Boundary> = boundaries
-                .iter()
-                .filter(|b| {
-                    b.parent_id != 0
-                        && (b.is_suspended
-                            || !b.suspended_by.is_empty()
-                            || b.unknown_suspenders.is_some())
-                })
-                .collect();
+            let filtered: Vec<&react::Boundary> =
+                boundaries.iter().filter(|b| b.is_dynamic_hole()).collect();
             Ok(json!({ "boundaries": filtered }))
         } else {
             Ok(json!({ "boundaries": boundaries_json }))
@@ -35961,6 +35960,37 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             0,
             "a refused state load must not touch the attached browser"
         );
+    }
+
+    /// #2988: an attached BiDi browser must refuse `state load` too, because
+    /// Firefox dispatch reaches `bidi::storage::state_load` and never this
+    /// handler's own entry point.
+    #[tokio::test]
+    async fn test_state_load_refuses_an_attached_bidi_browser() {
+        let (_env, mut state, calls) = attached_firefox_state().await;
+        assert!(state.bidi.as_ref().unwrap().is_attached());
+
+        let error = bidi::storage::state_load(
+            &json!({ "action": "state_load", "path": "/tmp/invite-state.json" }),
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error, STATE_LOAD_ATTACHED_ERROR);
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "a refused state load must not reach the attached browser"
+        );
+    }
+
+    /// A Firefox that agent-browser launched keeps `state load`.
+    #[tokio::test]
+    async fn test_state_load_accepts_a_launched_bidi_browser() {
+        let (_env, mut state, _calls) = attached_firefox_state().await;
+        state.bidi.as_mut().unwrap().mark_owned();
+
+        assert_eq!(ensure_state_load_target_is_owned(&state), Ok(()));
     }
 
     #[tokio::test]
