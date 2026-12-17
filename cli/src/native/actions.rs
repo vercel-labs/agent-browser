@@ -9222,8 +9222,11 @@ fn record_passive_request(
     let kept = keep_passive_request(true, interactive, sink, entry);
     if kept {
         recorder.tag(request_id, wall_time);
-    } else if unkept_write {
-        recorder.note_unkept_write(wall_time, &method, &url);
+    } else if unkept_write && recorder.note_unkept_write(wall_time, &method, &url) {
+        // The page sent more writes than the recording lists, so the flow it
+        // would distil no longer carries every write the session sends: the
+        // recording counts as overflowing and nothing is saved from it.
+        sink.lost();
     }
     kept
 }
@@ -45538,6 +45541,65 @@ mod passive_flow_tests {
             ),
         ));
         assert!(state.passive_overflow);
+        assert!(auto_compile_flow(&mut state).await.is_none());
+        assert!(files_under(flows.path()).is_empty());
+    }
+
+    /// A page posts to its own origin on a timer, with no user action: no such
+    /// write is a request a flow replays, so each one is only noted. The list
+    /// is bounded, and a write the bound refuses leaves the session saving
+    /// nothing rather than a flow that lists fewer writes than it sends.
+    #[tokio::test]
+    async fn a_page_that_keeps_posting_saves_no_flow() {
+        let (_guard, flows) = watch_flows();
+        let mut state = ready_passive_session();
+        assert!(passive_recording_ready(&state.flow, false));
+        let seq = state
+            .flow
+            .begin(
+                "click",
+                &json!({ "action": "click", "selector": "#refresh" }),
+                &RefMap::new(),
+                None,
+                None,
+                0,
+            )
+            .expect("a passive step");
+        state.flow.end(seq, true, None, None, None);
+        let interactive = state.flow.has_interactive_step();
+        for index in 0..500 {
+            let url = format!("https://shop.test/orders/{index}");
+            let form = HarEntry {
+                request_id: format!("order{index}"),
+                method: "POST".to_string(),
+                url,
+                resource_type: "Document".to_string(),
+                post_data: Some("q=Kettle".to_string()),
+                ..HarEntry::default()
+            };
+            let kept = record_passive_request(
+                &mut state.flow,
+                interactive,
+                &mut PassiveSink {
+                    page: state.passive_page.as_deref(),
+                    entries: &mut state.passive_entries,
+                    body_bytes: &mut state.passive_body_bytes,
+                    overflow: &mut state.passive_overflow,
+                },
+                "order",
+                form,
+            );
+            assert!(!kept, "a form post is not a request a flow replays");
+        }
+        assert_eq!(
+            state.flow.unkept_writes().len(),
+            PASSIVE_MAX_ENTRIES,
+            "the noted writes stop at the passive budget"
+        );
+        assert!(
+            state.passive_overflow,
+            "a write the recording could not note overflows it"
+        );
         assert!(auto_compile_flow(&mut state).await.is_none());
         assert!(files_under(flows.path()).is_empty());
     }
