@@ -41648,6 +41648,33 @@ document.getElementById('search').addEventListener('input', (event) => {
 /// What a native form POST answers with: an HTML document, not a flow request.
 const PASSIVE_ORDER_PAGE: &str = "<!doctype html><title>Placed</title><p id='placed'>Placed</p>";
 
+/// A page whose password field lives inside a frame, so the top document's
+/// focused element is the `<iframe>` and never the field itself.
+const PASSIVE_FRAME_PAGE: &str = r#"<!doctype html>
+<title>Sign in</title>
+<iframe id="signin" src="/frame/inner" width="320" height="120"></iframe>
+"#;
+
+/// The frame's own page: a password field that asks the site for rows as it is
+/// typed into, so the value reaches a request a flow would keep.
+const PASSIVE_FRAME_INNER: &str = r#"<!doctype html>
+<title>Sign in</title>
+<label for="pw">Password</label>
+<input id="pw" type="password" aria-label="Password">
+<ul id="rows"></ul>
+<script>
+let timer;
+document.getElementById('pw').addEventListener('input', (event) => {
+  clearTimeout(timer);
+  timer = setTimeout(async () => {
+    const response = await fetch('/frame/api/rows?q=' + encodeURIComponent(event.target.value));
+    const body = await response.json();
+    document.getElementById('rows').innerHTML = body.rows.map((row) => '<li>' + row.name + '</li>').join('');
+  }, 120);
+});
+</script>
+"#;
+
 struct PassiveFixture {
     site: String,
     log: Arc<Mutex<Vec<String>>>,
@@ -41728,8 +41755,12 @@ async fn passive_fixture() -> PassiveFixture {
             let (status, ctype, body) = match (method.as_str(), route.as_str()) {
                 ("GET", "/table/") => ("200 OK", "text/html", PASSIVE_TABLE_PAGE.to_string()),
                 ("GET", "/form/") => ("200 OK", "text/html", PASSIVE_FORM_PAGE.to_string()),
+                ("GET", "/frame/") => ("200 OK", "text/html", PASSIVE_FRAME_PAGE.to_string()),
+                ("GET", "/frame/inner") => ("200 OK", "text/html", PASSIVE_FRAME_INNER.to_string()),
                 ("POST", "/form/orders") => ("200 OK", "text/html", PASSIVE_ORDER_PAGE.to_string()),
-                ("GET", "/form/api/rows") | ("GET", "/table/api/rows") => {
+                ("GET", "/form/api/rows")
+                | ("GET", "/table/api/rows")
+                | ("GET", "/frame/api/rows") => {
                     let query = path.split_once("q=").map(|(_, q)| q).unwrap_or("");
                     let query = urlencoding::decode(query).unwrap_or_default().to_string();
                     let rows: Vec<String> = [("Kettle", 1), ("Crimson", 2)]
@@ -42043,6 +42074,90 @@ async fn e2e_flow_auto_record_distills_on_close_and_reuses_next_session() {
     assert!(
         har_closed["data"].get("autoSavedFlow").is_none(),
         "{har_closed}"
+    );
+}
+
+/// A password field inside a frame is not the top document's focused element,
+/// so the after-the-step read cannot tell what it is. The passive recorder reads
+/// the field a selector names before the step runs, which reaches into the frame
+/// and keeps a signed-in session out of an auto flow.
+#[tokio::test]
+#[ignore]
+async fn e2e_flow_auto_record_saves_nothing_from_a_password_in_a_frame() {
+    let fx = passive_fixture().await;
+    let guard = EnvGuard::new(&[
+        "AGENT_BROWSER_FLOWS_DIR",
+        "AGENT_BROWSER_FLOW_AUTO",
+        "AGENT_BROWSER_ACTION_POLICY",
+        "AGENT_BROWSER_CONFIRM_ACTIONS",
+    ]);
+    guard.remove("AGENT_BROWSER_FLOW_AUTO");
+    guard.remove("AGENT_BROWSER_ACTION_POLICY");
+    guard.remove("AGENT_BROWSER_CONFIRM_ACTIONS");
+    let dir = tempfile::tempdir().unwrap();
+    guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+
+    let mut state = DaemonState::new();
+    state.policy = None;
+    state.confirm_actions = None;
+    assert_success(
+        &exec(
+            &json!({ "id": "1", "action": "navigate", "url": format!("{}/frame/", fx.site) }),
+            &mut state,
+        )
+        .await,
+    );
+    assert!(state.flow_passive, "a local CDP session records passively");
+    assert_success(
+        &exec(
+            &json!({ "id": "2", "action": "frame", "selector": "#signin" }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "3", "action": "fill", "selector": "#pw", "value": "hunter2" }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "4", "action": "wait", "timeout": 400 }),
+            &mut state,
+        )
+        .await,
+    );
+    // The frame's fetch has to land, so the recording has a request the typed
+    // value reaches: without the fix that is enough to save a flow.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !state
+        .passive_entries
+        .iter()
+        .any(|entry| entry.response_body.is_some())
+        && std::time::Instant::now() < deadline
+    {
+        let _ = state.drain_cdp_events_background().await;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        fx.hits("GET /frame/api/rows?q=hunter2"),
+        1,
+        "the frame fetched the rows with the typed value: {:#?}",
+        fx.log.lock().unwrap()
+    );
+    assert_eq!(state.passive_entries.len(), 1, "one request kept");
+    let closed = exec(&json!({ "id": "5", "action": "close" }), &mut state).await;
+    assert_success(&closed);
+    assert!(
+        closed["data"].get("autoSavedFlow").is_none(),
+        "a password typed in a frame keeps the session out of a flow: {closed}"
+    );
+    assert!(
+        files_under(dir.path()).is_empty(),
+        "no flow file of a session that typed a password: {:?}",
+        files_under(dir.path())
     );
 }
 
