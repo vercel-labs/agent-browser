@@ -139,3 +139,125 @@ fn doctor_help_describes_flags_and_examples() {
         );
     }
 }
+
+/// Run `doctor --offline --quick --json` with the provider variables cleared
+/// and return the exit code plus the parsed payload.
+fn run_provider_doctor(
+    tmp: &TempDir,
+    provider: &str,
+    key_var: &str,
+    key_value: Option<&str>,
+) -> (i32, serde_json::Value) {
+    let mut cmd = build_doctor_cmd(tmp, &["doctor", "--offline", "--quick", "--json"]);
+    cmd.env("AGENT_BROWSER_PROVIDER", provider)
+        .env_remove(key_var);
+    if let Some(value) = key_value {
+        cmd.env(key_var, value);
+    }
+
+    let output = cmd.output().expect("failed to invoke agent-browser doctor");
+    let code = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8(output.stdout).expect("stdout should be utf8");
+    let payload: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("stdout was not JSON: {}\n---\n{}", e, stdout));
+    (code, payload)
+}
+
+fn doctor_check<'a>(payload: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+    payload["checks"]
+        .as_array()
+        .expect("checks should be an array")
+        .iter()
+        .find(|c| c["id"] == id)
+        .unwrap_or_else(|| {
+            panic!(
+                "missing {} in doctor output:\n{}",
+                id,
+                serde_json::to_string_pretty(payload).unwrap()
+            )
+        })
+}
+
+#[test]
+fn doctor_fails_for_a_selected_provider_without_a_usable_key() {
+    let tmp = TempDir::new().unwrap();
+    for (provider, key_var, key_value, check_id) in [
+        (
+            "browser-use",
+            "BROWSER_USE_API_KEY",
+            None,
+            "providers.browseruse",
+        ),
+        (
+            "browserbase",
+            "BROWSERBASE_API_KEY",
+            Some(""),
+            "providers.browserbase",
+        ),
+    ] {
+        let (code, payload) = run_provider_doctor(&tmp, provider, key_var, key_value);
+        let entry = doctor_check(&payload, check_id);
+        assert_eq!(
+            entry["status"].as_str(),
+            Some("fail"),
+            "{} without a usable key must fail:\n{}",
+            check_id,
+            serde_json::to_string_pretty(&payload).unwrap()
+        );
+        assert!(
+            entry["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("not set")),
+            "unexpected message for {}: {}",
+            check_id,
+            entry["message"]
+        );
+        // The guidance names the variable the user set, not the check id.
+        let expected_fix = format!("set {} (or unset AGENT_BROWSER_PROVIDER)", key_var);
+        assert_eq!(
+            entry["fix"].as_str(),
+            Some(expected_fix.as_str()),
+            "unexpected fix for {}",
+            check_id
+        );
+        assert_eq!(code, 1, "doctor must exit 1 when a check fails");
+    }
+}
+
+#[test]
+fn doctor_skips_the_gateway_probe_for_a_blank_key() {
+    let tmp = TempDir::new().unwrap();
+    // A loopback endpoint keeps a wrongly scheduled probe from reaching the
+    // network: it would be reported as unreachable instead.
+    let mut cmd = build_doctor_cmd(&tmp, &["doctor", "--quick", "--json"]);
+    cmd.env("AI_GATEWAY_API_KEY", "   ")
+        .env("AI_GATEWAY_URL", "http://127.0.0.1:9/gateway")
+        .env_remove("BROWSER_USE_API_KEY");
+
+    let output = cmd.output().expect("failed to invoke agent-browser doctor");
+    let code = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8(output.stdout).expect("stdout should be utf8");
+    let payload: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("stdout was not JSON: {}\n---\n{}", e, stdout));
+
+    // The online run may legitimately fail a probe on a host without network.
+    assert!(code == 0 || code == 1, "unexpected exit code {}", code);
+
+    assert!(
+        payload["checks"]
+            .as_array()
+            .expect("checks should be an array")
+            .iter()
+            .all(|c| c["id"] != "net.ai_gateway"),
+        "a blank AI_GATEWAY_API_KEY must not schedule the gateway probe:\n{}",
+        serde_json::to_string_pretty(&payload).unwrap()
+    );
+
+    let chat = doctor_check(&payload, "providers.chat");
+    assert_eq!(
+        chat["message"].as_str(),
+        Some("AI_GATEWAY_API_KEY not set"),
+        "unexpected message for providers.chat: {}",
+        chat["message"]
+    );
+}

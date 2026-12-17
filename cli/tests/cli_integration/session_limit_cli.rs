@@ -36,6 +36,8 @@ impl Dir {
         self.tmp.path().join("sockets")
     }
 
+    /// A loaded round must not outlast its admitted daemons and see them idle
+    /// out before the check. The fixture closes them; this limit is a backstop.
     fn command(&self, session: &str) -> Command {
         let mut cmd = Command::new(BIN);
         for (key, _) in std::env::vars_os() {
@@ -46,7 +48,7 @@ impl Dir {
         cmd.current_dir(self.tmp.path())
             .env("HOME", self.tmp.path())
             .env("AGENT_BROWSER_SOCKET_DIR", self.sockets())
-            .env("AGENT_BROWSER_IDLE_TIMEOUT_MS", "60000")
+            .env("AGENT_BROWSER_IDLE_TIMEOUT_MS", "600000")
             .env("NO_COLOR", "1")
             .args(["--session", session]);
         cmd
@@ -173,19 +175,27 @@ fn uncapped_by_default_allows_many() {
 fn parallel_cold_starts_admit_exactly_cap() {
     let dir = Dir::new();
     for round in 0..5 {
+        fs::create_dir_all(dir.sockets()).unwrap();
         let barrier = std::sync::Arc::new(Barrier::new(8));
         let mut handles = Vec::new();
         for index in 0..8 {
             let mut cmd = dir.command(&format!("r{round}n{index}"));
             cmd.env("AGENT_BROWSER_MAX_SESSIONS", "2");
+            let stdout_path = dir.sockets().join(format!("r{round}n{index}.stdout"));
+            let stderr_path = dir.sockets().join(format!("r{round}n{index}.stderr"));
             cmd.args(["stream", "status"])
                 .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+                .stdout(Stdio::from(fs::File::create(&stdout_path).unwrap()))
+                .stderr(Stdio::from(fs::File::create(&stderr_path).unwrap()));
             let barrier = barrier.clone();
             handles.push(thread::spawn(move || {
                 barrier.wait();
-                cmd.output().unwrap()
+                let out = cmd.output().unwrap();
+                Output {
+                    status: out.status,
+                    stdout: fs::read(&stdout_path).unwrap_or_default(),
+                    stderr: fs::read(&stderr_path).unwrap_or_default(),
+                }
             }));
         }
         let mut admitted = 0;

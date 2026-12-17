@@ -104,6 +104,11 @@ impl FlowRecorder {
         self.capturing
     }
 
+    /// The step the command being executed was recorded under, if it began one.
+    pub fn begun(&self) -> Option<u64> {
+        self.begun
+    }
+
     // The interface the daemon uses: begin, tag, end, steps, save.
 
     /// A command starts: take over from the command that is running, if any.

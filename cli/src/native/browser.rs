@@ -2512,6 +2512,16 @@ impl BrowserManager {
         self.browser_process.take()
     }
 
+    /// The PID of the Chrome this daemon launched, for tests that assert a
+    /// command reused the same browser.
+    #[cfg(test)]
+    pub(crate) fn process_id(&self) -> Option<u32> {
+        match &self.browser_process {
+            Some(BrowserProcess::Chrome(process)) => Some(process.process_id()),
+            _ => None,
+        }
+    }
+
     async fn close_with_timeout(
         &mut self,
         browser_close_timeout: Option<Duration>,
