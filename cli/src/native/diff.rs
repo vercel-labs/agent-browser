@@ -82,11 +82,11 @@ pub fn diff_screenshot(
     };
 
     let diff_bytes = if different > 0 {
-        let mut buf = std::io::Cursor::new(Vec::new());
+        let mut buf = Vec::new();
         diff_img
-            .write_to(&mut buf, image::ImageFormat::Png)
+            .write_with_encoder(image::codecs::png::PngEncoder::new(&mut buf))
             .map_err(|e| format!("Failed to encode diff image: {}", e))?;
-        Some(buf.into_inner())
+        Some(buf)
     } else {
         None
     };
