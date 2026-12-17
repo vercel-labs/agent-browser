@@ -384,7 +384,7 @@ pub async fn send(
         result,
         browser.session_kind(),
         browser.launch_identity(),
-        false,
+        browser.launched_by_run(),
     )
 }
 

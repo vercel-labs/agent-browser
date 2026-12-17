@@ -10019,6 +10019,26 @@ mod tests {
             "{:?}",
             r.reason
         );
+        // A browser this run launched has no session of the user's, so a denial
+        // there, even at the HTTP tier the next request starts from, is a
+        // missing session. A configured identity in that browser is the user's
+        // own session, so its denial stays an expired login.
+        for status in [401, 403] {
+            let denial = denied_by(Tier::Http, status, &req);
+            let launched = require_session(denial.clone(), SessionKind::Cdp, None, true);
+            assert_eq!(launched.stop, Some(Stop::SessionRequired), "{status}");
+            assert!(
+                launched
+                    .reason
+                    .as_deref()
+                    .unwrap_or("")
+                    .ends_with("(the browser this run launched has no session)"),
+                "{status}: {:?}",
+                launched.reason
+            );
+            let configured = require_session(denial, SessionKind::Cdp, Some("profile"), true);
+            assert_eq!(configured.stop, Some(Stop::AuthExpired), "{status}");
+        }
     }
 
     #[test]
@@ -10335,6 +10355,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A second request in a multi-request flow starts at the HTTP tier, and
+    /// once an earlier request has fallen back to the replay, the run sends
+    /// from a browser it launched itself. That browser has no session, so a
+    /// denial in it asks for one instead of reporting an expired login.
+    #[test]
+    fn an_http_denial_in_a_browser_the_run_launched_asks_for_a_session() {
+        let (url, hits) = deny_loopback(401);
+        let flow = flow_of(json!({
+            "output": "s1r1",
+            "startUrl": url.clone(),
+            "steps": [{ "command": { "action": "click", "selector": "#go" },
+              "requests": [{ "id": "s1r1", "method": "GET", "url": url,
+                "expect": { "signature": signature(&json!({})) } }] }]
+        }));
+        let reqs = prepare_all(&flow, &[]).unwrap();
+        let cases: [(Option<&'static str>, Option<Stop>, bool); 3] = [
+            (None, Some(Stop::SessionRequired), true),
+            (Some("profile"), Some(Stop::AuthExpired), false),
+            (None, Some(Stop::AuthExpired), false),
+        ];
+        for (identity, expected, launched) in cases {
+            let mut browser = ScriptBrowser::new(Vec::new(), Vec::new());
+            if launched {
+                browser = browser.launched();
+            }
+            if let Some(identity) = identity {
+                browser = browser.with_identity(identity);
+            }
+            let r = block_on(async {
+                let client = http_client(None, &flow).await.unwrap();
+                http::send(&client, &mut browser, &reqs[0], far()).await
+            });
+            let reason = r.reason.clone().unwrap_or_default();
+            assert_eq!(
+                r.stop, expected,
+                "{identity:?} launched={launched}: {reason}"
+            );
+            if expected == Some(Stop::SessionRequired) {
+                assert!(
+                    reason.ends_with("(the browser this run launched has no session)"),
+                    "{reason}"
+                );
+                assert!(r.soft_stop.is_none(), "{reason}");
+                assert!(!r.drift, "{reason}");
+            }
+        }
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "every case reached the server"
+        );
     }
 
     #[test]

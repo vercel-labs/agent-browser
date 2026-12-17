@@ -772,16 +772,22 @@ pub(crate) fn require_session(
     if !matches!(result.status, Some(401 | 403)) || result.stop != Some(Stop::AuthExpired) {
         return result;
     }
+    // A browser this run launched began with no session of the user's, so a
+    // denial in it is a missing session, never a login that expired.
+    let launched_anonymous = launched_by_run && identity.is_none();
     match result.tier {
         // Replaying in a browser this run launched: it never had a session. A
         // configured profile, state, restore or attach is the user's own
         // session, so a denial there is a real expired login.
-        Tier::Replay => match launched_by_run && identity.is_none() {
-            true => stop_for_session(result, " (the browser this run launched has no session)"),
-            false => result,
-        },
+        Tier::Replay if launched_anonymous => stop_for_session(result, LAUNCHED_HAS_NO_SESSION),
+        Tier::Replay => result,
         // The cookies of a CDP session were read for the request, so a denial
-        // is about the session itself.
+        // there is about the session itself: the user's own login expired, or
+        // the run has no session because it launched that browser on a
+        // fallback to replay, which is the session the next request sends from.
+        Tier::Http if session == SessionKind::Cdp && launched_anonymous => {
+            stop_for_session(result, LAUNCHED_HAS_NO_SESSION)
+        }
         Tier::Http if session == SessionKind::Cdp => result,
         // A session of another protocol holds its cookies where the run cannot
         // read them, so the request went out without them.
@@ -797,6 +803,10 @@ pub(crate) fn require_session(
         Tier::Page => result,
     }
 }
+
+/// What a denial says about a browser the run launched with no configured
+/// identity: there was no session in it to begin with.
+const LAUNCHED_HAS_NO_SESSION: &str = " (the browser this run launched has no session)";
 
 /// What the run names about the session it did not have: the way the user
 /// configured one, since loading it is the fix.
