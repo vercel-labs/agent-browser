@@ -4477,7 +4477,7 @@ async fn e2e_form_actions_refuse_before_acting() {
             "#blocked",
             json!("new"),
             "blocked.value",
-            Some(json!("")),
+            Some(json!("old")),
         ),
         (
             "fill",
@@ -5562,6 +5562,248 @@ async fn e2e_fill_range_compares_with_the_value_the_browser_stored() {
             failures.push(format!("fill {selector} {value:?}: {resp} -> {got}"));
         }
     }
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Regression test for issue #2081:
+/// - `fill` replaces and clears `contenteditable` elements (plain, multiline, formatted,
+///   plaintext-only, nested child, shadow DOM).
+/// - `fill` and `type --clear` update React-like controlled inputs/textareas (where the
+///   instance overrides `value` with a value tracker) for both non-empty and empty `""` fills.
+/// - `type` places a collapsed caret at the end of pre-populated `<input>`, `<textarea>`,
+///   `contenteditable`, `<input type="email">`, and `<input type="number">` without throwing.
+/// - `clear` also clears `contenteditable` and React-like controlled inputs.
+#[tokio::test]
+#[ignore]
+async fn e2e_fill_and_type_contenteditable_react_and_caret_end() {
+    let mut state = DaemonState::new();
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let html = concat!(
+        "data:text/html,<html><body>",
+        "<input id='field' value='old value'>",
+        "<textarea id='area'>old line</textarea>",
+        "<input id='em' type='email' value='a@b.com'>",
+        "<input id='num' type='number' value='42'>",
+        "<div id='editor' contenteditable='true'>old text</div>",
+        "<div id='editor_multi' contenteditable='true'><p>line 1</p><p>line 2</p></div>",
+        "<div id='editor_fmt' contenteditable='true'><b>bold</b> <i>italic</i></div>",
+        "<div id='editor_plain' contenteditable='plaintext-only'>old plain</div>",
+        "<div id='editor_nested' contenteditable='true'>before <span id='nested_span'>inner</span> after</div>",
+        "<div id='editor_type' contenteditable='true'>old text</div>",
+        "<div id='editor_type_multi' contenteditable='true'><p>first</p><p>second</p></div>",
+        "<div id='editor_clear' contenteditable='true'>clear me</div>",
+        "<input id='react_input' value='old value'>",
+        "<textarea id='react_area'>old area</textarea>",
+        "<input id='react_clear' value='clear me'>",
+        "<div id='shadow_host'></div>",
+        "<script>",
+        "function trackReactControl(el, proto, stateKey, countKey) {",
+        "  const desc = Object.getOwnPropertyDescriptor(proto, 'value');",
+        "  let trackerValue = String(el.value);",
+        "  window[stateKey] = trackerValue;",
+        "  window[countKey] = 0;",
+        "  Object.defineProperty(el, 'value', {",
+        "    configurable: true,",
+        "    get() { return desc.get.call(this); },",
+        "    set(v) { trackerValue = String(v); desc.set.call(this, v); }",
+        "  });",
+        "  el.addEventListener('input', () => {",
+        "    const next = String(el.value);",
+        "    if (trackerValue !== next) {",
+        "      trackerValue = next;",
+        "      window[stateKey] = next;",
+        "      window[countKey]++;",
+        "    }",
+        "  });",
+        "}",
+        "trackReactControl(document.getElementById('react_input'), HTMLInputElement.prototype, 'reactInputState', 'reactInputCount');",
+        "trackReactControl(document.getElementById('react_area'), HTMLTextAreaElement.prototype, 'reactAreaState', 'reactAreaCount');",
+        "trackReactControl(document.getElementById('react_clear'), HTMLInputElement.prototype, 'reactClearState', 'reactClearCount');",
+        "const sr = document.getElementById('shadow_host').attachShadow({ mode: 'open', delegatesFocus: true });",
+        "sr.innerHTML = '<input id=\"inner\" value=\"shadow old\">';",
+        "</script></body></html>"
+    );
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": html }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let mut failures = Vec::new();
+
+    // 1. `fill` on contenteditable: replace and clear to empty.
+    for (selector, value, read_js, expected) in [
+        ("#editor", "new text", "editor.innerText", "new text"),
+        ("#editor", "", "editor.textContent", ""),
+        (
+            "#editor_multi",
+            "replaced",
+            "editor_multi.innerText",
+            "replaced",
+        ),
+        ("#editor_multi", "", "editor_multi.textContent", ""),
+        ("#editor_fmt", "plain", "editor_fmt.innerText", "plain"),
+        (
+            "#editor_plain",
+            "new plain",
+            "editor_plain.innerText",
+            "new plain",
+        ),
+        ("#editor_plain", "", "editor_plain.textContent", ""),
+        (
+            "#nested_span",
+            "UPDATED",
+            "editor_nested.innerText",
+            "before UPDATED after",
+        ),
+        (
+            "#shadow_host",
+            "shadow new",
+            "shadow_host.shadowRoot.querySelector('#inner').value",
+            "shadow new",
+        ),
+        (
+            "#shadow_host",
+            "",
+            "shadow_host.shadowRoot.querySelector('#inner').value",
+            "",
+        ),
+    ] {
+        let resp = execute_command(
+            &json!({ "id": "x", "action": "fill", "selector": selector, "value": value }),
+            &mut state,
+        )
+        .await;
+        let got = evaluate_value(&mut state, read_js).await;
+        if resp["success"] != true || got != json!(expected) || resp["warning"].is_string() {
+            failures.push(format!("fill {selector} {value:?}: {resp} -> {got}"));
+        }
+    }
+
+    // 2. `fill` and `type --clear` on React-like controlled input & textarea (non-empty and empty).
+    for (label, cmd, read_js, expected) in [
+        (
+            "react input fill empty",
+            json!({ "id": "x", "action": "fill", "selector": "#react_input", "value": "" }),
+            "JSON.stringify([react_input.value, reactInputState, reactInputCount])",
+            "[\"\",\"\",1]",
+        ),
+        (
+            "react input fill non-empty",
+            json!({ "id": "x", "action": "fill", "selector": "#react_input", "value": "hello" }),
+            "JSON.stringify([react_input.value, reactInputState, reactInputCount])",
+            "[\"hello\",\"hello\",2]",
+        ),
+        (
+            "react input replace",
+            json!({ "id": "x", "action": "fill", "selector": "#react_input", "value": "world" }),
+            "JSON.stringify([react_input.value, reactInputState, reactInputCount])",
+            "[\"world\",\"world\",3]",
+        ),
+        (
+            "react input type --clear empty",
+            json!({ "id": "x", "action": "type", "selector": "#react_input", "text": "", "clear": true }),
+            "JSON.stringify([react_input.value, reactInputState, reactInputCount])",
+            "[\"\",\"\",4]",
+        ),
+        (
+            "react textarea fill empty",
+            json!({ "id": "x", "action": "fill", "selector": "#react_area", "value": "" }),
+            "JSON.stringify([react_area.value, reactAreaState, reactAreaCount])",
+            "[\"\",\"\",1]",
+        ),
+        (
+            "react textarea fill non-empty",
+            json!({ "id": "x", "action": "fill", "selector": "#react_area", "value": "next area" }),
+            "JSON.stringify([react_area.value, reactAreaState, reactAreaCount])",
+            "[\"next area\",\"next area\",2]",
+        ),
+    ] {
+        let resp = execute_command(&cmd, &mut state).await;
+        let got = evaluate_value(&mut state, read_js).await;
+        if resp["success"] != true || got != json!(expected) || resp["warning"].is_string() {
+            failures.push(format!("{label}: {resp} -> {got}"));
+        }
+    }
+
+    // 3. `type` appends to the end of pre-populated inputs, textareas, contenteditables,
+    //    email, and number inputs without throwing.
+    for (selector, text, read_js, expected) in [
+        ("#field", " more", "field.value", "old value more"),
+        ("#area", " more", "area.value", "old line more"),
+        ("#em", ".uk", "em.value", "a@b.com.uk"),
+        ("#num", "9", "num.value", "429"),
+        (
+            "#editor_type",
+            " more",
+            "editor_type.innerText",
+            "old text more",
+        ),
+        (
+            "#editor_type_multi",
+            " end",
+            "editor_type_multi.innerText.replace(/\\n+/g, '\\n')",
+            "first\nsecond end",
+        ),
+    ] {
+        let resp = execute_command(
+            &json!({ "id": "x", "action": "type", "selector": selector, "text": text }),
+            &mut state,
+        )
+        .await;
+        let got = evaluate_value(&mut state, read_js).await;
+        if resp["success"] != true || got != json!(expected) || resp["warning"].is_string() {
+            failures.push(format!("type {selector} {text:?}: {resp} -> {got}"));
+        }
+    }
+
+    // Also verify `fill` on email and number (replace and clear to empty).
+    for (selector, value, read_js, expected) in [
+        ("#em", "new@x.org", "em.value", "new@x.org"),
+        ("#em", "", "em.value", ""),
+        ("#num", "100", "num.value", "100"),
+        ("#num", "", "num.value", ""),
+    ] {
+        let resp = execute_command(
+            &json!({ "id": "x", "action": "fill", "selector": selector, "value": value }),
+            &mut state,
+        )
+        .await;
+        let got = evaluate_value(&mut state, read_js).await;
+        if resp["success"] != true || got != json!(expected) || resp["warning"].is_string() {
+            failures.push(format!("fill {selector} {value:?}: {resp} -> {got}"));
+        }
+    }
+
+    // 4. `clear` command works on contenteditable and React-like controlled inputs.
+    for (selector, read_js, expected) in [
+        ("#editor_clear", "editor_clear.textContent", ""),
+        (
+            "#react_clear",
+            "JSON.stringify([react_clear.value, reactClearState, reactClearCount])",
+            "[\"\",\"\",1]",
+        ),
+    ] {
+        let resp = execute_command(
+            &json!({ "id": "x", "action": "clear", "selector": selector }),
+            &mut state,
+        )
+        .await;
+        let got = evaluate_value(&mut state, read_js).await;
+        if resp["success"] != true || got != json!(expected) {
+            failures.push(format!("clear {selector}: {resp} -> {got}"));
+        }
+    }
+
     let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
     assert_success(&resp);
     assert!(failures.is_empty(), "{}", failures.join("\n"));

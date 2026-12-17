@@ -362,6 +362,30 @@ impl FormControl for FirefoxControl<'_> {
         Ok(())
     }
 
+    async fn delete_selection(&mut self) -> Result<(), CallError> {
+        let target = self.target.clone();
+        let ff = self.session()?;
+        if literal_edit_in_context(ff, &target.context, Some(&target), "", true)
+            .await
+            .map_err(resolve_error)?
+        {
+            return Err(CallError::Dialog);
+        }
+        Ok(())
+    }
+
+    async fn collapse_selection_to_end(&mut self) -> Result<(), CallError> {
+        let target = self.target.clone();
+        let ff = self.session()?;
+        if perform_actions(ff, &target.context, key_chord_actions("ArrowRight"))
+            .await
+            .map_err(resolve_error)?
+        {
+            return Err(CallError::Dialog);
+        }
+        Ok(())
+    }
+
     async fn type_text(&mut self, text: &str, delay_ms: Option<u64>) -> Result<(), CallError> {
         let target = self.target.clone();
         let ff = self.session()?;
