@@ -11181,10 +11181,9 @@ pub(crate) async fn handle_close(state: &mut DaemonState) -> Result<Value, Strin
     close_session(state, true).await
 }
 
-/// Closes the browser and what hangs off it. The stored security settings are
-/// forgotten only when `forget_settings` is set and the close succeeded: the
-/// daemon restarts the CLI asks for (upgrade, changed options) keep them.
-async fn close_session(state: &mut DaemonState, forget_settings: bool) -> Result<Value, String> {
+/// Daemon restarts keep the session's tab pin, attach record, and security
+/// settings. Only a successful explicit close releases them.
+async fn close_session(state: &mut DaemonState, session_ended: bool) -> Result<Value, String> {
     // A failed join that could not confirm its browser died keeps this session
     // quarantined, so close must not clear the guard while the process may live.
     resolve_poppy_quarantine(state).await?;
@@ -11214,27 +11213,6 @@ async fn close_session(state: &mut DaemonState, forget_settings: bool) -> Result
     }
 
     state.ref_map.invalidate_all_documents();
-    // An explicit close releases this session's pin before replying, so other
-    // sessions need not wait for the daemon process to exit.
-    let pin_release_error = match tab_binding::release_pin(&state.session_id) {
-        Ok(Some(binding)) => {
-            state.last_persisted_binding = Some(binding);
-            None
-        }
-        Ok(None) => None,
-        Err(e) => Some(e),
-    };
-    // A closed session starts fresh: its next launch may start a local browser
-    // even if this one attached to another one (#2780). A restart keeps the
-    // record, because the session stays attached to the same browser.
-    if forget_settings {
-        attach_record::clear(&state.session_id);
-    }
-    let settings_clear_error = if forget_settings {
-        state.store.clear().err()
-    } else {
-        None
-    };
     let unsaved = if state.flow.active() {
         state.har_recording = false;
         state.har_entries.clear();
@@ -11269,11 +11247,16 @@ async fn close_session(state: &mut DaemonState, forget_settings: bool) -> Result
     if let Some(err) = unfreeze_error {
         reply["unfreezeError"] = json!(err);
     }
-    if let Some(err) = pin_release_error {
-        reply["pinReleaseError"] = json!(err);
-    }
-    if let Some(err) = settings_clear_error {
-        reply["settingsClearError"] = json!(err.to_string());
+    if session_ended {
+        match tab_binding::release_pin(&state.session_id) {
+            Ok(Some(binding)) => state.last_persisted_binding = Some(binding),
+            Ok(None) => {}
+            Err(err) => reply["pinReleaseError"] = json!(err),
+        }
+        attach_record::clear(&state.session_id);
+        if let Err(err) = state.store.clear() {
+            reply["settingsClearError"] = json!(err.to_string());
+        }
     }
     Ok(reply)
 }
@@ -41768,6 +41751,27 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
 
         assert_eq!(current_allowed_domains(&third).await, vec!["example.com"]);
         assert!(dir.path().join("s.settings").exists());
+    }
+
+    #[tokio::test]
+    async fn close_session_keeps_the_pin_until_explicit_close() {
+        let (_env, mut state) = isolated_state();
+        let mut binding = tab_binding::TabBinding {
+            target_id: "tab-1".into(),
+            url: "about:blank".into(),
+            pinned: true,
+        };
+        tab_binding::save(&state.session_id, &binding).unwrap();
+
+        close_session(&mut state, false).await.unwrap();
+        assert_eq!(
+            tab_binding::load(&state.session_id).unwrap(),
+            Some(binding.clone())
+        );
+
+        close_session(&mut state, true).await.unwrap();
+        binding.pinned = false;
+        assert_eq!(tab_binding::load(&state.session_id).unwrap(), Some(binding));
     }
 
     #[tokio::test]

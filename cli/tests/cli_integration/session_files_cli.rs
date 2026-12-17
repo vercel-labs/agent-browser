@@ -46,6 +46,18 @@ impl Daemon {
         self.dir.path().join(format!("{SESSION}.{ext}"))
     }
 
+    fn close(&self) -> serde_json::Value {
+        let output = Command::new(BIN)
+            .current_dir(self.dir.path())
+            .env_clear()
+            .env("HOME", self.dir.path())
+            .env("AGENT_BROWSER_SOCKET_DIR", self.dir.path())
+            .args(["--session", SESSION, "--json", "close"])
+            .output()
+            .unwrap();
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
     fn wait_for(&self, cond: impl Fn() -> bool) {
         let start = Instant::now();
         while !cond() {
@@ -83,6 +95,35 @@ impl Drop for Daemon {
 
 fn read(path: &Path) -> String {
     fs::read_to_string(path).unwrap()
+}
+
+#[test]
+fn close_removes_runtime_files_after_a_daemon_is_killed() {
+    let mut d = Daemon::start();
+    d.child.kill().unwrap();
+    d.child.wait().unwrap();
+    for ext in ["config", "engine", "stream"] {
+        fs::write(d.path(ext), "stale").unwrap();
+    }
+
+    let reply = d.close();
+    assert_eq!(reply["data"]["closed"], false, "{reply}");
+    for ext in ["sock", "pid", "version", "config", "engine", "stream"] {
+        assert!(!d.path(ext).exists(), "{ext} should be removed");
+    }
+    assert!(d.path("lock").exists());
+}
+
+#[test]
+fn close_preserves_files_when_a_live_daemon_is_unreachable() {
+    let d = Daemon::start();
+    fs::remove_file(d.path("sock")).unwrap();
+    fs::write(d.path("target"), "binding").unwrap();
+
+    let reply = d.close();
+    assert_eq!(reply["success"], false, "{reply}");
+    assert_eq!(read(&d.path("pid")), d.child.id().to_string());
+    assert_eq!(read(&d.path("target")), "binding");
 }
 
 #[test]

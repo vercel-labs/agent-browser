@@ -1099,9 +1099,21 @@ where
     F: FnOnce(),
 {
     let _lock = SpawnLock::acquire(session)?;
-    if daemon_ready(session) || crate::session_settings::has_stored(session) {
+    if daemon_ready(session) {
         return Ok(false);
     }
+    // Falling through to ensure_daemon would replace an unreachable daemon
+    // and remove its files even if the process is still running.
+    let dir = get_socket_dir();
+    if crate::admission::record_pid_is_running(&dir, session) {
+        return Err(format!(
+            "The daemon for session '{session}' is running but its socket is unreachable"
+        ));
+    }
+    if crate::session_settings::has_stored(session) {
+        return Ok(false);
+    }
+    remove_daemon_files(&dir, session);
     cleanup();
     Ok(true)
 }

@@ -300,7 +300,7 @@ fn recent(path: &Path, grace: Duration) -> bool {
 
 /// Whether the record's pid names a process that is still running. A zombie
 /// exited already, however long its parent takes to reap it.
-fn record_pid_is_running(dir: &Path, name: &str) -> bool {
+pub(crate) fn record_pid_is_running(dir: &Path, name: &str) -> bool {
     let Some(pid) = read_record_pid(&SessionFile::Pid.path_in(dir, name)) else {
         return false;
     };
