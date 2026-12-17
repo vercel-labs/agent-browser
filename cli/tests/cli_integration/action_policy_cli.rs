@@ -418,3 +418,39 @@ fn state_commands_follow_a_policy_kept_by_the_session() {
         "the session's confirmation rule must gate a state command that names none: {out}"
     );
 }
+
+/// Unknown keys in the policy file fail closed, denying commands with the parse error while `close` still runs.
+#[test]
+fn unknown_policy_keys_fail_closed() {
+    for policy in [
+        r#"{"default":"allow","origin":{"https://pay.example":{"deny":["fill"]}}}"#,
+        r#"{"origins":{"https://pay.example":{"denyy":["fill"]}}}"#,
+    ] {
+        let session = Session::new(policy);
+        let out = text(&session.command(&[], &["open", "https://example.com"]));
+        assert!(out.contains(DENIED), "{policy}: {out}");
+        assert!(out.contains("unknown field"), "{policy}: {out}");
+        assert!(out.contains("failed to load"), "{policy}: {out}");
+
+        let out = text(&session.command(&[], &["close"]));
+        assert!(
+            !out.contains(DENIED),
+            "{policy}: close must stay allowed: {out}"
+        );
+        assert!(out.contains("\"closed\":true"), "{policy}: {out}");
+    }
+}
+
+/// An origin pattern carrying a path is invalid and fails closed like any other load error.
+#[test]
+fn invalid_origin_pattern_fails_closed() {
+    let session = Session::new(r#"{"origins":{"https://pay.example/checkout":{"deny":["fill"]}}}"#);
+    let out = text(&session.command(&[], &["open", "https://example.com"]));
+    assert!(out.contains(DENIED), "{out}");
+    assert!(out.contains("invalid origin pattern"), "{out}");
+    assert!(out.contains("https://pay.example/checkout"), "{out}");
+
+    let out = text(&session.command(&[], &["close"]));
+    assert!(!out.contains(DENIED), "close must stay allowed: {out}");
+    assert!(out.contains("\"closed\":true"), "{out}");
+}

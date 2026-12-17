@@ -9,8 +9,8 @@ use std::time::{Duration, SystemTime};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
-use super::helpers::parse_json_file;
 use super::{Check, Status};
+use crate::native::policy::ActionPolicy;
 use crate::native::state::{get_sessions_dir, get_state_dir};
 
 pub(super) fn check(checks: &mut Vec<Check>) {
@@ -145,7 +145,7 @@ pub(super) fn check(checks: &mut Vec<Check>) {
                 .with_fix("update or unset AGENT_BROWSER_ACTION_POLICY"),
             );
         } else {
-            match parse_json_file(&p) {
+            match ActionPolicy::load(&policy_path) {
                 Ok(_) => checks.push(Check::new(
                     "security.action_policy",
                     category,
@@ -163,5 +163,99 @@ pub(super) fn check(checks: &mut Vec<Check>) {
                 ),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::EnvGuard;
+
+    const POLICY_VAR: &str = "AGENT_BROWSER_ACTION_POLICY";
+
+    /// Runs the security checks with only `AGENT_BROWSER_ACTION_POLICY` set to `value` and returns the action policy check.
+    fn action_policy_check(value: Option<&str>) -> Check {
+        let guard = EnvGuard::new(&[POLICY_VAR]);
+        match value {
+            Some(value) => guard.set(POLICY_VAR, value),
+            None => guard.remove(POLICY_VAR),
+        }
+        let mut checks = Vec::new();
+        check(&mut checks);
+        checks
+            .into_iter()
+            .find(|check| check.id == "security.action_policy")
+            .expect("action policy check should be reported")
+    }
+
+    #[test]
+    fn action_policy_with_valid_schema_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+        fs::write(
+            &path,
+            r#"{"default":"deny","origins":{"https://pay.example":{"allow":["click"]}}}"#,
+        )
+        .unwrap();
+        let result = action_policy_check(Some(path.to_str().unwrap()));
+        assert_eq!(result.status, Status::Pass);
+        assert!(
+            result.message.contains("Action policy:"),
+            "{}",
+            result.message
+        );
+    }
+
+    #[test]
+    fn action_policy_with_unknown_key_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+        fs::write(&path, r#"{"default":"allow","unknown":["click"]}"#).unwrap();
+        let result = action_policy_check(Some(path.to_str().unwrap()));
+        assert_eq!(result.status, Status::Fail);
+        assert!(result.message.contains("unknown"), "{}", result.message);
+        assert!(result.fix.unwrap().starts_with("edit "));
+    }
+
+    #[test]
+    fn action_policy_with_invalid_origin_pattern_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+        fs::write(
+            &path,
+            r#"{"origins":{"https://pay.example/path":{"deny":["click"]}}}"#,
+        )
+        .unwrap();
+        let result = action_policy_check(Some(path.to_str().unwrap()));
+        assert_eq!(result.status, Status::Fail);
+        assert!(
+            result.message.contains("invalid origin pattern"),
+            "{}",
+            result.message
+        );
+    }
+
+    #[test]
+    fn action_policy_with_invalid_default_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+        fs::write(&path, r#"{"default":"maybe"}"#).unwrap();
+        let result = action_policy_check(Some(path.to_str().unwrap()));
+        assert_eq!(result.status, Status::Fail);
+        assert!(result.message.contains("default"), "{}", result.message);
+    }
+
+    #[test]
+    fn action_policy_with_unknown_origin_rule_key_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+        fs::write(
+            &path,
+            r#"{"origins":{"https://pay.example":{"allow":["click"],"permit":["fill"]}}}"#,
+        )
+        .unwrap();
+        let result = action_policy_check(Some(path.to_str().unwrap()));
+        assert_eq!(result.status, Status::Fail);
+        assert!(result.message.contains("permit"), "{}", result.message);
     }
 }

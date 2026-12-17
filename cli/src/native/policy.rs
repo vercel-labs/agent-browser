@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -189,6 +189,345 @@ fn entry_matches(entry: &str, action: &str) -> bool {
         || action_family(action).is_some_and(|command| entry.eq_ignore_ascii_case(command))
 }
 
+/// Per-origin overrides from the policy file's `origins` table.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OriginRule {
+    #[serde(default)]
+    pub allow: Option<Vec<String>>,
+    #[serde(default)]
+    pub deny: Option<Vec<String>>,
+    #[serde(default)]
+    pub confirm: Option<Vec<String>>,
+}
+
+/// A parsed key of the policy file's `origins` table, matched against page origins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OriginPattern {
+    raw: String,
+    kind: OriginKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OriginKind {
+    Any,
+    File,
+    Scheme {
+        scheme: String,
+        host: HostPattern,
+        port: PortPattern,
+    },
+    Host {
+        host: HostPattern,
+        port: PortPattern,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HostPattern {
+    Any,
+    Suffix(String),
+    Exact(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortPattern {
+    Any,
+    Default,
+    Exact(u16),
+}
+
+enum ParsedOrigin {
+    File,
+    Tuple {
+        scheme: String,
+        host: String,
+        port: Option<u16>,
+    },
+}
+
+impl OriginPattern {
+    /// Parses an origin pattern, rejecting paths, queries, fragments, credentials, and malformed hosts or ports.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        if raw.is_empty() {
+            return Err("origin pattern is empty".to_string());
+        }
+        if raw.chars().any(char::is_whitespace) {
+            return Err("origin pattern contains whitespace".to_string());
+        }
+        if raw == "*" {
+            return Ok(Self {
+                raw: raw.to_string(),
+                kind: OriginKind::Any,
+            });
+        }
+        if raw == "file://" {
+            return Ok(Self {
+                raw: raw.to_string(),
+                kind: OriginKind::File,
+            });
+        }
+        let kind = match raw.split_once("://") {
+            Some((scheme, rest)) => {
+                if !valid_scheme(scheme) {
+                    return Err(format!("invalid scheme '{}'", scheme));
+                }
+                if rest.is_empty() {
+                    return Err("origin pattern has an empty host".to_string());
+                }
+                reject_authority_extras(rest)?;
+                let (host, port) = split_authority(rest)?;
+                let port = match port {
+                    None => PortPattern::Default,
+                    Some(port) => parse_port_pattern(port)?,
+                };
+                OriginKind::Scheme {
+                    scheme: scheme.to_ascii_lowercase(),
+                    host: parse_host_pattern(host)?,
+                    port,
+                }
+            }
+            None => {
+                reject_authority_extras(raw)?;
+                let (host, port) = split_authority(raw)?;
+                let port = match port {
+                    None => PortPattern::Any,
+                    Some(port) => parse_port_pattern(port)?,
+                };
+                OriginKind::Host {
+                    host: parse_host_pattern(host)?,
+                    port,
+                }
+            }
+        };
+        Ok(Self {
+            raw: raw.to_string(),
+            kind,
+        })
+    }
+
+    /// Whether `origin` matches this pattern, with default ports normalized.
+    pub fn matches_origin(&self, origin: &str) -> bool {
+        match &self.kind {
+            OriginKind::Any => parse_origin(origin).is_some(),
+            OriginKind::File => origin == "file://",
+            OriginKind::Scheme { scheme, host, port } => match parse_origin(origin) {
+                Some(ParsedOrigin::Tuple {
+                    scheme: origin_scheme,
+                    host: origin_host,
+                    port: origin_port,
+                }) => {
+                    origin_scheme == *scheme
+                        && host_matches(host, &origin_host)
+                        && scheme_port_matches(scheme, *port, origin_port)
+                }
+                _ => false,
+            },
+            OriginKind::Host { host, port } => match parse_origin(origin) {
+                Some(ParsedOrigin::Tuple {
+                    scheme: origin_scheme,
+                    host: origin_host,
+                    port: origin_port,
+                }) => {
+                    host_matches(host, &origin_host)
+                        && host_port_matches(&origin_scheme, *port, origin_port)
+                }
+                _ => false,
+            },
+        }
+    }
+
+    /// The pattern text as it appeared in the policy file.
+    pub fn raw(&self) -> &str {
+        &self.raw
+    }
+}
+
+fn valid_scheme(scheme: &str) -> bool {
+    let mut chars = scheme.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+}
+
+fn reject_authority_extras(authority: &str) -> Result<(), String> {
+    for (ch, label) in [
+        ('/', "path"),
+        ('?', "query"),
+        ('#', "fragment"),
+        ('@', "credentials"),
+    ] {
+        if authority.contains(ch) {
+            return Err(format!("origin pattern must not carry a {}", label));
+        }
+    }
+    Ok(())
+}
+
+fn split_authority(authority: &str) -> Result<(&str, Option<&str>), String> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((host, after)) = rest.split_once(']') else {
+            return Err("unterminated IPv6 address".to_string());
+        };
+        let port = if after.is_empty() {
+            None
+        } else if let Some(port) = after.strip_prefix(':') {
+            if port.is_empty() {
+                return Err("origin pattern has an empty port".to_string());
+            }
+            Some(port)
+        } else {
+            return Err("unexpected characters after IPv6 address".to_string());
+        };
+        return Ok((&authority[..host.len() + 2], port));
+    }
+    if authority.matches(':').count() > 1 {
+        return Err("IPv6 addresses must be bracketed".to_string());
+    }
+    if let Some((host, port)) = authority.split_once(':') {
+        if host.is_empty() {
+            return Err("origin pattern has an empty host".to_string());
+        }
+        if port.is_empty() {
+            return Err("origin pattern has an empty port".to_string());
+        }
+        return Ok((host, Some(port)));
+    }
+    if authority.is_empty() {
+        return Err("origin pattern has an empty host".to_string());
+    }
+    Ok((authority, None))
+}
+
+fn parse_host_pattern(host: &str) -> Result<HostPattern, String> {
+    if host == "*" {
+        return Ok(HostPattern::Any);
+    }
+    if let Some(suffix) = host.strip_prefix("*.") {
+        if suffix.is_empty() {
+            return Err("wildcard host has an empty suffix".to_string());
+        }
+        if suffix.contains('*') {
+            return Err("wildcard host has more than one '*'".to_string());
+        }
+        if suffix.starts_with('.') || suffix.ends_with('.') {
+            return Err("wildcard host suffix has a leading or trailing dot".to_string());
+        }
+        let canonical = match url::Host::parse(suffix) {
+            Ok(url::Host::Domain(domain)) => domain,
+            _ => return Err(format!("wildcard host '{}' must name a domain", host)),
+        };
+        return Ok(HostPattern::Suffix(canonical));
+    }
+    if host.contains('*') {
+        return Err(format!("malformed wildcard in host '{}'", host));
+    }
+    Ok(HostPattern::Exact(canonical_host(host)?))
+}
+
+fn canonical_host(host: &str) -> Result<String, String> {
+    match url::Host::parse(host) {
+        Ok(url::Host::Domain(domain)) => Ok(domain),
+        Ok(url::Host::Ipv4(address)) => Ok(address.to_string()),
+        Ok(url::Host::Ipv6(address)) => Ok(format!("[{}]", address)),
+        Err(_) => Err(format!("invalid host '{}'", host)),
+    }
+}
+
+fn parse_port_pattern(port: &str) -> Result<PortPattern, String> {
+    if port == "*" {
+        return Ok(PortPattern::Any);
+    }
+    Ok(PortPattern::Exact(parse_port_number(port)?))
+}
+
+fn parse_port_number(port: &str) -> Result<u16, String> {
+    if port.is_empty() || !port.chars().all(|ch| ch.is_ascii_digit()) {
+        return Err(format!("invalid port '{}'", port));
+    }
+    match port.parse::<u16>() {
+        Ok(number) if number > 0 => Ok(number),
+        _ => Err(format!("invalid port '{}'", port)),
+    }
+}
+
+fn parse_origin(origin: &str) -> Option<ParsedOrigin> {
+    if origin.is_empty() || origin.eq_ignore_ascii_case("null") || origin == "://" {
+        return None;
+    }
+    if origin.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if origin == "file://" {
+        return Some(ParsedOrigin::File);
+    }
+    let (scheme, rest) = origin.split_once("://")?;
+    if !valid_scheme(scheme) || rest.is_empty() {
+        return None;
+    }
+    reject_authority_extras(rest).ok()?;
+    let (host, port) = split_authority(rest).ok()?;
+    if host.contains('*') {
+        return None;
+    }
+    let host = canonical_host(host).ok()?;
+    let port = match port {
+        Some(port) => {
+            if port == "*" {
+                return None;
+            }
+            Some(parse_port_number(port).ok()?)
+        }
+        None => None,
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    let port = normalize_default_port(&scheme, port);
+    Some(ParsedOrigin::Tuple { scheme, host, port })
+}
+
+fn default_scheme_port(scheme: &str) -> Option<u16> {
+    match scheme {
+        "http" | "ws" => Some(80),
+        "https" | "wss" => Some(443),
+        _ => None,
+    }
+}
+
+fn normalize_default_port(scheme: &str, port: Option<u16>) -> Option<u16> {
+    match port {
+        Some(port) if default_scheme_port(scheme) == Some(port) => None,
+        other => other,
+    }
+}
+
+fn host_matches(pattern: &HostPattern, host: &str) -> bool {
+    match pattern {
+        HostPattern::Any => true,
+        HostPattern::Exact(expected) => host == expected,
+        HostPattern::Suffix(suffix) => host == suffix || host.ends_with(&format!(".{}", suffix)),
+    }
+}
+
+fn scheme_port_matches(scheme: &str, pattern: PortPattern, origin_port: Option<u16>) -> bool {
+    match pattern {
+        PortPattern::Any => true,
+        PortPattern::Default => origin_port.is_none(),
+        PortPattern::Exact(port) => normalize_default_port(scheme, Some(port)) == origin_port,
+    }
+}
+
+fn host_port_matches(scheme: &str, pattern: PortPattern, origin_port: Option<u16>) -> bool {
+    match pattern {
+        PortPattern::Any | PortPattern::Default => true,
+        PortPattern::Exact(port) => {
+            origin_port == Some(port)
+                || (origin_port.is_none() && default_scheme_port(scheme) == Some(port))
+        }
+    }
+}
+
 /// Result of a policy check for an action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyResult {
@@ -202,6 +541,7 @@ pub enum PolicyResult {
 
 /// Policy configuration loaded from a JSON file.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(try_from = "RawActionPolicy")]
 pub struct ActionPolicy {
     #[serde(skip)]
     path: PathBuf,
@@ -215,6 +555,58 @@ pub struct ActionPolicy {
     deny: Option<Vec<String>>,
     #[serde(default)]
     confirm: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origins: Option<BTreeMap<String, OriginRule>>,
+    #[serde(skip)]
+    parsed_origins: Vec<(OriginPattern, OriginRule)>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawActionPolicy {
+    #[serde(default)]
+    default: Option<String>,
+    #[serde(default)]
+    allow: Option<Vec<String>>,
+    #[serde(default)]
+    deny: Option<Vec<String>>,
+    #[serde(default)]
+    confirm: Option<Vec<String>>,
+    #[serde(default)]
+    origins: Option<BTreeMap<String, OriginRule>>,
+}
+
+impl TryFrom<RawActionPolicy> for ActionPolicy {
+    type Error = String;
+
+    fn try_from(raw: RawActionPolicy) -> Result<Self, Self::Error> {
+        if let Some(default) = raw.default.as_deref() {
+            if !default.eq_ignore_ascii_case("allow") && !default.eq_ignore_ascii_case("deny") {
+                return Err(format!(
+                    "invalid 'default' value '{}': expected 'allow' or 'deny'",
+                    default
+                ));
+            }
+        }
+        let mut parsed_origins = Vec::new();
+        if let Some(origins) = &raw.origins {
+            for (pattern, rule) in origins {
+                let parsed = OriginPattern::parse(pattern)
+                    .map_err(|error| format!("invalid origin pattern '{}': {}", pattern, error))?;
+                parsed_origins.push((parsed, rule.clone()));
+            }
+        }
+        Ok(ActionPolicy {
+            path: PathBuf::new(),
+            load_error: None,
+            default: raw.default,
+            allow: raw.allow,
+            deny: raw.deny,
+            confirm: raw.confirm,
+            origins: raw.origins,
+            parsed_origins,
+        })
+    }
 }
 
 /// Confirmation categories parsed from the confirm-actions setting.
@@ -279,6 +671,11 @@ impl ActionPolicy {
     /// Every list matches an action name or the category that covers it, and
     /// `deny` always wins over `allow`, whichever list names the action.
     pub fn check(&self, action: &str) -> PolicyResult {
+        self.check_for_origin(action, None)
+    }
+
+    /// Check an action against the global policy and any origin rules matching `origin`.
+    pub fn check_for_origin(&self, action: &str, origin: Option<&str>) -> PolicyResult {
         if let Some(err) = &self.load_error {
             if action == "close" {
                 return PolicyResult::Allow;
@@ -286,42 +683,182 @@ impl ActionPolicy {
             return PolicyResult::Deny(format!("action policy failed to load: {}", err));
         }
 
-        if let Some(deny) = &self.deny {
-            if deny.iter().any(|entry| entry_matches(entry, action)) {
-                return PolicyResult::Deny(format!("Action '{}' is denied by policy", action));
-            }
+        if self.is_globally_denied(action) {
+            return PolicyResult::Deny(format!("Action '{}' is denied by policy", action));
         }
 
-        if let Some(confirm) = &self.confirm {
-            if confirm.iter().any(|entry| entry_matches(entry, action)) {
-                return PolicyResult::RequiresConfirmation;
-            }
-        }
+        let matching: Vec<(&OriginPattern, &OriginRule)> = match origin {
+            Some(origin) => self
+                .parsed_origins
+                .iter()
+                .filter(|(pattern, _)| pattern.matches_origin(origin))
+                .map(|(pattern, rule)| (pattern, rule))
+                .collect(),
+            None => Vec::new(),
+        };
 
-        if let Some(allow) = self.allow.as_ref().filter(|a| !a.is_empty()) {
-            if !allow.iter().any(|entry| entry_matches(entry, action)) {
-                let is_default_deny = self
-                    .default
-                    .as_deref()
-                    .map(|d| d.eq_ignore_ascii_case("deny"))
-                    .unwrap_or(true);
-                if is_default_deny {
-                    return PolicyResult::Deny(format!(
-                        "Action '{}' is not in the allow list",
-                        action
-                    ));
-                }
-            }
-        } else if let Some(ref default) = self.default {
-            if default.eq_ignore_ascii_case("deny") {
+        if let Some(origin) = origin {
+            if let Some((pattern, _)) = matching.iter().find(|(_, rule)| {
+                rule.deny
+                    .as_ref()
+                    .is_some_and(|deny| deny.iter().any(|entry| entry_matches(entry, action)))
+            }) {
                 return PolicyResult::Deny(format!(
-                    "Action '{}' denied: default policy is deny",
-                    action
+                    "Action '{}' is denied by policy for origin '{}' (matched '{}')",
+                    action,
+                    origin,
+                    pattern.raw()
                 ));
             }
         }
 
-        PolicyResult::Allow
+        if matching.iter().any(|(_, rule)| {
+            rule.confirm
+                .as_ref()
+                .is_some_and(|confirm| confirm.iter().any(|entry| entry_matches(entry, action)))
+        }) {
+            return PolicyResult::RequiresConfirmation;
+        }
+
+        let global_default_is_deny = self.is_default_deny();
+
+        let globally_confirmed = self
+            .confirm
+            .as_ref()
+            .is_some_and(|confirm| confirm.iter().any(|entry| entry_matches(entry, action)));
+
+        if !global_default_is_deny {
+            if let Some(origin) = origin {
+                for (pattern, rule) in &matching {
+                    if let Some(allow) = &rule.allow {
+                        if !allow.iter().any(|entry| entry_matches(entry, action)) {
+                            return PolicyResult::Deny(format!(
+                                "Action '{}' is not in the allow list for origin '{}' (matched '{}')",
+                                action,
+                                origin,
+                                pattern.raw()
+                            ));
+                        }
+                    }
+                }
+            }
+            if globally_confirmed {
+                return PolicyResult::RequiresConfirmation;
+            }
+            return PolicyResult::Allow;
+        }
+
+        if globally_confirmed {
+            return PolicyResult::RequiresConfirmation;
+        }
+        if self
+            .allow
+            .as_ref()
+            .is_some_and(|allow| allow.iter().any(|entry| entry_matches(entry, action)))
+        {
+            return PolicyResult::Allow;
+        }
+        if matching.iter().any(|(_, rule)| {
+            rule.allow
+                .as_ref()
+                .is_some_and(|allow| allow.iter().any(|entry| entry_matches(entry, action)))
+        }) {
+            return PolicyResult::Allow;
+        }
+
+        PolicyResult::Deny(match origin {
+            Some(origin) => {
+                if self.allow.as_ref().is_some_and(|allow| !allow.is_empty()) {
+                    format!(
+                        "Action '{}' is not in the allow list for origin '{}'",
+                        action, origin
+                    )
+                } else {
+                    format!(
+                        "Action '{}' denied: default policy is deny for origin '{}'",
+                        action, origin
+                    )
+                }
+            }
+            None => {
+                if self.allow.as_ref().is_some_and(|allow| !allow.is_empty()) {
+                    format!("Action '{}' is not in the allow list", action)
+                } else {
+                    format!("Action '{}' denied: default policy is deny", action)
+                }
+            }
+        })
+    }
+
+    /// Whether the policy carries any per-origin rules.
+    pub fn has_origins(&self) -> bool {
+        !self.parsed_origins.is_empty()
+    }
+
+    /// Whether the policy file failed to load and every action except `close` is denied.
+    pub fn has_load_error(&self) -> bool {
+        self.load_error.is_some()
+    }
+
+    /// Whether the global deny list covers `action`, which no origin rule can override.
+    pub fn is_globally_denied(&self, action: &str) -> bool {
+        self.deny
+            .as_ref()
+            .is_some_and(|deny| deny.iter().any(|entry| entry_matches(entry, action)))
+    }
+
+    /// Whether the policy can deny or require confirmation for `action` on at least one origin.
+    pub fn could_be_restricted_by_origin(&self, action: &str) -> bool {
+        if self.check(action) != PolicyResult::Allow {
+            return true;
+        }
+        self.parsed_origins.iter().any(|(_, rule)| {
+            rule.deny
+                .as_ref()
+                .is_some_and(|deny| deny.iter().any(|entry| entry_matches(entry, action)))
+                || rule
+                    .confirm
+                    .as_ref()
+                    .is_some_and(|confirm| confirm.iter().any(|entry| entry_matches(entry, action)))
+                || rule
+                    .allow
+                    .as_ref()
+                    .is_some_and(|allow| !allow.iter().any(|entry| entry_matches(entry, action)))
+        })
+    }
+
+    /// Whether `action` can be allowed or confirmed on at least one origin (or globally).
+    pub fn could_be_allowed_or_confirmed(&self, action: &str) -> bool {
+        if self.load_error.is_some() {
+            return action == "close";
+        }
+        if self.is_globally_denied(action) {
+            return false;
+        }
+        if !matches!(self.check(action), PolicyResult::Deny(_)) {
+            return true;
+        }
+        let covers = |entries: &Option<Vec<String>>| {
+            entries
+                .as_ref()
+                .is_some_and(|list| list.iter().any(|entry| entry_matches(entry, action)))
+        };
+        self.parsed_origins
+            .iter()
+            .any(|(_, rule)| covers(&rule.allow) || covers(&rule.confirm))
+    }
+
+    /// The parsed origin patterns with their rules, in the policy file's pattern order.
+    pub fn origin_rules(&self) -> &[(OriginPattern, OriginRule)] {
+        &self.parsed_origins
+    }
+
+    fn is_default_deny(&self) -> bool {
+        self.default
+            .as_deref()
+            .map(|d| d.eq_ignore_ascii_case("deny"))
+            .unwrap_or(false)
+            || (self.default.is_none() && self.allow.as_ref().is_some_and(|a| !a.is_empty()))
     }
 
     /// Re-read the policy file. A file that cannot be read or parsed leaves a policy that denies every action except `close`.
@@ -952,5 +1489,396 @@ mod tests {
         assert!(ca.requires_confirmation("click"));
         assert!(ca.requires_confirmation("fill"));
         assert!(!ca.requires_confirmation("screenshot"));
+    }
+
+    fn policy_from_value(value: serde_json::Value) -> Result<ActionPolicy, String> {
+        serde_json::from_value(value).map_err(|error| error.to_string())
+    }
+
+    fn policy_with_origins(origins: serde_json::Value, body: serde_json::Value) -> ActionPolicy {
+        let mut value = body;
+        value["origins"] = origins;
+        policy_from_value(value).unwrap()
+    }
+
+    fn pattern(raw: &str) -> OriginPattern {
+        OriginPattern::parse(raw).unwrap()
+    }
+
+    #[test]
+    fn unknown_top_level_key_is_rejected() {
+        let error = policy_from_value(serde_json::json!({
+            "default": "allow",
+            "unknown": ["click"]
+        }))
+        .unwrap_err();
+        assert!(error.contains("unknown"), "{error}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+        let path = path.to_string_lossy().to_string();
+        fs::write(&path, r#"{"default":"allow","unknown":["click"]}"#).unwrap();
+        let error = ActionPolicy::load(&path).unwrap_err();
+        assert!(error.contains("unknown"), "{error}");
+        let policy = ActionPolicy::from_path(&path);
+        assert!(policy.has_load_error());
+        assert_eq!(policy.check("close"), PolicyResult::Allow);
+        assert!(matches!(policy.check("click"), PolicyResult::Deny(_)));
+    }
+
+    #[test]
+    fn unknown_origin_rule_key_is_rejected() {
+        let error = policy_from_value(serde_json::json!({
+            "origins": { "https://pay.example": { "allow": ["click"], "permit": ["fill"] } }
+        }))
+        .unwrap_err();
+        assert!(error.contains("permit"), "{error}");
+    }
+
+    #[test]
+    fn invalid_default_value_is_rejected() {
+        let error = policy_from_value(serde_json::json!({ "default": "maybe" })).unwrap_err();
+        assert!(error.contains("default"), "{error}");
+        for valid in ["allow", "deny", "ALLOW", "Deny"] {
+            assert!(policy_from_value(serde_json::json!({ "default": valid })).is_ok());
+        }
+    }
+
+    #[test]
+    fn invalid_origin_patterns_are_rejected() {
+        for raw in [
+            "",
+            "https://",
+            "https://pay.example/path",
+            "https://pay.example?query=1",
+            "https://pay.example#fragment",
+            "https://user@pay.example",
+            "https://pay.example:99999",
+            "https://pay.example:0",
+            "https://pay.example:",
+            "https://pay.example :80",
+            "https://*.pay.example/path",
+            "https://*pay.example",
+            "https://*.",
+            "*.pay.example.",
+            "pay.example:abc",
+            "[::1",
+            "http://[::1]junk",
+            "a:://b",
+        ] {
+            assert!(OriginPattern::parse(raw).is_err(), "{raw}");
+            let mut origins = serde_json::Map::new();
+            origins.insert(raw.to_string(), serde_json::json!({ "deny": ["click"] }));
+            let error = policy_from_value(serde_json::json!({ "origins": origins })).unwrap_err();
+            assert!(error.contains("origin pattern"), "{raw}: {error}");
+        }
+    }
+
+    #[test]
+    fn origin_patterns_match_origins() {
+        assert!(pattern("*").matches_origin("https://pay.example"));
+        assert!(pattern("*").matches_origin("file://"));
+        assert!(!pattern("*").matches_origin(""));
+
+        let file = pattern("file://");
+        assert!(file.matches_origin("file://"));
+        assert!(!file.matches_origin("https://pay.example"));
+
+        let exact = pattern("https://pay.example");
+        assert!(exact.matches_origin("https://pay.example"));
+        assert!(exact.matches_origin("https://pay.example:443"));
+        assert!(exact.matches_origin("HTTPS://PAY.EXAMPLE"));
+        assert!(!exact.matches_origin("https://pay.example:8443"));
+        assert!(!exact.matches_origin("http://pay.example"));
+        assert!(!exact.matches_origin("https://other.example"));
+        assert!(!exact.matches_origin("https://pay.example/path"));
+        assert!(!exact.matches_origin("null"));
+        assert!(!exact.matches_origin(""));
+
+        let https_port = pattern("https://pay.example:443");
+        assert!(https_port.matches_origin("https://pay.example"));
+        assert!(https_port.matches_origin("https://pay.example:443"));
+        assert!(!https_port.matches_origin("https://pay.example:8443"));
+
+        let distinct_port = pattern("https://pay.example:8443");
+        assert!(distinct_port.matches_origin("https://pay.example:8443"));
+        assert!(!distinct_port.matches_origin("https://pay.example"));
+        assert!(!distinct_port.matches_origin("http://pay.example:8443"));
+
+        let any_port = pattern("https://pay.example:*");
+        assert!(any_port.matches_origin("https://pay.example"));
+        assert!(any_port.matches_origin("https://pay.example:8443"));
+        assert!(!any_port.matches_origin("http://pay.example:8443"));
+
+        let subdomain = pattern("https://*.pay.example");
+        assert!(subdomain.matches_origin("https://pay.example"));
+        assert!(subdomain.matches_origin("https://api.pay.example"));
+        assert!(subdomain.matches_origin("https://deep.api.pay.example"));
+        assert!(!subdomain.matches_origin("https://evilpay.example"));
+        assert!(!subdomain.matches_origin("http://api.pay.example"));
+
+        let any_host = pattern("https://*");
+        assert!(any_host.matches_origin("https://anything.example"));
+        assert!(!any_host.matches_origin("https://anything.example:8443"));
+
+        let host = pattern("pay.example");
+        assert!(host.matches_origin("http://pay.example"));
+        assert!(host.matches_origin("https://pay.example"));
+        assert!(host.matches_origin("http://pay.example:8080"));
+        assert!(!host.matches_origin("http://other.example"));
+        assert!(!host.matches_origin("file://"));
+
+        let host_port = pattern("pay.example:8080");
+        assert!(host_port.matches_origin("http://pay.example:8080"));
+        assert!(!host_port.matches_origin("http://pay.example"));
+        assert!(!host_port.matches_origin("http://pay.example:9090"));
+
+        let host_default_port = pattern("pay.example:443");
+        assert!(host_default_port.matches_origin("https://pay.example"));
+        assert!(!host_default_port.matches_origin("http://pay.example"));
+
+        let host_wildcard = pattern("*.pay.example");
+        assert!(host_wildcard.matches_origin("http://api.pay.example"));
+        assert!(host_wildcard.matches_origin("https://pay.example"));
+        assert!(!host_wildcard.matches_origin("https://evilpay.example"));
+
+        let host_any_port = pattern("pay.example:*");
+        assert!(host_any_port.matches_origin("https://pay.example:8443"));
+        assert!(host_any_port.matches_origin("http://pay.example"));
+
+        let v6 = pattern("http://[::1]:8080");
+        assert!(v6.matches_origin("http://[::1]:8080"));
+        assert!(!v6.matches_origin("http://[::1]"));
+        assert!(!v6.matches_origin("http://[::1]:9090"));
+
+        let v6_default = pattern("http://[::1]");
+        assert!(v6_default.matches_origin("http://[::1]"));
+        assert!(v6_default.matches_origin("http://[::1]:80"));
+        assert!(!v6_default.matches_origin("http://[::1]:8080"));
+
+        let v6_any_port = pattern("[::1]:*");
+        assert!(v6_any_port.matches_origin("https://[::1]:9443"));
+        assert!(!v6_any_port.matches_origin("https://[::2]:9443"));
+
+        let loopback = pattern("http://127.0.0.1");
+        assert!(loopback.matches_origin("http://127.0.0.1"));
+        assert!(loopback.matches_origin("http://127.0.0.1:80"));
+        assert!(!loopback.matches_origin("http://127.0.0.1:8080"));
+
+        let loopback_port = pattern("http://127.0.0.1:8080");
+        assert!(loopback_port.matches_origin("http://127.0.0.1:8080"));
+        assert!(!loopback_port.matches_origin("http://127.0.0.1"));
+    }
+
+    #[test]
+    fn global_deny_overrides_origin_allow() {
+        let policy = policy_with_origins(
+            serde_json::json!({ "https://pay.example": { "allow": ["click"] } }),
+            serde_json::json!({ "default": "allow", "deny": ["click"] }),
+        );
+        assert!(matches!(
+            policy.check_for_origin("click", Some("https://pay.example")),
+            PolicyResult::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn origin_deny_overrides_global_allow() {
+        let policy = policy_with_origins(
+            serde_json::json!({ "https://pay.example": { "deny": ["click"] } }),
+            serde_json::json!({ "default": "allow", "allow": ["click"] }),
+        );
+        match policy.check_for_origin("click", Some("https://pay.example")) {
+            PolicyResult::Deny(reason) => {
+                assert!(reason.contains("denied by policy for origin"), "{reason}");
+                assert!(reason.contains("matched 'https://pay.example'"), "{reason}");
+            }
+            other => panic!("expected deny, got {other:?}"),
+        }
+        assert_eq!(
+            policy.check_for_origin("click", Some("https://other.example")),
+            PolicyResult::Allow
+        );
+    }
+
+    #[test]
+    fn origin_confirm_asks_for_confirmation() {
+        let policy = policy_with_origins(
+            serde_json::json!({ "https://pay.example": { "confirm": ["click"] } }),
+            serde_json::json!({ "default": "allow" }),
+        );
+        assert_eq!(
+            policy.check_for_origin("click", Some("https://pay.example")),
+            PolicyResult::RequiresConfirmation
+        );
+        assert_eq!(
+            policy.check_for_origin("click", Some("https://other.example")),
+            PolicyResult::Allow
+        );
+    }
+
+    #[test]
+    fn origin_allow_list_restricts_a_permissive_default() {
+        let policy = policy_with_origins(
+            serde_json::json!({ "https://pay.example": { "allow": ["snapshot", "get"] } }),
+            serde_json::json!({ "default": "allow", "allow": ["snapshot", "get"] }),
+        );
+        assert_eq!(
+            policy.check_for_origin("snapshot", Some("https://pay.example")),
+            PolicyResult::Allow
+        );
+        assert_eq!(
+            policy.check_for_origin("gettext", Some("https://pay.example")),
+            PolicyResult::Allow
+        );
+        match policy.check_for_origin("fill", Some("https://pay.example")) {
+            PolicyResult::Deny(reason) => {
+                assert!(
+                    reason.contains("not in the allow list for origin"),
+                    "{reason}"
+                );
+                assert!(reason.contains("https://pay.example"), "{reason}");
+            }
+            other => panic!("expected deny, got {other:?}"),
+        }
+        assert_eq!(
+            policy.check_for_origin("fill", Some("https://other.example")),
+            PolicyResult::Allow
+        );
+    }
+
+    #[test]
+    fn origin_allow_grant_overrides_a_default_deny() {
+        let policy = policy_with_origins(
+            serde_json::json!({ "https://pay.example": { "allow": ["click"] } }),
+            serde_json::json!({ "default": "deny", "allow": ["snapshot"] }),
+        );
+        assert_eq!(
+            policy.check_for_origin("click", Some("https://pay.example")),
+            PolicyResult::Allow
+        );
+        match policy.check_for_origin("click", Some("https://other.example")) {
+            PolicyResult::Deny(reason) => {
+                assert!(reason.contains("not in the allow list"), "{reason}");
+                assert!(reason.contains("other.example"), "{reason}");
+            }
+            other => panic!("expected deny, got {other:?}"),
+        }
+        assert_eq!(
+            policy.check_for_origin("snapshot", Some("https://other.example")),
+            PolicyResult::Allow
+        );
+    }
+
+    #[test]
+    fn check_without_origin_ignores_origin_rules() {
+        let policy = policy_with_origins(
+            serde_json::json!({ "https://pay.example": { "deny": ["click"] } }),
+            serde_json::json!({ "default": "allow" }),
+        );
+        assert_eq!(policy.check("click"), PolicyResult::Allow);
+        assert!(matches!(
+            policy.check_for_origin("click", Some("https://pay.example")),
+            PolicyResult::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn multiple_matching_origin_patterns_take_the_strictest_rule() {
+        let policy = policy_with_origins(
+            serde_json::json!({
+                "https://*.example.com": { "allow": ["click", "fill"], "confirm": ["hover"] },
+                "https://pay.example.com": { "deny": ["click"], "confirm": ["fill", "hover"] }
+            }),
+            serde_json::json!({ "default": "allow" }),
+        );
+        assert!(matches!(
+            policy.check_for_origin("click", Some("https://pay.example.com")),
+            PolicyResult::Deny(_)
+        ));
+        assert_eq!(
+            policy.check_for_origin("fill", Some("https://pay.example.com")),
+            PolicyResult::RequiresConfirmation
+        );
+        assert_eq!(
+            policy.check_for_origin("hover", Some("https://api.example.com")),
+            PolicyResult::RequiresConfirmation
+        );
+        assert_eq!(
+            policy.check_for_origin("fill", Some("https://api.example.com")),
+            PolicyResult::Allow
+        );
+
+        let policy = policy_with_origins(
+            serde_json::json!({
+                "https://*.example.com": { "allow": ["click", "fill"] },
+                "https://pay.example.com": { "allow": ["click"] }
+            }),
+            serde_json::json!({ "default": "allow" }),
+        );
+        assert!(matches!(
+            policy.check_for_origin("fill", Some("https://pay.example.com")),
+            PolicyResult::Deny(_)
+        ));
+        assert_eq!(
+            policy.check_for_origin("click", Some("https://pay.example.com")),
+            PolicyResult::Allow
+        );
+
+        let policy = policy_with_origins(
+            serde_json::json!({
+                "https://*.example.com": { "allow": ["click"] },
+                "https://pay.example.com": { "allow": ["fill"] }
+            }),
+            serde_json::json!({ "default": "deny" }),
+        );
+        assert_eq!(
+            policy.check_for_origin("fill", Some("https://pay.example.com")),
+            PolicyResult::Allow
+        );
+        assert_eq!(
+            policy.check_for_origin("click", Some("https://pay.example.com")),
+            PolicyResult::Allow
+        );
+        assert!(matches!(
+            policy.check_for_origin("fill", Some("https://api.example.com")),
+            PolicyResult::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn origin_helpers_report_what_the_rules_can_change() {
+        let policy = policy_with_origins(
+            serde_json::json!({
+                "https://pay.example": { "deny": ["click"], "allow": ["snapshot"] }
+            }),
+            serde_json::json!({ "default": "allow", "deny": ["navigate"] }),
+        );
+        assert!(policy.has_origins());
+        assert!(!policy.has_load_error());
+        assert!(policy.is_globally_denied("navigate"));
+        assert!(!policy.is_globally_denied("click"));
+        assert!(policy.could_be_restricted_by_origin("click"));
+        assert!(policy.could_be_restricted_by_origin("fill"));
+        assert!(!policy.could_be_restricted_by_origin("snapshot"));
+        assert!(policy.could_be_allowed_or_confirmed("snapshot"));
+        assert!(policy.could_be_allowed_or_confirmed("hover"));
+        assert!(!policy.could_be_allowed_or_confirmed("navigate"));
+        assert_eq!(policy.origin_rules().len(), 1);
+        assert_eq!(policy.origin_rules()[0].0.raw(), "https://pay.example");
+
+        let default_deny = policy_with_origins(
+            serde_json::json!({
+                "https://app.example": { "allow": ["fill"] }
+            }),
+            serde_json::json!({ "default": "deny" }),
+        );
+        assert!(default_deny.could_be_restricted_by_origin("fill"));
+        assert!(default_deny.could_be_allowed_or_confirmed("fill"));
+        assert!(!default_deny.could_be_allowed_or_confirmed("eval"));
+
+        let serialized = serde_json::to_value(&policy).unwrap();
+        assert!(serialized.get("origins").is_some());
+        assert!(serialized.get("parsed_origins").is_none());
     }
 }
