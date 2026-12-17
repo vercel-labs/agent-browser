@@ -161,9 +161,11 @@ fn action_policy_unknown_key_fails_closed_in_mcp() {
     let output = run(
         command(&home)
             .env("AGENT_BROWSER_ACTION_POLICY", &policy)
+            .env("AGENT_BROWSER_IDLE_TIMEOUT_MS", "5000")
             .args(["mcp", "--tools", "state"]),
         &input,
     );
+    let _ = run(command(&home).args(["close"]), "");
     assert!(output.status.success(), "{output:?}");
     let responses: Vec<Value> = std::str::from_utf8(&output.stdout)
         .unwrap()
