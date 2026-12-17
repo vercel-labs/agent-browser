@@ -1605,30 +1605,59 @@ pub fn dependencies(flow: &Flow, id: &str) -> Vec<String> {
             })
             .unwrap_or_default()
     };
+    let expand = |needed: &mut Vec<String>| {
+        let mut i = 0;
+        while i < needed.len() {
+            for dep in refs_of(&needed[i].clone()) {
+                if !needed.contains(&dep) {
+                    needed.push(dep);
+                }
+            }
+            i += 1;
+        }
+    };
     let mut needed = vec![id.to_string()];
     // A site keeps what a write changed in its session, not only in a value a
     // later request reads back, so every kept write before the output request
-    // is a prerequisite the run sends first. When the output itself already
+    // is a prerequisite the run sends first. When a request the output needs
     // starts at replay, the replay repeats every recorded step on its own, so
     // an unpinned earlier kept write must not be sent over HTTP first.
-    let output_replays = send::starts_at_replay(flow, id);
     if let Some(at) = flow.requests().position(|r| r.id == id) {
-        for req in flow.requests().take(at) {
-            if flow.write(&req.id).is_some()
-                && (!output_replays || send::starts_at_replay(flow, &req.id))
-            {
-                needed.push(req.id.clone());
+        let mut prereqs: Vec<String> = flow
+            .requests()
+            .take(at)
+            .filter(|r| flow.write(&r.id).is_some())
+            .map(|r| r.id.clone())
+            .collect();
+        loop {
+            let mut candidate = needed.clone();
+            candidate.extend(prereqs.iter().cloned());
+            expand(&mut candidate);
+            let replay_pins: Vec<String> = candidate
+                .iter()
+                .filter(|req| send::starts_at_replay(flow, req))
+                .cloned()
+                .collect();
+            let kept: Vec<String> = prereqs
+                .iter()
+                .filter(|req| replay_pins.is_empty() || send::starts_at_replay(flow, req))
+                .cloned()
+                .collect();
+            let mut next = needed.clone();
+            for pin in &replay_pins {
+                if !next.contains(pin) {
+                    next.push(pin.clone());
+                }
             }
-        }
-    }
-    let mut i = 0;
-    while i < needed.len() {
-        for dep in refs_of(&needed[i].clone()) {
-            if !needed.contains(&dep) {
-                needed.push(dep);
+            if kept.len() == prereqs.len() && next.len() == needed.len() {
+                needed = candidate;
+                break;
             }
+            needed = next;
+            prereqs = kept;
         }
-        i += 1;
+    } else {
+        expand(&mut needed);
     }
     flow.requests()
         .map(|r| r.id.clone())
@@ -6604,6 +6633,31 @@ mod tests {
     }
 
     #[test]
+    fn a_pruned_write_keeps_the_replay_that_carries_its_mutation() {
+        use memory::{MemorySenders, Scripted};
+        let (flow, requests) = run_flow(json!({
+            "output": "s2r1",
+            "writes": [{ "id": "s1r1", "method": "POST", "kind": "explicit" }],
+            "steps": [
+                { "command": {}, "requests": [{ "id": "s0r1", "method": "GET", "url": "https://a.test/api/session", "tier": "replay", "expect": ok_expect() }] },
+                { "command": {}, "requests": [{ "id": "s1r1", "method": "POST", "url": "https://a.test/api/cart?token={{@s0r1.token}}", "expect": ok_expect() }] },
+                { "command": {}, "requests": [{ "id": "s2r1", "method": "GET", "url": "https://a.test/api/order", "expect": ok_expect() }] }
+            ]
+        }));
+        assert_eq!(
+            requests.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["s0r1", "s2r1"],
+            "the replay-pinned read stays as the trigger; the unpinned write it feeds is not sent over HTTP"
+        );
+        let mut senders = MemorySenders::default()
+            .answer(Tier::Replay, "s0r1", Scripted::json(200, OK_JSON))
+            .answer(Tier::Http, "s2r1", Scripted::json(200, OK_JSON));
+        let results = block_on(run_requests(&flow, &requests, &mut senders, &|_| Ok(()))).unwrap();
+        assert!(results.iter().all(|r| r.ok));
+        assert_eq!(senders.times("s1r1"), 0);
+    }
+
+    #[test]
     fn an_http_write_before_a_failing_output_is_never_sent_twice() {
         use memory::{MemorySenders, Scripted};
         let (flow, requests) = run_flow(json!({
@@ -10410,6 +10464,83 @@ mod tests {
         );
     }
 
+    /// The multi-request case: an earlier request falls back to the replay,
+    /// which launches a fresh anonymous browser this run owns. The next
+    /// request starts over at the HTTP tier and sends from that same browser,
+    /// so a denial there is a missing session, not the user's expired login.
+    #[test]
+    fn the_request_after_a_replay_launch_asks_for_a_session() {
+        let (url, hits) = deny_loopback(401);
+        let one = format!("{url}/one");
+        let two = format!("{url}/two");
+        let flow = flow_of(json!({
+            "output": "s1r1",
+            "startUrl": url.clone(),
+            "steps": [{ "command": { "action": "click", "selector": "#go" }, "requests": [
+                { "id": "s1r1", "method": "GET", "url": one,
+                  "expect": { "signature": signature(&json!({ "items": [] })), "strippedAuth": true } },
+                { "id": "s1r2", "method": "GET", "url": two,
+                  "expect": { "signature": signature(&json!({ "items": [] })) } }
+            ]}]
+        }));
+        let reqs = prepare_all(&flow, &[]).unwrap();
+        // The replay's capture answers the first request, as a signed-in page
+        // would; the server denies both, since that browser has no login.
+        let mut browser =
+            ScriptBrowser::new(vec![json!({ "success": true })], vec![replayed(&one)])
+                .cold()
+                .launching();
+        // The replay runs on the flow's own site, so the tab stays on it.
+        browser.tab = Some(one.clone());
+        let results = block_on(async {
+            let client = http_client(None, &flow).await.unwrap();
+            let mut senders = ColdSenders {
+                client,
+                flow: &flow,
+                browser: &mut browser,
+                run: None,
+            };
+            let check = |_: &PreparedRequest| Ok(());
+            run_requests(&flow, &reqs, &mut senders, &check)
+                .await
+                .unwrap()
+        });
+        // The first request's denial was soft (a credential the file cannot
+        // keep), so the replay answered it and the browser is open now.
+        let first: Vec<Tier> = results
+            .iter()
+            .filter(|r| r.id == "s1r1")
+            .map(|r| r.tier)
+            .collect();
+        assert_eq!(
+            first,
+            vec![Tier::Http, Tier::Page, Tier::Replay],
+            "{first:?}"
+        );
+        assert!(results.iter().any(|r| r.id == "s1r1" && r.ok));
+        assert!(browser.launched_by_run(), "the replay launched the browser");
+        // The second request starts over at the HTTP tier, and its denial is
+        // judged by the browser it sent from.
+        let second = results
+            .iter()
+            .find(|r| r.id == "s1r2")
+            .expect("the second request was sent");
+        let reason = second.reason.clone().unwrap_or_default();
+        assert_eq!(second.tier, Tier::Http, "{reason}");
+        assert_eq!(second.stop, Some(Stop::SessionRequired), "{reason}");
+        assert_ne!(second.stop, Some(Stop::AuthExpired), "{reason}");
+        assert!(
+            reason.ends_with("(the browser this run launched has no session)"),
+            "{reason}"
+        );
+        assert!(second.soft_stop.is_none() && !second.drift, "{reason}");
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "both requests reached the server"
+        );
+    }
+
     #[test]
     fn a_replay_that_answered_with_a_changed_shape_is_drift_not_a_soft_stop() {
         let mut req = signed_request("s1r1");
@@ -10730,6 +10861,9 @@ mod tests {
         kind: SessionKind,
         /// Whether this run launched the browser.
         started_here: bool,
+        /// Whether asking for a browser starts one, the way a cold run's
+        /// replay does: the session becomes a CDP session this run launched.
+        launches: bool,
         /// A session route's answer for every request.
         route: Option<RoutedResponse>,
         /// The configured way a launch would supply a session.
@@ -10752,6 +10886,7 @@ mod tests {
                 launch_error: None,
                 kind: SessionKind::Cdp,
                 started_here: false,
+                launches: false,
                 route: None,
                 identity: None,
             }
@@ -10759,6 +10894,13 @@ mod tests {
 
         fn launched(mut self) -> ScriptBrowser {
             self.started_here = true;
+            self
+        }
+
+        /// The browser a run launches on a fallback to the replay: asking for
+        /// one starts a CDP session this run owns.
+        fn launching(mut self) -> ScriptBrowser {
+            self.launches = true;
             self
         }
 
@@ -10834,7 +10976,14 @@ mod tests {
             self.page.clone()
         }
         async fn ensure_browser(&mut self) -> Result<(), String> {
-            self.launch_error.clone().map_or(Ok(()), Err)
+            if let Some(reason) = self.launch_error.clone() {
+                return Err(reason);
+            }
+            if self.launches {
+                self.kind = SessionKind::Cdp;
+                self.started_here = true;
+            }
+            Ok(())
         }
         async fn begin_capture(&mut self) -> Result<usize, String> {
             Ok(0)
