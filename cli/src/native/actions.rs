@@ -3764,6 +3764,42 @@ impl DaemonState {
                                 }
                             }
                         }
+                        "Network.responseReceivedExtraInfo"
+                            if (self.har_recording && self.flow.active()) || self.flow_passive =>
+                        {
+                            if let Some(request_id) =
+                                event.params.get("requestId").and_then(|v| v.as_str())
+                            {
+                                let has_set_cookie = event
+                                    .params
+                                    .get("headers")
+                                    .and_then(|v| v.as_object())
+                                    .is_some_and(|map| {
+                                        map.keys().any(|k| k.eq_ignore_ascii_case("set-cookie"))
+                                    });
+                                if has_set_cookie {
+                                    if self.har_recording
+                                        && self.flow.active()
+                                        && self
+                                            .har_entries
+                                            .iter()
+                                            .rev()
+                                            .any(|e| e.request_id == request_id)
+                                    {
+                                        self.flow
+                                            .note_set_cookie(request_id, network::HAR_MAX_ENTRIES);
+                                    } else if self.flow_passive
+                                        && self
+                                            .passive_entries
+                                            .iter()
+                                            .rev()
+                                            .any(|e| e.request_id == request_id)
+                                    {
+                                        self.flow.note_set_cookie(request_id, PASSIVE_MAX_ENTRIES);
+                                    }
+                                }
+                            }
+                        }
                         "Network.dataReceived" if self.har_recording => {
                             if let Some(id) = event.params.get("requestId").and_then(|v| v.as_str())
                             {
@@ -3822,19 +3858,12 @@ impl DaemonState {
                                     .rev()
                                     .find(|e| e.request_id == request_id)
                                 {
-                                    if let Some(ts) = timestamp {
-                                        entry.loading_finished_timestamp = Some(ts);
-                                    }
-                                    if let Some(len) = encoded_data_length {
-                                        entry.response_body_size = len;
-                                    }
-                                    // Bodies are only fetched for the JSON
-                                    // answers a flow replay reads back.
-                                    wanted = entry.response_body.is_none()
-                                        && entry.status.is_some_and(|s| (200..300).contains(&s))
-                                        && entry.mime_type.to_ascii_lowercase().contains("json")
-                                        && entry.response_body_size
-                                            <= PASSIVE_MAX_BODY_BYTES as i64;
+                                    wanted = finish_passive_entry(
+                                        entry,
+                                        timestamp,
+                                        encoded_data_length,
+                                        &mut self.passive_overflow,
+                                    );
                                 }
                                 if wanted {
                                     passive_finished_requests
@@ -3929,6 +3958,9 @@ impl DaemonState {
                 Err(broadcast::error::TryRecvError::Lagged(n)) => {
                     eprintln!("[agent-browser] Warning: CDP event buffer overflowed, {} events dropped. Network requests may be missing from HAR output.", n);
                     self.frame_contexts.clear();
+                    if self.flow_passive {
+                        self.passive_overflow = true;
+                    }
                     continue;
                 }
                 Err(broadcast::error::TryRecvError::Closed) => {
@@ -9218,10 +9250,12 @@ fn record_passive_request(
     let wall_time = entry.wall_time;
     let method = entry.method.clone();
     let url = entry.url.clone();
-    let unkept_write = super::flow::is_unkept_write(sink.page, &method, &url, &entry.resource_type);
+    let unkept_write = super::flow::is_unkept_write(&method, &url, entry.post_data.as_deref());
     let kept = keep_passive_request(true, interactive, sink, entry);
     if kept {
-        recorder.tag(request_id, wall_time);
+        if !recorder.tag(request_id, wall_time) && unkept_write {
+            sink.lost();
+        }
     } else if unkept_write && recorder.note_unkept_write(wall_time, &method, &url) {
         // The page sent more writes than the recording lists, so the flow it
         // would distil no longer carries every write the session sends: the
@@ -9229,6 +9263,35 @@ fn record_passive_request(
         sink.lost();
     }
     kept
+}
+
+/// Applies `Network.loadingFinished` to a passive entry and returns whether its
+/// response body should be fetched. A JSON answer larger than
+/// [`PASSIVE_MAX_BODY_BYTES`] is not fetched, and marks `overflow` so an
+/// incomplete recording is never distilled into a saved flow.
+fn finish_passive_entry(
+    entry: &mut HarEntry,
+    timestamp: Option<f64>,
+    encoded_data_length: Option<i64>,
+    overflow: &mut bool,
+) -> bool {
+    if let Some(ts) = timestamp {
+        entry.loading_finished_timestamp = Some(ts);
+    }
+    if let Some(len) = encoded_data_length {
+        entry.response_body_size = len;
+    }
+    let json_answer = entry.response_body.is_none()
+        && entry.status.is_some_and(|s| (200..300).contains(&s))
+        && entry.mime_type.to_ascii_lowercase().contains("json");
+    if !json_answer {
+        return false;
+    }
+    if entry.response_body_size > PASSIVE_MAX_BODY_BYTES as i64 {
+        *overflow = true;
+        return false;
+    }
+    true
 }
 
 /// Fetches the response bodies a passive flow reads back, under its own small
@@ -15774,15 +15837,8 @@ async fn handle_react_suspense(cmd: &Value, state: &DaemonState) -> Result<Value
         // When only-dynamic is set, filter the JSON payload too so callers
         // get consistent output regardless of format choice.
         if only_dynamic {
-            let filtered: Vec<&react::Boundary> = boundaries
-                .iter()
-                .filter(|b| {
-                    b.parent_id != 0
-                        && (b.is_suspended
-                            || !b.suspended_by.is_empty()
-                            || b.unknown_suspenders.is_some())
-                })
-                .collect();
+            let filtered: Vec<&react::Boundary> =
+                boundaries.iter().filter(|b| b.is_dynamic_hole()).collect();
             Ok(json!({ "boundaries": filtered }))
         } else {
             Ok(json!({ "boundaries": boundaries_json }))
@@ -19363,6 +19419,8 @@ struct FlowWiring<'a> {
     /// needed bodies the mode would not keep.
     restore_content: Option<HarContentMode>,
     mark: usize,
+    /// This run launched the browser it is sending from.
+    launched: bool,
 }
 
 impl<'a> FlowWiring<'a> {
@@ -19373,6 +19431,7 @@ impl<'a> FlowWiring<'a> {
             started_har: false,
             restore_content: None,
             mark: 0,
+            launched: false,
         }
     }
 }
@@ -19407,7 +19466,12 @@ impl super::flow::Browser for FlowWiring<'_> {
     }
 
     async fn ensure_browser(&mut self) -> Result<(), String> {
-        flow_ensure_browser(self.state).await
+        let was_none = self.state.browser.is_none();
+        flow_ensure_browser(self.state).await?;
+        if was_none && self.state.browser.is_some() {
+            self.launched = true;
+        }
+        Ok(())
     }
 
     async fn begin_capture(&mut self) -> Result<usize, String> {
@@ -19477,6 +19541,36 @@ impl super::flow::Browser for FlowWiring<'_> {
 
     fn protocol(&self) -> Option<Protocol> {
         self.state.protocol()
+    }
+
+    fn session_kind(&self) -> super::flow::SessionKind {
+        if self.state.browser.is_some() {
+            super::flow::SessionKind::Cdp
+        } else if self.state.protocol().is_some() {
+            super::flow::SessionKind::Other
+        } else {
+            super::flow::SessionKind::None
+        }
+    }
+
+    fn launch_identity(&self) -> Option<&'static str> {
+        let settings = &self.state.settings;
+        let options = settings.launch_options();
+        if options.profile.is_some() {
+            Some("profile")
+        } else if options.storage_state.is_some() {
+            Some("state")
+        } else if settings.restore().key.is_some() {
+            Some("restore")
+        } else if settings.connection() != Connection::Local {
+            Some("attach")
+        } else {
+            None
+        }
+    }
+
+    fn launched_by_run(&self) -> bool {
+        self.launched
     }
 }
 
@@ -37624,6 +37718,10 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         assert!(state.browser.is_none(), "the replay never started");
     }
 
+    /// A write the site rejected for its stripped credential is not applied, so
+    /// the run falls to the replay, where the page's own scripts can supply
+    /// what the file does not keep. The write is not sent a second time by any
+    /// tier, and the replay refuses the recorded script command.
     #[tokio::test]
     async fn a_rejected_write_with_stripped_credentials_still_reaches_the_replay() {
         let dir = tempfile::tempdir().unwrap();
@@ -37888,9 +37986,11 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
         guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
         // The fixture is a write, so a challenge in answer to it may have been applied.
+        // A cold run has no browser session, so a 401 or 403 asks for one
+        // instead of blaming the login.
         let cases: [(&'static str, &str, &str); 4] = [
-            ("HTTP/1.1 401 Unauthorized\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}", "auth_expired", ""),
-            ("HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}", "auth_expired", ""),
+            ("HTTP/1.1 401 Unauthorized\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}", "session_required", ""),
+            ("HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}", "session_required", ""),
             ("HTTP/1.1 429 Too Many Requests\r\nretry-after: 17\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}", "rate_limited", "17"),
             ("HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 41\r\nconnection: close\r\n\r\n<html>cf-chl-bypass captcha challenge</html", "outcome_unknown", ""),
         ];
@@ -37946,10 +38046,110 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         let run = json!({ "id": "r", "action": "flow_run", "name": "items", "params": {} });
         let resp = execute_command(&run, &mut state).await;
         assert_eq!(resp["success"], false, "{resp}");
+        // The denial is about a credential the file does not keep, not about a
+        // login, so it stays soft through every tier that could supply it.
         assert_eq!(resp["code"], "credential_not_sendable", "{resp}");
         let error = resp["error"].as_str().unwrap();
         assert!(error.contains("use the page UI"), "{error}");
         assert!(!error.contains("Sign in again"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_cold_run_that_needs_a_session_leaves_the_flow_file_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        let port = serve_fixed(
+            "HTTP/1.1 401 Unauthorized\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+        );
+        let url = format!("http://127.0.0.1:{}/api/items", port);
+        save_flow_json(json!({
+            "version": 1, "name": "items", "origin": "127.0.0.1",
+            "startUrl": format!("http://127.0.0.1:{}/", port), "allowedHosts": ["127.0.0.1"],
+            "params": [], "output": "s1r1", "itemFields": [], "verifiedAt": "then", "writes": [],
+            "steps": [{ "seq": 1, "requests": [{
+                "id": "s1r1", "method": "GET", "url": url, "headers": {}, "body": null,
+                "expect": { "status": 200, "mime": "application/json",
+                    "signature": super::super::flow::signature(&json!({ "ok": true })),
+                    "bytes": 11, "itemFields": [], "extract": null }
+            }] }]
+        }));
+        let mut state = DaemonState::new();
+        state.policy = None;
+        state.confirm_actions = None;
+        let run = json!({ "id": "r", "action": "flow_run", "name": "items", "params": {} });
+        let resp = execute_command(&run, &mut state).await;
+        assert_eq!(resp["code"], "session_required", "{resp}");
+        assert!(state.browser.is_none(), "{resp}");
+        let path = dir.path().join("127.0.0.1").join("items.json");
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["verifiedAt"],
+            json!("then"),
+            "a stop keeps it: {saved}"
+        );
+        assert_eq!(
+            saved["steps"][0]["requests"][0]["tier"],
+            Value::Null,
+            "a stop learns no tier: {saved}"
+        );
+    }
+
+    /// The wiring marks a browser this run started, so a denial inside it is
+    /// never reported as the user's expired login.
+    #[tokio::test]
+    #[ignore = "launches a real Chrome browser"]
+    async fn ensure_browser_marks_the_browser_this_run_launched() {
+        use super::super::flow::Browser as _;
+        let mut state = DaemonState::new();
+        state.policy = None;
+        state.confirm_actions = None;
+        let allow = super::super::flow::AllowWrite::default();
+        let mut wiring = FlowWiring::new(&mut state, &allow);
+        assert!(!wiring.launched_by_run(), "a cold run launched nothing yet");
+        match wiring.ensure_browser().await {
+            Ok(()) => {
+                assert!(wiring.state.browser.is_some(), "the launch left a browser");
+                assert!(
+                    wiring.launched_by_run(),
+                    "the run marks the browser it launched"
+                );
+                // A second call finds the browser open and leaves the mark.
+                assert!(wiring.ensure_browser().await.is_ok());
+                assert!(wiring.launched_by_run());
+                let _ = close_current_browser(wiring.state).await;
+            }
+            Err(reason) => {
+                // No browser on this machine: nothing started, nothing marked.
+                assert!(wiring.state.browser.is_none(), "{reason}");
+                assert!(!wiring.launched_by_run(), "{reason}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_wiring_names_the_session_and_the_launch_identity_it_would_use() {
+        use super::super::flow::Browser as _;
+        let mut state = DaemonState::new();
+        let allow = super::super::flow::AllowWrite::default();
+        {
+            let wiring = FlowWiring::new(&mut state, &allow);
+            assert_eq!(wiring.session_kind(), super::super::flow::SessionKind::None);
+            assert_eq!(wiring.launch_identity(), None);
+            assert!(!wiring.launched_by_run());
+        }
+        let cases = [
+            (Key::Profile, json!("/tmp/profile"), "profile"),
+            (Key::StorageState, json!("/tmp/state.json"), "state"),
+            (Key::RestoreKey, json!("login"), "restore"),
+            (Key::Cdp, json!("http://127.0.0.1:9222"), "attach"),
+        ];
+        for (key, value, name) in cases {
+            let mut state = DaemonState::new();
+            state.settings.set(key, value);
+            let wiring = FlowWiring::new(&mut state, &allow);
+            assert_eq!(wiring.launch_identity(), Some(name), "{key:?}");
+        }
     }
 
     #[tokio::test]
@@ -45602,6 +45802,100 @@ mod passive_flow_tests {
         );
         assert!(auto_compile_flow(&mut state).await.is_none());
         assert!(files_under(flows.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_oversized_json_response_marks_overflow_and_saves_no_flow() {
+        let (_guard, flows) = watch_flows();
+        let mut state = ready_passive_session();
+        let mut entry = HarEntry {
+            request_id: "big-json".to_string(),
+            method: "GET".to_string(),
+            url: "https://shop.test/api/big".to_string(),
+            resource_type: "Fetch".to_string(),
+            status: Some(200),
+            mime_type: "application/json".to_string(),
+            ..HarEntry::default()
+        };
+        let wanted = finish_passive_entry(
+            &mut entry,
+            Some(1.0),
+            Some(PASSIVE_MAX_BODY_BYTES as i64 + 1),
+            &mut state.passive_overflow,
+        );
+        assert!(!wanted, "oversized JSON body is not fetched");
+        assert!(
+            state.passive_overflow,
+            "discarding an oversized JSON answer marks the recording incomplete"
+        );
+        assert!(auto_compile_flow(&mut state).await.is_none());
+        assert!(files_under(flows.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cross_domain_api_write_is_inventoried_blocked_in_read_only_and_gated_on_replay() {
+        let (guard, flows) = watch_flows();
+        let mut state = ready_passive_session();
+        let seq = state
+            .flow
+            .begin(
+                "click",
+                &json!({ "action": "click", "selector": "#sync" }),
+                &RefMap::new(),
+                None,
+                None,
+                0,
+            )
+            .expect("a passive step");
+        state.flow.end(seq, true, None, None, None);
+        let external_write = HarEntry {
+            request_id: "ext-order".to_string(),
+            method: "POST".to_string(),
+            url: "https://api.external.net/v1/orders".to_string(),
+            resource_type: "Fetch".to_string(),
+            post_data: Some(r#"{"sku":"kettle"}"#.to_string()),
+            ..HarEntry::default()
+        };
+        let interactive = state.flow.has_interactive_step();
+        let kept = record_passive_request(
+            &mut state.flow,
+            interactive,
+            &mut PassiveSink {
+                page: state.passive_page.as_deref(),
+                entries: &mut state.passive_entries,
+                body_bytes: &mut state.passive_body_bytes,
+                overflow: &mut state.passive_overflow,
+            },
+            "ext-order",
+            external_write,
+        );
+        assert!(!kept, "cross-domain fetch is not kept as a flow entry");
+        assert_eq!(state.flow.unkept_writes().len(), 1);
+        assert_eq!(
+            state.flow.unkept_writes()[0].2,
+            "https://api.external.net/v1/orders"
+        );
+
+        // Read-only auto mode refuses to save a flow with external writes.
+        guard.set(FLOW_AUTO_ENV, "read");
+        assert!(auto_compile_flow(&mut state).await.is_none());
+        assert!(files_under(flows.path()).is_empty());
+
+        // Default auto mode records the external write in `flow.writes`, so
+        // command replay requires approval via `replay_only_writes()`.
+        guard.remove(FLOW_AUTO_ENV);
+        assert_eq!(
+            auto_compile_flow(&mut state).await,
+            Some("table-rows".to_string())
+        );
+        let written = files_under(flows.path());
+        assert_eq!(written.len(), 1, "{written:?}");
+        let saved: crate::native::flow::Flow =
+            serde_json::from_str(&std::fs::read_to_string(&written[0]).unwrap()).unwrap();
+        assert_eq!(saved.writes.len(), 1);
+        assert_eq!(saved.writes[0].method, "POST");
+        assert_eq!(saved.writes[0].url, "https://api.external.net/v1/orders");
+        assert_eq!(saved.replay_only_writes().len(), 1);
     }
 
     #[tokio::test]

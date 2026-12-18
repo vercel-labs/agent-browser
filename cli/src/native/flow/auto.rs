@@ -110,7 +110,7 @@ fn build_from(input: &AutoInput<'_>, from: u64) -> Option<Flow> {
         .filter(|(seq, _)| *seq >= from)
         .cloned()
         .collect();
-    if commands.is_empty() {
+    if commands.is_empty() || input.recorder.has_unkept_overflow(from) {
         return None;
     }
     let (flow, _report) = build_flow(SaveInput {

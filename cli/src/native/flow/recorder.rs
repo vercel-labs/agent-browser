@@ -79,6 +79,11 @@ pub struct FlowRecorder {
     suspended: bool,
     pub(super) commands: Vec<(u64, Value)>,
     pub(super) meta: HashMap<u64, StepMeta>,
+    /// HAR request ids whose response carried a `Set-Cookie` header (observed
+    /// via CDP `Network.responseReceivedExtraInfo`, which Chrome uses instead
+    /// of putting `Set-Cookie` in `Network.responseReceived`). Only the id is
+    /// recorded; cookie values are never kept.
+    pub(crate) set_cookie_requests: std::collections::HashSet<String>,
     /// HAR request id to the sequence number of the command that was
     /// running when the request started.
     pub(super) request_tags: HashMap<String, u64>,
@@ -119,9 +124,10 @@ pub struct FlowRecorder {
     /// Bytes of the URLs in `unkept_writes`, held to
     /// [`MAX_UNKEPT_WRITE_URL_BYTES`].
     unkept_write_bytes: usize,
-    /// The step of the first write [`MAX_UNKEPT_WRITES`] or the URL budget
-    /// refused, so a save covering it knows the recording dropped a write.
-    unkept_overflow: Option<u64>,
+    /// The step span `(first, last)` of writes [`MAX_UNKEPT_WRITES`] or the
+    /// URL budget refused, so a save covering any dropped write knows the
+    /// recording is incomplete.
+    unkept_overflow: Option<(u64, u64)>,
     /// Sequence number of the last step covered by a save.
     pub(super) last_save_seq: u64,
     /// Flows saved during this session, as (origin, name).
@@ -159,6 +165,23 @@ impl FlowRecorder {
     /// The commands recorded so far, which a distilled flow ranges over.
     pub fn commands(&self) -> &[(u64, Value)] {
         &self.commands
+    }
+
+    /// Whether the unkept write inventory dropped a write at or after `from`.
+    pub(super) fn has_unkept_overflow(&self, from: u64) -> bool {
+        self.unkept_overflow.is_some_and(|(_, last)| last >= from)
+    }
+
+    /// Note that a captured response carried a `Set-Cookie` header without
+    /// storing its value. Bounded to match HAR entry retention so sustained
+    /// traffic cannot grow this set without limit.
+    pub fn note_set_cookie(&mut self, request_id: &str, max_entries: usize) {
+        if (self.capturing || self.passive)
+            && !request_id.is_empty()
+            && self.set_cookie_requests.len() < max_entries
+        {
+            self.set_cookie_requests.insert(request_id.to_string());
+        }
     }
 
     /// The step the command being executed was recorded under, if it began one.
@@ -286,7 +309,7 @@ impl FlowRecorder {
         // flow would send a write it does not list: nothing is saved.
         if self
             .unkept_overflow
-            .is_some_and(|at| at >= first && at <= last)
+            .is_some_and(|(min_seq, max_seq)| min_seq <= last && max_seq >= first)
         {
             return Err(format!(
                 "the recording sent more than {MAX_UNKEPT_WRITES} writes a flow can list, \
@@ -529,11 +552,22 @@ impl FlowRecorder {
 
     /// A request started at `started_at` (epoch seconds). It belongs to the
     /// command that was running then, not the one running when the event
-    /// was read, so a response that lands late keeps its step.
-    pub fn tag(&mut self, request_id: &str, started_at: f64) {
+    /// was read, so a response that lands late keeps its step. Returns whether
+    /// a recorded step window matched `started_at`.
+    pub fn tag(&mut self, request_id: &str, started_at: f64) -> bool {
         if let Some(seq) = self.window_seq(started_at) {
             self.request_tags.insert(request_id.to_string(), seq);
+            true
+        } else {
+            false
         }
+    }
+
+    fn record_unkept_overflow(&mut self, seq: u64) {
+        self.unkept_overflow = Some(match self.unkept_overflow {
+            Some((first, last)) => (first.min(seq), last.max(seq)),
+            None => (seq, seq),
+        });
     }
 
     /// The step whose window was running at `started_at` (epoch seconds), or
@@ -563,12 +597,16 @@ impl FlowRecorder {
             return false;
         }
         let Some(seq) = self.window_seq(started_at) else {
+            if let Some((last_seq, _)) = self.commands.last() {
+                self.record_unkept_overflow(*last_seq);
+                return true;
+            }
             return false;
         };
         if self.unkept_writes.len() >= MAX_UNKEPT_WRITES
             || self.unkept_write_bytes + url.len() > MAX_UNKEPT_WRITE_URL_BYTES
         {
-            self.unkept_overflow.get_or_insert(seq);
+            self.record_unkept_overflow(seq);
             return true;
         }
         self.unkept_write_bytes += url.len();
@@ -1325,7 +1363,7 @@ mod tests {
         // the step whose write it dropped, so a save knows it lost one.
         assert!(recorder.note_unkept_write(now(), "POST", "https://shop.test/orders/more"));
         assert_eq!(recorder.unkept_writes().len(), MAX_UNKEPT_WRITES);
-        assert_eq!(recorder.unkept_overflow, Some(seq));
+        assert_eq!(recorder.unkept_overflow, Some((seq, seq)));
         assert!(recorder.unkept_write_bytes <= MAX_UNKEPT_WRITE_URL_BYTES);
     }
 
@@ -1342,7 +1380,7 @@ mod tests {
         );
         assert!(recorder.note_unkept_write(now(), "POST", &url));
         assert!(recorder.unkept_writes().is_empty());
-        assert_eq!(recorder.unkept_overflow, Some(seq));
+        assert_eq!(recorder.unkept_overflow, Some((seq, seq)));
         // What still fits is still noted.
         assert!(!recorder.note_unkept_write(now(), "POST", "https://shop.test/orders"));
         assert_eq!(recorder.unkept_writes().len(), 1);
