@@ -558,6 +558,8 @@ pub const SUSPENSE_WALK: &str = r#"
   function assignLoadOrder(map) {
     const steps = [];
     const stack = [];
+    // A child id listed twice under its parent must take one step, not two.
+    const visited = new Set();
     for (const root of map.values()) {
       if (root.parentID !== 0) continue;
       root.loadOrder = 0;
@@ -566,7 +568,8 @@ pub const SUSPENSE_WALK: &str = r#"
         const parent = stack.pop();
         for (let index = parent.children.length - 1; index >= 0; index--) {
           const child = map.get(parent.children[index]);
-          if (!child || child.parentID !== parent.id) continue;
+          if (!child || child.parentID !== parent.id || visited.has(child)) continue;
+          visited.add(child);
           if (parent.parentID !== 0) {
             child.sortKey = Math.max(parent.sortKey, child.sortKey);
           }
@@ -721,7 +724,7 @@ pub const SUSPENSE_WALK: &str = r#"
           status: thenableStatus(awaited.value),
           start,
           end,
-          duration: awaited.end && awaited.start ? Math.round(awaited.end - awaited.start) : 0,
+          duration: start != null && end != null ? Math.round(awaited.end - awaited.start) : 0,
           byteSize: typeof awaited.byteSize === "number" ? awaited.byteSize : null,
           env: awaited.env || null,
           stack: parseStack(awaited.stack),

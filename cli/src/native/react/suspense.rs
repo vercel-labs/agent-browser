@@ -7,6 +7,7 @@
 //! and a high-level direction for fixing it. Framework-specific reasoning
 //! (e.g. Next.js PPR push vs goto semantics) is left to the caller.
 
+use crate::output::escape_inline;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -840,8 +841,10 @@ fn tree_order(boundaries: &[Boundary]) -> Vec<&Boundary> {
             continue;
         }
         out.push(&boundaries[i]);
-        if let Some(kids) = children.get(&boundaries[i].id) {
-            pending.extend(kids.iter().rev());
+        // Taking the list keeps the walk linear when several boundaries
+        // share an id.
+        if let Some(kids) = children.remove(&boundaries[i].id) {
+            pending.extend(kids.into_iter().rev());
         }
     }
     // Boundaries only reachable through a parent cycle still get printed.
@@ -853,8 +856,18 @@ fn tree_order(boundaries: &[Boundary]) -> Vec<&Boundary> {
     out
 }
 
+/// The longest boundary name the report prints. The label is repeated in the
+/// `Parent` line of every child, so an unbounded name multiplies.
+const MAX_BOUNDARY_NAME_CHARS: usize = 120;
+
 fn boundary_label(b: &Boundary) -> String {
-    format!("{} (id {})", b.name.as_deref().unwrap_or("(unnamed)"), b.id)
+    let name = b.name.as_deref().unwrap_or("(unnamed)");
+    let name = if let Some((end, _)) = name.char_indices().nth(MAX_BOUNDARY_NAME_CHARS) {
+        format!("{}...", plain(&name[..end]))
+    } else {
+        plain(name)
+    };
+    format!("{} (id {})", name, b.id)
 }
 
 fn push_boundary_block(lines: &mut Vec<String>, b: &Boundary, labels: &HashMap<i64, String>) {
@@ -877,7 +890,10 @@ fn push_boundary_block(lines: &mut Vec<String>, b: &Boundary, labels: &HashMap<i
         }
     ));
     if !b.environments.is_empty() {
-        lines.push(format!("- Environments: {}", b.environments.join(", ")));
+        lines.push(format!(
+            "- Environments: {}",
+            plain(&b.environments.join(", "))
+        ));
     }
     if let Some(key) = &b.key {
         lines.push(format!("- Key: {}", code(key)));
@@ -921,7 +937,7 @@ fn push_boundary_block(lines: &mut Vec<String>, b: &Boundary, labels: &HashMap<i
         }
     }
     if let Some(reason) = &b.unknown_suspenders {
-        lines.push(format!("- Unknown suspenders: {}", reason));
+        lines.push(format!("- Unknown suspenders: {}", plain(reason)));
     }
 
     if b.suspended_by.is_empty() {
@@ -949,9 +965,9 @@ fn push_boundary_block(lines: &mut Vec<String>, b: &Boundary, labels: &HashMap<i
 
 fn push_suspender(lines: &mut Vec<String>, index: usize, s: &Suspender) {
     const INDENT: &str = "   ";
-    lines.push(format!("{}. {}", index, s.name));
+    lines.push(format!("{}. {}", index, plain(&s.name)));
     if let Some(status) = &s.status {
-        lines.push(format!("{}- Status: {}", INDENT, status));
+        lines.push(format!("{}- Status: {}", INDENT, plain(status)));
     }
     let time = match (s.start, s.end) {
         (Some(start), Some(end)) => Some(format!(
@@ -972,7 +988,7 @@ fn push_suspender(lines: &mut Vec<String>, index: usize, s: &Suspender) {
         lines.push(format!("{}- Size: {} bytes", INDENT, bytes));
     }
     if let Some(env) = &s.env {
-        lines.push(format!("{}- Environment: {}", INDENT, env));
+        lines.push(format!("{}- Environment: {}", INDENT, plain(env)));
     }
     if !s.description.is_empty() {
         lines.push(format!("{}- Description: {}", INDENT, code(&s.description)));
@@ -983,7 +999,7 @@ fn push_suspender(lines: &mut Vec<String>, index: usize, s: &Suspender) {
 
     push_stack(lines, INDENT, "Started at", s.stack.as_deref());
     let await_label = match &s.await_env {
-        Some(env) => format!("Awaited in {} at", env),
+        Some(env) => format!("Awaited in {} at", plain(env)),
         None => "Awaited at".to_string(),
     };
     push_stack(lines, INDENT, &await_label, s.await_stack.as_deref());
@@ -1027,8 +1043,8 @@ fn push_owner(lines: &mut Vec<String>, indent: &str, label: &str, owner: Option<
 
 fn owner_label(owner: &Owner) -> String {
     match &owner.env {
-        Some(env) => format!("{} ({})", owner.name, env),
-        None => owner.name.clone(),
+        Some(env) => format!("{} ({})", plain(&owner.name), plain(env)),
+        None => plain(&owner.name),
     }
 }
 
@@ -1044,14 +1060,16 @@ fn frame_text(frame: &StackFrame) -> String {
     ))
 }
 
+/// Page-provided text printed outside a code span. Escapes line breaks and
+/// terminal and bidi controls so the text stays on its line and cannot start
+/// a heading or a list item.
+fn plain(text: &str) -> String {
+    escape_inline(text)
+}
+
 /// Wraps page-provided text in a Markdown code span on one line.
 fn code(text: &str) -> String {
-    let text = text.replace(['\n', '\r'], " ");
-    if text.contains('`') {
-        format!("`` {} ``", text)
-    } else {
-        format!("`{}`", text)
-    }
+    format!("`{}`", escape_inline(&text.replace(['\n', '\r'], " ")))
 }
 
 /// A number with at most three decimals and no trailing zeros.
@@ -1213,7 +1231,7 @@ mod tests {
             .iter()
             .map(|s| (s.name.as_str(), s.duration))
             .collect();
-        assert_eq!(suspenders, [("io", 34), ("wait", 401), ("rsc stream", 0)]);
+        assert_eq!(suspenders, [("io", 34), ("wait", 401), ("rsc stream", 456)]);
         assert_eq!(fast.suspended_by[2].end, Some(455.7));
     }
 
@@ -1484,13 +1502,58 @@ mod tests {
         // A parent cycle must neither hang nor drop a boundary.
         let cycle = [boundary(1, 2, "A"), boundary(2, 1, "B")];
         assert_eq!(tree_order(&cycle).len(), 2);
+
+        // Boundaries that share an id are each printed once.
+        let duplicates = [
+            boundary(1, 0, "Root"),
+            boundary(2, 1, "A"),
+            boundary(2, 1, "B"),
+            boundary(3, 2, "Child"),
+        ];
+        let names: Vec<&str> = tree_order(&duplicates)
+            .iter()
+            .map(|b| b.name.as_deref().unwrap())
+            .collect();
+        assert_eq!(names, ["Root", "A", "Child", "B"]);
+    }
+
+    #[test]
+    fn details_keep_page_text_on_its_line() {
+        let mut child = boundary(2, 1, "Feed");
+        child.environments = vec!["Server\n## Injected".to_string()];
+        child.unknown_suspenders = Some("reason\u{1b}[31m".to_string());
+        let mut io = suspender("fetch\n# Injected");
+        io.status = Some("pending\r\n- Injected".to_string());
+        io.env = Some("Server\u{202e}".to_string());
+        io.owner = Some(owner("Feed\n### Injected", None));
+        child.suspended_by = vec![io];
+        let boundaries = [boundary(1, 0, "Root\n# Injected"), child];
+
+        let lines = format_boundary_details(&boundaries, false);
+        assert!(lines
+            .iter()
+            .all(|l| !l.contains(['\n', '\r', '\u{1b}', '\u{202e}'])));
+        let injected: Vec<&String> = lines.iter().filter(|l| l.contains("Injected")).collect();
+        assert_eq!(injected.len(), 6, "{injected:?}");
+        assert!(injected.iter().all(|l| l.contains("\\u{000a}")));
+        assert!(lines.contains(&"### Root\\u{000a}# Injected (id 1)".to_string()));
+    }
+
+    #[test]
+    fn details_cap_the_boundary_name() {
+        let long = "x".repeat(MAX_BOUNDARY_NAME_CHARS + 1);
+        let boundaries = [boundary(1, 0, &long), boundary(2, 1, "Child")];
+        let lines = format_boundary_details(&boundaries, false);
+        let label = format!("{}... (id 1)", "x".repeat(MAX_BOUNDARY_NAME_CHARS));
+        assert!(lines.contains(&format!("### {label}")));
+        assert!(lines.contains(&format!("- Parent: {label}")));
     }
 
     #[test]
     fn details_print_what_was_collected_for_a_suspender() {
         let mut slow = suspender("fetch");
         slow.description = "https://example.com/api".to_string();
-        slow.value = "pending `Promise`\n{}".to_string();
+        slow.value = "pending Promise\n{}".to_string();
         slow.status = Some("pending".to_string());
         slow.start = Some(120.0);
         slow.env = Some("Server".to_string());
@@ -1531,7 +1594,7 @@ Suspended by 2, in order of completion:
    - Time: started at 120 ms, not finished
    - Environment: Server
    - Description: `https://example.com/api`
-   - Value: `` pending `Promise` {} ``
+   - Value: `pending Promise {}`
    - Started at:
      - `(anonymous) (/app/data.ts:12:3)`
    - Started and awaited by Feed, rendered at:
