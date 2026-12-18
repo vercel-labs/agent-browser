@@ -2546,8 +2546,11 @@ impl DaemonState {
             Some(mgr) => mgr.client.clone(),
             None => return Ok(()),
         };
-        if let Err(error) =
-            bounded_auto_attached_setup("ab_guard", iframe_sid, async { Ok(()) }).await
+        if let Err(error) = bounded_auto_attached_setup("ab_guard", iframe_sid, async {
+            super::ab_guard::prepare_new_session(self, iframe_sid).await;
+            Ok(())
+        })
+        .await
         {
             eprintln!("Warning: failed to prepare iframe session guard: {}", error);
         }
@@ -2850,12 +2853,16 @@ impl DaemonState {
         let mut detached_from_active_scope = false;
         for sid in &drained.detached_iframe_sessions {
             detached_from_active_scope |= self.active_iframe_sessions.remove(sid);
-            let _gone: Vec<String> = self
+            let gone: Vec<String> = self
                 .iframe_sessions
                 .iter()
                 .filter(|(_, v)| v.as_str() == sid)
                 .map(|(fid, _)| fid.clone())
                 .collect();
+            for fid in gone {
+                super::ab_guard::forget_frame(self, &fid);
+            }
+            super::ab_guard::forget_session(self, sid);
             self.iframe_sessions.retain(|_, v| v != sid);
             self.frame_contexts.retain(|(s, _), _| s != sid);
         }
@@ -3106,6 +3113,13 @@ impl DaemonState {
                     }
                 }
             }
+        }
+
+        if frame_scope_changed
+            || drained.any_frame_navigated
+            || super::ab_guard::policy_changed(self)
+        {
+            super::ab_guard::sync(self).await;
         }
 
         Ok(())
@@ -4265,6 +4279,7 @@ pub(super) async fn reset_browser_scoped_state(state: &mut DaemonState) {
     state.active_iframe_sessions.clear();
     state.frame_contexts.clear();
     state.webmcp.clear_all();
+    super::ab_guard::clear(state);
     state.screencasting = false;
     state.pending_dialog = None;
     state.reset_input_state();
@@ -4280,6 +4295,7 @@ pub(super) async fn stop_poppy_proxies(state: &mut DaemonState) {
 }
 
 pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(), String> {
+    super::ab_guard::disarm_all(state).await;
     stop_poppy_proxies(state).await;
     let bidi_error = match state.bidi.take() {
         Some(ff) => {
@@ -5997,6 +6013,10 @@ async fn execute_command_inner(
 
     state.set_follow_opened_tabs(!state.pin_tab && should_follow_opened_tabs(action, cmd));
 
+    if super::ab_guard::policy_changed(state) {
+        super::ab_guard::sync(state).await;
+    }
+
     let dispatch_cmd = located.as_ref().map(|(cmd, _)| cmd).unwrap_or(cmd);
     match origin_policy::check_at_dispatch(state, action, dispatch_cmd, &policy_actions).await {
         OriginPolicyDecision::Allow => {}
@@ -6119,6 +6139,25 @@ async fn execute_command_inner(
     }
 
     Box::pin(super::scroll_settle::after_input(state, action, &result)).await;
+
+    if result.is_ok()
+        && matches!(
+            action,
+            "launch"
+                | "navigate"
+                | "back"
+                | "forward"
+                | "reload"
+                | "tab_new"
+                | "tab_switch"
+                | "setcontent"
+        )
+    {
+        if action == "setcontent" {
+            super::ab_guard::invalidate_frames(state);
+        }
+        super::ab_guard::sync(state).await;
+    }
 
     if result.is_ok() && should_validate_restore_after_action(action) {
         validate_restore_if_pending(state).await;
