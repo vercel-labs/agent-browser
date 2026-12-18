@@ -323,7 +323,7 @@ async fn to_context_position(
     frame_transform::to_context(ff, &hops, position).await
 }
 
-async fn local_mouse_position(state: &DaemonState) -> Result<(f64, f64), String> {
+pub(crate) async fn local_mouse_position(state: &DaemonState) -> Result<(f64, f64), String> {
     let ff = state.bidi.as_ref().ok_or("Browser not launched")?;
     to_context_position(
         ff,
@@ -828,9 +828,15 @@ async fn click_new_tab(
             action,
             frame,
             origin,
+            approval_key,
         } => {
             return Ok(crate::native::actions::park_handler_confirmation(
-                cmd, state, action, frame, origin,
+                cmd,
+                state,
+                action,
+                frame,
+                origin,
+                approval_key,
             ));
         }
     }

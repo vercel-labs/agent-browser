@@ -5240,8 +5240,9 @@ async fn current_browser_product(state: &mut DaemonState) -> Option<String> {
     Some(product)
 }
 
-/// Stores a pending confirmation bound to the resolved action and target origin and returns its
-/// response `data` object.
+/// Stores a pending confirmation bound to the resolved target key and returns its response `data`
+/// object.
+#[allow(clippy::too_many_arguments)]
 fn park_confirmation_data(
     confirm_id: &str,
     cmd: &Value,
@@ -5249,9 +5250,9 @@ fn park_confirmation_data(
     policy_action: String,
     frame: Option<String>,
     origin: Option<String>,
+    approval_key: String,
     run_flow: Option<Box<super::flow::Flow>>,
 ) -> Value {
-    let approval_key = origin_policy::confirmation_key(&policy_action, origin.as_deref());
     state.pending_confirmation = Some(PendingConfirmation {
         action: policy_action.clone(),
         approval_key,
@@ -5280,13 +5281,23 @@ pub(crate) fn park_handler_confirmation(
     policy_action: String,
     frame: Option<String>,
     origin: Option<String>,
+    approval_key: String,
 ) -> Value {
     let confirm_id = cmd
         .get("id")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    park_confirmation_data(&confirm_id, cmd, state, policy_action, frame, origin, None)
+    park_confirmation_data(
+        &confirm_id,
+        cmd,
+        state,
+        policy_action,
+        frame,
+        origin,
+        approval_key,
+        None,
+    )
 }
 
 /// Parks a command awaiting policy confirmation and builds the daemon reply.
@@ -5297,11 +5308,21 @@ fn park_policy_confirmation(
     policy_action: String,
     frame: Option<String>,
     origin: Option<String>,
+    approval_key: String,
     run_flow: Option<Box<super::flow::Flow>>,
     state: &mut DaemonState,
     settings_outcome: &SettingsOutcome,
 ) -> Value {
-    let data = park_confirmation_data(id, cmd, state, policy_action, frame, origin, run_flow);
+    let data = park_confirmation_data(
+        id,
+        cmd,
+        state,
+        policy_action,
+        frame,
+        origin,
+        approval_key,
+        run_flow,
+    );
     let mut resp = json!({
         "id": id,
         "success": true,
@@ -5600,6 +5621,7 @@ async fn execute_command_inner(
             action: policy_action,
             frame,
             origin,
+            approval_key,
         } => {
             return park_policy_confirmation(
                 &id,
@@ -5607,6 +5629,7 @@ async fn execute_command_inner(
                 policy_action,
                 frame,
                 origin,
+                approval_key,
                 run_flow.clone(),
                 state,
                 &settings_outcome,
@@ -5947,6 +5970,7 @@ async fn execute_command_inner(
             action: policy_action,
             frame,
             origin,
+            approval_key,
         } => {
             if let Some((_, temp_ref)) = located.take() {
                 state.ref_map.remove(&temp_ref);
@@ -5957,6 +5981,7 @@ async fn execute_command_inner(
                 policy_action,
                 frame,
                 origin,
+                approval_key,
                 run_flow.clone(),
                 state,
                 &settings_outcome,
@@ -6046,6 +6071,9 @@ async fn execute_command_inner(
         _ => dispatch_cdp_action(action, dispatch_cmd, state, run_flow.take()).await,
     };
     if let Some((_, temp_ref)) = located {
+        if let Some(pending) = state.pending_confirmation.as_mut() {
+            pending.cmd = parked_confirmation_cmd(cmd);
+        }
         if action != "snapshot" || result.is_err() {
             state.ref_map.remove(&temp_ref);
         }
@@ -11877,6 +11905,7 @@ async fn handle_click(
                     action: confirm_action,
                     frame,
                     origin,
+                    approval_key,
                 } => {
                     return Ok(park_handler_confirmation(
                         cmd,
@@ -11884,6 +11913,7 @@ async fn handle_click(
                         confirm_action,
                         frame,
                         origin,
+                        approval_key,
                     ));
                 }
             }
@@ -13402,6 +13432,37 @@ async fn handle_state_load(cmd: &Value, state: &mut DaemonState) -> Result<Value
         .ok_or("Missing 'path' parameter")?;
 
     ensure_state_replay_supported_by_active_domain_filter(state, "state load").await?;
+    let navigation_origins = state::state_navigation_origins(path)?;
+    if !navigation_origins.is_empty() {
+        let mut pending_confirm = None;
+        for policy_action in ["navigate", "state_load"] {
+            match origin_policy::check_urls(state, "state_load", policy_action, &navigation_origins)
+            {
+                OriginPolicyDecision::Allow => {}
+                OriginPolicyDecision::Deny(reason) => return Err(reason),
+                OriginPolicyDecision::RequiresConfirmation {
+                    action: confirm_action,
+                    frame,
+                    origin,
+                    approval_key,
+                } => {
+                    if pending_confirm.is_none() {
+                        pending_confirm = Some((confirm_action, frame, origin, approval_key));
+                    }
+                }
+            }
+        }
+        if let Some((confirm_action, frame, origin, approval_key)) = pending_confirm {
+            return Ok(park_handler_confirmation(
+                cmd,
+                state,
+                confirm_action,
+                frame,
+                origin,
+                approval_key,
+            ));
+        }
+    }
     let skipped = {
         let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
         let session_id = mgr.active_session_id()?.to_string();
@@ -16684,6 +16745,7 @@ async fn execute_subaction(
             action: confirm_action,
             frame,
             origin,
+            approval_key,
         } => {
             return Ok(park_handler_confirmation(
                 cmd,
@@ -16691,6 +16753,7 @@ async fn execute_subaction(
                 confirm_action,
                 frame,
                 origin,
+                approval_key,
             ));
         }
     }
@@ -21113,6 +21176,38 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         ..
     } = cred;
     let expected_origin = auth_login_origin(&url, "credential")?;
+    let auth_urls = [url.clone()];
+    let mut auth_policy_actions = vec!["auth_login"];
+    if !no_navigate {
+        auth_policy_actions.push("navigate");
+    }
+    let mut pending_confirm = None;
+    for policy_action in auth_policy_actions {
+        match origin_policy::check_urls(state, "auth_login", policy_action, &auth_urls) {
+            OriginPolicyDecision::Allow => {}
+            OriginPolicyDecision::Deny(reason) => return Err(reason),
+            OriginPolicyDecision::RequiresConfirmation {
+                action: confirm_action,
+                frame,
+                origin,
+                approval_key,
+            } => {
+                if pending_confirm.is_none() {
+                    pending_confirm = Some((confirm_action, frame, origin, approval_key));
+                }
+            }
+        }
+    }
+    if let Some((confirm_action, frame, origin, approval_key)) = pending_confirm {
+        return Ok(park_handler_confirmation(
+            cmd,
+            state,
+            confirm_action,
+            frame,
+            origin,
+            approval_key,
+        ));
+    }
 
     // The login fills this password itself; a capture must not keep it.
     state.flow.add_secret(&password);

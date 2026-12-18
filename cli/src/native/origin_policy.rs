@@ -70,7 +70,7 @@ const BIDI_FRAME_CHILD_JS: &str = r#"function() {
 }"#;
 
 const CLASSIC_PROBE_LOCATION_JS: &str =
-    "return { origin: (window.origin || ''), url: (location && location.href) || '' };";
+    "return { origin: (document.location.origin || ''), url: (document.location.href || '') };";
 
 const CLASSIC_FOCUS_PROBE_JS: &str = r#"
 let el = document.activeElement;
@@ -80,7 +80,7 @@ while (el && el.shadowRoot && el.shadowRoot.activeElement) {
 if (el && (el.tagName === 'IFRAME' || el.tagName === 'FRAME')) {
     return { frame: el };
 }
-return { origin: (window.origin || ''), url: (location && location.href) || '' };
+return { origin: (document.location.origin || ''), url: (document.location.href || '') };
 "#;
 
 const CLASSIC_HIT_TEST_JS: &str = r#"
@@ -88,7 +88,7 @@ const x = arguments[0];
 const y = arguments[1];
 const el = document.elementFromPoint(x, y);
 if (!el || (el.tagName !== 'IFRAME' && el.tagName !== 'FRAME')) {
-    return { origin: (window.origin || ''), url: (location && location.href) || '' };
+    return { origin: (document.location.origin || ''), url: (document.location.href || '') };
 }
 const rect = el.getBoundingClientRect();
 let style = null;
@@ -112,11 +112,10 @@ const CLASSIC_NODE_DOCUMENT_JS: &str = r#"
 const el = arguments[0];
 const connected = Boolean(el && el.isConnected);
 const doc = el && el.ownerDocument;
-const view = doc && doc.defaultView;
 return {
     connected: connected,
-    origin: (view && view.origin) || '',
-    url: (doc && ((doc.location && doc.location.href) || doc.URL)) || '',
+    origin: (doc && doc.location && doc.location.origin) || '',
+    url: (doc && doc.location && doc.location.href) || '',
     tagName: (el && el.tagName) || '',
 };
 "#;
@@ -185,6 +184,38 @@ fn omitted_pointer(state: &DaemonState) -> (f64, f64) {
     }
 }
 
+async fn omitted_pointer_for_action(
+    state: &DaemonState,
+    action: &str,
+    cmd: &Value,
+) -> Result<(f64, f64), FrameResolution> {
+    match action {
+        "mousemove" => Ok((
+            cmd.get("x").and_then(Value::as_f64).unwrap_or(0.0),
+            cmd.get("y").and_then(Value::as_f64).unwrap_or(0.0),
+        )),
+        "mousedown" | "mouseup" | "wheel" => {
+            let x = cmd.get("x").and_then(Value::as_f64);
+            let y = cmd.get("y").and_then(Value::as_f64);
+            if x.is_some() && y.is_some() {
+                return Ok((x.unwrap_or(0.0), y.unwrap_or(0.0)));
+            }
+            let fallback = if state.bidi.is_some() {
+                super::bidi::interact::local_mouse_position(state)
+                    .await
+                    .map_err(|error| FrameResolution::Unresolved {
+                        frame: "main".to_string(),
+                        reason: format!("BiDi mouse position probe failed: {error}"),
+                    })?
+            } else {
+                (state.mouse_state.x, state.mouse_state.y)
+            };
+            Ok((x.unwrap_or(fallback.0), y.unwrap_or(fallback.1)))
+        }
+        _ => Ok(omitted_pointer(state)),
+    }
+}
+
 fn classify_target(action: &str, cmd: &Value, omitted_pointer: (f64, f64)) -> ActionTarget {
     if matches!(
         action,
@@ -242,7 +273,7 @@ fn classify_target(action: &str, cmd: &Value, omitted_pointer: (f64, f64)) -> Ac
             };
         }
         "evalhandle" => return ActionTarget::TopFrame,
-        "mouse" | "input_mouse" | "wheel" => {
+        "mouse" | "input_mouse" | "wheel" | "mousedown" | "mouseup" => {
             return ActionTarget::Coordinates(vec![(
                 cmd.get("x")
                     .and_then(Value::as_f64)
@@ -254,22 +285,8 @@ fn classify_target(action: &str, cmd: &Value, omitted_pointer: (f64, f64)) -> Ac
         }
         "mousemove" => {
             return ActionTarget::Coordinates(vec![(
-                cmd.get("x")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(omitted_pointer.0),
-                cmd.get("y")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(omitted_pointer.1),
-            )]);
-        }
-        "mousedown" | "mouseup" => {
-            return ActionTarget::Coordinates(vec![(
-                cmd.get("x")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(omitted_pointer.0),
-                cmd.get("y")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(omitted_pointer.1),
+                cmd.get("x").and_then(Value::as_f64).unwrap_or(0.0),
+                cmd.get("y").and_then(Value::as_f64).unwrap_or(0.0),
             )]);
         }
         "input_touch" => {
@@ -1227,15 +1244,27 @@ pub(crate) enum OriginPolicyDecision {
         action: String,
         frame: Option<String>,
         origin: Option<String>,
+        approval_key: String,
     },
 }
 
-/// Returns the confirmation key for an action, scoped to an origin when one is known.
-pub(crate) fn confirmation_key(action: &str, origin: Option<&str>) -> String {
-    match origin {
-        Some(origin) if !origin.is_empty() => format!("{action}@{origin}"),
-        _ => action.to_string(),
+fn confirmation_key(
+    action: &str,
+    frame: Option<&str>,
+    origin: Option<&str>,
+    target_url: Option<&str>,
+) -> String {
+    let mut key = action.to_string();
+    if let Some(frame) = frame.filter(|value| !value.is_empty()) {
+        key.push_str(&format!("|frame={frame:?}"));
     }
+    if let Some(origin) = origin.filter(|value| !value.is_empty()) {
+        key.push_str(&format!("|origin={origin:?}"));
+    }
+    if let Some(url) = target_url.filter(|value| !value.is_empty()) {
+        key.push_str(&format!("|url={url:?}"));
+    }
+    key
 }
 
 fn evaluate_actions_without_origin(
@@ -1261,11 +1290,15 @@ fn evaluate_actions_without_origin(
         }
     }
     match confirmation {
-        Some(action) => OriginPolicyDecision::RequiresConfirmation {
-            action,
-            frame: None,
-            origin: None,
-        },
+        Some(action) => {
+            let approval_key = confirmation_key(&action, None, None, None);
+            OriginPolicyDecision::RequiresConfirmation {
+                action,
+                frame: None,
+                origin: None,
+                approval_key,
+            }
+        }
         None => OriginPolicyDecision::Allow,
     }
 }
@@ -1315,7 +1348,7 @@ fn evaluate_resolution(
         }
         FrameResolution::Resolved(frame) => {
             let origin_display = frame.origin.as_deref().unwrap_or("unknown");
-            let mut confirmation = None;
+            let mut confirmation: Option<(String, String)> = None;
             for action in policy_actions {
                 match policy.check_for_origin(action, frame.origin.as_deref()) {
                     PolicyResult::Deny(reason) => {
@@ -1325,21 +1358,25 @@ fn evaluate_resolution(
                         ));
                     }
                     PolicyResult::RequiresConfirmation => {
-                        let key = confirmation_key(action, frame.origin.as_deref());
-                        let approved = confirmed.contains(&key)
-                            || (frame.origin.is_none() && confirmed.contains(action));
-                        if !approved && confirmation.is_none() {
-                            confirmation = Some(action.clone());
+                        let key = confirmation_key(
+                            action,
+                            Some(&frame.frame_id),
+                            frame.origin.as_deref(),
+                            None,
+                        );
+                        if !confirmed.contains(&key) && confirmation.is_none() {
+                            confirmation = Some((action.clone(), key));
                         }
                     }
                     PolicyResult::Allow => {}
                 }
             }
             match confirmation {
-                Some(action) => OriginPolicyDecision::RequiresConfirmation {
+                Some((action, approval_key)) => OriginPolicyDecision::RequiresConfirmation {
                     action,
                     frame: Some(frame.frame_id.clone()),
                     origin: frame.origin.clone(),
+                    approval_key,
                 },
                 None => OriginPolicyDecision::Allow,
             }
@@ -1357,7 +1394,7 @@ fn evaluate_urls(
     if urls.is_empty() {
         return evaluate_actions_without_origin(policy, confirmed, policy_actions);
     }
-    let mut confirmation: Option<(String, Option<String>)> = None;
+    let mut confirmation: Option<(String, Option<String>, String)> = None;
     for url in urls {
         let origin = url_origin(url);
         let origin_display = origin.as_deref().unwrap_or("unknown");
@@ -1370,11 +1407,9 @@ fn evaluate_urls(
                     ));
                 }
                 PolicyResult::RequiresConfirmation => {
-                    let key = confirmation_key(action, origin.as_deref());
-                    let approved = confirmed.contains(&key)
-                        || (origin.is_none() && confirmed.contains(action));
-                    if !approved && confirmation.is_none() {
-                        confirmation = Some((action.clone(), origin.clone()));
+                    let key = confirmation_key(action, None, origin.as_deref(), Some(url.as_str()));
+                    if !confirmed.contains(&key) && confirmation.is_none() {
+                        confirmation = Some((action.clone(), origin.clone(), key));
                     }
                 }
                 PolicyResult::Allow => {}
@@ -1382,10 +1417,11 @@ fn evaluate_urls(
         }
     }
     match confirmation {
-        Some((action, origin)) => OriginPolicyDecision::RequiresConfirmation {
+        Some((action, origin, approval_key)) => OriginPolicyDecision::RequiresConfirmation {
             action,
             frame: None,
             origin,
+            approval_key,
         },
         None => OriginPolicyDecision::Allow,
     }
@@ -1873,6 +1909,38 @@ fn classic_probe_resolution(
     classic_resolution(wb, frame_label, Some(origin), url)
 }
 
+async fn classic_location_resolution(
+    wb: &WebDriverSession,
+    frame_label: &str,
+    value: &Value,
+    top_frame: bool,
+) -> FrameResolution {
+    if top_frame {
+        match wb.client.get_url().await {
+            Ok(url) => {
+                if let Some(origin) = url_origin(&url) {
+                    return classic_resolution(wb, frame_label, Some(origin.as_str()), &url);
+                }
+            }
+            Err(error) => {
+                return FrameResolution::Unresolved {
+                    frame: frame_label.to_string(),
+                    reason: format!("WebDriver get_url failed: {error}"),
+                };
+            }
+        }
+    }
+    let origin = value.get("origin").and_then(Value::as_str).unwrap_or("");
+    let url = value.get("url").and_then(Value::as_str).unwrap_or("");
+    if origin.is_empty() && url.is_empty() {
+        return FrameResolution::Unresolved {
+            frame: frame_label.to_string(),
+            reason: "frame probe returned no location".to_string(),
+        };
+    }
+    classic_probe_resolution(wb, frame_label, value)
+}
+
 fn classic_iframe_ref(value: &Value) -> Option<String> {
     let frame = value.get("frame")?;
     frame
@@ -1956,26 +2024,8 @@ async fn probe_classic_frames(
             }
             continue;
         }
-        let origin = value.get("origin").and_then(Value::as_str).unwrap_or("");
-        let url = value.get("url").and_then(Value::as_str).unwrap_or("");
-        let resolution = if origin.is_empty() && url.is_empty() {
-            if chain.is_empty() {
-                match wb.get_url().await {
-                    Ok(url) if !url.is_empty() => classic_resolution(wb, &frame_label, None, &url),
-                    _ => FrameResolution::Unresolved {
-                        frame: frame_label,
-                        reason: "frame probe returned no location".to_string(),
-                    },
-                }
-            } else {
-                FrameResolution::Unresolved {
-                    frame: frame_label,
-                    reason: "frame probe returned no location".to_string(),
-                }
-            }
-        } else {
-            classic_probe_resolution(wb, &frame_label, &value)
-        };
+        let resolution =
+            classic_location_resolution(wb, &frame_label, &value, chain.is_empty()).await;
         outcome = Some(resolution);
         break;
     }
@@ -2044,6 +2094,9 @@ async fn resolve_classic_selector_frame(
         .filter(|label| !label.is_empty())
         .or_else(|| (!frames.is_empty()).then(|| frames.join("/")))
         .unwrap_or_else(|| "main".to_string());
+    let mut chain = frames.clone();
+    let mut switch_error = None;
+    let mut child_probe = None;
     let probe = match wb.enter_frame(&frames).await {
         Ok(()) => {
             wb.client
@@ -2055,7 +2108,28 @@ async fn resolve_classic_selector_frame(
         }
         Err(error) => Err(error),
     };
-    let restore = wb.restore_frames(&frames).await;
+    let descend_child = match &probe {
+        Ok(value) => {
+            value.get("connected").and_then(Value::as_bool) == Some(true)
+                && target.descend_iframe
+                && is_frame_tag(value.get("tagName").and_then(Value::as_str).unwrap_or(""))
+        }
+        Err(_) => false,
+    };
+    if descend_child {
+        match wb.client.switch_to_frame(Some(&handle.id)).await {
+            Ok(()) => {
+                chain.push(handle.id.clone());
+                child_probe = Some(
+                    wb.client
+                        .execute_script(CLASSIC_PROBE_LOCATION_JS, Vec::new())
+                        .await,
+                );
+            }
+            Err(error) => switch_error = Some(error),
+        }
+    }
+    let restore = wb.restore_frames(&chain).await;
     let value = match (probe, restore) {
         (Ok(value), Ok(())) => value,
         (Ok(_), Err(error)) => {
@@ -2079,10 +2153,29 @@ async fn resolve_classic_selector_frame(
             }
         }
     };
+    if let Some(error) = switch_error {
+        return FrameResolution::Unresolved {
+            frame: format!("{frame_label}/{}", handle.id),
+            reason: format!("iframe switch failed: {error}"),
+        };
+    }
     if value.get("connected").and_then(Value::as_bool) != Some(true) {
         return classic_stale_ref(&ref_id, Some(&frame_label));
     }
-    classic_probe_resolution(wb, &frame_label, &value)
+    if let Some(child) = child_probe {
+        let child_label = format!("{frame_label}/{}", handle.id);
+        let child_value = match child {
+            Ok(value) => value,
+            Err(error) => {
+                return FrameResolution::Unresolved {
+                    frame: child_label,
+                    reason: format!("iframe location probe failed: {error}"),
+                }
+            }
+        };
+        return classic_location_resolution(wb, &child_label, &child_value, false).await;
+    }
+    classic_location_resolution(wb, &frame_label, &value, frames.is_empty()).await
 }
 
 async fn enforce_classic(
@@ -2423,6 +2516,67 @@ pub(crate) fn check_before_launch(
     }
 }
 
+async fn resolve_click_new_tab_href(state: &mut DaemonState, selector: &str) -> Option<String> {
+    if state.bidi.is_some() {
+        let target = super::bidi::target::resolve_target(state, selector)
+            .await
+            .ok()?;
+        let ff = state.bidi.as_ref()?;
+        let href = ff
+            .bidi
+            .call_function_on_in_sandbox(
+                &target.context,
+                SANDBOX,
+                "function() { const link = this.closest ? this.closest('a[href]') : null; return link ? link.href : null; }",
+                target.node_ref(),
+            )
+            .await
+            .ok()?;
+        return href
+            .as_str()
+            .filter(|href| !href.is_empty())
+            .map(str::to_string);
+    }
+    let mgr = state.browser.as_ref()?;
+    let session_id = mgr.active_session_id().ok()?;
+    let (object_id, effective_session_id) = element::resolve_element_object_id(
+        &mgr.client,
+        session_id,
+        &state.ref_map,
+        selector,
+        &state.iframe_sessions,
+    )
+    .await
+    .ok()?;
+    let called = mgr
+        .client
+        .send_command(
+            "Runtime.callFunctionOn",
+            Some(json!({
+                "objectId": object_id,
+                "functionDeclaration": super::interaction::CLICK_HREF_JS,
+                "returnByValue": true,
+            })),
+            Some(&effective_session_id),
+        )
+        .await;
+    let _ = mgr
+        .client
+        .send_command(
+            "Runtime.releaseObject",
+            Some(json!({ "objectId": object_id })),
+            Some(&effective_session_id),
+        )
+        .await;
+    let reply = called.ok()?;
+    reply
+        .get("result")?
+        .get("value")?
+        .as_str()
+        .filter(|href| !href.is_empty())
+        .map(str::to_string)
+}
+
 /// Checks a browser-dependent target at dispatch time against the live frame or element on the
 /// active engine.
 pub(crate) async fn check_at_dispatch(
@@ -2437,15 +2591,52 @@ pub(crate) async fn check_at_dispatch(
     if !policy.has_origins() || policy.has_load_error() {
         return OriginPolicyDecision::Allow;
     }
-    if !policy_actions
-        .iter()
-        .any(|policy_action| policy.could_be_restricted_by_origin(policy_action))
+    let click_new_tab =
+        action == "click" && cmd.get("newTab").and_then(Value::as_bool) == Some(true);
+    let needs_destination = click_new_tab && policy.could_be_restricted_by_origin("navigate");
+    if !needs_destination
+        && !policy_actions
+            .iter()
+            .any(|policy_action| policy.could_be_restricted_by_origin(policy_action))
     {
         return OriginPolicyDecision::Allow;
     }
-    let pointer = omitted_pointer(state);
+    let pointer = match omitted_pointer_for_action(state, action, cmd).await {
+        Ok(pointer) => pointer,
+        Err(resolution) => {
+            return evaluate_resolution(
+                &policy,
+                &state.confirmed_policy_actions,
+                action,
+                policy_actions,
+                &resolution,
+            );
+        }
+    };
     let target = classify_target(action, cmd, pointer);
-    dispatch_target(state, &policy, &target, action, policy_actions).await
+    let source = dispatch_target(state, &policy, &target, action, policy_actions).await;
+    if !needs_destination {
+        return source;
+    }
+    if matches!(&source, OriginPolicyDecision::Deny(_)) {
+        return source;
+    }
+    let destination = match non_empty_string(cmd.get("selector")) {
+        Some(selector) => match resolve_click_new_tab_href(state, selector).await {
+            Some(href) => check_url(state, "click", "navigate", &href),
+            None => OriginPolicyDecision::Allow,
+        },
+        None => OriginPolicyDecision::Allow,
+    };
+    match destination {
+        OriginPolicyDecision::Deny(reason) => OriginPolicyDecision::Deny(reason),
+        destination @ OriginPolicyDecision::RequiresConfirmation { .. }
+            if matches!(&source, OriginPolicyDecision::Allow) =>
+        {
+            destination
+        }
+        _ => source,
+    }
 }
 
 /// Checks the policy for a selector a subaction resolved on its own.
@@ -2525,12 +2716,12 @@ pub(crate) async fn check_bidi_context(
     )
 }
 
-/// Checks the policy for a URL a command is about to navigate to.
-pub(crate) fn check_url(
+/// Checks the policy for every URL a command is about to navigate to; a denial beats a confirmation.
+pub(crate) fn check_urls(
     state: &DaemonState,
-    action: &str,
+    command_action: &str,
     policy_action: &str,
-    url: &str,
+    urls: &[String],
 ) -> OriginPolicyDecision {
     let Some(policy) = state.policy.as_ref() else {
         return OriginPolicyDecision::Allow;
@@ -2549,10 +2740,20 @@ pub(crate) fn check_url(
     evaluate_urls(
         policy,
         &state.confirmed_policy_actions,
-        action,
+        command_action,
         &policy_actions,
-        &[url.to_string()],
+        urls,
     )
+}
+
+/// Checks the policy for a URL a command is about to navigate to.
+pub(crate) fn check_url(
+    state: &DaemonState,
+    action: &str,
+    policy_action: &str,
+    url: &str,
+) -> OriginPolicyDecision {
+    check_urls(state, action, policy_action, &[url.to_string()])
 }
 #[cfg(test)]
 mod tests {
@@ -2628,11 +2829,11 @@ mod tests {
         );
         assert_eq!(
             classify_target("mousemove", &json!({}), (10.0, 20.0)),
-            ActionTarget::Coordinates(vec![(10.0, 20.0)])
+            ActionTarget::Coordinates(vec![(0.0, 0.0)])
         );
         assert_eq!(
-            classify_target("mousemove", &json!({}), (0.0, 0.0)),
-            ActionTarget::Coordinates(vec![(0.0, 0.0)])
+            classify_target("mousemove", &json!({ "x": 3.0 }), (10.0, 20.0)),
+            ActionTarget::Coordinates(vec![(3.0, 0.0)])
         );
         assert_eq!(
             classify_target("evalhandle", &json!({}), (0.0, 0.0)),
@@ -2884,6 +3085,8 @@ mod tests {
             r#"{"default":"allow","origins":{"https://ask.example":{"confirm":["click"]}}}"#,
         );
         let resolution = resolved("frame-2", "https://ask.example");
+        let approval_key =
+            confirmation_key("click", Some("frame-2"), Some("https://ask.example"), None);
         assert_eq!(
             evaluate_resolution(
                 &policy,
@@ -2896,11 +3099,10 @@ mod tests {
                 action: "click".to_string(),
                 frame: Some("frame-2".to_string()),
                 origin: Some("https://ask.example".to_string()),
+                approval_key: approval_key.clone(),
             }
         );
-        let confirmed: HashSet<String> = ["click@https://ask.example".to_string()]
-            .into_iter()
-            .collect();
+        let confirmed: HashSet<String> = [approval_key].into_iter().collect();
         assert_eq!(
             evaluate_resolution(
                 &policy,
@@ -3129,6 +3331,7 @@ mod tests {
                 action: "click".to_string(),
                 frame: None,
                 origin: None,
+                approval_key: "click".to_string(),
             }
         );
         let mut state = DaemonState::new();
@@ -3142,22 +3345,32 @@ mod tests {
     }
 
     #[test]
-    fn confirmation_key_binds_an_action_to_its_origin() {
+    fn confirmation_key_binds_an_action_to_its_target() {
+        assert_eq!(confirmation_key("click", None, None, None), "click");
         assert_eq!(
-            confirmation_key("click", Some("https://a.example")),
-            "click@https://a.example"
+            confirmation_key("click", Some(""), Some(""), Some("")),
+            "click"
         );
-        assert_eq!(confirmation_key("click", None), "click");
-        assert_eq!(confirmation_key("click", Some("")), "click");
-        let policy = policy(
+        let frame_key =
+            |frame: &str| confirmation_key("click", Some(frame), Some("https://ask.example"), None);
+        assert_ne!(frame_key("frame-1"), frame_key("frame-2"));
+        let click_policy = policy(
             r#"{"default":"allow","origins":{"https://ask.example":{"confirm":["click"]}}}"#,
         );
-        let confirmed: HashSet<String> = ["click@https://a.example".to_string()]
-            .into_iter()
-            .collect();
+        let confirmed: HashSet<String> = [frame_key("frame-1")].into_iter().collect();
         assert_eq!(
             evaluate_resolution(
-                &policy,
+                &click_policy,
+                &confirmed,
+                "click",
+                &actions(&["click"]),
+                &resolved("frame-1", "https://ask.example")
+            ),
+            OriginPolicyDecision::Allow
+        );
+        assert_eq!(
+            evaluate_resolution(
+                &click_policy,
                 &confirmed,
                 "click",
                 &actions(&["click"]),
@@ -3167,8 +3380,79 @@ mod tests {
                 action: "click".to_string(),
                 frame: Some("frame-2".to_string()),
                 origin: Some("https://ask.example".to_string()),
+                approval_key: frame_key("frame-2"),
             }
         );
+        let url_policy = policy(
+            r#"{"default":"allow","origins":{"https://ask.example":{"confirm":["navigate"]}}}"#,
+        );
+        let url_key =
+            |url: &str| confirmation_key("navigate", None, Some("https://ask.example"), Some(url));
+        assert_ne!(
+            url_key("https://ask.example/a"),
+            url_key("https://ask.example/b")
+        );
+        let confirmed: HashSet<String> = [url_key("https://ask.example/a")].into_iter().collect();
+        assert_eq!(
+            evaluate_urls(
+                &url_policy,
+                &confirmed,
+                "navigate",
+                &actions(&["navigate"]),
+                &["https://ask.example/a".to_string()]
+            ),
+            OriginPolicyDecision::Allow
+        );
+        assert_eq!(
+            evaluate_urls(
+                &url_policy,
+                &confirmed,
+                "navigate",
+                &actions(&["navigate"]),
+                &["https://ask.example/b".to_string()]
+            ),
+            OriginPolicyDecision::RequiresConfirmation {
+                action: "navigate".to_string(),
+                frame: None,
+                origin: Some("https://ask.example".to_string()),
+                approval_key: url_key("https://ask.example/b"),
+            }
+        );
+    }
+
+    #[test]
+    fn check_urls_denies_when_any_url_is_denied_even_if_another_confirms() {
+        let mut state = DaemonState::new();
+        state.policy = Some(policy(
+            r#"{"default":"allow","origins":{"https://ask.example":{"confirm":["navigate"]},"https://blocked.example":{"deny":["navigate"]}}}"#,
+        ));
+        let urls = vec![
+            "https://ask.example/a".to_string(),
+            "https://blocked.example/b".to_string(),
+        ];
+        match check_urls(&state, "state_load", "navigate", &urls) {
+            OriginPolicyDecision::Deny(message) => {
+                assert!(message.contains("https://blocked.example"), "{message}");
+            }
+            other => panic!("expected deny, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classic_probes_use_document_location() {
+        for probe in [
+            CLASSIC_PROBE_LOCATION_JS,
+            CLASSIC_FOCUS_PROBE_JS,
+            CLASSIC_HIT_TEST_JS,
+        ] {
+            assert!(probe.contains("document.location.origin"), "{probe}");
+            assert!(probe.contains("document.location.href"), "{probe}");
+            assert!(!probe.contains("window.origin"), "{probe}");
+        }
+        assert!(CLASSIC_NODE_DOCUMENT_JS.contains("doc.location.origin"));
+        assert!(CLASSIC_NODE_DOCUMENT_JS.contains("doc.location.href"));
+        assert!(!CLASSIC_NODE_DOCUMENT_JS.contains("window.origin"));
+        assert!(!CLASSIC_NODE_DOCUMENT_JS.contains("view.origin"));
     }
 
     #[test]
