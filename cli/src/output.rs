@@ -856,7 +856,12 @@ pub(crate) fn format_flow_hint(data: &serde_json::Value) -> Option<String> {
                     format!(
                         "{} {} ({})",
                         hint_text(w["method"].as_str().unwrap_or(""), 10),
-                        hint_text(w["url"].as_str().unwrap_or(""), 200),
+                        hint_text(
+                            &crate::native::flow::mask_pii_query_in_url(
+                                w["url"].as_str().unwrap_or("")
+                            ),
+                            200
+                        ),
                         detail
                     )
                 })
