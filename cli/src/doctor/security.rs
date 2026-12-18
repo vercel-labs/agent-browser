@@ -9,11 +9,11 @@ use std::time::{Duration, SystemTime};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
-use super::helpers::parse_json_file;
 use super::{Check, Status};
+use crate::native::policy::ActionPolicy;
 use crate::native::state::{get_sessions_dir, get_state_dir};
 
-pub(super) fn check(checks: &mut Vec<Check>) {
+pub(super) fn check(checks: &mut Vec<Check>, action_policy: Option<&str>) {
     let category = "Security";
 
     let key_env = env::var("AGENT_BROWSER_ENCRYPTION_KEY").ok();
@@ -129,39 +129,84 @@ pub(super) fn check(checks: &mut Vec<Check>) {
         }
     }
 
-    if let Ok(policy_path) = env::var("AGENT_BROWSER_ACTION_POLICY") {
-        let p = PathBuf::from(&policy_path);
-        if !p.exists() {
-            checks.push(
-                Check::new(
-                    "security.action_policy",
-                    category,
-                    Status::Fail,
-                    format!(
-                        "AGENT_BROWSER_ACTION_POLICY points to missing file: {}",
-                        policy_path
-                    ),
-                )
-                .with_fix("update or unset AGENT_BROWSER_ACTION_POLICY"),
-            );
-        } else {
-            match parse_json_file(&p) {
-                Ok(_) => checks.push(Check::new(
-                    "security.action_policy",
-                    category,
-                    Status::Pass,
-                    format!("Action policy: {}", policy_path),
-                )),
-                Err(e) => checks.push(
-                    Check::new(
-                        "security.action_policy",
-                        category,
-                        Status::Fail,
-                        format!("Action policy: {}: {}", policy_path, e),
-                    )
-                    .with_fix(format!("edit {}", policy_path)),
-                ),
-            }
-        }
+    if let Some(policy_path) = configured_policy_path(action_policy, |name| env::var(name).ok()) {
+        checks.push(check_action_policy_path(&policy_path));
+    }
+}
+
+fn configured_policy_path(
+    action_policy: Option<&str>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    action_policy
+        .map(str::to_string)
+        .or_else(|| lookup("AGENT_BROWSER_ACTION_POLICY"))
+        .or_else(|| lookup("AGENT_BROWSER_POLICY"))
+}
+
+fn check_action_policy_path(policy_path: &str) -> Check {
+    let category = "Security";
+    let p = PathBuf::from(policy_path);
+    if !p.exists() {
+        return Check::new(
+            "security.action_policy",
+            category,
+            Status::Fail,
+            format!(
+                "AGENT_BROWSER_ACTION_POLICY points to missing file: {}",
+                policy_path
+            ),
+        )
+        .with_fix("update or unset AGENT_BROWSER_ACTION_POLICY");
+    }
+    match ActionPolicy::load(policy_path) {
+        Ok(_) => Check::new(
+            "security.action_policy",
+            category,
+            Status::Pass,
+            format!("Action policy: {}", policy_path),
+        ),
+        Err(e) => Check::new(
+            "security.action_policy",
+            category,
+            Status::Fail,
+            format!("Action policy: {}: {}", policy_path, e),
+        )
+        .with_fix(format!("edit {}", policy_path)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn action_policy_unknown_key_fails_doctor() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("policy.json");
+        fs::write(&file, r#"{"default":"allow","dney":["click"]}"#).unwrap();
+
+        let policy_check = check_action_policy_path(file.to_str().unwrap());
+        assert_eq!(policy_check.status, Status::Fail);
+        assert!(policy_check.message.contains("unknown field"));
+    }
+
+    #[test]
+    fn legacy_policy_env_fallback_matches_seed() {
+        let legacy =
+            |name: &str| (name == "AGENT_BROWSER_POLICY").then(|| "legacy.json".to_string());
+        assert_eq!(
+            configured_policy_path(None, legacy).as_deref(),
+            Some("legacy.json")
+        );
+        let both = |name: &str| match name {
+            "AGENT_BROWSER_ACTION_POLICY" => Some("new.json".to_string()),
+            "AGENT_BROWSER_POLICY" => Some("old.json".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            configured_policy_path(None, both).as_deref(),
+            Some("new.json")
+        );
     }
 }
