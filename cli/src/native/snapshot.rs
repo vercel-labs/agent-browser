@@ -491,6 +491,7 @@ pub struct SnapshotOptions {
     pub compact: bool,
     pub depth: Option<usize>,
     pub urls: bool,
+    pub allowed_frames: Option<HashSet<String>>,
 }
 
 pub struct SnapshotRefContext<'a> {
@@ -666,6 +667,47 @@ impl RoleNameTracker {
             .map(|(key, &count)| (key.clone(), count))
             .collect()
     }
+}
+
+/// Restricts `snapshot` to the frame ids whose origin allows or confirms it.
+pub(crate) async fn mark_allowed_frames(
+    state: &super::actions::DaemonState,
+    client: &CdpClient,
+    session_id: &str,
+    options: &mut SnapshotOptions,
+) {
+    let Some(policy) = state
+        .policy
+        .as_ref()
+        .filter(|policy| policy.has_origins() && policy.could_be_restricted_by_origin("snapshot"))
+    else {
+        return;
+    };
+    let tree =
+        super::origin_policy::collect_frame_tree(client, session_id, &state.iframe_sessions).await;
+    options.allowed_frames = Some(
+        tree.frames()
+            .filter(|node| {
+                let Some(origin) = node.effective_origin.as_deref() else {
+                    return false;
+                };
+                match policy.check_for_origin("snapshot", Some(origin)) {
+                    super::policy::PolicyResult::Allow => true,
+                    super::policy::PolicyResult::Deny(_) => false,
+                    super::policy::PolicyResult::RequiresConfirmation => {
+                        let key = super::origin_policy::confirmation_key(
+                            "snapshot",
+                            Some(&node.frame_id),
+                            Some(origin),
+                            None,
+                        );
+                        state.confirmed_policy_actions.contains(&key)
+                    }
+                }
+            })
+            .map(|node| node.frame_id.clone())
+            .collect(),
+    );
 }
 
 /// Builds a replacement snapshot and ref map without changing the live map.
@@ -1032,6 +1074,17 @@ async fn take_snapshot_inner(
             ref_map.set_main_frame(session_id, main_id);
         }
     }
+    let root_id = frame_id.map(str::to_string).or_else(|| {
+        frame_tree
+            .as_ref()
+            .and_then(|tree| tree["frameTree"]["frame"]["id"].as_str())
+            .map(str::to_string)
+    });
+    if let Some(allowed) = options.allowed_frames.as_ref() {
+        if !root_id.as_deref().is_some_and(|id| allowed.contains(id)) {
+            return Err("Action 'snapshot' denied by policy on target frame".to_string());
+        }
+    }
     let loader = frame_tree
         .as_ref()
         .and_then(|tree| frame_loader(&tree["frameTree"], frame_id));
@@ -1259,6 +1312,13 @@ async fn take_snapshot_inner(
             let Some(child_fid) = metadata.frame_id else {
                 continue;
             };
+            if options
+                .allowed_frames
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(&child_fid))
+            {
+                continue;
+            }
             let Some(ref_id) = tree_nodes[node_idx].ref_id.clone() else {
                 continue;
             };
@@ -4170,6 +4230,64 @@ mod cdp_scope_regressions {
             output.refs.contains(&inner),
             "an inlined child ref belongs to the view: {:?}",
             output.refs
+        );
+    }
+
+    /// An unlisted child frame is neither walked nor given page-wide refs.
+    #[tokio::test]
+    async fn take_snapshot_inner_skips_unlisted_child_frames() {
+        let (client, requests) = mock_cdp().await;
+        let options = SnapshotOptions {
+            allowed_frames: Some(HashSet::from(["main".to_string()])),
+            ..SnapshotOptions::default()
+        };
+        let (output, ref_map) = snapshot_inner(&client, &options, None).await;
+
+        assert!(output.tree.contains("- Iframe"), "{}", output.tree);
+        assert!(!output.tree.contains("Inner"), "{}", output.tree);
+        assert_eq!(
+            child_captures(&requests),
+            0,
+            "the unlisted child frame is never walked"
+        );
+        assert!(
+            ref_map
+                .entries_sorted()
+                .into_iter()
+                .all(|(_, entry)| entry.name != "Inner"),
+            "the unlisted child frame gets no page-wide refs"
+        );
+    }
+
+    /// A snapshot whose root frame is missing from the allowed set is denied.
+    #[tokio::test]
+    async fn take_snapshot_inner_denies_an_unlisted_root_frame() {
+        let (client, _) = mock_cdp().await;
+        let options = SnapshotOptions {
+            allowed_frames: Some(HashSet::from(["other".to_string()])),
+            ..SnapshotOptions::default()
+        };
+        let mut ref_map = RefMap::new();
+        let mut visited = HashSet::new();
+        let err = take_snapshot_inner(
+            &client,
+            "session",
+            "session",
+            &options,
+            None,
+            &mut ref_map,
+            None,
+            &HashMap::new(),
+            0,
+            &mut visited,
+        )
+        .await
+        .err()
+        .expect("expected denied root frame");
+
+        assert!(
+            err.contains("denied by policy on target frame"),
+            "unexpected error: {err}"
         );
     }
 

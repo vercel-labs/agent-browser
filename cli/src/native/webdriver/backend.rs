@@ -2243,6 +2243,7 @@ mod tests {
             compact: false,
             depth: None,
             urls: false,
+            allowed_frames: None,
         };
         let (tree, url) = backend
             .snapshot(&options, &mut RefMap::new())

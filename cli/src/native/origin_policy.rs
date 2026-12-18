@@ -1781,3 +1781,371 @@ async fn map_oopif_point(
     let t = (ux * dy - uy * dx) / det;
     Some((s * w, t * h))
 }
+
+#[allow(clippy::too_many_arguments)]
+async fn enforce_cdp(
+    client: &CdpClient,
+    top_session_id: &str,
+    ref_map: &RefMap,
+    iframe_sessions: &HashMap<String, String>,
+    active_frame_id: Option<&str>,
+    policy: &ActionPolicy,
+    confirmed: &HashSet<String>,
+    command_action: &str,
+    policy_actions: &[String],
+    target: &ActionTarget,
+) -> OriginPolicyDecision {
+    let eval = |res: &FrameResolution| {
+        evaluate_resolution(policy, confirmed, command_action, policy_actions, res)
+    };
+    let tree = collect_frame_tree(client, top_session_id, iframe_sessions).await;
+    match target {
+        ActionTarget::DeferredDestination => global_denial(policy, command_action, policy_actions)
+            .unwrap_or(OriginPolicyDecision::Allow),
+        ActionTarget::GlobalOnly => {
+            evaluate_actions_without_origin(policy, confirmed, policy_actions)
+        }
+        ActionTarget::Urls(urls) => {
+            evaluate_urls(policy, confirmed, command_action, policy_actions, urls)
+        }
+        ActionTarget::CookieTargets { urls, domains, .. } => evaluate_cookie_targets(
+            policy,
+            confirmed,
+            command_action,
+            policy_actions,
+            urls,
+            domains,
+        ),
+        ActionTarget::Selectors(sels) => {
+            let mut pending = None;
+            for sel in sels {
+                let res = tree
+                    .resolve_selector_frame(client, top_session_id, ref_map, active_frame_id, sel)
+                    .await;
+                if let Some(deny) = merge_decision(&mut pending, eval(&res)) {
+                    return deny;
+                }
+            }
+            pending.unwrap_or(OriginPolicyDecision::Allow)
+        }
+        ActionTarget::Coordinates(pts) if !pts.is_empty() => {
+            let mut pending = None;
+            for &(x, y) in pts {
+                let res = tree.resolve_coordinate_frame(client, x, y).await;
+                if let Some(deny) = merge_decision(&mut pending, eval(&res)) {
+                    return deny;
+                }
+            }
+            pending.unwrap_or(OriginPolicyDecision::Allow)
+        }
+        ActionTarget::Coordinates(_) | ActionTarget::ActiveFrame => {
+            eval(&tree.active_frame_resolution(active_frame_id))
+        }
+        ActionTarget::KeyboardFocus { .. } => {
+            eval(&tree.resolve_keyboard_focus_frame(client).await)
+        }
+        ActionTarget::FrameLookup { name, url } => {
+            let mut pending = None;
+            for node in tree.frames() {
+                let by_name = name
+                    .as_deref()
+                    .is_some_and(|n| node.name.as_deref() == Some(n));
+                let by_url = url.as_deref().is_some_and(|u| node.url.contains(u));
+                if !by_name && !by_url {
+                    continue;
+                }
+                let res = FrameResolution::Resolved(node.to_frame_origin());
+                if let Some(deny) = merge_decision(&mut pending, eval(&res)) {
+                    return deny;
+                }
+            }
+            pending.unwrap_or(OriginPolicyDecision::Allow)
+        }
+        ActionTarget::TopFrame => eval(&tree.top_frame_resolution()),
+        ActionTarget::AllFrames => {
+            if tree.frames().next().is_none() {
+                return eval(&FrameResolution::Unresolved {
+                    frame: "main".into(),
+                    reason: "frame tree unavailable for capture".into(),
+                });
+            }
+            let mut pending = None;
+            for node in tree.frames() {
+                let res = FrameResolution::Resolved(node.to_frame_origin());
+                if let Some(deny) = merge_decision(&mut pending, eval(&res)) {
+                    return deny;
+                }
+            }
+            pending.unwrap_or(OriginPolicyDecision::Allow)
+        }
+    }
+}
+
+async fn enforce_live_target(
+    state: &mut DaemonState,
+    policy: &ActionPolicy,
+    target: &ActionTarget,
+    command_action: &str,
+    policy_actions: &[String],
+) -> OriginPolicyDecision {
+    if let Some(mgr) = state.browser.as_ref() {
+        if let Ok(top_session_id) = mgr.active_session_id() {
+            return enforce_cdp(
+                &mgr.client,
+                top_session_id,
+                &state.ref_map,
+                &state.iframe_sessions,
+                state.active_frame_id.as_deref(),
+                policy,
+                &state.confirmed_policy_actions,
+                command_action,
+                policy_actions,
+                target,
+            )
+            .await;
+        }
+    }
+    let res = FrameResolution::Unresolved {
+        frame: "main".to_string(),
+        reason: "no active page session is available to resolve the target frame origin"
+            .to_string(),
+    };
+    evaluate_resolution(
+        policy,
+        &state.confirmed_policy_actions,
+        command_action,
+        policy_actions,
+        &res,
+    )
+}
+
+async fn dispatch_target(
+    state: &mut DaemonState,
+    policy: &ActionPolicy,
+    target: &ActionTarget,
+    command_action: &str,
+    policy_actions: &[String],
+) -> OriginPolicyDecision {
+    if let Some(deny) = session_wide_denial(policy, command_action, policy_actions) {
+        return deny;
+    }
+    if state.bidi.is_some() || state.webdriver.is_some() {
+        return OriginPolicyDecision::Deny(format!("Action '{command_action}' denied by policy: origin-scoped policy enforcement for this engine is not enabled yet"));
+    }
+    match target {
+        ActionTarget::DeferredDestination => deferred_destination_decision(
+            policy,
+            &state.confirmed_policy_actions,
+            command_action,
+            policy_actions,
+        ),
+        ActionTarget::GlobalOnly => evaluate_resolution(
+            policy,
+            &state.confirmed_policy_actions,
+            command_action,
+            policy_actions,
+            &FrameResolution::NoFrame,
+        ),
+        ActionTarget::Urls(urls) => evaluate_urls(
+            policy,
+            &state.confirmed_policy_actions,
+            command_action,
+            policy_actions,
+            urls,
+        ),
+        ActionTarget::CookieTargets {
+            urls,
+            domains,
+            include_active,
+        } => {
+            let mut pending = None;
+            let cookie_decision = evaluate_cookie_targets(
+                policy,
+                &state.confirmed_policy_actions,
+                command_action,
+                policy_actions,
+                urls,
+                domains,
+            );
+            if let Some(deny) = merge_decision(&mut pending, cookie_decision) {
+                return deny;
+            }
+            if *include_active {
+                let active_target = if state.webdriver.is_some() {
+                    ActionTarget::ActiveFrame
+                } else {
+                    ActionTarget::TopFrame
+                };
+                let active_decision = enforce_live_target(
+                    state,
+                    policy,
+                    &active_target,
+                    command_action,
+                    policy_actions,
+                )
+                .await;
+                if let Some(deny) = merge_decision(&mut pending, active_decision) {
+                    return deny;
+                }
+            }
+            pending.unwrap_or(OriginPolicyDecision::Allow)
+        }
+        _ => enforce_live_target(state, policy, target, command_action, policy_actions).await,
+    }
+}
+
+/// Checks the page a capture lands on after redirects, against the live origin or every frame.
+pub(crate) async fn check_landed_capture(
+    state: &mut DaemonState,
+    command_action: &str,
+    policy_actions: &[String],
+    all_frames: bool,
+) -> OriginPolicyDecision {
+    let Some(policy) = state.policy.clone() else {
+        return OriginPolicyDecision::Allow;
+    };
+    if !policy.has_origins() {
+        return OriginPolicyDecision::Allow;
+    }
+    let target = if all_frames {
+        ActionTarget::AllFrames
+    } else {
+        ActionTarget::TopFrame
+    };
+    dispatch_target(state, &policy, &target, command_action, policy_actions).await
+}
+
+async fn resolve_click_new_tab_href(state: &mut DaemonState, selector: &str) -> Option<String> {
+    if state.bidi.is_some() {
+        let t = super::bidi::target::resolve_target(state, selector)
+            .await
+            .ok()?;
+        let ff = state.bidi.as_ref()?;
+        let h = ff.bidi.call_function_on_in_sandbox(&t.context, SANDBOX, "function() { const l = this.closest ? this.closest('a[href]') : null; return l ? l.href : null; }", t.node_ref()).await.ok()?;
+        return h.as_str().filter(|s| !s.is_empty()).map(str::to_string);
+    }
+    let mgr = state.browser.as_ref()?;
+    let session_id = mgr.active_session_id().ok()?;
+    let (obj_id, eff_sid) = element::resolve_element_object_id(
+        &mgr.client,
+        session_id,
+        &state.ref_map,
+        selector,
+        &state.iframe_sessions,
+    )
+    .await
+    .ok()?;
+    let called = mgr
+        .client
+        .send_command(
+            "Runtime.callFunctionOn",
+            Some(json!({ "objectId": obj_id, "functionDeclaration": super::interaction::CLICK_HREF_JS, "returnByValue": true })),
+            Some(&eff_sid),
+        )
+        .await;
+    let _ = mgr
+        .client
+        .send_command(
+            "Runtime.releaseObject",
+            Some(json!({ "objectId": obj_id })),
+            Some(&eff_sid),
+        )
+        .await;
+    called
+        .ok()?
+        .get("result")?
+        .get("value")?
+        .as_str()
+        .filter(|h| !h.is_empty())
+        .map(str::to_string)
+}
+
+/// Checks a browser-dependent target at dispatch time against the live frame or element.
+pub(crate) async fn check_at_dispatch(
+    state: &mut DaemonState,
+    action: &str,
+    cmd: &Value,
+    policy_actions: &[String],
+) -> OriginPolicyDecision {
+    let Some(policy) = state.policy.clone() else {
+        return OriginPolicyDecision::Allow;
+    };
+    if !policy.has_origins() || policy.has_load_error() {
+        return OriginPolicyDecision::Allow;
+    }
+    let click_new_tab =
+        action == "click" && cmd.get("newTab").and_then(Value::as_bool) == Some(true);
+    let needs_dest = click_new_tab && policy.could_be_restricted_by_origin("navigate");
+    if !needs_dest
+        && !policy_actions
+            .iter()
+            .any(|a| policy.could_be_restricted_by_origin(a))
+    {
+        return OriginPolicyDecision::Allow;
+    }
+    let _tracked = matches!(action, "mousedown" | "mouseup");
+    let pointer = omitted_pointer(state);
+    let target = classify_target(action, cmd, pointer, state);
+    let source = dispatch_target(state, &policy, &target, action, policy_actions).await;
+    if !needs_dest || matches!(&source, OriginPolicyDecision::Deny(_)) {
+        return source;
+    }
+    let dest = match non_empty_string(cmd.get("selector")) {
+        Some(sel) => match resolve_click_new_tab_href(state, sel).await {
+            Some(href) => check_url(state, "click", "navigate", &href),
+            None => OriginPolicyDecision::Allow,
+        },
+        None => OriginPolicyDecision::Allow,
+    };
+    match dest {
+        OriginPolicyDecision::Deny(r) => OriginPolicyDecision::Deny(r),
+        d @ OriginPolicyDecision::RequiresConfirmation { .. }
+            if matches!(&source, OriginPolicyDecision::Allow) =>
+        {
+            d
+        }
+        _ => source,
+    }
+}
+
+/// Checks the policy for a selector a subaction resolved on its own.
+pub(crate) async fn check_selector(
+    state: &mut DaemonState,
+    action: &str,
+    selector: &str,
+    descend_iframe: bool,
+) -> OriginPolicyDecision {
+    let Some(policy) = state.policy.clone() else {
+        return OriginPolicyDecision::Allow;
+    };
+    let policy_actions = [action.to_string()];
+    if !policy.has_origins() || policy.has_load_error() {
+        return evaluate_actions_without_origin(
+            &policy,
+            &state.confirmed_policy_actions,
+            &policy_actions,
+        );
+    }
+    if !policy.could_be_restricted_by_origin(action) {
+        return OriginPolicyDecision::Allow;
+    }
+    if let Some(deny) = global_denial(&policy, action, &policy_actions) {
+        return deny;
+    }
+    let target = ActionTarget::Selectors(vec![SelectorTarget {
+        selector: selector.to_string(),
+        descend_iframe,
+    }]);
+    dispatch_target(state, &policy, &target, action, &policy_actions).await
+}
+
+/// Evaluates an action policy against a collected CDP frame node, honoring confirmed keys.
+pub(crate) fn evaluate_frame_node(
+    policy: &ActionPolicy,
+    confirmed: &HashSet<String>,
+    action: &str,
+    node: &FrameNode,
+) -> OriginPolicyDecision {
+    let res = FrameResolution::Resolved(node.to_frame_origin());
+    evaluate_resolution(policy, confirmed, action, &[action.to_string()], &res)
+}
