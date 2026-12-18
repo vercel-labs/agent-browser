@@ -2,7 +2,6 @@ async function (capMs, quietMs, minTicks = 2, minMs = 32, abortIfFrames = false)
   try {
     if (abortIfFrames && window.frames && window.frames.length > 0) return 'has_frames';
     const key = Symbol.for('agent-browser.scroll-settle');
-    const alreadyInstalled = Boolean(globalThis[key]);
     const active = globalThis[key] || (globalThis[key] = (() => {
       const map = new Map();
       const opts = { capture: true, passive: true };
@@ -36,9 +35,6 @@ async function (capMs, quietMs, minTicks = 2, minMs = 32, abortIfFrames = false)
       if (s.ended || start - s.last >= quietMs) active.delete(t);
     }
     if (hidden()) return 'hidden';
-    if (alreadyInstalled && minTicks === 0 && minMs === 0 && active.size === 0) {
-      return 'idle';
-    }
     const initialDoc = position(document);
     let previous = null;
     let still = 0;

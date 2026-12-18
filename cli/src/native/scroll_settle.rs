@@ -64,12 +64,20 @@ const DEFAULT_FLOOR: ObserveFloor = ObserveFloor {
     min_ticks: 2,
     min_ms: 32,
 };
+/// `--disable-smooth-scrolling` makes a native scroll land in one jump, so no
+/// wall-clock floor is needed, but a page can still start its own scroll in the
+/// next animation frame: that frame's scroll event is dispatched before the
+/// frame after it, so two observations are still the minimum that cannot report
+/// an animating overflow container as idle.
 const NO_SMOOTH_FLOOR: ObserveFloor = ObserveFloor {
-    min_ticks: 1,
+    min_ticks: 2,
     min_ms: 0,
 };
+/// A frame already elapsed for this command in `settle_after_input`, and that
+/// frame's scroll events are dispatched before the next frame's animation frame
+/// callbacks, so its scrolls are in the map before this observation.
 const ALREADY_SETTLED_FLOOR: ObserveFloor = ObserveFloor {
-    min_ticks: 0,
+    min_ticks: 1,
     min_ms: 0,
 };
 
@@ -1131,6 +1139,20 @@ mod tests {
         let mgr = state.browser.as_ref().unwrap();
         assert_eq!(observe_floors(mgr, true), (DEFAULT_FLOOR, DEFAULT_FLOOR));
         assert_eq!(observe_floors(mgr, false), (DEFAULT_FLOOR, DEFAULT_FLOOR));
-        assert_eq!(NO_SMOOTH_FLOOR.min_ticks, 1);
+    }
+
+    #[test]
+    fn observation_floors_never_read_a_page_before_its_next_frame_can_scroll() {
+        // A page that starts its own scroll in the animation frame after input
+        // dispatches that frame's scroll event in the frame after it, so a
+        // single observation of an untouched page cannot report idle.
+        assert_eq!(NO_SMOOTH_FLOOR.min_ticks, 2);
+        assert_eq!(DEFAULT_FLOOR.min_ticks, 2);
+        // `settle_after_input` already waited a frame for the same command, and
+        // that frame's scroll events are dispatched before this observation.
+        assert_eq!(ALREADY_SETTLED_FLOOR.min_ticks, 1);
+        for floor in [DEFAULT_FLOOR, NO_SMOOTH_FLOOR, ALREADY_SETTLED_FLOOR] {
+            assert!(floor.min_ticks > 0, "a floor cannot observe nothing");
+        }
     }
 }
