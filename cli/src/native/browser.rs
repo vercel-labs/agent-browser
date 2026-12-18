@@ -3984,6 +3984,15 @@ impl BrowserManager {
         }
     }
 
+    /// Reports whether a daemon-launched Chrome fell back to port-only launch
+    /// because its executable closed inherited DevTools pipe descriptors.
+    pub fn chrome_outlives_daemon(&self) -> bool {
+        matches!(
+            &self.browser_process,
+            Some(BrowserProcess::Chrome(process)) if !process.is_lifetime_tied()
+        )
+    }
+
     pub fn is_pin_tab(&self) -> bool {
         self.pin_tab
     }
