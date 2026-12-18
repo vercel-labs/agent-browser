@@ -29,12 +29,12 @@ mod send;
 mod slots;
 mod template;
 
-pub use auto::{auto_save, AutoInput};
+pub use auto::{auto_candidate_starts, auto_save, AutoInput};
 pub use hint::*;
 pub use hosts::*;
 pub use http::*;
 pub use model::*;
-pub use net::{recorded_local_host, RecordedReach};
+pub use net::{is_non_public_ip, recorded_local_host, Reach, RecordedReach};
 pub use outcome::*;
 pub use recorder::*;
 pub use replay::*;

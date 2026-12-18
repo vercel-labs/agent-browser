@@ -166,6 +166,10 @@ fn non_public_v6(ip: Ipv6Addr) -> bool {
         || (s[0] == 0x100 && s[1..4] == [0; 3])
 }
 
+pub fn is_non_public_ip(ip: IpAddr) -> bool {
+    is_non_public(ip.to_canonical())
+}
+
 /// `host` when the browser reached it only at non-public addresses that the
 /// name still resolves to now, on the URL's own port, and the name resolves
 /// to nothing else. Through any proxy (launch flag, system setting, an

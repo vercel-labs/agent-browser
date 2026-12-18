@@ -128,6 +128,10 @@ pub struct FlowRecorder {
     /// URL budget refused, so a save covering any dropped write knows the
     /// recording is incomplete.
     unkept_overflow: Option<(u64, u64)>,
+    /// Peer addresses observed on responses during recording (including
+    /// `Document` navigations not kept in `passive_entries`), as
+    /// `(seq, host, port, addr)`, bounded by [`MAX_UNKEPT_WRITES`].
+    peer_addrs: Vec<(u64, String, u16, std::net::SocketAddr)>,
     /// Sequence number of the last step covered by a save.
     pub(super) last_save_seq: u64,
     /// Flows saved during this session, as (origin, name).
@@ -625,6 +629,41 @@ impl FlowRecorder {
         self.tag(request_id, now());
     }
 
+    /// Note the peer address Chrome connected to for `url` so passive
+    /// recordings retain network-locality evidence even for `Document`
+    /// responses that are not kept in `passive_entries`.
+    pub fn note_peer_addr(&mut self, started_at: f64, url: &str, addr: std::net::SocketAddr) {
+        if !(self.active() || self.passive) || self.suspended {
+            return;
+        }
+        let Ok(parsed) = url::Url::parse(url) else {
+            return;
+        };
+        let Some(url::Host::Domain(host)) = parsed.host() else {
+            return;
+        };
+        let Some(port) = parsed.port_or_known_default() else {
+            return;
+        };
+        let Some(seq) = self
+            .window_seq(started_at)
+            .or_else(|| self.commands.last().map(|(s, _)| *s))
+        else {
+            return;
+        };
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        if self
+            .peer_addrs
+            .iter()
+            .any(|(s, h, p, a)| *s == seq && *p == port && *a == addr && h == &host)
+        {
+            return;
+        }
+        if self.peer_addrs.len() < MAX_UNKEPT_WRITES {
+            self.peer_addrs.push((seq, host, port, addr));
+        }
+    }
+
     /// The start host of a save, when named by a domain, its port, and the
     /// addresses the browser reached it at in the steps the save covers.
     pub fn start_host_addresses(
@@ -647,7 +686,7 @@ impl FlowRecorder {
         };
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         let port = start.port_or_known_default()?;
-        let addrs = entries
+        let mut addrs: Vec<std::net::SocketAddr> = entries
             .iter()
             .filter(|e| {
                 self.request_tags
@@ -663,6 +702,11 @@ impl FlowRecorder {
             })
             .filter_map(|e| e.remote_addr)
             .collect();
+        for (seq, h, p, addr) in &self.peer_addrs {
+            if *seq >= first && *seq <= last && *p == port && h == &host && !addrs.contains(addr) {
+                addrs.push(*addr);
+            }
+        }
         Some((host, port, addrs))
     }
 

@@ -3754,6 +3754,17 @@ impl DaemonState {
                                     {
                                         har_fill_response(entry, response);
                                     }
+                                    if let (Some(url), Some(addr)) = (
+                                        response.get("url").and_then(|v| v.as_str()),
+                                        response_remote_addr(response),
+                                    ) {
+                                        let wall_time = event
+                                            .params
+                                            .get("wallTime")
+                                            .and_then(|v| v.as_f64())
+                                            .unwrap_or(0.0);
+                                        self.flow.note_peer_addr(wall_time, url, addr);
+                                    }
                                 }
                                 if self.request_tracking {
                                     tracked_fill_response(
@@ -18965,14 +18976,62 @@ async fn auto_compile_flow(state: &mut DaemonState) -> Option<String> {
     if !policy_allows || !confirmation_free {
         return None;
     }
+    // Preserve recorded network reach for DNS names resolving to loopback or
+    // private addresses, refusing to silently save an unclassified public flow
+    // when locality cannot be confirmed.
+    let mut local_names = Vec::new();
+    let mut checked_hosts: Vec<(String, u16)> = Vec::new();
+    for from in super::flow::auto_candidate_starts(&state.flow) {
+        if let Some((host, port, addrs)) =
+            state
+                .flow
+                .start_host_addresses(Some(from), None, &state.passive_entries)
+        {
+            if checked_hosts.iter().any(|(h, p)| h == &host && *p == port) {
+                continue;
+            }
+            checked_hosts.push((host.clone(), port));
+            let reach = super::flow::recorded_local_host(&host, port, &addrs).await;
+            match auto_classify_reach(&addrs, reach) {
+                AutoReachDecision::Public => {}
+                AutoReachDecision::Local(r) => local_names.push((host, r)),
+                AutoReachDecision::Refuse => return None,
+            }
+        }
+    }
     let (name, _path) = super::flow::auto_save(super::flow::AutoInput {
         recorder: &state.flow,
         entries: &state.passive_entries,
         created_at: chrono::Utc::now().to_rfc3339(),
         login_wall: false,
         read_only: mode.read_only(),
+        local_names: &local_names,
     })?;
     Some(name)
+}
+
+#[derive(Debug, PartialEq)]
+enum AutoReachDecision {
+    Public,
+    Local(super::flow::Reach),
+    Refuse,
+}
+
+fn auto_classify_reach(
+    addrs: &[std::net::SocketAddr],
+    reach: super::flow::RecordedReach,
+) -> AutoReachDecision {
+    match reach {
+        super::flow::RecordedReach::Local(r) => AutoReachDecision::Local(r),
+        super::flow::RecordedReach::Unconfirmed(_) => AutoReachDecision::Refuse,
+        super::flow::RecordedReach::Unknown => {
+            if addrs.iter().any(|a| super::flow::is_non_public_ip(a.ip())) {
+                AutoReachDecision::Refuse
+            } else {
+                AutoReachDecision::Public
+            }
+        }
+    }
 }
 
 /// Whether a passive recording is worth distilling at all: it is a passive
@@ -19912,7 +19971,11 @@ fn har_fill_response(entry: &mut HarEntry, response: &Value) {
         .and_then(|v| v.as_i64())
         .unwrap_or(-1);
     entry.cdp_timing = response.get("timing").cloned();
-    entry.remote_addr = response
+    entry.remote_addr = response_remote_addr(response);
+}
+
+fn response_remote_addr(response: &Value) -> Option<std::net::SocketAddr> {
+    response
         .get("remoteIPAddress")
         .and_then(|v| v.as_str())
         .and_then(|ip| {
@@ -19927,7 +19990,7 @@ fn har_fill_response(entry: &mut HarEntry, response: &Value) {
                 .and_then(|v| v.as_u64())
                 .and_then(|p| u16::try_from(p).ok()),
         )
-        .map(|(ip, port)| std::net::SocketAddr::new(ip, port));
+        .map(|(ip, port)| std::net::SocketAddr::new(ip, port))
 }
 
 /// The failure text a `Network.loadingFailed` event reports, from its error, block reason, CORS
@@ -45896,6 +45959,61 @@ mod passive_flow_tests {
         assert_eq!(saved.writes[0].method, "POST");
         assert_eq!(saved.writes[0].url, "https://api.external.net/v1/orders");
         assert_eq!(saved.replay_only_writes().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_auto_flow_retains_document_peer_addr_and_refuses_unconfirmed_private_host() {
+        let (_guard, flows) = watch_flows();
+        let mut state = ready_passive_session();
+        let private_addr: std::net::SocketAddr = "10.0.0.5:443".parse().unwrap();
+        state
+            .flow
+            .note_peer_addr(0.0, "https://shop.test/table/", private_addr);
+        let (host, port, addrs) = state
+            .flow
+            .start_host_addresses(Some(1), None, &state.passive_entries)
+            .expect("domain host addresses recorded");
+        assert_eq!(host, "shop.test");
+        assert_eq!(port, 443);
+        assert_eq!(addrs, vec![private_addr]);
+
+        // Unconfirmed private peer (e.g. DNS unavailable or rebounded) refuses
+        // to silently save an unclassified public flow.
+        assert_eq!(
+            auto_classify_reach(&addrs, crate::native::flow::RecordedReach::Unknown),
+            AutoReachDecision::Refuse
+        );
+        assert_eq!(
+            auto_classify_reach(
+                &addrs,
+                crate::native::flow::RecordedReach::Unconfirmed("proxy".to_string())
+            ),
+            AutoReachDecision::Refuse
+        );
+        assert_eq!(
+            auto_classify_reach(
+                &addrs,
+                crate::native::flow::RecordedReach::Local(crate::native::flow::Reach::Local)
+            ),
+            AutoReachDecision::Local(crate::native::flow::Reach::Local)
+        );
+        assert!(auto_compile_flow(&mut state).await.is_none());
+        assert!(files_under(flows.path()).is_empty());
+
+        // Validated local reach passed into `auto_save` is persisted on disk.
+        let local_names = vec![("shop.test".to_string(), crate::native::flow::Reach::Local)];
+        let (name, path) = crate::native::flow::auto_save(crate::native::flow::AutoInput {
+            recorder: &state.flow,
+            entries: &state.passive_entries,
+            created_at: "2026-12-18T00:00:00Z".to_string(),
+            login_wall: false,
+            read_only: false,
+            local_names: &local_names,
+        })
+        .expect("local flow saves with its recorded reach");
+        assert_eq!(name, "table-rows");
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(saved["reach"], "local");
     }
 
     #[tokio::test]

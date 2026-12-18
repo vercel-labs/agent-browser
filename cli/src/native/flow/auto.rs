@@ -34,6 +34,30 @@ pub struct AutoInput<'a> {
     pub login_wall: bool,
     /// `AGENT_BROWSER_FLOW_AUTO=read`: a flow that writes is not saved.
     pub read_only: bool,
+    /// Validated local-network reach entries for DNS hosts observed during the
+    /// recording, matching manual `flow save`.
+    pub local_names: &'a [(String, super::net::Reach)],
+}
+
+/// Candidate start steps (`last` and, when distinct, `first` navigation) that
+/// automatic distillation evaluates, so the caller can resolve network reach
+/// for every start host before calling [`auto_save`].
+pub fn auto_candidate_starts(recorder: &FlowRecorder) -> Vec<u64> {
+    let navigations: Vec<u64> = recorder
+        .commands()
+        .iter()
+        .filter(|(_, cmd)| cmd.get("action").and_then(Value::as_str) == Some("navigate"))
+        .map(|(seq, _)| *seq)
+        .collect();
+    let Some(&first) = navigations.first() else {
+        return Vec::new();
+    };
+    let last = *navigations.last().unwrap_or(&first);
+    let mut candidates = vec![last];
+    if first != last {
+        candidates.push(first);
+    }
+    candidates
 }
 
 /// Writes the flow a passive recording describes and returns its name and
@@ -69,18 +93,9 @@ fn distill(input: &AutoInput<'_>) -> Option<Flow> {
     if !input.recorder.has_interactive_step() || input.entries.is_empty() {
         return None;
     }
-    let navigations: Vec<u64> = input
-        .recorder
-        .commands()
-        .iter()
-        .filter(|(_, cmd)| cmd.get("action").and_then(Value::as_str) == Some("navigate"))
-        .map(|(seq, _)| *seq)
-        .collect();
-    let first = *navigations.first()?;
-    let last = *navigations.last()?;
-    let mut candidates = vec![last];
-    if first != last {
-        candidates.push(first);
+    let candidates = auto_candidate_starts(input.recorder);
+    if candidates.is_empty() {
+        return None;
     }
     let mut best: Option<Flow> = None;
     for from in candidates {
@@ -123,7 +138,7 @@ fn build_from(input: &AutoInput<'_>, from: u64) -> Option<Flow> {
         output: None,
         created_at: input.created_at.clone(),
         login_wall: input.login_wall,
-        local_names: &[],
+        local_names: input.local_names,
     })
     .ok()?;
     // A typed value that reached no saved request fills nothing, so a run
@@ -480,6 +495,7 @@ mod tests {
                 created_at: "2026-12-12T00:00:00Z".to_string(),
                 login_wall: false,
                 read_only: false,
+                local_names: &[],
             })
         }
     }
@@ -623,6 +639,7 @@ mod tests {
             created_at: "2026-12-12T00:00:00Z".to_string(),
             login_wall: false,
             read_only: true,
+            local_names: &[],
         };
         assert!(auto_save(input).is_none());
         assert!(!dir.path().join("shop.test").exists());
