@@ -966,7 +966,7 @@ pub struct DaemonState {
     /// a pending security check can be retried without asking again.
     browser_product: Option<String>,
     /// Actions already approved while replaying a confirmed command.
-    confirmed_policy_actions: HashSet<String>,
+    pub(crate) confirmed_policy_actions: HashSet<String>,
     /// Strict session-to-tab binding (`--pin-tab` / AGENT_BROWSER_PIN_TAB).
     /// Sticky per session: persisted in the binding file so later commands
     /// and daemon restarts keep the strict semantics.
@@ -8554,16 +8554,22 @@ pub(crate) async fn auto_save_restore_state(
         include_unpinned_browser_targets: mgr.owns_browser() && !mgr.is_pin_tab(),
     };
 
-    match state::save_auto_state_transactional(
+    let save_res = match state::collect_storage_state(
         &mgr.client,
         &active_session_id,
-        &session_name,
         &state.session_id,
         mgr.visited_origins(),
         &target_scope,
     )
     .await
     {
+        Ok(mut storage) => {
+            super::origin_policy::filter_storage_state_for_save(state, &mut storage);
+            state::write_auto_state_transactional(&storage, &session_name, &state.session_id)
+        }
+        Err(err) => Err(err),
+    };
+    match save_res {
         Ok(path) => {
             state.restore_save_status = "saved".to_string();
             state.restore_saved_path = Some(path.clone());
