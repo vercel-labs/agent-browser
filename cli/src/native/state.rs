@@ -788,6 +788,19 @@ pub fn validate_state_file(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Returns the saved storage origins that `load_state_with_origins` will navigate to.
+pub(crate) fn state_navigation_origins(path: &str) -> Result<Vec<String>, String> {
+    let json_str = read_state_json(path)?;
+    let state: StorageState =
+        serde_json::from_str(&json_str).map_err(|e| format!("Invalid state file: {}", e))?;
+    Ok(state
+        .origins
+        .into_iter()
+        .filter(|origin| !origin.local_storage.is_empty() || !origin.session_storage.is_empty())
+        .map(|origin| origin.origin)
+        .collect())
+}
+
 /// Restore cookies and per-origin storage from a state file.
 ///
 /// Storage is written through CDP DOMStorage, so no page script sees the values and Chrome only accepts the write when a frame is at the saved origin. Origins that redirect elsewhere or fail to load are skipped and returned.

@@ -238,12 +238,13 @@ async fn run_subaction(
         .get("subaction")
         .and_then(Value::as_str)
         .unwrap_or("click");
-    if subaction == "text" {
-        let ff = session(state)?;
-        let text = call_on_target(&ff.bidi, target, &element_text_js()).await?;
-        return Ok(json!({ "text": text.as_str().unwrap_or("") }));
-    }
-    match crate::native::origin_policy::check_bidi_context(state, subaction, &target.context).await
+    let policy_action = if subaction == "text" {
+        "gettext"
+    } else {
+        subaction
+    };
+    match crate::native::origin_policy::check_bidi_context(state, policy_action, &target.context)
+        .await
     {
         crate::native::origin_policy::OriginPolicyDecision::Allow => {}
         crate::native::origin_policy::OriginPolicyDecision::Deny(reason) => return Err(reason),
@@ -251,11 +252,22 @@ async fn run_subaction(
             action,
             frame,
             origin,
+            approval_key,
         } => {
             return Ok(crate::native::actions::park_handler_confirmation(
-                cmd, state, action, frame, origin,
+                cmd,
+                state,
+                action,
+                frame,
+                origin,
+                approval_key,
             ));
         }
+    }
+    if subaction == "text" {
+        let ff = session(state)?;
+        let text = call_on_target(&ff.bidi, target, &element_text_js()).await?;
+        return Ok(json!({ "text": text.as_str().unwrap_or("") }));
     }
     let ref_num = state.ref_map.next_ref_num();
     let ref_id = format!("e{ref_num}");
