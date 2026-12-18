@@ -18,6 +18,10 @@ const TRACING_STOP_METHODS: &[&str] = &["Tracing.dataCollected", "Tracing.tracin
 /// then warns instead of saving a silently truncated profile.
 const TRACING_TAP_BUFFER: usize = 4096;
 
+/// How often the profiler stop wakes to read the tap's loss flag, since a lost
+/// event (possibly the completion itself) never arrives to wake the wait.
+const TAP_LOSS_POLL: tokio::time::Duration = tokio::time::Duration::from_millis(100);
+
 const DEFAULT_PROFILER_CATEGORIES: &[&str] = &[
     "devtools.timeline",
     "disabled-by-default-devtools.timeline",
@@ -294,30 +298,24 @@ pub async fn profiler_start(
     Ok(json!({ "started": true }))
 }
 
-pub async fn profiler_stop(
-    client: &CdpClient,
+/// Reads the profiling stream until `Tracing.tracingComplete`, the tap ends, or
+/// the deadline passes. The tap is bounded, so an event it dropped can be the
+/// completion itself: once it reports a loss the wait ends with the chunks that
+/// did arrive, rather than running out the deadline and failing the whole stop
+/// with no profile saved.
+async fn collect_profiler_chunks(
+    rx: &mut tokio::sync::mpsc::Receiver<super::cdp::types::CdpEvent>,
     session_id: &str,
-    tracing_state: &mut TracingState,
-    path: Option<&str>,
-) -> Result<Value, String> {
-    ensure_stoppable(tracing_state.active, Recorder::Profiler)?;
-
-    // Same tap as `trace_stop`, bounded so a profiler that outruns the collector
-    // is reported through the loss flag rather than growing memory without limit.
-    let (mut rx, tapped_out) =
-        client.subscribe_methods_bounded_with_loss(TRACING_STOP_METHODS, TRACING_TAP_BUFFER);
-
-    client
-        .send_command_no_params("Tracing.end", Some(session_id))
-        .await?;
-    tracing_state.active = None;
-
+    tapped_out: &std::sync::atomic::AtomicBool,
+    deadline: tokio::time::Instant,
+) -> Result<(Vec<Value>, bool), String> {
     let mut events: Vec<Value> = Vec::new();
     let mut dropped = false;
-    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(30);
-
     loop {
-        let result = tokio::time::timeout_at(deadline, rx.recv()).await;
+        // A lost event can be the completion itself, and a loss is not an event
+        // that arrives to wake this wait, so wake on the flag regularly too.
+        let wake = deadline.min(tokio::time::Instant::now() + TAP_LOSS_POLL);
+        let result = tokio::time::timeout_at(wake, rx.recv()).await;
 
         match result {
             Ok(Some(event)) => {
@@ -339,15 +337,62 @@ pub async fn profiler_stop(
                     }
                     _ => {}
                 }
+                if tapped_out.load(Ordering::Acquire) {
+                    while let Ok(event) = rx.try_recv() {
+                        if !session_matches(Some(session_id), event.session_id.as_deref()) {
+                            continue;
+                        }
+                        if event.method != "Tracing.dataCollected" {
+                            continue;
+                        }
+                        if let Some(arr) = event.params.get("value").and_then(|v| v.as_array()) {
+                            if events.len() + arr.len() > MAX_PROFILE_EVENTS {
+                                dropped = true;
+                            } else {
+                                events.extend(arr.iter().cloned());
+                            }
+                        }
+                    }
+                    break;
+                }
             }
             // The tap ends when the CDP reader exits, so the wait ends instead of
             // running out the deadline.
             Ok(None) => break,
             Err(_) => {
-                return Err("Profiler stop timed out after 30s".to_string());
+                if tapped_out.load(Ordering::Acquire) {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err("Profiler stop timed out after 30s".to_string());
+                }
             }
         }
     }
+    Ok((events, dropped))
+}
+
+pub async fn profiler_stop(
+    client: &CdpClient,
+    session_id: &str,
+    tracing_state: &mut TracingState,
+    path: Option<&str>,
+) -> Result<Value, String> {
+    ensure_stoppable(tracing_state.active, Recorder::Profiler)?;
+
+    // Same tap as `trace_stop`, bounded so a profiler that outruns the collector
+    // is reported through the loss flag rather than growing memory without limit.
+    let (mut rx, tapped_out) =
+        client.subscribe_methods_bounded_with_loss(TRACING_STOP_METHODS, TRACING_TAP_BUFFER);
+
+    client
+        .send_command_no_params("Tracing.end", Some(session_id))
+        .await?;
+    tracing_state.active = None;
+
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(30);
+    let (events, dropped) =
+        collect_profiler_chunks(&mut rx, session_id, &tapped_out, deadline).await?;
 
     let lagged = tapped_out.load(Ordering::Acquire);
 
@@ -860,5 +905,61 @@ mod tests {
     fn trace_chunks_reject_malformed_data() {
         assert!(decode_io_chunk(&json!({ "data": "%%%", "base64Encoded": true })).is_err());
         assert!(decode_io_chunk(&json!({ "eof": true })).is_err());
+    }
+
+    fn data_collected(name: &str) -> super::super::cdp::types::CdpEvent {
+        super::super::cdp::types::CdpEvent {
+            method: "Tracing.dataCollected".to_string(),
+            params: json!({ "value": [{ "name": name }] }),
+            session_id: Some("test".to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_profiler_chunk_ends_the_wait_with_the_chunks_collected() {
+        // The tap dropped a chunk, and the dropped chunk was the completion: the
+        // wait must end with what arrived instead of running out the deadline.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let tapped_out = std::sync::atomic::AtomicBool::new(false);
+        tx.send(data_collected("first")).await.unwrap();
+        tx.send(data_collected("second")).await.unwrap();
+        tapped_out.store(true, Ordering::Release);
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(30);
+
+        let (events, dropped) = collect_profiler_chunks(&mut rx, "test", &tapped_out, deadline)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[0]["name"], "first");
+        assert_eq!(events[1]["name"], "second");
+        assert!(!dropped);
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn a_profiler_wait_without_loss_still_times_out() {
+        let (_tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let tapped_out = std::sync::atomic::AtomicBool::new(false);
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(10);
+
+        let error = collect_profiler_chunks(&mut rx, "test", &tapped_out, deadline)
+            .await
+            .unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_profiler_wait_ends_on_loss_even_when_no_event_arrives() {
+        // The dropped event was the completion itself: nothing more arrives, so
+        // the wait ends on the loss flag instead of running out the deadline.
+        let (_tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let tapped_out = std::sync::atomic::AtomicBool::new(true);
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(30);
+
+        let (events, dropped) = collect_profiler_chunks(&mut rx, "test", &tapped_out, deadline)
+            .await
+            .unwrap();
+        assert!(events.is_empty());
+        assert!(!dropped);
     }
 }
