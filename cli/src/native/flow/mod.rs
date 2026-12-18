@@ -2651,10 +2651,10 @@ fn looks_like_email(value: &str) -> bool {
 /// or a model transcript must never carry, whatever the site called it. A
 /// recorded body or query can hold a session or API token under a key the PII
 /// list does not know, and reaching a hint is enough to leak it.
-pub(crate) fn is_credential_param_name(name: &str) -> bool {
-    if recorder::has_secret_marker(name) {
-        return true;
-    }
+/// Token-based credential key match used for both presentation redaction and
+/// URL route-key classification without substring false positives (such as
+/// `"pin"` inside `"shopping"`).
+fn is_credential_token_name(name: &str) -> bool {
     const CREDENTIAL: &[&str] = &[
         "token",
         "tokens",
@@ -2669,6 +2669,7 @@ pub(crate) fn is_credential_param_name(name: &str) -> bool {
         "pwd",
         "passphrase",
         "contrasena",
+        "contraseña",
         "cvv",
         "cvc",
         "card",
@@ -2706,7 +2707,7 @@ pub(crate) fn is_credential_param_name(name: &str) -> bool {
         "mfa",
     ];
     let lower = name.to_lowercase();
-    if lower.contains("contrasena") || lower.contains("cvc") {
+    if lower.contains("contrasena") || lower.contains("contraseña") || lower.contains("cvc") {
         return true;
     }
     let tokens = param_name_tokens(name);
@@ -2718,6 +2719,10 @@ pub(crate) fn is_credential_param_name(name: &str) -> bool {
     CREDENTIAL.contains(&joined.as_str())
         || CREDENTIAL.contains(&compact.as_str())
         || tokens.iter().any(|t| CREDENTIAL.contains(&t.as_str()))
+}
+
+pub(crate) fn is_credential_param_name(name: &str) -> bool {
+    recorder::has_secret_marker(name) || is_credential_token_name(name)
 }
 
 /// A value shaped like a credential, whatever its key is called: an auth
@@ -2856,7 +2861,7 @@ fn decode_query_component(text: &str) -> String {
 }
 
 fn is_sensitive_path_key(seg: &str) -> bool {
-    const ROUTE_KEYS: &[&str] = &[
+    const IDENTITY_KEYS: &[&str] = &[
         "user",
         "users",
         "member",
@@ -2891,54 +2896,20 @@ fn is_sensitive_path_key(seg: &str) -> bool {
         "employees",
         "student",
         "students",
-        "email",
-        "emails",
-        "mail",
-        "phone",
-        "phones",
-        "telephone",
-        "mobile",
-        "username",
-        "usernames",
-        "name",
-        "names",
-        "address",
-        "addresses",
-        "ssn",
-        "dob",
-        "passport",
-        "token",
-        "tokens",
-        "secret",
-        "secrets",
-        "password",
-        "passwords",
-        "pass",
-        "passcode",
-        "apikey",
-        "key",
-        "keys",
-        "session",
-        "sessions",
-        "credential",
-        "credentials",
-        "otp",
-        "pin",
-        "cvv",
-        "cvc",
-        "card",
-        "cards",
     ];
-    let lower = seg.to_ascii_lowercase();
-    if ROUTE_KEYS.contains(&lower.as_str()) {
-        return true;
-    }
     // Identifiers with dots (e.g. `jane.cardwell`) are values, not route keys.
     if seg.contains('.') {
         return false;
     }
-    let tokens = param_name_tokens(seg);
-    tokens.len() > 1 && tokens.iter().any(|t| ROUTE_KEYS.contains(&t.as_str()))
+    let lower = seg.to_ascii_lowercase();
+    if IDENTITY_KEYS.contains(&lower.as_str())
+        || is_pii_param_name(seg)
+        || is_credential_token_name(seg)
+    {
+        return true;
+    }
+    let singular = seg.strip_suffix("es").or_else(|| seg.strip_suffix('s'));
+    singular.is_some_and(|s| is_pii_param_name(s) || is_credential_token_name(s))
 }
 
 fn is_static_route_word(seg: &str) -> bool {
@@ -6197,6 +6168,10 @@ mod tests {
         assert_eq!(
             mask_pii_query_in_url("https://app.test/api/token/users/ada.lovelace/orders"),
             "https://app.test/api/token/<value>/<value>/orders"
+        );
+        assert_eq!(
+            mask_pii_query_in_url("https://app.test/api/surname/lovelace/totp/123456/csrf/abc"),
+            "https://app.test/api/surname/<value>/totp/<value>/csrf/<value>"
         );
         assert!(hides_pair("q", "555-123-4567"));
     }
