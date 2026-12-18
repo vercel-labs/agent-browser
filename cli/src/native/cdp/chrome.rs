@@ -1426,9 +1426,13 @@ fn is_no_sandbox_switch(arg: &str) -> bool {
     name == "no-sandbox"
 }
 
-/// Whether `args` already ask Chrome to run without its sandbox.
+/// Whether `args` already ask Chrome to run without its sandbox. Chrome stops
+/// parsing switches at a bare `--`, so anything after it is a positional
+/// argument and a `--no-sandbox` there leaves the sandbox on.
 fn has_no_sandbox_switch(args: &[String]) -> bool {
-    args.iter().any(|arg| is_no_sandbox_switch(arg))
+    args.iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| is_no_sandbox_switch(arg))
 }
 
 /// Returns the Chrome binary when it was launched with its sandbox enabled,
@@ -3116,21 +3120,36 @@ exec sleep 60
     }
 
     #[test]
+    fn test_sandbox_switch_ignores_a_positional_after_the_terminator() {
+        // Chrome reads everything after a bare `--` as a positional argument, so
+        // a `--no-sandbox` there must not count as the switch already being set.
+        let options = LaunchOptions {
+            args: vec!["--".to_string(), "--no-sandbox".to_string()],
+            ..Default::default()
+        };
+        let result = build_chrome_args_in(&options, true).unwrap();
+        let terminator = result
+            .args
+            .iter()
+            .position(|arg| arg == "--")
+            .expect("the user terminator must survive");
+        assert_eq!(result.args[terminator - 1], "--no-sandbox");
+        assert_eq!(&result.args[terminator + 1..], ["--no-sandbox"]);
+        assert!(sandboxed_chrome(Path::new("/chrome"), &result.args).is_none());
+    }
+
+    #[test]
     fn test_sandbox_environment_marker_does_not_disable_the_sandbox() {
         // An inherited APP_SANDBOX_CONTAINER_ID, empty or stale, must not decide
         // anything: only the kernel check counts, and it reported no sandbox here.
         let baseline = build_chrome_args_in(&LaunchOptions::default(), false)
             .unwrap()
             .args;
-        let previous = std::env::var_os("APP_SANDBOX_CONTAINER_ID");
-        std::env::set_var("APP_SANDBOX_CONTAINER_ID", "");
+        let env = EnvGuard::new(&["APP_SANDBOX_CONTAINER_ID"]);
+        env.set("APP_SANDBOX_CONTAINER_ID", "");
         let marked = build_chrome_args_in(&LaunchOptions::default(), false)
             .unwrap()
             .args;
-        match previous {
-            Some(value) => std::env::set_var("APP_SANDBOX_CONTAINER_ID", value),
-            None => std::env::remove_var("APP_SANDBOX_CONTAINER_ID"),
-        }
         assert_eq!(no_sandbox_count(&marked), no_sandbox_count(&baseline));
         assert_eq!(marked.len(), baseline.len());
     }
