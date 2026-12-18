@@ -4934,6 +4934,9 @@ fn policy_actions_for_command(
 pub(crate) fn observation_skip_reason(state: &DaemonState) -> Option<&'static str> {
     let confirmed = state.confirmed_policy_actions.contains("snapshot");
     if let Some(policy) = state.policy.as_ref() {
+        if policy.has_origins() {
+            return Some("policy");
+        }
         match policy.check("snapshot") {
             PolicyResult::Allow => {}
             PolicyResult::Deny(_) => return Some("policy"),
@@ -4987,6 +4990,9 @@ impl DaemonState {
     fn observation_allows(&self, action: &str) -> bool {
         let confirmed = self.confirmed_policy_actions.contains(action);
         if let Some(policy) = self.policy.as_ref() {
+            if policy.has_origins() {
+                return false;
+            }
             match policy.check(action) {
                 PolicyResult::Allow => {}
                 PolicyResult::Deny(_) => return false,
@@ -5518,6 +5524,14 @@ async fn execute_command_inner(
     // Hot-reload and check action policy
     if let Some(ref mut policy) = state.policy {
         policy.reload();
+        if policy.has_origins() {
+            let mut resp = error_response(
+                &id,
+                "Action denied by policy: origin-scoped policy rules require origin-aware dispatch",
+            );
+            attach_settings_outcome(&mut resp, &settings_outcome);
+            return resp;
+        }
         let mut confirmation_required: Option<String> = None;
         for policy_action in &policy_actions {
             match policy.check(policy_action) {
