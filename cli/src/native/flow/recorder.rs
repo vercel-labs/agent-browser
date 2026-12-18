@@ -767,7 +767,7 @@ impl FieldTraits {
     }
 }
 
-fn has_secret_marker(text: &str) -> bool {
+pub(super) fn has_secret_marker(text: &str) -> bool {
     let text = text.to_lowercase();
     SECRET_MARKERS.iter().any(|m| text.contains(m))
 }

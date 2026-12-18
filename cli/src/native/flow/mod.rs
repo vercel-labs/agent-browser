@@ -2652,6 +2652,9 @@ fn looks_like_email(value: &str) -> bool {
 /// recorded body or query can hold a session or API token under a key the PII
 /// list does not know, and reaching a hint is enough to leak it.
 pub(crate) fn is_credential_param_name(name: &str) -> bool {
+    if recorder::has_secret_marker(name) {
+        return true;
+    }
     const CREDENTIAL: &[&str] = &[
         "token",
         "tokens",
@@ -2698,22 +2701,12 @@ pub(crate) fn is_credential_param_name(name: &str) -> bool {
         "hmac",
         "otp",
         "totp",
+        "hotp",
         "pin",
         "mfa",
     ];
     let lower = name.to_lowercase();
-    if lower.contains("contraseña")
-        || lower.contains("contrasena")
-        || lower.contains("password")
-        || lower.contains("passwd")
-        || lower.contains("passphrase")
-        || lower.contains("passcode")
-        || lower.contains("secret")
-        || lower.contains("token")
-        || lower.contains("cvv")
-        || lower.contains("cvc")
-        || lower.contains("card")
-    {
+    if lower.contains("contrasena") || lower.contains("cvc") {
         return true;
     }
     let tokens = param_name_tokens(name);
@@ -2724,9 +2717,7 @@ pub(crate) fn is_credential_param_name(name: &str) -> bool {
     let compact = tokens.join("");
     CREDENTIAL.contains(&joined.as_str())
         || CREDENTIAL.contains(&compact.as_str())
-        || tokens.iter().any(|t| {
-            CREDENTIAL.contains(&t.as_str()) || t.starts_with("pass") || t.ends_with("pass")
-        })
+        || tokens.iter().any(|t| CREDENTIAL.contains(&t.as_str()))
 }
 
 /// A value shaped like a credential, whatever its key is called: an auth
@@ -2865,7 +2856,7 @@ fn decode_query_component(text: &str) -> String {
 }
 
 fn is_sensitive_path_key(seg: &str) -> bool {
-    const IDENTITY_KEYS: &[&str] = &[
+    const ROUTE_KEYS: &[&str] = &[
         "user",
         "users",
         "member",
@@ -2900,16 +2891,54 @@ fn is_sensitive_path_key(seg: &str) -> bool {
         "employees",
         "student",
         "students",
+        "email",
+        "emails",
+        "mail",
+        "phone",
+        "phones",
+        "telephone",
+        "mobile",
+        "username",
+        "usernames",
+        "name",
+        "names",
+        "address",
+        "addresses",
+        "ssn",
+        "dob",
+        "passport",
+        "token",
+        "tokens",
+        "secret",
+        "secrets",
+        "password",
+        "passwords",
+        "pass",
+        "passcode",
+        "apikey",
+        "key",
+        "keys",
+        "session",
+        "sessions",
+        "credential",
+        "credentials",
+        "otp",
+        "pin",
+        "cvv",
+        "cvc",
+        "card",
+        "cards",
     ];
     let lower = seg.to_ascii_lowercase();
-    if IDENTITY_KEYS.contains(&lower.as_str())
-        || is_pii_param_name(seg)
-        || is_credential_param_name(seg)
-    {
+    if ROUTE_KEYS.contains(&lower.as_str()) {
         return true;
     }
-    let singular = seg.strip_suffix("es").or_else(|| seg.strip_suffix('s'));
-    singular.is_some_and(|s| is_pii_param_name(s) || is_credential_param_name(s))
+    // Identifiers with dots (e.g. `jane.cardwell`) are values, not route keys.
+    if seg.contains('.') {
+        return false;
+    }
+    let tokens = param_name_tokens(seg);
+    tokens.len() > 1 && tokens.iter().any(|t| ROUTE_KEYS.contains(&t.as_str()))
 }
 
 fn is_static_route_word(seg: &str) -> bool {
@@ -3073,8 +3102,7 @@ fn mask_path_segments(path: &str) -> String {
                     || looks_like_credential(stem)
                     || looks_like_phone_or_ssn(&decoded)
                     || looks_like_phone_or_ssn(stem);
-                let after_sensitive_key =
-                    prev_sensitive && !key_segment && !is_static_route_word(stem);
+                let after_sensitive_key = prev_sensitive && !is_static_route_word(stem);
                 if value_is_personal || after_sensitive_key {
                     prev_sensitive = key_segment;
                     "<value>".to_string()
@@ -6159,8 +6187,16 @@ mod tests {
             "https://app.test/api/shopping/users/<value>/orders"
         );
         assert_eq!(
+            mask_pii_query_in_url("https://app.test/api/users/jane.cardwell/orders"),
+            "https://app.test/api/users/<value>/orders"
+        );
+        assert_eq!(
+            mask_pii_query_in_url("https://app.test/api/users/pass_user/orders"),
+            "https://app.test/api/users/<value>/orders"
+        );
+        assert_eq!(
             mask_pii_query_in_url("https://app.test/api/token/users/ada.lovelace/orders"),
-            "https://app.test/api/token/users/<value>/orders"
+            "https://app.test/api/token/<value>/<value>/orders"
         );
         assert!(hides_pair("q", "555-123-4567"));
     }
@@ -14228,15 +14264,25 @@ mod tests {
             assert!(!fixed.contains_key("note"), "token-shaped value skipped");
             assert!(!fixed.contains_key("ref"), "JWT-shaped value skipped");
             // Prefilled short credentials under recorder secret markers
-            // (including `pass`, `cvv`, `card`, `contraseña`) must never reach
-            // fixedInputs or navigation hints.
+            // (including `pass`, `cvv`, `card`, `contraseña`, `mpin`, `loginpin`,
+            // `hotp`) must never reach fixedInputs or navigation hints.
             req.body = Some(
-                r#"{"id":"kettle","pass":"h2","userPass":"x9","cvv":"999","card":"4242","contraseña":"sec","method":"standard"}"#
+                r#"{"id":"kettle","pass":"h2","userPass":"x9","mpin":"1234","loginpin":"5678","hotp":"9012","cvv":"999","card":"4242","contraseña":"sec","method":"standard"}"#
                     .to_string(),
             );
-            req.url = "https://shop.test/api/order?limit=20&pass=q2".to_string();
+            req.url =
+                "https://shop.test/api/order?limit=20&pass=q2&mpin=4321&hotp=6543".to_string();
             let fixed = fixed_request_inputs(&req);
-            for key in ["pass", "userPass", "cvv", "card", "contraseña"] {
+            for key in [
+                "pass",
+                "userPass",
+                "mpin",
+                "loginpin",
+                "hotp",
+                "cvv",
+                "card",
+                "contraseña",
+            ] {
                 assert!(!fixed.contains_key(key), "secret marker key {key} skipped");
             }
             assert_eq!(fixed.get("id").and_then(Value::as_str), Some("kettle"));
