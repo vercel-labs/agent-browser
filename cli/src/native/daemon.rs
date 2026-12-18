@@ -797,32 +797,14 @@ fn looks_like_http(line: &str) -> bool {
 }
 
 fn close_completed_response(action: &str, response: &Value) -> bool {
-    if !matches!(
-        action,
-        "close" | "confirm" | INTERNAL_DAEMON_SHUTDOWN_ACTION
-    ) {
-        return false;
-    }
-
-    fn data_closed(data: &Value) -> bool {
-        data.get("closed").and_then(|v| v.as_bool()) == Some(true)
-    }
-
-    if response.get("success").and_then(|v| v.as_bool()) != Some(true) {
-        return false;
-    }
-
-    let Some(data) = response.get("data") else {
-        return false;
+    let result = match action {
+        "close" | INTERNAL_DAEMON_SHUTDOWN_ACTION => response,
+        "confirm" if response["success"] == true && response["data"]["action"] == "close" => {
+            &response["data"]["result"]
+        }
+        _ => return false,
     };
-    if data_closed(data) {
-        return true;
-    }
-
-    data.get("result").is_some_and(|result| {
-        result.get("success").and_then(|v| v.as_bool()) == Some(true)
-            && result.get("data").is_some_and(data_closed)
-    })
+    result["success"] == true && result["data"]["closed"] == true
 }
 
 async fn shutdown_signal() {
@@ -1085,29 +1067,30 @@ mod tests {
     }
 
     #[test]
-    fn test_close_completed_response_accepts_direct_and_confirmed_close() {
+    fn test_close_completed_response_requires_a_session_close() {
         let direct = serde_json::json!({
             "success": true,
             "data": { "closed": true }
         });
-        let confirmed = serde_json::json!({
-            "success": true,
-            "data": {
-                "confirmed": true,
-                "action": "close",
-                "result": {
-                    "success": true,
-                    "data": { "closed": true }
-                }
-            }
-        });
+        let confirmed = |action: &str| {
+            serde_json::json!({
+                "success": true,
+                "data": { "confirmed": true, "action": action, "result": direct }
+            })
+        };
 
         assert!(close_completed_response("close", &direct));
         assert!(close_completed_response(
             crate::connection::INTERNAL_DAEMON_SHUTDOWN_ACTION,
             &direct
         ));
-        assert!(close_completed_response("confirm", &confirmed));
+        assert!(close_completed_response("confirm", &confirmed("close")));
+        assert!(!close_completed_response(
+            "confirm",
+            &confirmed("tab_close")
+        ));
+        assert!(!close_completed_response("confirm", &direct));
+        assert!(!close_completed_response("close", &confirmed("close")));
     }
 
     #[tokio::test]
