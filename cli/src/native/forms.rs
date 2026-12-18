@@ -461,14 +461,21 @@ fn refusal(kind: &str, verb: &str) -> (&'static str, String) {
 /// gets a focus event (a hidden, inert or non-focusable element) is refused:
 /// text would go to whatever was focused before. A target whose focus handler
 /// moves focus elsewhere is allowed.
+/// With `at_end`, an input or textarea that was not focused before gets its
+/// caret at the end of its value, so typed text is appended; one that was
+/// already focused keeps its caret, and a selection made by the page's focus
+/// handler is kept. A host that delegates focus has the field it focused
+/// handled the same way. Email and number inputs, which expose no selection,
+/// and editable regions are left as focus placed them.
 /// Open and closed shadow roots are walked.
 async fn focus_target(
     control: &mut impl FormControl,
     verb: &str,
     guard: bool,
+    at_end: bool,
 ) -> Result<(), CallError> {
     let js = format!(
-        r#"function() {{
+        r#"function(atEnd) {{
         {RETARGET_JS}
         const deep = (d) => {{
             let a = d.activeElement;
@@ -476,6 +483,7 @@ async fn focus_target(
             return a;
         }};
         const before = deep(el.ownerDocument);
+        const wasFocused = el.getRootNode().activeElement === el;
         let focused = false;
         const seen = (e) => {{ if (e.isTrusted) focused = true; }};
         el.addEventListener('focus', seen, true);
@@ -484,10 +492,23 @@ async fn focus_target(
         const after = deep(el.ownerDocument);
         let landed = after !== before;
         for (let n = after; n && !landed; n = n.parentNode || n.host) if (n === el) landed = true;
+        if (atEnd && !wasFocused && el.getRootNode().activeElement === el) {{
+            // A host that delegates focus hands it to a field in its shadow tree.
+            let field = el;
+            while (field.shadowRoot && field.shadowRoot.activeElement) field = field.shadowRoot.activeElement;
+            // Only text controls: email and number inputs expose no
+            // selection, so a value the page selected on focus cannot be told
+            // from a caret, and an editable region keeps the caret focus gave
+            // it.
+            if (typeof field.selectionStart === 'number' && field.selectionStart === field.selectionEnd) {{
+                const end = field.value.length;
+                field.setSelectionRange(end, end);
+            }}
+        }}
         return {{ landed: landed || focused, tag: el.localName, type: el.localName === 'input' ? el.type : '' }};
     }}"#
     );
-    let Some(value) = inspect(control, &js, Vec::new()).await? else {
+    let Some(value) = inspect(control, &js, vec![json!(at_end)]).await? else {
         return Ok(());
     };
     if guard && value.get("landed").and_then(Value::as_bool) == Some(false) {
@@ -813,7 +834,7 @@ async fn fill_steps(control: &mut impl FormControl, value: &str) -> Result<FormO
         return Ok(FormOutcome::warn(warning));
     }
 
-    focus_target(control, "filled", true).await?;
+    focus_target(control, "filled", true, false).await?;
     let deleted = clear_control(control, "filled", value.is_empty()).await?;
     // After a deletion there is nothing left to insert, and an empty insert is
     // not a no-op: Chrome deletes the selection of whatever has focus, which
@@ -869,7 +890,7 @@ async fn type_steps(
     } else {
         "typed into"
     };
-    focus_target(control, verb, clear || !keys_only).await?;
+    focus_target(control, verb, clear || !keys_only, !clear).await?;
     if clear {
         clear_control(control, verb, text.is_empty()).await?;
     }

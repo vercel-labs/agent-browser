@@ -27401,6 +27401,55 @@ async fn e2e_firefox_fill_empty_clears_tracked_and_delegated_inputs() {
     firefox_close(&mut state).await;
 }
 
+/// On Firefox, `type` appends to an input or textarea it focuses, also to the
+/// field a shadow host delegates focus to, and an email input, which exposes no
+/// selection, keeps its value.
+#[tokio::test]
+#[ignore = "requires FIREFOX_BIN; run serially"]
+async fn e2e_firefox_type_appends_to_focused_fields() {
+    let html = r#"<!doctype html>
+<input id="field" value="old value">
+<textarea id="area">old value</textarea>
+<x-deleg id="deleg"></x-deleg>
+<input id="mail" type="email" value="a@b.c">
+<script>
+  customElements.define('x-deleg', class extends HTMLElement {
+    constructor() {
+      super();
+      this.attachShadow({ mode: 'open', delegatesFocus: true }).innerHTML = '<input value="old value">';
+    }
+  });
+</script>"#;
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let mut state = DaemonState::new();
+    launch_firefox(&mut state, json!({})).await;
+    firefox_open(&mut state, &url).await;
+
+    for (selector, text) in [
+        ("#field", " more"),
+        ("#area", " more"),
+        ("#deleg", " more"),
+        ("#mail", "x"),
+    ] {
+        let resp = firefox_command(
+            &mut state,
+            json!({ "id": "type", "action": "type", "selector": selector, "text": text }),
+        )
+        .await;
+        assert_success(&resp);
+    }
+    assert_eq!(
+        firefox_eval(
+            &mut state,
+            "[field.value, area.value, deleg.shadowRoot.querySelector('input').value, mail.value.includes('a@b.c')]"
+        )
+        .await,
+        json!(["old value more", "old value more", "old value more", true])
+    );
+
+    firefox_close(&mut state).await;
+}
+
 async fn firefox_eval(state: &mut DaemonState, script: &str) -> Value {
     let resp = firefox_command(
         state,
@@ -40992,6 +41041,97 @@ async fn e2e_default_chrome_waits_for_a_raf_overflow_scroll_after_a_key() {
         json!(800),
         "a key press must wait for the overflow scroll it started in an animation frame: {resp}"
     );
+
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
+/// `type` appends to the current content of a field it focuses. A field that
+/// is already focused keeps the caret the agent left, and a selection made by
+/// the page's focus handler is replaced, also on email and number inputs,
+/// which expose no selection.
+#[tokio::test]
+#[ignore]
+async fn e2e_type_appends_unless_caret_or_selection_is_set() {
+    let html = r#"<!doctype html>
+<input id="field" value="old value">
+<textarea id="area">old value</textarea>
+<x-closed></x-closed>
+<input id="selects" value="old value" onfocus="this.select()">
+<input id="num" type="number" value="1" onfocus="this.select()">
+<input id="mail" type="email" value="a@b.c" onfocus="this.select()">
+<input id="focused" value="old value">
+<script>
+  customElements.define('x-closed', class extends HTMLElement {
+    constructor() {
+      super();
+      const root = this.attachShadow({ mode: 'closed' });
+      root.innerHTML = '<input aria-label="closed field" value="old value">';
+      window.closedField = root.querySelector('input');
+    }
+  });
+</script>"#;
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "launch", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "open", "action": "navigate", "url": url }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let closed = ref_named(&mut state, "closed field").await;
+    for (selector, text) in [
+        ("#field", " more"),
+        ("#area", " more"),
+        (closed.as_str(), " more"),
+        ("#selects", "new"),
+        ("#num", "3"),
+        ("#mail", "x@y.z"),
+    ] {
+        let resp = execute_command(
+            &json!({ "id": "type", "action": "type", "selector": selector, "text": text }),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+    }
+    assert_evaluate(
+        &mut state,
+        "caret",
+        "focused.focus(); focused.setSelectionRange(0, 0); true",
+        json!(true),
+    )
+    .await;
+    let resp = execute_command(
+        &json!({ "id": "type", "action": "type", "selector": "#focused", "text": "new " }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    assert_evaluate(
+        &mut state,
+        "read",
+        "[field.value, area.value, closedField.value, selects.value, num.value, mail.value, focused.value]",
+        json!([
+            "old value more",
+            "old value more",
+            "old value more",
+            "new",
+            "3",
+            "x@y.z",
+            "new old value"
+        ]),
+    )
+    .await;
 
     let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
 }
