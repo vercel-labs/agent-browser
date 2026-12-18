@@ -631,25 +631,33 @@ impl FlowRecorder {
 
     /// Note the peer address Chrome connected to for `url` so passive
     /// recordings retain network-locality evidence even for `Document`
-    /// responses that are not kept in `passive_entries`.
-    pub fn note_peer_addr(&mut self, started_at: f64, url: &str, addr: std::net::SocketAddr) {
+    /// responses that are not kept in `passive_entries`. Returns whether the
+    /// bounded peer-address table overflowed.
+    pub fn note_peer_addr(
+        &mut self,
+        request_id: Option<&str>,
+        started_at: f64,
+        url: &str,
+        addr: std::net::SocketAddr,
+    ) -> bool {
         if !(self.active() || self.passive) || self.suspended {
-            return;
+            return false;
         }
         let Ok(parsed) = url::Url::parse(url) else {
-            return;
+            return false;
         };
         let Some(url::Host::Domain(host)) = parsed.host() else {
-            return;
+            return false;
         };
         let Some(port) = parsed.port_or_known_default() else {
-            return;
+            return false;
         };
-        let Some(seq) = self
-            .window_seq(started_at)
+        let Some(seq) = request_id
+            .and_then(|id| self.request_tags.get(id).copied())
+            .or_else(|| self.window_seq(started_at))
             .or_else(|| self.commands.last().map(|(s, _)| *s))
         else {
-            return;
+            return false;
         };
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         if self
@@ -657,11 +665,13 @@ impl FlowRecorder {
             .iter()
             .any(|(s, h, p, a)| *s == seq && *p == port && *a == addr && h == &host)
         {
-            return;
+            return false;
         }
-        if self.peer_addrs.len() < MAX_UNKEPT_WRITES {
-            self.peer_addrs.push((seq, host, port, addr));
+        if self.peer_addrs.len() >= MAX_UNKEPT_WRITES {
+            return true;
         }
+        self.peer_addrs.push((seq, host, port, addr));
+        false
     }
 
     /// The start host of a save, when named by a domain, its port, and the

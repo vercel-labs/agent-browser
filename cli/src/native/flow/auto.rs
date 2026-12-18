@@ -34,9 +34,10 @@ pub struct AutoInput<'a> {
     pub login_wall: bool,
     /// `AGENT_BROWSER_FLOW_AUTO=read`: a flow that writes is not saved.
     pub read_only: bool,
-    /// Validated local-network reach entries for DNS hosts observed during the
-    /// recording, matching manual `flow save`.
-    pub local_names: &'a [(String, super::net::Reach)],
+    /// Validated local-network reach entries per candidate start step `from`,
+    /// so a narrower range's local reach never authorizes a wider range that
+    /// carried public peers.
+    pub candidate_local_names: &'a std::collections::HashMap<u64, Vec<(String, super::net::Reach)>>,
 }
 
 /// Candidate start steps (`last` and, when distinct, `first` navigation) that
@@ -138,7 +139,11 @@ fn build_from(input: &AutoInput<'_>, from: u64) -> Option<Flow> {
         output: None,
         created_at: input.created_at.clone(),
         login_wall: input.login_wall,
-        local_names: input.local_names,
+        local_names: input
+            .candidate_local_names
+            .get(&from)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
     })
     .ok()?;
     // A typed value that reached no saved request fills nothing, so a run
@@ -489,13 +494,14 @@ mod tests {
         }
 
         fn save(&self) -> Option<(String, PathBuf)> {
+            let empty = std::collections::HashMap::new();
             auto_save(AutoInput {
                 recorder: &self.recorder,
                 entries: &self.entries,
                 created_at: "2026-12-12T00:00:00Z".to_string(),
                 login_wall: false,
                 read_only: false,
-                local_names: &[],
+                candidate_local_names: &empty,
             })
         }
     }
@@ -633,13 +639,14 @@ mod tests {
             r#"{"q":"Kettle"}"#,
             r#"{"rows":[{"id":1,"name":"Kettle"}]}"#,
         ));
+        let empty = std::collections::HashMap::new();
         let input = AutoInput {
             recorder: &s.recorder,
             entries: &s.entries,
             created_at: "2026-12-12T00:00:00Z".to_string(),
             login_wall: false,
             read_only: true,
-            local_names: &[],
+            candidate_local_names: &empty,
         };
         assert!(auto_save(input).is_none());
         assert!(!dir.path().join("shop.test").exists());

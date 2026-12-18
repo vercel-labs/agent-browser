@@ -3758,12 +3758,14 @@ impl DaemonState {
                                         response.get("url").and_then(|v| v.as_str()),
                                         response_remote_addr(response),
                                     ) {
-                                        let wall_time = event
-                                            .params
-                                            .get("wallTime")
-                                            .and_then(|v| v.as_f64())
-                                            .unwrap_or(0.0);
-                                        self.flow.note_peer_addr(wall_time, url, addr);
+                                        if self.flow.note_peer_addr(
+                                            Some(request_id),
+                                            0.0,
+                                            url,
+                                            addr,
+                                        ) {
+                                            self.passive_overflow = true;
+                                        }
                                     }
                                 }
                                 if self.request_tracking {
@@ -18976,25 +18978,26 @@ async fn auto_compile_flow(state: &mut DaemonState) -> Option<String> {
     if !policy_allows || !confirmation_free {
         return None;
     }
-    // Preserve recorded network reach for DNS names resolving to loopback or
-    // private addresses, refusing to silently save an unclassified public flow
-    // when locality cannot be confirmed.
-    let mut local_names = Vec::new();
-    let mut checked_hosts: Vec<(String, u16)> = Vec::new();
+    // Preserve recorded network reach independently for each candidate range
+    // (never reusing a narrower range's local reach for a wider range that
+    // carried public peers), and refuse to save when any candidate's locality
+    // is unconfirmed or mixed.
+    let mut candidate_local_names: HashMap<u64, Vec<(String, super::flow::Reach)>> = HashMap::new();
     for from in super::flow::auto_candidate_starts(&state.flow) {
         if let Some((host, port, addrs)) =
             state
                 .flow
                 .start_host_addresses(Some(from), None, &state.passive_entries)
         {
-            if checked_hosts.iter().any(|(h, p)| h == &host && *p == port) {
-                continue;
-            }
-            checked_hosts.push((host.clone(), port));
             let reach = super::flow::recorded_local_host(&host, port, &addrs).await;
             match auto_classify_reach(&addrs, reach) {
                 AutoReachDecision::Public => {}
-                AutoReachDecision::Local(r) => local_names.push((host, r)),
+                AutoReachDecision::Local(r) => {
+                    candidate_local_names
+                        .entry(from)
+                        .or_default()
+                        .push((host, r));
+                }
                 AutoReachDecision::Refuse => return None,
             }
         }
@@ -19005,7 +19008,7 @@ async fn auto_compile_flow(state: &mut DaemonState) -> Option<String> {
         created_at: chrono::Utc::now().to_rfc3339(),
         login_wall: false,
         read_only: mode.read_only(),
-        local_names: &local_names,
+        candidate_local_names: &candidate_local_names,
     })?;
     Some(name)
 }
@@ -45966,9 +45969,9 @@ mod passive_flow_tests {
         let (_guard, flows) = watch_flows();
         let mut state = ready_passive_session();
         let private_addr: std::net::SocketAddr = "10.0.0.5:443".parse().unwrap();
-        state
+        assert!(!state
             .flow
-            .note_peer_addr(0.0, "https://shop.test/table/", private_addr);
+            .note_peer_addr(None, 0.0, "https://shop.test/table/", private_addr));
         let (host, port, addrs) = state
             .flow
             .start_host_addresses(Some(1), None, &state.passive_entries)
@@ -46000,20 +46003,116 @@ mod passive_flow_tests {
         assert!(auto_compile_flow(&mut state).await.is_none());
         assert!(files_under(flows.path()).is_empty());
 
-        // Validated local reach passed into `auto_save` is persisted on disk.
-        let local_names = vec![("shop.test".to_string(), crate::native::flow::Reach::Local)];
+        // Validated local reach passed per-candidate into `auto_save` is
+        // persisted on disk for that candidate only.
+        let mut candidate_local_names = HashMap::new();
+        candidate_local_names.insert(
+            1,
+            vec![("shop.test".to_string(), crate::native::flow::Reach::Local)],
+        );
         let (name, path) = crate::native::flow::auto_save(crate::native::flow::AutoInput {
             recorder: &state.flow,
             entries: &state.passive_entries,
             created_at: "2026-12-18T00:00:00Z".to_string(),
             login_wall: false,
             read_only: false,
-            local_names: &local_names,
+            candidate_local_names: &candidate_local_names,
         })
         .expect("local flow saves with its recorded reach");
         assert_eq!(name, "table-rows");
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(saved["reach"], "local");
+    }
+
+    #[tokio::test]
+    async fn a_later_local_navigation_never_authorizes_an_earlier_public_candidate() {
+        let (_guard, flows) = watch_flows();
+        let mut state = ready_passive_session();
+        // Earlier parameterized JSON traffic hit a public IP.
+        let public_addr: std::net::SocketAddr = "93.184.216.34:443".parse().unwrap();
+        state.passive_entries[0].remote_addr = Some(public_addr);
+        // A later navigation to the same host:port resolves to loopback.
+        let nav2 = state
+            .flow
+            .begin(
+                "navigate",
+                &json!({ "action": "navigate", "url": "https://shop.test/local" }),
+                &RefMap::new(),
+                None,
+                None,
+                0,
+            )
+            .expect("second navigation");
+        state.flow.end(
+            nav2,
+            true,
+            Some("https://shop.test/local".to_string()),
+            None,
+            None,
+        );
+        let loopback_addr: std::net::SocketAddr = "127.0.0.1:443".parse().unwrap();
+        assert!(!state
+            .flow
+            .note_peer_addr(None, 0.0, "https://shop.test/local", loopback_addr));
+
+        let candidates = crate::native::flow::auto_candidate_starts(&state.flow);
+        assert_eq!(candidates, vec![nav2, 1]);
+
+        let (_, _, narrow_addrs) = state
+            .flow
+            .start_host_addresses(Some(nav2), None, &state.passive_entries)
+            .unwrap();
+        let (_, _, wide_addrs) = state
+            .flow
+            .start_host_addresses(Some(1), None, &state.passive_entries)
+            .unwrap();
+        assert_eq!(narrow_addrs, vec![loopback_addr]);
+        assert!(wide_addrs.contains(&public_addr) && wide_addrs.contains(&loopback_addr));
+
+        // Even if DNS currently resolves `shop.test` to loopback, the wider
+        // range's mixed public+loopback peers classify as Unconfirmed -> Refuse.
+        let resolved = vec!["127.0.0.1".parse().unwrap()];
+        let narrow_reach =
+            crate::native::flow::net::recorded_reach_of("shop.test", 443, &narrow_addrs, &resolved);
+        let wide_reach =
+            crate::native::flow::net::recorded_reach_of("shop.test", 443, &wide_addrs, &resolved);
+        assert_eq!(
+            auto_classify_reach(&narrow_addrs, narrow_reach),
+            AutoReachDecision::Local(crate::native::flow::Reach::Loopback)
+        );
+        assert_eq!(
+            auto_classify_reach(&wide_addrs, wide_reach),
+            AutoReachDecision::Refuse
+        );
+
+        // Passing only `nav2`'s local reach never attaches `loopback` to the
+        // wider candidate (`from = 1`) when `auto_save` selects `from = 1`.
+        let mut only_narrow = HashMap::new();
+        only_narrow.insert(
+            nav2,
+            vec![(
+                "shop.test".to_string(),
+                crate::native::flow::Reach::Loopback,
+            )],
+        );
+        let (_name, path) = crate::native::flow::auto_save(crate::native::flow::AutoInput {
+            recorder: &state.flow,
+            entries: &state.passive_entries,
+            created_at: "2026-12-18T00:00:00Z".to_string(),
+            login_wall: false,
+            read_only: false,
+            candidate_local_names: &only_narrow,
+        })
+        .unwrap();
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert!(
+            saved.get("reach").is_none() || saved["reach"].is_null(),
+            "wider candidate must not inherit narrower candidate's loopback reach: {saved}"
+        );
+
+        // And `auto_compile_flow` refuses saving the rebound session outright.
+        assert!(auto_compile_flow(&mut state).await.is_none());
+        let _ = flows;
     }
 
     #[tokio::test]
