@@ -208,6 +208,253 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
+/// A parsed origin pattern key from a policy's `origins` map.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OriginPattern {
+    raw: String,
+    kind: OriginKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OriginKind {
+    Any,
+    File,
+    Scheme {
+        scheme: String,
+        host: HostPattern,
+        port: PortPattern,
+    },
+    Host {
+        host: HostPattern,
+        port: PortPattern,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HostPattern {
+    Any,
+    Suffix(String),
+    Exact(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortPattern {
+    Any,
+    Default,
+    Exact(u16),
+}
+
+impl OriginPattern {
+    /// Parses an origin pattern, rejecting paths, queries, fragments, credentials, and malformed hosts or ports.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        if raw.is_empty() || raw.chars().any(char::is_whitespace) {
+            return Err("origin pattern is empty or contains whitespace".to_string());
+        }
+        if raw == "*" {
+            return Ok(Self {
+                raw: raw.to_string(),
+                kind: OriginKind::Any,
+            });
+        }
+        if raw.eq_ignore_ascii_case("file://") {
+            return Ok(Self {
+                raw: raw.to_string(),
+                kind: OriginKind::File,
+            });
+        }
+        let kind = match raw.split_once("://") {
+            Some((scheme, rest)) => {
+                if !valid_scheme(scheme) {
+                    return Err(format!("invalid scheme '{}'", scheme));
+                }
+                if scheme.eq_ignore_ascii_case("file") {
+                    return Err("file:// origin pattern must not carry a host or port".to_string());
+                }
+                let (host, port) = split_authority(rest)?;
+                let port = port.map_or(Ok(PortPattern::Default), parse_port_pattern)?;
+                OriginKind::Scheme {
+                    scheme: scheme.to_ascii_lowercase(),
+                    host: parse_host_pattern(host)?,
+                    port,
+                }
+            }
+            None => {
+                let (host, port) = split_authority(raw)?;
+                let port = port.map_or(Ok(PortPattern::Any), parse_port_pattern)?;
+                OriginKind::Host {
+                    host: parse_host_pattern(host)?,
+                    port,
+                }
+            }
+        };
+        Ok(Self {
+            raw: raw.to_string(),
+            kind,
+        })
+    }
+
+    /// Whether `origin` matches this pattern, with default ports normalized.
+    pub fn matches_origin(&self, origin: &str) -> bool {
+        let Some(parsed) = parse_origin(origin) else {
+            return false;
+        };
+        match (&self.kind, parsed) {
+            (OriginKind::Any, _) => true,
+            (OriginKind::File, None) => true,
+            (OriginKind::Scheme { scheme, host, port }, Some((os, oh, op))) => {
+                os == *scheme
+                    && host_matches(host, &oh)
+                    && match *port {
+                        PortPattern::Any => true,
+                        PortPattern::Default => op.is_none(),
+                        PortPattern::Exact(p) => normalize_port(scheme, Some(p)) == op,
+                    }
+            }
+            (OriginKind::Host { host, port }, Some((os, oh, op))) => {
+                host_matches(host, &oh)
+                    && match *port {
+                        PortPattern::Any | PortPattern::Default => true,
+                        PortPattern::Exact(p) => {
+                            op == Some(p) || (op.is_none() && default_port(&os) == Some(p))
+                        }
+                    }
+            }
+            _ => false,
+        }
+    }
+
+    /// The pattern text as it appeared in the policy file.
+    pub fn raw(&self) -> &str {
+        &self.raw
+    }
+}
+
+fn valid_scheme(s: &str) -> bool {
+    let mut c = s.chars();
+    c.next().is_some_and(|ch| ch.is_ascii_alphabetic())
+        && c.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+}
+
+fn split_authority(authority: &str) -> Result<(&str, Option<&str>), String> {
+    if authority.is_empty() || authority.contains(['/', '?', '#', '@']) {
+        return Err("origin pattern must be scheme://host[:port] or host[:port] without path/query/credentials".to_string());
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, after) = rest.split_once(']').ok_or("unterminated IPv6 address")?;
+        let port = if after.is_empty() {
+            None
+        } else {
+            let p = after
+                .strip_prefix(':')
+                .filter(|p| !p.is_empty())
+                .ok_or("invalid IPv6 port")?;
+            Some(p)
+        };
+        return Ok((&authority[..host.len() + 2], port));
+    }
+    if authority.matches(':').count() > 1 {
+        return Err("IPv6 addresses must be bracketed".to_string());
+    }
+    match authority.split_once(':') {
+        Some((h, p)) if !h.is_empty() && !p.is_empty() => Ok((h, Some(p))),
+        Some(_) => Err("origin pattern has an empty host or port".to_string()),
+        None => Ok((authority, None)),
+    }
+}
+
+fn parse_host_pattern(host: &str) -> Result<HostPattern, String> {
+    if host == "*" {
+        return Ok(HostPattern::Any);
+    }
+    if let Some(suffix) = host.strip_prefix("*.") {
+        if suffix.is_empty()
+            || suffix.contains('*')
+            || suffix.starts_with('.')
+            || suffix.ends_with('.')
+        {
+            return Err(format!("invalid wildcard host '{}'", host));
+        }
+        return match url::Host::parse(suffix) {
+            Ok(url::Host::Domain(d))
+                if !d.is_empty()
+                    && !d.contains('*')
+                    && !d.starts_with('.')
+                    && !d.ends_with('.') =>
+            {
+                Ok(HostPattern::Suffix(d))
+            }
+            _ => Err(format!("wildcard host '{}' must name a domain", host)),
+        };
+    }
+    if host.contains('*') {
+        return Err(format!("malformed wildcard in host '{}'", host));
+    }
+    url::Host::parse(host)
+        .map(|h| HostPattern::Exact(h.to_string()))
+        .map_err(|_| format!("invalid host '{}'", host))
+}
+
+fn parse_port_pattern(port: &str) -> Result<PortPattern, String> {
+    if port == "*" {
+        return Ok(PortPattern::Any);
+    }
+    if !port.chars().all(|c| c.is_ascii_digit()) {
+        return Err(format!("invalid port '{}'", port));
+    }
+    port.parse::<u16>()
+        .map(PortPattern::Exact)
+        .map_err(|_| format!("invalid port '{}'", port))
+}
+
+fn default_port(scheme: &str) -> Option<u16> {
+    match scheme {
+        "http" | "ws" => Some(80),
+        "https" | "wss" => Some(443),
+        "ftp" => Some(21),
+        _ => None,
+    }
+}
+
+fn normalize_port(scheme: &str, port: Option<u16>) -> Option<u16> {
+    port.filter(|&p| default_port(scheme) != Some(p))
+}
+
+fn parse_origin(origin: &str) -> Option<Option<(String, String, Option<u16>)>> {
+    if origin.is_empty()
+        || origin.eq_ignore_ascii_case("null")
+        || origin.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    if origin.eq_ignore_ascii_case("file://") {
+        return Some(None);
+    }
+    let (scheme, rest) = origin.split_once("://")?;
+    if !valid_scheme(scheme) || scheme.eq_ignore_ascii_case("file") {
+        return None;
+    }
+    let (host, port) = split_authority(rest).ok()?;
+    if host.contains('*') {
+        return None;
+    }
+    let host = url::Host::parse(host).ok()?.to_string();
+    let port = match port {
+        Some(p) if p.chars().all(|c| c.is_ascii_digit()) => Some(p.parse::<u16>().ok()?),
+        Some(_) => return None,
+        None => None,
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    Some(Some((scheme.clone(), host, normalize_port(&scheme, port))))
+}
+
+fn host_matches(pattern: &HostPattern, host: &str) -> bool {
+    match pattern {
+        HostPattern::Any => true,
+        HostPattern::Exact(e) => host == e,
+        HostPattern::Suffix(s) => host == s || host.ends_with(&format!(".{}", s)),
+    }
+}
+
 /// Policy configuration loaded from a JSON file.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -993,6 +1240,44 @@ mod tests {
             let loaded = ActionPolicy::from_path(path_str);
             assert!(matches!(loaded.check("click"), PolicyResult::Deny(_)));
             assert_eq!(loaded.check("close"), PolicyResult::Allow);
+        }
+    }
+
+    #[test]
+    fn origin_pattern_parsing_and_matching() {
+        assert!(OriginPattern::parse("https://*.example.com")
+            .unwrap()
+            .matches_origin("https://pay.example.com:443"));
+        assert!(OriginPattern::parse("https://*.example.com")
+            .unwrap()
+            .matches_origin("https://example.com"));
+        assert!(!OriginPattern::parse("https://*.example.com")
+            .unwrap()
+            .matches_origin("https://evil-example.com"));
+        assert!(OriginPattern::parse("http://[::ffff:192.0.2.1]:8080")
+            .unwrap()
+            .matches_origin("http://[::ffff:c000:201]:8080"));
+        assert!(OriginPattern::parse("https://pay.example.com:*")
+            .unwrap()
+            .matches_origin("https://pay.example.com:8443"));
+        assert!(OriginPattern::parse("FILE://")
+            .unwrap()
+            .matches_origin("file://"));
+        assert!(!OriginPattern::parse("*").unwrap().matches_origin("null"));
+        for bad in [
+            "",
+            "https://a.com/p",
+            "https://u@a.com",
+            "https://a.com:abc",
+            "https://*.127.0.0.1",
+            "https://a*.com",
+            "https://*.%2eexample.test",
+            "file://host:443",
+        ] {
+            assert!(
+                OriginPattern::parse(bad).is_err(),
+                "expected error for {bad}"
+            );
         }
     }
 }
