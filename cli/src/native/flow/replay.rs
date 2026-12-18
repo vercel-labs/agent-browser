@@ -823,8 +823,28 @@ const REPLAY_WAIT: Duration = Duration::from_secs(20);
 const REPLAY_REQUEST_APPEAR: Duration = Duration::from_secs(2);
 
 /// The replay tier over a browser. The recording runs at most once per run;
-/// every request that falls back to it reads from that capture.
+/// every request that falls back to it reads from that capture. Its answer is
+/// judged against the session it ran in, writes and reads alike: a denial in a
+/// browser this run launched is not the user's expired login.
 pub async fn send(
+    flow: &Flow,
+    params: &[(String, String)],
+    browser: &mut dyn Browser,
+    run: &mut Option<ReplayRun>,
+    req: &PreparedRequest,
+    ctx: &SendCtx<'_>,
+    run_deadline: Instant,
+) -> TierResult {
+    let result = replay_tier(flow, params, &mut *browser, run, req, ctx, run_deadline).await;
+    require_session(
+        result,
+        SessionKind::Cdp,
+        browser.launch_identity(),
+        browser.launched_by_run(),
+    )
+}
+
+async fn replay_tier(
     flow: &Flow,
     params: &[(String, String)],
     browser: &mut dyn Browser,
@@ -922,6 +942,38 @@ fn may_settle(e: &HarEntry, policy: &HostPolicy) -> bool {
     }
 }
 
+/// Whether a replayed command can trigger a navigation or form submit whose
+/// network request may only reach CDP after the command itself returns.
+fn may_submit_or_navigate(cmd: &Value) -> bool {
+    let action = cmd["action"].as_str().unwrap_or("");
+    let effective = match action {
+        "getbyrole" | "getbytext" | "getbylabel" | "getbyplaceholder" | "getbyalttext"
+        | "getbytitle" | "getbytestid" | "nth" => cmd["subaction"].as_str().unwrap_or("click"),
+        _ => action,
+    };
+    if effective == "type" {
+        return cmd["text"]
+            .as_str()
+            .is_some_and(|t| t.contains('\n') || t.contains('\r'));
+    }
+    matches!(
+        effective,
+        "click"
+            | "dblclick"
+            | "tap"
+            | "press"
+            | "keyboard"
+            | "submit"
+            | "dispatch"
+            | "navigate"
+            | "back"
+            | "forward"
+            | "reload"
+            | "tab_new"
+            | "tab_switch"
+    )
+}
+
 /// Run the recorded commands once and capture the requests they send.
 /// `Err(Ok(reason))` means the replay cannot run at all, `Err(Err(reason))`
 /// that it could not start.
@@ -941,7 +993,7 @@ pub(super) async fn capture(
         Ok(c) => c,
         Err(reason) => return Err(Ok(reason)),
     };
-    if let Err(reason) = check_write_targets(flow, &commands) {
+    if let Err(reason) = check_replay_commands(flow, &commands, None) {
         return Err(Ok(reason));
     }
     browser.ensure_browser().await.map_err(Err)?;
@@ -996,15 +1048,17 @@ pub(super) async fn capture(
         // cookie the page keeps), so wait for the requests the recording says
         // this command sent to show up, then for every first-party request it
         // started to finish.
-        let recorded = steps
-            .get(i)
-            .and_then(|step| *step)
+        let step_entry = steps.get(i).and_then(|step| *step);
+        let has_recorded_write =
+            step_entry.is_some_and(|(step_num, _)| flow.writes.iter().any(|w| w.step == step_num));
+        let recorded = step_entry
             .map(|(_, step)| step.requests.as_slice())
             .unwrap_or_default();
         let expected: Vec<&Request> = recorded
             .iter()
             .filter(|r| policy.allows_url(&r.url) && !is_telemetry(&r.url))
             .collect();
+        let may_start_request = has_recorded_write || may_submit_or_navigate(&c);
         let appear_by = (Instant::now() + REPLAY_REQUEST_APPEAR).min(deadline);
         let mut quiet = 0u32;
         loop {
@@ -1020,8 +1074,12 @@ pub(super) async fn capture(
             let waiting = !appeared && Instant::now() < appear_by;
             quiet = if !waiting && settled { quiet + 1 } else { 0 };
             // The second poll gives the page's handler time to run with the
-            // answers before the next command touches it.
-            if quiet >= 2 || Instant::now() >= deadline {
+            // answers before the next command touches it. A quiet command (such
+            // as a fill) that started no request of its own, expects none, has
+            // no recorded write on its step, and cannot submit or navigate has
+            // no late request or answer to wait on, so it goes on at once.
+            let idle = own.is_empty() && expected.is_empty() && !may_start_request;
+            if quiet >= 2 || idle || Instant::now() >= deadline {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1413,12 +1471,61 @@ mod tests {
             .starts_with("ambiguous element on step 2,"));
     }
 
+    struct ScheduledEntry {
+        /// 1-based command index that triggers this entry.
+        after_command: usize,
+        /// Number of post-command polls during which the entry has not yet
+        /// reached the capture buffer (models CDP event arrival after `run`).
+        delay_polls: usize,
+        /// Number of polls after appearing during which the entry is still in
+        /// flight (`loading_finished_timestamp == None`).
+        in_flight_polls: usize,
+        entry: HarEntry,
+    }
+
     /// Records what a replay asks of the browser.
     #[derive(Default)]
     struct Spy {
         launches: Arc<AtomicUsize>,
         captures: Arc<AtomicUsize>,
         commands: Arc<Mutex<Vec<Value>>>,
+        /// Every look at the capture, the per-command settle polls included.
+        probes: Arc<AtomicUsize>,
+        /// What the capture holds, keyed by which command produces each entry
+        /// and how many polls later it appears and finishes.
+        entries: Vec<ScheduledEntry>,
+        ran: usize,
+        polls_since_run: usize,
+        /// Whether every entry scheduled up through the latest command had
+        /// appeared and finished by the time `tab_url()` ran after that command.
+        tab_url_settled: Vec<bool>,
+    }
+
+    impl Spy {
+        /// A spy whose capture holds `entries`, one becoming visible right
+        /// after each command runs.
+        fn holding(entries: Vec<HarEntry>) -> Self {
+            Spy {
+                entries: entries
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, entry)| ScheduledEntry {
+                        after_command: i + 1,
+                        delay_polls: 0,
+                        in_flight_polls: 0,
+                        entry,
+                    })
+                    .collect(),
+                ..Spy::default()
+            }
+        }
+
+        fn scheduled(entries: Vec<ScheduledEntry>) -> Self {
+            Spy {
+                entries,
+                ..Spy::default()
+            }
+        }
     }
 
     #[async_trait::async_trait]
@@ -1432,6 +1539,15 @@ mod tests {
         }
 
         async fn tab_url(&mut self) -> Option<String> {
+            let all_settled = self
+                .entries
+                .iter()
+                .filter(|e| e.after_command <= self.ran)
+                .all(|e| {
+                    e.after_command < self.ran
+                        || self.polls_since_run > e.delay_polls + e.in_flight_polls
+                });
+            self.tab_url_settled.push(all_settled);
             None
         }
 
@@ -1451,11 +1567,39 @@ mod tests {
 
         async fn run(&mut self, cmd: &Value) -> Value {
             self.commands.lock().unwrap().push(cmd.clone());
+            self.ran += 1;
+            self.polls_since_run = 0;
             json!({ "success": true })
         }
 
-        async fn captured_since(&mut self, _: usize) -> Vec<HarEntry> {
-            Vec::new()
+        async fn captured_since(&mut self, mark: usize) -> Vec<HarEntry> {
+            self.probes.fetch_add(1, Ordering::SeqCst);
+            let poll_idx = self.polls_since_run;
+            if self.ran > 0 {
+                self.polls_since_run += 1;
+            }
+            let visible: Vec<HarEntry> = self
+                .entries
+                .iter()
+                .filter_map(|scheduled| {
+                    if scheduled.after_command > self.ran {
+                        return None;
+                    }
+                    if scheduled.after_command < self.ran {
+                        return Some(scheduled.entry.clone());
+                    }
+                    if poll_idx < scheduled.delay_polls {
+                        return None;
+                    }
+                    let mut entry = scheduled.entry.clone();
+                    if poll_idx < scheduled.delay_polls + scheduled.in_flight_polls {
+                        entry.loading_finished_timestamp = None;
+                    }
+                    Some(entry)
+                })
+                .collect();
+            let start = mark.min(visible.len());
+            visible[start..].to_vec()
         }
 
         async fn end_capture(&mut self) {}
@@ -1497,6 +1641,258 @@ mod tests {
             browser.commands.lock().unwrap().is_empty(),
             "no command sent"
         );
+    }
+
+    fn captured(url: &str, resource_type: &str, mime: &str) -> HarEntry {
+        HarEntry {
+            url: url.to_string(),
+            method: "GET".to_string(),
+            resource_type: resource_type.to_string(),
+            mime_type: mime.to_string(),
+            status: Some(200),
+            loading_finished_timestamp: Some(1.0),
+            ..HarEntry::default()
+        }
+    }
+
+    async fn replay_of(flow: &Flow, browser: &mut Spy) -> Result<ReplayRun, String> {
+        let wanted: &[&PreparedRequest] = &[];
+        let outcome = capture(
+            flow,
+            &[],
+            browser,
+            wanted,
+            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(30),
+        )
+        .await;
+        match outcome {
+            Ok(run) => Ok(run),
+            Err(_) => Err("the replay did not start".to_string()),
+        }
+    }
+
+    /// A navigate and a fill that the recording says send nothing.
+    fn quiet_steps() -> Flow {
+        flow(
+            json!([]),
+            json!([
+                open(),
+                { "seq": 2, "command": { "action": "fill", "selector": "#q", "value": "kettle" } },
+            ]),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_command_that_sends_nothing_does_not_take_a_second_poll() {
+        // The navigate sends a document and takes the deferred poll that lets
+        // its handler run; the fill sends nothing, so it goes on after one.
+        let mut browser = Spy::holding(vec![captured("https://a.test/", "Document", "text/html")]);
+        let run = replay_of(&quiet_steps(), &mut browser)
+            .await
+            .expect("the replay runs");
+        assert_eq!(run.entries.len(), 1);
+        assert_eq!(
+            browser.probes.load(Ordering::SeqCst),
+            7,
+            "the navigate's probe plus two polls, the fill's probe plus one, and the run's two answer reads"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_command_that_sends_a_request_still_takes_the_second_poll() {
+        // The recording expects nothing from the fill either, but the page
+        // sent a request, so the next command waits for its handler.
+        let mut browser = Spy::holding(vec![
+            captured("https://a.test/", "Document", "text/html"),
+            captured("https://a.test/beacon", "XHR", "application/json"),
+        ]);
+        let run = replay_of(&quiet_steps(), &mut browser)
+            .await
+            .expect("the replay runs");
+        assert_eq!(run.entries.len(), 2);
+        assert_eq!(
+            browser.probes.load(Ordering::SeqCst),
+            8,
+            "one more poll than a fill that sends nothing: the deferred one"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_click_catches_a_late_request_and_waits_for_it_to_settle() {
+        // Plain-HTML link clicks and form submits have no kept JSON in
+        // `step.requests`, and their request can reach CDP one poll after
+        // `click` returns. The deferred poll catches it and waits for it to
+        // finish before checking `tab_url()`.
+        let steps = flow(
+            json!([]),
+            json!([
+                open(),
+                { "seq": 2, "command": { "action": "click", "selector": "#next" } },
+            ]),
+        );
+        let mut browser = Spy::scheduled(vec![
+            ScheduledEntry {
+                after_command: 1,
+                delay_polls: 0,
+                in_flight_polls: 0,
+                entry: captured("https://a.test/", "Document", "text/html"),
+            },
+            ScheduledEntry {
+                after_command: 2,
+                delay_polls: 1,
+                in_flight_polls: 1,
+                entry: captured("https://a.test/next", "Document", "text/html"),
+            },
+        ]);
+        let run = replay_of(&steps, &mut browser)
+            .await
+            .expect("the replay runs");
+        assert_eq!(run.entries.len(), 2);
+        assert_eq!(
+            browser.tab_url_settled,
+            vec![true, true],
+            "tab_url ran only after the late document request appeared and finished"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_semantic_locator_click_keeps_the_deferred_poll() {
+        let steps = flow(
+            json!([]),
+            json!([
+                open(),
+                {
+                    "seq": 2,
+                    "command": {
+                        "action": "getbyrole",
+                        "role": "button",
+                        "name": "Submit",
+                        "subaction": "click"
+                    }
+                },
+            ]),
+        );
+        let mut browser = Spy::scheduled(vec![
+            ScheduledEntry {
+                after_command: 1,
+                delay_polls: 0,
+                in_flight_polls: 0,
+                entry: captured("https://a.test/", "Document", "text/html"),
+            },
+            ScheduledEntry {
+                after_command: 2,
+                delay_polls: 1,
+                in_flight_polls: 1,
+                entry: captured("https://a.test/submit", "Document", "text/html"),
+            },
+        ]);
+        let run = replay_of(&steps, &mut browser)
+            .await
+            .expect("the replay runs");
+        assert_eq!(run.entries.len(), 2);
+        assert_eq!(browser.tab_url_settled, vec![true, true]);
+    }
+
+    #[tokio::test]
+    async fn a_semantic_locator_with_omitted_subaction_defaults_to_click_and_keeps_the_poll() {
+        let steps = flow(
+            json!([]),
+            json!([
+                open(),
+                {
+                    "seq": 2,
+                    "command": {
+                        "action": "getbyrole",
+                        "role": "button",
+                        "name": "Submit"
+                    }
+                },
+            ]),
+        );
+        let mut browser = Spy::scheduled(vec![
+            ScheduledEntry {
+                after_command: 1,
+                delay_polls: 0,
+                in_flight_polls: 0,
+                entry: captured("https://a.test/", "Document", "text/html"),
+            },
+            ScheduledEntry {
+                after_command: 2,
+                delay_polls: 1,
+                in_flight_polls: 1,
+                entry: captured("https://a.test/submit", "Document", "text/html"),
+            },
+        ]);
+        let run = replay_of(&steps, &mut browser)
+            .await
+            .expect("the replay runs");
+        assert_eq!(run.entries.len(), 2);
+        assert_eq!(browser.tab_url_settled, vec![true, true]);
+    }
+
+    #[tokio::test]
+    async fn a_type_with_newline_keeps_the_deferred_poll() {
+        let steps = flow(
+            json!([]),
+            json!([
+                open(),
+                { "seq": 2, "command": { "action": "type", "selector": "#q", "text": "kettle\n" } },
+            ]),
+        );
+        let mut browser = Spy::scheduled(vec![
+            ScheduledEntry {
+                after_command: 1,
+                delay_polls: 0,
+                in_flight_polls: 0,
+                entry: captured("https://a.test/", "Document", "text/html"),
+            },
+            ScheduledEntry {
+                after_command: 2,
+                delay_polls: 1,
+                in_flight_polls: 1,
+                entry: captured("https://a.test/search", "Document", "text/html"),
+            },
+        ]);
+        let run = replay_of(&steps, &mut browser)
+            .await
+            .expect("the replay runs");
+        assert_eq!(run.entries.len(), 2);
+        assert_eq!(browser.tab_url_settled, vec![true, true]);
+    }
+
+    #[tokio::test]
+    async fn a_step_with_a_recorded_write_catches_a_late_request() {
+        // Even a non-navigating action such as `fill` keeps the deferred poll
+        // when `flow.writes` records an unkept write on that step.
+        let steps = flow(
+            delete_write(2),
+            json!([
+                open(),
+                { "seq": 2, "command": { "action": "fill", "selector": "#q", "value": "kettle" } },
+            ]),
+        );
+        let mut post_entry = captured("https://a.test/items/1", "XHR", "application/json");
+        post_entry.method = "POST".to_string();
+        let mut browser = Spy::scheduled(vec![
+            ScheduledEntry {
+                after_command: 1,
+                delay_polls: 0,
+                in_flight_polls: 0,
+                entry: captured("https://a.test/", "Document", "text/html"),
+            },
+            ScheduledEntry {
+                after_command: 2,
+                delay_polls: 1,
+                in_flight_polls: 1,
+                entry: post_entry,
+            },
+        ]);
+        let run = replay_of(&steps, &mut browser)
+            .await
+            .expect("the replay runs");
+        assert_eq!(run.entries.len(), 2);
+        assert_eq!(browser.tab_url_settled, vec![true, true]);
     }
 
     #[test]
