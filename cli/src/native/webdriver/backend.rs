@@ -210,7 +210,7 @@ pub(super) enum ClassicPinState {
 
 /// Browser commands backed by a WebDriver session.
 pub struct WebDriverSession {
-    pub(super) client: WebDriverClient,
+    pub(crate) client: WebDriverClient,
     owned_driver: Option<OwnedDriver>,
     /// Durable ids of the elements snapshots have seen, which refs record as their node id.
     pub(super) elements: HashMap<ElementHandle, i64>,
@@ -529,7 +529,7 @@ impl WebDriverSession {
     }
 
     /// The element behind a durable id, or `None` once its handle was pruned.
-    pub(super) fn element_for_id(&self, id: i64) -> Option<&ElementHandle> {
+    pub(crate) fn element_for_id(&self, id: i64) -> Option<&ElementHandle> {
         self.handles
             .get(&id)
             .map(|entry| &entry.handle)
@@ -614,9 +614,14 @@ impl WebDriverSession {
         self.resolve(ref_map, selector).await
     }
 
+    /// The frames the caller selected, which every element lookup and action starts from.
+    pub(crate) fn active_frames(&self) -> &[String] {
+        &self.active_frames
+    }
+
     /// Enters `frames`, clearing `active_frames` when entering the caller's own frame chain fails
     /// (since `Self::enter` has already reset the driver to top level or marked it dead).
-    async fn enter_frame(&mut self, frames: &[String]) -> Result<(), String> {
+    pub(crate) async fn enter_frame(&mut self, frames: &[String]) -> Result<(), String> {
         let result = Self::enter(&self.client, frames).await;
         if frames == self.active_frames.as_slice() {
             match result {
@@ -629,7 +634,7 @@ impl WebDriverSession {
 
     /// Switches the session back to the caller's frame chain after an action ran in an element's
     /// frame. A chain the driver can no longer enter is forgotten, so later work does not build on it.
-    async fn restore_frames(&mut self, from: &[String]) -> Result<(), String> {
+    pub(crate) async fn restore_frames(&mut self, from: &[String]) -> Result<(), String> {
         if from == self.active_frames.as_slice() {
             return Ok(());
         }

@@ -1,4 +1,3 @@
-#![allow(dead_code, unused_imports)]
 use serde_json::{json, Value};
 use std::collections::{hash_map::Entry, HashMap, HashSet, VecDeque};
 
@@ -1900,6 +1899,18 @@ async fn enforce_live_target(
         )
         .await;
     }
+    if let Some(wb) = state.webdriver.as_mut() {
+        return enforce_classic(
+            wb,
+            &state.ref_map,
+            policy,
+            &state.confirmed_policy_actions,
+            command_action,
+            policy_actions,
+            target,
+        )
+        .await;
+    }
     if let Some(mgr) = state.browser.as_ref() {
         if let Ok(top_session_id) = mgr.active_session_id() {
             return enforce_cdp(
@@ -1941,8 +1952,19 @@ async fn dispatch_target(
     if let Some(deny) = session_wide_denial(policy, command_action, policy_actions) {
         return deny;
     }
-    if state.webdriver.is_some() {
-        return OriginPolicyDecision::Deny(format!("Action '{command_action}' denied by policy: origin-scoped policy enforcement for WebDriver Classic is not enabled yet"));
+    let needs_prepare = match target {
+        ActionTarget::GlobalOnly | ActionTarget::Urls(_) => false,
+        ActionTarget::CookieTargets { include_active, .. } => *include_active,
+        _ => true,
+    };
+    if state.webdriver.is_some() && needs_prepare {
+        if let Err(error) =
+            super::webdriver::actions::prepare_session_for_policy(command_action, state).await
+        {
+            return OriginPolicyDecision::Deny(format!(
+                "Action '{command_action}' denied by policy: could not restore WebDriver session: {error}"
+            ));
+        }
     }
     match target {
         ActionTarget::DeferredDestination => deferred_destination_decision(
@@ -2843,6 +2865,32 @@ pub(crate) async fn check_bidi_target_element(
     }
 }
 
+/// Whether the current WebDriver Classic frame may run `action` without probing its origin.
+pub(crate) async fn classic_current_frame_allowed(
+    _wb: &WebDriverSession,
+    policy: &ActionPolicy,
+    _confirmed: &HashSet<String>,
+    action: &str,
+) -> bool {
+    !policy.has_origins() || !policy.could_be_restricted_by_origin(action)
+}
+
+async fn classic_top_resolution(wb: &WebDriverSession) -> FrameResolution {
+    match wb.client.get_url().await {
+        Ok(url) => {
+            let (origin, _) = effective_frame_origin(url_origin(&url).as_deref(), &url, None);
+            FrameResolution::Resolved(FrameOrigin {
+                frame_id: "main".into(),
+                origin,
+            })
+        }
+        Err(e) => FrameResolution::Unresolved {
+            frame: "main".into(),
+            reason: format!("WebDriver get_url failed: {e}"),
+        },
+    }
+}
+
 /// Evaluates an action policy against a collected CDP frame node, honoring confirmed keys.
 pub(crate) fn evaluate_frame_node(
     policy: &ActionPolicy,
@@ -2852,4 +2900,71 @@ pub(crate) fn evaluate_frame_node(
 ) -> OriginPolicyDecision {
     let res = FrameResolution::Resolved(node.to_frame_origin());
     evaluate_resolution(policy, confirmed, action, &[action.to_string()], &res)
+}
+
+async fn enforce_classic(
+    wb: &mut WebDriverSession,
+    _ref_map: &RefMap,
+    policy: &ActionPolicy,
+    confirmed: &HashSet<String>,
+    command_action: &str,
+    policy_actions: &[String],
+    target: &ActionTarget,
+) -> OriginPolicyDecision {
+    let eval = |res: &FrameResolution| {
+        evaluate_resolution(policy, confirmed, command_action, policy_actions, res)
+    };
+    match target {
+        ActionTarget::DeferredDestination => global_denial(policy, command_action, policy_actions)
+            .unwrap_or(OriginPolicyDecision::Allow),
+        ActionTarget::GlobalOnly => {
+            evaluate_actions_without_origin(policy, confirmed, policy_actions)
+        }
+        ActionTarget::Urls(u) => {
+            evaluate_urls(policy, confirmed, command_action, policy_actions, u)
+        }
+        ActionTarget::CookieTargets { urls, domains, .. } => evaluate_cookie_targets(
+            policy,
+            confirmed,
+            command_action,
+            policy_actions,
+            urls,
+            domains,
+        ),
+        ActionTarget::TopFrame => eval(&classic_top_resolution(wb).await),
+        ActionTarget::FrameLookup { name, url } => eval(&FrameResolution::Unresolved {
+            frame: name
+                .clone()
+                .or_else(|| url.clone())
+                .unwrap_or_else(|| "frame".to_string()),
+            reason: "WebDriver Classic cannot verify child frame origins without an isolated world"
+                .into(),
+        }),
+        ActionTarget::ActiveFrame
+        | ActionTarget::AllFrames
+        | ActionTarget::Coordinates(_)
+        | ActionTarget::KeyboardFocus { .. }
+        | ActionTarget::Selectors(_) => {
+            if !wb.active_frames().is_empty() {
+                return eval(&FrameResolution::Unresolved {
+                    frame: wb.active_frames().join("/"),
+                    reason: "WebDriver Classic cannot verify child frame targets without an isolated world"
+                        .into(),
+                });
+            }
+            let res = match wb.client.has_child_frame().await {
+                Ok(false) => classic_top_resolution(wb).await,
+                Ok(true) => FrameResolution::Unresolved {
+                    frame: "iframe".into(),
+                    reason: "WebDriver Classic cannot verify child frame targets without an isolated world"
+                        .into(),
+                },
+                Err(e) => FrameResolution::Unresolved {
+                    frame: "main".into(),
+                    reason: format!("WebDriver frame probe failed: {e}"),
+                },
+            };
+            eval(&res)
+        }
+    }
 }
