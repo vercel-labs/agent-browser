@@ -39,7 +39,7 @@ const ACTIVE_FRAME_ELEMENT_JS: &str = r#"(() => {
     return el && (el.tagName === 'IFRAME' || el.tagName === 'FRAME') ? el : null;
 })()"#;
 
-const BIDI_PROBE_LOCATION_JS: &str = "() => ({ origin: location.origin, url: location.href })";
+const BIDI_PROBE_LOCATION_JS: &str = "() => ({ origin: window.origin || '', url: location.href })";
 
 const BIDI_HIT_TEST_JS: &str = r#"(x, y) => {
     const el = document.elementFromPoint(x, y);
@@ -64,99 +64,48 @@ const BIDI_HIT_TEST_JS: &str = r#"(x, y) => {
 const BIDI_FRAME_CHILD_JS: &str = r#"function() {
     const tag = (this && this.tagName) || '';
     if (tag.toUpperCase() !== 'IFRAME' && tag.toUpperCase() !== 'FRAME') {
-        return { child: null };
+        return { frame: false, child: null };
     }
-    return { child: this.contentWindow || null };
+    return { frame: true, child: this.contentWindow || null };
 }"#;
 
-const CLASSIC_PROBE_LOCATION_JS: &str = "return { origin: location.origin, url: location.href };";
+const CLASSIC_PROBE_LOCATION_JS: &str =
+    "return { origin: (window.origin || ''), url: (location && location.href) || '' };";
 
 const CLASSIC_FOCUS_PROBE_JS: &str = r#"
-let doc = document;
-let win = window;
-for (let depth = 0; depth < 16; depth++) {
-    let el = doc.activeElement;
-    while (el && el.shadowRoot && el.shadowRoot.activeElement) {
-        el = el.shadowRoot.activeElement;
-    }
-    if (!el || (el.tagName !== 'IFRAME' && el.tagName !== 'FRAME')) {
-        return {
-            origin: (win.location && win.location.origin) || '',
-            url: (win.location && win.location.href) || doc.URL || '',
-        };
-    }
-    let childDoc = null;
-    try {
-        childDoc = el.contentDocument;
-    } catch (e) {
-        childDoc = null;
-    }
-    if (!childDoc) {
-        const raw = el.getAttribute('src') || el.src || '';
-        let href = '';
-        if (raw) {
-            try {
-                href = new URL(raw, doc.baseURI).href;
-            } catch (e) {
-                href = raw;
-            }
-        }
-        return { origin: '', url: href };
-    }
-    doc = childDoc;
-    win = childDoc.defaultView || win;
+let el = document.activeElement;
+while (el && el.shadowRoot && el.shadowRoot.activeElement) {
+    el = el.shadowRoot.activeElement;
 }
-return { origin: '', url: '' };
+if (el && (el.tagName === 'IFRAME' || el.tagName === 'FRAME')) {
+    return { frame: el };
+}
+return { origin: (window.origin || ''), url: (location && location.href) || '' };
 "#;
 
 const CLASSIC_HIT_TEST_JS: &str = r#"
-let x = arguments[0];
-let y = arguments[1];
-let doc = document;
-let win = window;
-for (let depth = 0; depth < 16; depth++) {
-    const el = doc.elementFromPoint(x, y);
-    if (!el || (el.tagName !== 'IFRAME' && el.tagName !== 'FRAME')) {
-        return {
-            origin: (win.location && win.location.origin) || '',
-            url: (win.location && win.location.href) || doc.URL || '',
-        };
-    }
-    let childDoc = null;
-    try {
-        childDoc = el.contentDocument;
-    } catch (e) {
-        childDoc = null;
-    }
-    if (!childDoc) {
-        const raw = el.getAttribute('src') || el.src || '';
-        let href = '';
-        if (raw) {
-            try {
-                href = new URL(raw, doc.baseURI).href;
-            } catch (e) {
-                href = raw;
-            }
-        }
-        return { origin: '', url: href };
-    }
-    const rect = el.getBoundingClientRect();
-    let style = null;
-    try {
-        style = (el.ownerDocument.defaultView || window).getComputedStyle(el);
-    } catch (e) {
-        style = null;
-    }
-    const borderLeft = style ? (parseFloat(style.borderLeftWidth) || 0) : 0;
-    const borderTop = style ? (parseFloat(style.borderTopWidth) || 0) : 0;
-    const padLeft = style ? (parseFloat(style.paddingLeft) || 0) : 0;
-    const padTop = style ? (parseFloat(style.paddingTop) || 0) : 0;
-    x = x - rect.left - borderLeft - padLeft;
-    y = y - rect.top - borderTop - padTop;
-    doc = childDoc;
-    win = childDoc.defaultView || win;
+const x = arguments[0];
+const y = arguments[1];
+const el = document.elementFromPoint(x, y);
+if (!el || (el.tagName !== 'IFRAME' && el.tagName !== 'FRAME')) {
+    return { origin: (window.origin || ''), url: (location && location.href) || '' };
 }
-return { origin: '', url: '' };
+const rect = el.getBoundingClientRect();
+let style = null;
+try {
+    style = (el.ownerDocument.defaultView || window).getComputedStyle(el);
+} catch (e) {
+    style = null;
+}
+const borderLeft = style ? (parseFloat(style.borderLeftWidth) || 0) : 0;
+const borderTop = style ? (parseFloat(style.borderTopWidth) || 0) : 0;
+const padLeft = style ? (parseFloat(style.paddingLeft) || 0) : 0;
+const padTop = style ? (parseFloat(style.paddingTop) || 0) : 0;
+return {
+    frame: el,
+    x: x - rect.left - borderLeft - padLeft,
+    y: y - rect.top - borderTop - padTop,
+};
 "#;
 
 const CLASSIC_NODE_DOCUMENT_JS: &str = r#"
@@ -186,6 +135,7 @@ enum ActionTarget {
     Coordinates(Vec<(f64, f64)>),
     KeyboardFocus,
     ActiveFrame,
+    TopFrame,
 }
 
 fn non_empty_string(value: Option<&Value>) -> Option<&str> {
@@ -227,7 +177,15 @@ fn swipe_points(cmd: &Value) -> Vec<(f64, f64)> {
     ]
 }
 
-fn classify_target(action: &str, cmd: &Value, pointer: (f64, f64)) -> ActionTarget {
+fn omitted_pointer(state: &DaemonState) -> (f64, f64) {
+    if state.bidi.is_some() || state.webdriver.is_some() {
+        (0.0, 0.0)
+    } else {
+        (state.mouse_state.x, state.mouse_state.y)
+    }
+}
+
+fn classify_target(action: &str, cmd: &Value, omitted_pointer: (f64, f64)) -> ActionTarget {
     if matches!(
         action,
         "close"
@@ -283,19 +241,37 @@ fn classify_target(action: &str, cmd: &Value, pointer: (f64, f64)) -> ActionTarg
                 None => ActionTarget::ActiveFrame,
             };
         }
+        "evalhandle" => return ActionTarget::TopFrame,
         "mouse" | "input_mouse" | "wheel" => {
             return ActionTarget::Coordinates(vec![(
-                cmd.get("x").and_then(Value::as_f64).unwrap_or(pointer.0),
-                cmd.get("y").and_then(Value::as_f64).unwrap_or(pointer.1),
+                cmd.get("x")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(omitted_pointer.0),
+                cmd.get("y")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(omitted_pointer.1),
             )]);
         }
         "mousemove" => {
             return ActionTarget::Coordinates(vec![(
-                cmd.get("x").and_then(Value::as_f64).unwrap_or(0.0),
-                cmd.get("y").and_then(Value::as_f64).unwrap_or(0.0),
+                cmd.get("x")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(omitted_pointer.0),
+                cmd.get("y")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(omitted_pointer.1),
             )]);
         }
-        "mousedown" | "mouseup" => return ActionTarget::Coordinates(vec![pointer]),
+        "mousedown" | "mouseup" => {
+            return ActionTarget::Coordinates(vec![(
+                cmd.get("x")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(omitted_pointer.0),
+                cmd.get("y")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(omitted_pointer.1),
+            )]);
+        }
         "input_touch" => {
             let points: Vec<(f64, f64)> = cmd
                 .get("touchPoints")
@@ -313,7 +289,7 @@ fn classify_target(action: &str, cmd: &Value, pointer: (f64, f64)) -> ActionTarg
                 })
                 .unwrap_or_default();
             return ActionTarget::Coordinates(if points.is_empty() {
-                vec![pointer]
+                vec![omitted_pointer]
             } else {
                 points
             });
@@ -409,18 +385,22 @@ enum FrameResolution {
         frame_label: String,
         origin: Option<String>,
     },
+    Unresolved {
+        frame: String,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FrameNode {
-    pub(crate) frame_id: String,
-    pub(crate) parent_id: Option<String>,
-    pub(crate) session_id: String,
-    pub(crate) url: String,
-    pub(crate) loader_id: Option<String>,
-    pub(crate) security_origin: Option<String>,
-    pub(crate) effective_origin: Option<String>,
-    pub(crate) is_sandboxed: bool,
+struct FrameNode {
+    frame_id: String,
+    parent_id: Option<String>,
+    session_id: String,
+    url: String,
+    loader_id: Option<String>,
+    security_origin: Option<String>,
+    effective_origin: Option<String>,
+    is_sandboxed: bool,
 }
 
 impl FrameNode {
@@ -436,7 +416,7 @@ impl FrameNode {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct FrameTreeIndex {
+struct FrameTreeIndex {
     top_frame_id: String,
     top_session_id: String,
     frames: HashMap<String, FrameNode>,
@@ -597,7 +577,7 @@ async fn probe_runtime_top_frame(client: &CdpClient, session_id: &str) -> Option
         .send_command(
             "Runtime.evaluate",
             Some(json!({
-                "expression": "JSON.stringify({ origin: location.origin, url: location.href })",
+                "expression": "JSON.stringify({ origin: window.origin || '', url: location.href })",
                 "returnByValue": true,
                 "awaitPromise": false,
             })),
@@ -627,7 +607,7 @@ async fn probe_runtime_top_frame(client: &CdpClient, session_id: &str) -> Option
 
 /// Reads the active page's frame tree from the top session and every dedicated OOPIF session,
 /// falling back to the runtime location on engines without frame-tree support.
-pub(crate) async fn collect_frame_tree(
+async fn collect_frame_tree(
     client: &CdpClient,
     top_session_id: &str,
     iframe_sessions: &HashMap<String, String>,
@@ -692,6 +672,18 @@ fn is_unsupported_cdp_method(error: &str) -> bool {
         || lower.contains("wasn't found")
         || lower.contains("not supported")
         || lower.contains("unsupported")
+}
+
+async fn probe_context_id(
+    client: &CdpClient,
+    session_id: &str,
+    frame_id: &str,
+) -> Result<Option<i64>, String> {
+    match create_probe_world(client, session_id, frame_id).await {
+        Ok(context_id) => Ok(Some(context_id)),
+        Err(error) if is_unsupported_cdp_method(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 async fn resolve_backend_in_world(
@@ -785,33 +777,63 @@ fn is_frame_tag(tag_name: &str) -> bool {
     tag_name.eq_ignore_ascii_case("IFRAME") || tag_name.eq_ignore_ascii_case("FRAME")
 }
 
+fn frame_label(frame_id: &str) -> String {
+    if frame_id.is_empty() {
+        "main".to_string()
+    } else {
+        frame_id.to_string()
+    }
+}
+
 impl FrameTreeIndex {
     #[cfg(test)]
     fn top_frame_id(&self) -> &str {
         &self.top_frame_id
     }
 
-    pub(crate) fn get(&self, frame_id: &str) -> Option<&FrameNode> {
+    fn get(&self, frame_id: &str) -> Option<&FrameNode> {
         self.frames.get(frame_id)
     }
 
     fn frame_origin(&self, frame_id: &str) -> FrameResolution {
         match self.frames.get(frame_id) {
             Some(node) => FrameResolution::Resolved(node.to_frame_origin()),
-            None => FrameResolution::NoFrame,
+            None => FrameResolution::Unresolved {
+                frame: frame_label(frame_id),
+                reason: "frame is not in the frame tree".to_string(),
+            },
         }
     }
 
-    fn active_frame(&self, active_frame_id: Option<&str>) -> Option<&FrameNode> {
-        active_frame_id
-            .and_then(|frame_id| self.frames.get(frame_id))
-            .or_else(|| self.frames.get(&self.top_frame_id))
+    fn top_frame_resolution(&self) -> FrameResolution {
+        self.frame_origin(&self.top_frame_id)
+    }
+
+    fn active_frame_node(
+        &self,
+        active_frame_id: Option<&str>,
+    ) -> Result<&FrameNode, FrameResolution> {
+        if let Some(frame_id) = active_frame_id.filter(|frame_id| !frame_id.is_empty()) {
+            return self
+                .frames
+                .get(frame_id)
+                .ok_or_else(|| FrameResolution::Unresolved {
+                    frame: frame_id.to_string(),
+                    reason: "active frame is not in the frame tree".to_string(),
+                });
+        }
+        self.frames
+            .get(&self.top_frame_id)
+            .ok_or_else(|| FrameResolution::Unresolved {
+                frame: "main".to_string(),
+                reason: "top frame is not in the frame tree".to_string(),
+            })
     }
 
     fn active_frame_resolution(&self, active_frame_id: Option<&str>) -> FrameResolution {
-        match self.active_frame(active_frame_id) {
-            Some(node) => FrameResolution::Resolved(node.to_frame_origin()),
-            None => FrameResolution::NoFrame,
+        match self.active_frame_node(active_frame_id) {
+            Ok(node) => FrameResolution::Resolved(node.to_frame_origin()),
+            Err(resolution) => resolution,
         }
     }
 
@@ -916,14 +938,22 @@ impl FrameTreeIndex {
             frame_node.effective_origin.as_deref(),
         );
         if descend_iframe && is_frame_tag(tag_name) {
-            if let Some(child_frame_id) =
+            let Some(child_frame_id) =
                 describe_node_frame_id(client, &frame_node.session_id, Some(backend_node_id), None)
                     .await
-            {
-                if let Some(child) = self.get(&child_frame_id) {
-                    return FrameResolution::Resolved(child.to_frame_origin());
-                }
-            }
+            else {
+                return FrameResolution::Unresolved {
+                    frame: frame_node.frame_id.clone(),
+                    reason: "iframe target frame id could not be resolved".to_string(),
+                };
+            };
+            let Some(child) = self.get(&child_frame_id) else {
+                return FrameResolution::Unresolved {
+                    frame: child_frame_id,
+                    reason: "iframe target frame is not in the frame tree".to_string(),
+                };
+            };
+            return FrameResolution::Resolved(child.to_frame_origin());
         }
         let url = if doc_url.is_empty() {
             frame_node.url.clone()
@@ -958,40 +988,58 @@ impl FrameTreeIndex {
                 )
                 .await;
         }
-        let Some(start) = self.active_frame(active_frame_id) else {
-            return FrameResolution::NoFrame;
+        let start = match self.active_frame_node(active_frame_id) {
+            Ok(node) => node,
+            Err(resolution) => return resolution,
         };
         if !target.descend_iframe {
             return FrameResolution::Resolved(start.to_frame_origin());
         }
-        let Ok(context_id) = create_probe_world(client, &start.session_id, &start.frame_id).await
-        else {
-            return FrameResolution::Resolved(start.to_frame_origin());
+        let context_id = match probe_context_id(client, &start.session_id, &start.frame_id).await {
+            Ok(context_id) => context_id,
+            Err(error) => {
+                return FrameResolution::Unresolved {
+                    frame: start.frame_id.clone(),
+                    reason: format!("selector probe context failed: {error}"),
+                }
+            }
         };
+        let mut params = json!({
+            "expression": element::build_find_element_js(&target.selector),
+            "returnByValue": false,
+            "awaitPromise": false,
+        });
+        if let Some(context_id) = context_id {
+            params["contextId"] = json!(context_id);
+        }
         let evaluated = client
-            .send_command(
-                "Runtime.evaluate",
-                Some(json!({
-                    "expression": element::build_find_element_js(&target.selector),
-                    "contextId": context_id,
-                    "returnByValue": false,
-                    "awaitPromise": false,
-                })),
-                Some(&start.session_id),
-            )
+            .send_command("Runtime.evaluate", Some(params), Some(&start.session_id))
             .await;
+        let evaluated = match evaluated {
+            Ok(reply) => reply,
+            Err(error) => {
+                return FrameResolution::Unresolved {
+                    frame: start.frame_id.clone(),
+                    reason: format!("selector probe failed: {error}"),
+                }
+            }
+        };
+        if evaluated.get("exceptionDetails").is_some() {
+            return FrameResolution::Unresolved {
+                frame: start.frame_id.clone(),
+                reason: "selector probe threw an exception".to_string(),
+            };
+        }
         let object_id = evaluated
-            .ok()
-            .filter(|reply| reply.get("exceptionDetails").is_none())
-            .and_then(|reply| {
-                reply
-                    .get("result")
-                    .and_then(|result| result.get("objectId"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            });
+            .get("result")
+            .and_then(|result| result.get("objectId"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let Some(object_id) = object_id else {
-            return FrameResolution::Resolved(start.to_frame_origin());
+            return FrameResolution::Unresolved {
+                frame: start.frame_id.clone(),
+                reason: "selector did not resolve to a node".to_string(),
+            };
         };
         let child_frame_id =
             describe_node_frame_id(client, &start.session_id, None, Some(&object_id)).await;
@@ -1002,10 +1050,16 @@ impl FrameTreeIndex {
                 Some(&start.session_id),
             )
             .await;
-        if let Some(child) = child_frame_id.and_then(|frame_id| self.get(&frame_id)) {
-            return FrameResolution::Resolved(child.to_frame_origin());
-        }
-        FrameResolution::Resolved(start.to_frame_origin())
+        let Some(child_frame_id) = child_frame_id else {
+            return FrameResolution::Resolved(start.to_frame_origin());
+        };
+        let Some(child) = self.get(&child_frame_id) else {
+            return FrameResolution::Unresolved {
+                frame: child_frame_id,
+                reason: "selector iframe target is not in the frame tree".to_string(),
+            };
+        };
+        FrameResolution::Resolved(child.to_frame_origin())
     }
 
     async fn resolve_coordinate_frame(
@@ -1034,65 +1088,105 @@ impl FrameTreeIndex {
                     Some(&current_session),
                 )
                 .await;
-            let Ok(hit) = hit else {
-                return self.frame_origin(&current_frame);
+            let hit = match hit {
+                Ok(hit) => hit,
+                Err(error) => {
+                    return FrameResolution::Unresolved {
+                        frame: frame_label(&current_frame),
+                        reason: format!("coordinate hit-test failed: {error}"),
+                    }
+                }
             };
             let hit_frame_id = hit.get("frameId").and_then(Value::as_str);
             let Some(backend_node_id) = hit.get("backendNodeId").and_then(Value::as_i64) else {
-                return self.frame_origin(hit_frame_id.unwrap_or(&current_frame));
+                return FrameResolution::Unresolved {
+                    frame: frame_label(hit_frame_id.unwrap_or(&current_frame)),
+                    reason: "coordinate hit-test returned no node".to_string(),
+                };
             };
             let child_frame_id =
                 describe_node_frame_id(client, &current_session, Some(backend_node_id), None).await;
             if let Some(child_frame_id) = child_frame_id {
-                if let Some(child) = self.get(&child_frame_id) {
-                    if child.session_id != current_session {
-                        if let Some((origin_x, origin_y)) =
-                            content_origin(client, &current_session, backend_node_id).await
-                        {
-                            viewport_x -= origin_x;
-                            viewport_y -= origin_y;
-                            current_session = child.session_id.clone();
-                            current_frame = child_frame_id;
-                            continue;
-                        }
-                    }
-                    return FrameResolution::Resolved(child.to_frame_origin());
+                let Some(child) = self.get(&child_frame_id) else {
+                    return FrameResolution::Unresolved {
+                        frame: frame_label(&child_frame_id),
+                        reason: "coordinate hit-test frame is not in the frame tree".to_string(),
+                    };
+                };
+                if child.session_id != current_session {
+                    let Some((origin_x, origin_y)) =
+                        content_origin(client, &current_session, backend_node_id).await
+                    else {
+                        return FrameResolution::Unresolved {
+                            frame: frame_label(&child.frame_id),
+                            reason:
+                                "coordinate hit-test could not map the point into the child frame"
+                                    .to_string(),
+                        };
+                    };
+                    viewport_x -= origin_x;
+                    viewport_y -= origin_y;
+                    current_session = child.session_id.clone();
+                    current_frame = child_frame_id;
+                    continue;
                 }
+                return FrameResolution::Resolved(child.to_frame_origin());
             }
             return self.frame_origin(hit_frame_id.unwrap_or(&current_frame));
         }
-        self.frame_origin(&current_frame)
+        FrameResolution::Unresolved {
+            frame: frame_label(&current_frame),
+            reason: "coordinate frame descent limit reached".to_string(),
+        }
     }
 
     async fn resolve_keyboard_focus_frame(&self, client: &CdpClient) -> FrameResolution {
         let mut current_session = self.top_session_id.clone();
         let mut current_frame = self.top_frame_id.clone();
         for _ in 0..MAX_FRAME_DESCENT {
-            let Ok(context_id) = create_probe_world(client, &current_session, &current_frame).await
-            else {
-                break;
+            let context_id = match probe_context_id(client, &current_session, &current_frame).await
+            {
+                Ok(context_id) => context_id,
+                Err(error) => {
+                    return FrameResolution::Unresolved {
+                        frame: frame_label(&current_frame),
+                        reason: format!("focus probe context failed: {error}"),
+                    }
+                }
             };
-            let evaluated = client
-                .send_command(
-                    "Runtime.evaluate",
-                    Some(json!({
-                        "contextId": context_id,
-                        "expression": ACTIVE_FRAME_ELEMENT_JS,
-                        "returnByValue": false,
-                        "awaitPromise": false,
-                    })),
-                    Some(&current_session),
-                )
-                .await;
-            let object_id = evaluated.ok().and_then(|reply| {
-                reply
-                    .get("result")
-                    .and_then(|result| result.get("objectId"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
+            let mut params = json!({
+                "expression": ACTIVE_FRAME_ELEMENT_JS,
+                "returnByValue": false,
+                "awaitPromise": false,
             });
+            if let Some(context_id) = context_id {
+                params["contextId"] = json!(context_id);
+            }
+            let evaluated = client
+                .send_command("Runtime.evaluate", Some(params), Some(&current_session))
+                .await;
+            let evaluated = match evaluated {
+                Ok(reply) => reply,
+                Err(error) => {
+                    return FrameResolution::Unresolved {
+                        frame: frame_label(&current_frame),
+                        reason: format!("focus probe failed: {error}"),
+                    }
+                }
+            };
+            if evaluated.get("exceptionDetails").is_some() {
+                return FrameResolution::Unresolved {
+                    frame: frame_label(&current_frame),
+                    reason: "focus probe threw an exception".to_string(),
+                };
+            }
+            let object_id = evaluated
+                .get("result")
+                .and_then(|result| result.get("objectId"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
             let Some(object_id) = object_id else {
-                break;
+                return self.frame_origin(&current_frame);
             };
             let child_frame_id =
                 describe_node_frame_id(client, &current_session, None, Some(&object_id)).await;
@@ -1103,13 +1197,25 @@ impl FrameTreeIndex {
                     Some(&current_session),
                 )
                 .await;
-            let Some(child) = child_frame_id.and_then(|frame_id| self.get(&frame_id)) else {
-                break;
+            let Some(child_frame_id) = child_frame_id else {
+                return FrameResolution::Unresolved {
+                    frame: frame_label(&current_frame),
+                    reason: "focused iframe frame id could not be resolved".to_string(),
+                };
+            };
+            let Some(child) = self.get(&child_frame_id) else {
+                return FrameResolution::Unresolved {
+                    frame: frame_label(&child_frame_id),
+                    reason: "focused frame is not in the frame tree".to_string(),
+                };
             };
             current_session = child.session_id.clone();
             current_frame = child.frame_id.clone();
         }
-        self.frame_origin(&current_frame)
+        FrameResolution::Unresolved {
+            frame: frame_label(&current_frame),
+            reason: "focus frame descent limit reached".to_string(),
+        }
     }
 }
 
@@ -1122,6 +1228,14 @@ pub(crate) enum OriginPolicyDecision {
         frame: Option<String>,
         origin: Option<String>,
     },
+}
+
+/// Returns the confirmation key for an action, scoped to an origin when one is known.
+pub(crate) fn confirmation_key(action: &str, origin: Option<&str>) -> String {
+    match origin {
+        Some(origin) if !origin.is_empty() => format!("{action}@{origin}"),
+        _ => action.to_string(),
+    }
 }
 
 fn evaluate_actions_without_origin(
@@ -1187,6 +1301,18 @@ fn evaluate_resolution(
             }
             OriginPolicyDecision::Allow
         }
+        FrameResolution::Unresolved { frame, reason } => {
+            if let Some(action) = policy_actions
+                .iter()
+                .find(|action| policy.could_be_restricted_by_origin(action))
+            {
+                return OriginPolicyDecision::Deny(format!(
+                    "Action '{}' denied by policy: unresolved frame '{}' for action '{}': {}",
+                    command_action, frame, action, reason
+                ));
+            }
+            OriginPolicyDecision::Allow
+        }
         FrameResolution::Resolved(frame) => {
             let origin_display = frame.origin.as_deref().unwrap_or("unknown");
             let mut confirmation = None;
@@ -1199,7 +1325,10 @@ fn evaluate_resolution(
                         ));
                     }
                     PolicyResult::RequiresConfirmation => {
-                        if !confirmed.contains(action) && confirmation.is_none() {
+                        let key = confirmation_key(action, frame.origin.as_deref());
+                        let approved = confirmed.contains(&key)
+                            || (frame.origin.is_none() && confirmed.contains(action));
+                        if !approved && confirmation.is_none() {
                             confirmation = Some(action.clone());
                         }
                     }
@@ -1226,13 +1355,7 @@ fn evaluate_urls(
     urls: &[String],
 ) -> OriginPolicyDecision {
     if urls.is_empty() {
-        return evaluate_resolution(
-            policy,
-            confirmed,
-            command_action,
-            policy_actions,
-            &FrameResolution::NoFrame,
-        );
+        return evaluate_actions_without_origin(policy, confirmed, policy_actions);
     }
     let mut confirmation: Option<(String, Option<String>)> = None;
     for url in urls {
@@ -1247,7 +1370,10 @@ fn evaluate_urls(
                     ));
                 }
                 PolicyResult::RequiresConfirmation => {
-                    if !confirmed.contains(action) && confirmation.is_none() {
+                    let key = confirmation_key(action, origin.as_deref());
+                    let approved = confirmed.contains(&key)
+                        || (origin.is_none() && confirmed.contains(action));
+                    if !approved && confirmation.is_none() {
                         confirmation = Some((action.clone(), origin.clone()));
                     }
                 }
@@ -1338,21 +1464,21 @@ async fn probe_bidi_context(
     context: &str,
     tree_urls: &HashMap<String, String>,
 ) -> FrameResolution {
-    let reply = ff
+    let reply = match ff
         .bidi
         .call_function_in_sandbox(context, SANDBOX, BIDI_PROBE_LOCATION_JS, vec![])
         .await
-        .ok();
-    let doc_origin = reply
-        .as_ref()
-        .and_then(|value| value.get("origin"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let doc_url = reply
-        .as_ref()
-        .and_then(|value| value.get("url"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    {
+        Ok(reply) => reply,
+        Err(error) => {
+            return FrameResolution::Unresolved {
+                frame: frame_label(context),
+                reason: format!("BiDi location probe failed: {error}"),
+            }
+        }
+    };
+    let doc_origin = reply.get("origin").and_then(Value::as_str).unwrap_or("");
+    let doc_url = reply.get("url").and_then(Value::as_str).unwrap_or("");
     let tree_url = tree_urls.get(context).map(String::as_str).unwrap_or("");
     let url = if doc_url.is_empty() {
         tree_url
@@ -1360,7 +1486,10 @@ async fn probe_bidi_context(
         doc_url
     };
     if doc_origin.is_empty() && url.is_empty() {
-        return FrameResolution::NoFrame;
+        return FrameResolution::Unresolved {
+            frame: frame_label(context),
+            reason: "page location could not be resolved".to_string(),
+        };
     }
     let (origin, is_sandboxed) = effective_frame_origin(Some(doc_origin), url, None);
     FrameResolution::Resolved(FrameOrigin {
@@ -1372,17 +1501,24 @@ async fn probe_bidi_context(
     })
 }
 
-async fn bidi_iframe_child_context(ff: &BidiSession, context: &str, this: Value) -> Option<String> {
+async fn bidi_iframe_child_context(
+    ff: &BidiSession,
+    context: &str,
+    this: Value,
+) -> Result<Option<String>, String> {
     let reply = ff
         .bidi
         .call_function_on_in_sandbox(context, SANDBOX, BIDI_FRAME_CHILD_JS, this)
         .await
-        .ok()?;
-    reply
+        .map_err(|error| format!("iframe probe failed: {error}"))?;
+    if reply.get("frame").and_then(Value::as_bool) == Some(false) {
+        return Ok(None);
+    }
+    Ok(reply
         .get("child")
         .and_then(Value::as_str)
         .filter(|child| !child.is_empty() && *child != context)
-        .map(str::to_string)
+        .map(str::to_string))
 }
 
 async fn bidi_stale_ref(
@@ -1466,14 +1602,18 @@ async fn resolve_bidi_ref_frame(
     let doc_url = value.get("url").and_then(Value::as_str).unwrap_or("");
     let tag_name = value.get("tagName").and_then(Value::as_str).unwrap_or("");
     if descend_iframe && is_frame_tag(tag_name) {
-        if let Some(child) =
-            bidi_iframe_child_context(ff, &context, json!({ "sharedId": shared_id })).await
+        return match bidi_iframe_child_context(ff, &context, json!({ "sharedId": shared_id })).await
         {
-            let resolution = probe_bidi_context(ff, &child, tree_urls).await;
-            if matches!(resolution, FrameResolution::Resolved(_)) {
-                return resolution;
-            }
-        }
+            Ok(Some(child)) => probe_bidi_context(ff, &child, tree_urls).await,
+            Ok(None) => FrameResolution::Unresolved {
+                frame: frame_label(&context),
+                reason: "iframe child browsing context could not be resolved".to_string(),
+            },
+            Err(error) => FrameResolution::Unresolved {
+                frame: frame_label(&context),
+                reason: error,
+            },
+        };
     }
     let tree_url = tree_urls.get(&context).map(String::as_str).unwrap_or("");
     let url = if doc_url.is_empty() {
@@ -1503,7 +1643,7 @@ async fn resolve_bidi_coordinate_frame(
     let mut point_y = y;
     let mut visited = HashSet::from([context.clone()]);
     for _ in 0..MAX_TRAVERSAL_DEPTH {
-        let reply = ff
+        let reply = match ff
             .bidi
             .call_function_in_sandbox(
                 &context,
@@ -1511,28 +1651,43 @@ async fn resolve_bidi_coordinate_frame(
                 BIDI_HIT_TEST_JS,
                 vec![json!(point_x), json!(point_y)],
             )
-            .await;
-        let Ok(reply) = reply else {
-            break;
+            .await
+        {
+            Ok(reply) => reply,
+            Err(error) => {
+                return FrameResolution::Unresolved {
+                    frame: frame_label(&context),
+                    reason: format!("BiDi hit-test failed: {error}"),
+                }
+            }
         };
         if reply.get("iframe").and_then(Value::as_bool) != Some(true) {
-            break;
+            return probe_bidi_context(ff, &context, tree_urls).await;
         }
         let Some(child) = reply
             .get("child")
             .and_then(Value::as_str)
             .filter(|child| !child.is_empty())
         else {
-            break;
+            return FrameResolution::Unresolved {
+                frame: frame_label(&context),
+                reason: "iframe hit-test returned no child browsing context".to_string(),
+            };
         };
         if !visited.insert(child.to_string()) {
-            break;
+            return FrameResolution::Unresolved {
+                frame: frame_label(child),
+                reason: "iframe hit-test detected a cycle".to_string(),
+            };
         }
         context = child.to_string();
         point_x = reply.get("x").and_then(Value::as_f64).unwrap_or(point_x);
         point_y = reply.get("y").and_then(Value::as_f64).unwrap_or(point_y);
     }
-    probe_bidi_context(ff, &context, tree_urls).await
+    FrameResolution::Unresolved {
+        frame: frame_label(&context),
+        reason: "iframe hit-test depth limit reached".to_string(),
+    }
 }
 
 async fn resolve_bidi_selector_frame(
@@ -1554,15 +1709,30 @@ async fn resolve_bidi_selector_frame(
         .await;
     }
     if target.descend_iframe {
-        if let Ok(Some(shared_id)) =
-            super::bidi::target::find_element(ff, &active, &target.selector).await
+        let shared_id = match super::bidi::target::find_element(ff, &active, &target.selector).await
         {
-            if let Some(child) =
-                bidi_iframe_child_context(ff, &active, json!({ "sharedId": shared_id })).await
-            {
-                let resolution = probe_bidi_context(ff, &child, tree_urls).await;
-                if matches!(resolution, FrameResolution::Resolved(_)) {
-                    return resolution;
+            Ok(Some(shared_id)) => shared_id,
+            Ok(None) => {
+                return FrameResolution::Unresolved {
+                    frame: frame_label(&active),
+                    reason: "selector did not resolve to an element".to_string(),
+                }
+            }
+            Err(super::bidi::target::FindError::Script(error))
+            | Err(super::bidi::target::FindError::Transport(error)) => {
+                return FrameResolution::Unresolved {
+                    frame: frame_label(&active),
+                    reason: format!("selector probe failed: {error}"),
+                }
+            }
+        };
+        match bidi_iframe_child_context(ff, &active, json!({ "sharedId": shared_id })).await {
+            Ok(Some(child)) => return probe_bidi_context(ff, &child, tree_urls).await,
+            Ok(None) => {}
+            Err(error) => {
+                return FrameResolution::Unresolved {
+                    frame: frame_label(&active),
+                    reason: error,
                 }
             }
         }
@@ -1594,9 +1764,24 @@ async fn enforce_bidi(
         }
         ActionTarget::KeyboardFocus => {
             let start = ff.contexts.active_tab().to_string();
-            let context = super::bidi::forms::focused_context(&ff.bidi, &start, None)
-                .await
-                .unwrap_or_else(|_| ff.contexts.active().to_string());
+            let resolution = match super::bidi::forms::focused_context(&ff.bidi, &start, None).await
+            {
+                Ok(context) => probe_bidi_context(ff, &context, &tree_urls).await,
+                Err(error) => FrameResolution::Unresolved {
+                    frame: frame_label(&start),
+                    reason: format!("focused frame probe failed: {error}"),
+                },
+            };
+            evaluate_resolution(
+                policy,
+                confirmed,
+                command_action,
+                policy_actions,
+                &resolution,
+            )
+        }
+        ActionTarget::TopFrame => {
+            let context = ff.contexts.active().to_string();
             let resolution = probe_bidi_context(ff, &context, &tree_urls).await;
             evaluate_resolution(
                 policy,
@@ -1618,7 +1803,7 @@ async fn enforce_bidi(
                     &resolution,
                 );
             }
-            let start = ff.contexts.active_tab().to_string();
+            let start = ff.contexts.active().to_string();
             let mut confirmation = None;
             for &(x, y) in points {
                 let resolution = resolve_bidi_coordinate_frame(ff, &start, x, y, &tree_urls).await;
@@ -1653,13 +1838,12 @@ async fn enforce_bidi(
             }
             confirmation.unwrap_or(OriginPolicyDecision::Allow)
         }
-        ActionTarget::GlobalOnly | ActionTarget::Urls(_) => evaluate_resolution(
-            policy,
-            confirmed,
-            command_action,
-            policy_actions,
-            &FrameResolution::NoFrame,
-        ),
+        ActionTarget::GlobalOnly => {
+            evaluate_actions_without_origin(policy, confirmed, policy_actions)
+        }
+        ActionTarget::Urls(urls) => {
+            evaluate_urls(policy, confirmed, command_action, policy_actions, urls)
+        }
     }
 }
 
@@ -1689,28 +1873,132 @@ fn classic_probe_resolution(
     classic_resolution(wb, frame_label, Some(origin), url)
 }
 
-async fn probe_classic_current_frame(
-    wb: &mut WebDriverSession,
-    frame_label: &str,
-) -> FrameResolution {
-    match wb
-        .client
-        .execute_script(CLASSIC_PROBE_LOCATION_JS, vec![])
-        .await
-    {
-        Ok(value) => {
-            let origin = value.get("origin").and_then(Value::as_str).unwrap_or("");
-            let url = value.get("url").and_then(Value::as_str).unwrap_or("");
-            if origin.is_empty() && url.is_empty() {
-                let fallback = wb.get_url().await.unwrap_or_default();
-                classic_resolution(wb, frame_label, None, &fallback)
-            } else {
-                classic_probe_resolution(wb, frame_label, &value)
+fn classic_iframe_ref(value: &Value) -> Option<String> {
+    let frame = value.get("frame")?;
+    frame
+        .get(ELEMENT_KEY)
+        .and_then(Value::as_str)
+        .or_else(|| frame.as_str())
+        .filter(|reference| !reference.is_empty())
+        .map(str::to_string)
+}
+
+fn classic_frame_label(chain: &[String]) -> String {
+    if chain.is_empty() {
+        "main".to_string()
+    } else {
+        chain.join("/")
+    }
+}
+
+enum ClassicProbe {
+    Location,
+    Focus,
+    Point(f64, f64),
+}
+
+impl ClassicProbe {
+    fn script(&self) -> (&'static str, Vec<Value>) {
+        match self {
+            ClassicProbe::Location => (CLASSIC_PROBE_LOCATION_JS, Vec::new()),
+            ClassicProbe::Focus => (CLASSIC_FOCUS_PROBE_JS, Vec::new()),
+            ClassicProbe::Point(x, y) => (CLASSIC_HIT_TEST_JS, vec![json!(x), json!(y)]),
+        }
+    }
+
+    fn update_point(&mut self, value: &Value) {
+        if let ClassicProbe::Point(x, y) = self {
+            if let Some(next_x) = value.get("x").and_then(Value::as_f64) {
+                *x = next_x;
+            }
+            if let Some(next_y) = value.get("y").and_then(Value::as_f64) {
+                *y = next_y;
             }
         }
-        Err(_) => {
-            let url = wb.get_url().await.unwrap_or_default();
-            classic_resolution(wb, frame_label, None, &url)
+    }
+}
+
+async fn probe_classic_frames(
+    wb: &mut WebDriverSession,
+    mut probe: ClassicProbe,
+) -> FrameResolution {
+    let mut chain: Vec<String> = Vec::new();
+    let mut outcome = None;
+    for _ in 0..=8 {
+        let frame_label = classic_frame_label(&chain);
+        let (script, args) = probe.script();
+        let value = match wb.client.execute_script(script, args).await {
+            Ok(value) => value,
+            Err(error) => {
+                outcome = Some(FrameResolution::Unresolved {
+                    frame: frame_label,
+                    reason: format!("frame probe failed: {error}"),
+                });
+                break;
+            }
+        };
+        if let Some(iframe_ref) = classic_iframe_ref(&value) {
+            if chain.len() >= 8 {
+                outcome = Some(FrameResolution::Unresolved {
+                    frame: frame_label,
+                    reason: "iframe descent depth limit reached".to_string(),
+                });
+                break;
+            }
+            probe.update_point(&value);
+            chain.push(iframe_ref.clone());
+            if let Err(error) = wb.client.switch_to_frame(Some(&iframe_ref)).await {
+                outcome = Some(FrameResolution::Unresolved {
+                    frame: classic_frame_label(&chain),
+                    reason: format!("iframe switch failed: {error}"),
+                });
+                break;
+            }
+            continue;
+        }
+        let origin = value.get("origin").and_then(Value::as_str).unwrap_or("");
+        let url = value.get("url").and_then(Value::as_str).unwrap_or("");
+        let resolution = if origin.is_empty() && url.is_empty() {
+            if chain.is_empty() {
+                match wb.get_url().await {
+                    Ok(url) if !url.is_empty() => classic_resolution(wb, &frame_label, None, &url),
+                    _ => FrameResolution::Unresolved {
+                        frame: frame_label,
+                        reason: "frame probe returned no location".to_string(),
+                    },
+                }
+            } else {
+                FrameResolution::Unresolved {
+                    frame: frame_label,
+                    reason: "frame probe returned no location".to_string(),
+                }
+            }
+        } else {
+            classic_probe_resolution(wb, &frame_label, &value)
+        };
+        outcome = Some(resolution);
+        break;
+    }
+    let outcome = outcome.unwrap_or_else(|| FrameResolution::Unresolved {
+        frame: classic_frame_label(&chain),
+        reason: "frame probe did not finish".to_string(),
+    });
+    if chain.is_empty() {
+        return outcome;
+    }
+    match wb.restore_frames(&chain).await {
+        Ok(()) => outcome,
+        Err(error) => {
+            let frame = match &outcome {
+                FrameResolution::Resolved(frame) => frame.frame_id.clone(),
+                FrameResolution::StaleRef { frame_label, .. } => frame_label.clone(),
+                FrameResolution::Unresolved { frame, .. } => frame.clone(),
+                FrameResolution::NoFrame => classic_frame_label(&chain),
+            };
+            FrameResolution::Unresolved {
+                frame,
+                reason: format!("failed to restore frames after policy probe: {error}"),
+            }
         }
     }
 }
@@ -1732,7 +2020,7 @@ async fn resolve_classic_selector_frame(
     target: &SelectorTarget,
 ) -> FrameResolution {
     let Some(ref_id) = element::parse_ref(&target.selector) else {
-        return probe_classic_current_frame(wb, "main").await;
+        return probe_classic_frames(wb, ClassicProbe::Location).await;
     };
     let session_key = wb.session_key().unwrap_or_default();
     let entry = match ref_map.resolve_entry(&session_key, &ref_id) {
@@ -1756,19 +2044,40 @@ async fn resolve_classic_selector_frame(
         .filter(|label| !label.is_empty())
         .or_else(|| (!frames.is_empty()).then(|| frames.join("/")))
         .unwrap_or_else(|| "main".to_string());
-    let probe = async {
-        wb.enter_frame(&frames).await?;
-        wb.client
-            .execute_script(
-                CLASSIC_NODE_DOCUMENT_JS,
-                vec![json!({ ELEMENT_KEY: handle.id })],
-            )
-            .await
-    }
-    .await;
-    let _ = wb.restore_frames(&frames).await;
-    let Ok(value) = probe else {
-        return classic_stale_ref(&ref_id, Some(&frame_label));
+    let probe = match wb.enter_frame(&frames).await {
+        Ok(()) => {
+            wb.client
+                .execute_script(
+                    CLASSIC_NODE_DOCUMENT_JS,
+                    vec![json!({ ELEMENT_KEY: handle.id })],
+                )
+                .await
+        }
+        Err(error) => Err(error),
+    };
+    let restore = wb.restore_frames(&frames).await;
+    let value = match (probe, restore) {
+        (Ok(value), Ok(())) => value,
+        (Ok(_), Err(error)) => {
+            return FrameResolution::Unresolved {
+                frame: frame_label,
+                reason: format!("failed to restore frames after selector probe: {error}"),
+            }
+        }
+        (Err(error), Ok(())) => {
+            return FrameResolution::Unresolved {
+                frame: frame_label,
+                reason: format!("selector probe failed: {error}"),
+            }
+        }
+        (Err(error), Err(restore)) => {
+            return FrameResolution::Unresolved {
+                frame: frame_label,
+                reason: format!(
+                    "selector probe failed: {error}; also failed to restore frames: {restore}"
+                ),
+            }
+        }
     };
     if value.get("connected").and_then(Value::as_bool) != Some(true) {
         return classic_stale_ref(&ref_id, Some(&frame_label));
@@ -1786,8 +2095,8 @@ async fn enforce_classic(
     target: &ActionTarget,
 ) -> OriginPolicyDecision {
     match target {
-        ActionTarget::ActiveFrame => {
-            let resolution = probe_classic_current_frame(wb, "main").await;
+        ActionTarget::ActiveFrame | ActionTarget::TopFrame => {
+            let resolution = probe_classic_frames(wb, ClassicProbe::Location).await;
             evaluate_resolution(
                 policy,
                 confirmed,
@@ -1797,14 +2106,7 @@ async fn enforce_classic(
             )
         }
         ActionTarget::KeyboardFocus => {
-            let resolution = match wb
-                .client
-                .execute_script(CLASSIC_FOCUS_PROBE_JS, vec![])
-                .await
-            {
-                Ok(value) => classic_probe_resolution(wb, "main", &value),
-                Err(_) => probe_classic_current_frame(wb, "main").await,
-            };
+            let resolution = probe_classic_frames(wb, ClassicProbe::Focus).await;
             evaluate_resolution(
                 policy,
                 confirmed,
@@ -1815,7 +2117,7 @@ async fn enforce_classic(
         }
         ActionTarget::Coordinates(points) => {
             if points.is_empty() {
-                let resolution = probe_classic_current_frame(wb, "main").await;
+                let resolution = probe_classic_frames(wb, ClassicProbe::Location).await;
                 return evaluate_resolution(
                     policy,
                     confirmed,
@@ -1826,14 +2128,7 @@ async fn enforce_classic(
             }
             let mut confirmation = None;
             for &(x, y) in points {
-                let resolution = match wb
-                    .client
-                    .execute_script(CLASSIC_HIT_TEST_JS, vec![json!(x), json!(y)])
-                    .await
-                {
-                    Ok(value) => classic_probe_resolution(wb, "main", &value),
-                    Err(_) => probe_classic_current_frame(wb, "main").await,
-                };
+                let resolution = probe_classic_frames(wb, ClassicProbe::Point(x, y)).await;
                 let decision = evaluate_resolution(
                     policy,
                     confirmed,
@@ -1864,13 +2159,12 @@ async fn enforce_classic(
             }
             confirmation.unwrap_or(OriginPolicyDecision::Allow)
         }
-        ActionTarget::GlobalOnly | ActionTarget::Urls(_) => evaluate_resolution(
-            policy,
-            confirmed,
-            command_action,
-            policy_actions,
-            &FrameResolution::NoFrame,
-        ),
+        ActionTarget::GlobalOnly => {
+            evaluate_actions_without_origin(policy, confirmed, policy_actions)
+        }
+        ActionTarget::Urls(urls) => {
+            evaluate_urls(policy, confirmed, command_action, policy_actions, urls)
+        }
     }
 }
 
@@ -1888,13 +2182,12 @@ async fn enforce_cdp(
     target: &ActionTarget,
 ) -> OriginPolicyDecision {
     match target {
-        ActionTarget::GlobalOnly | ActionTarget::Urls(_) => evaluate_resolution(
-            policy,
-            confirmed,
-            command_action,
-            policy_actions,
-            &FrameResolution::NoFrame,
-        ),
+        ActionTarget::GlobalOnly => {
+            evaluate_actions_without_origin(policy, confirmed, policy_actions)
+        }
+        ActionTarget::Urls(urls) => {
+            evaluate_urls(policy, confirmed, command_action, policy_actions, urls)
+        }
         ActionTarget::Selectors(selectors) => {
             let tree = collect_frame_tree(client, top_session_id, iframe_sessions).await;
             let mut confirmation = None;
@@ -1971,6 +2264,17 @@ async fn enforce_cdp(
                 &resolution,
             )
         }
+        ActionTarget::TopFrame => {
+            let tree = collect_frame_tree(client, top_session_id, iframe_sessions).await;
+            let resolution = tree.top_frame_resolution();
+            evaluate_resolution(
+                policy,
+                confirmed,
+                command_action,
+                policy_actions,
+                &resolution,
+            )
+        }
     }
 }
 
@@ -1981,6 +2285,18 @@ async fn dispatch_target(
     command_action: &str,
     policy_actions: &[String],
 ) -> OriginPolicyDecision {
+    if state.webdriver.is_some()
+        && !matches!(target, ActionTarget::GlobalOnly | ActionTarget::Urls(_))
+    {
+        if let Err(error) =
+            super::webdriver::actions::prepare_session_for_policy(command_action, state).await
+        {
+            return OriginPolicyDecision::Deny(format!(
+                "Action '{}' denied by policy: could not restore the WebDriver session: {}",
+                command_action, error
+            ));
+        }
+    }
     let DaemonState {
         bidi,
         webdriver,
@@ -1992,9 +2308,13 @@ async fn dispatch_target(
         ..
     } = state;
     match target {
-        ActionTarget::GlobalOnly => {
-            evaluate_actions_without_origin(policy, confirmed_policy_actions, policy_actions)
-        }
+        ActionTarget::GlobalOnly => evaluate_resolution(
+            policy,
+            confirmed_policy_actions,
+            command_action,
+            policy_actions,
+            &FrameResolution::NoFrame,
+        ),
         ActionTarget::Urls(urls) => evaluate_urls(
             policy,
             confirmed_policy_actions,
@@ -2049,7 +2369,10 @@ async fn dispatch_target(
                 confirmed_policy_actions,
                 command_action,
                 policy_actions,
-                &FrameResolution::NoFrame,
+                &FrameResolution::Unresolved {
+                    frame: "main".to_string(),
+                    reason: "no active browser session for the policy probe".to_string(),
+                },
             )
         }
     }
@@ -2079,13 +2402,15 @@ pub(crate) fn check_before_launch(
     if let Some(deny) = global_denial(&policy, action, policy_actions) {
         return deny;
     }
-    let pointer = (state.mouse_state.x, state.mouse_state.y);
+    let pointer = omitted_pointer(state);
     let target = classify_target(action, cmd, pointer);
     match target {
-        ActionTarget::GlobalOnly => evaluate_actions_without_origin(
+        ActionTarget::GlobalOnly => evaluate_resolution(
             &policy,
             &state.confirmed_policy_actions,
+            action,
             policy_actions,
+            &FrameResolution::NoFrame,
         ),
         ActionTarget::Urls(urls) => evaluate_urls(
             &policy,
@@ -2118,7 +2443,7 @@ pub(crate) async fn check_at_dispatch(
     {
         return OriginPolicyDecision::Allow;
     }
-    let pointer = (state.mouse_state.x, state.mouse_state.y);
+    let pointer = omitted_pointer(state);
     let target = classify_target(action, cmd, pointer);
     dispatch_target(state, &policy, &target, action, policy_actions).await
 }
@@ -2154,6 +2479,52 @@ pub(crate) async fn check_selector(
     dispatch_target(state, &policy, &target, action, &policy_actions).await
 }
 
+/// Checks the policy for an action whose target browsing context was already resolved by the caller.
+pub(crate) async fn check_bidi_context(
+    state: &mut DaemonState,
+    action: &str,
+    context: &str,
+) -> OriginPolicyDecision {
+    let Some(policy) = state.policy.clone() else {
+        return OriginPolicyDecision::Allow;
+    };
+    let policy_actions = [action.to_string()];
+    if !policy.has_origins() || policy.has_load_error() {
+        return evaluate_actions_without_origin(
+            &policy,
+            &state.confirmed_policy_actions,
+            &policy_actions,
+        );
+    }
+    if !policy.could_be_restricted_by_origin(action) {
+        return OriginPolicyDecision::Allow;
+    }
+    if let Some(deny) = global_denial(&policy, action, &policy_actions) {
+        return deny;
+    }
+    let Some(ff) = state.bidi.as_ref() else {
+        return evaluate_resolution(
+            &policy,
+            &state.confirmed_policy_actions,
+            action,
+            &policy_actions,
+            &FrameResolution::Unresolved {
+                frame: frame_label(context),
+                reason: "no active BiDi session for the policy probe".to_string(),
+            },
+        );
+    };
+    let tree_urls = collect_bidi_context_urls(ff).await;
+    let resolution = probe_bidi_context(ff, context, &tree_urls).await;
+    evaluate_resolution(
+        &policy,
+        &state.confirmed_policy_actions,
+        action,
+        &policy_actions,
+        &resolution,
+    )
+}
+
 /// Checks the policy for a URL a command is about to navigate to.
 pub(crate) fn check_url(
     state: &DaemonState,
@@ -2165,12 +2536,15 @@ pub(crate) fn check_url(
         return OriginPolicyDecision::Allow;
     };
     let policy_actions = [policy_action.to_string()];
-    if !policy.has_origins() || policy.has_load_error() {
+    if policy.has_load_error() {
         return evaluate_actions_without_origin(
             policy,
             &state.confirmed_policy_actions,
             &policy_actions,
         );
+    }
+    if !policy.has_origins() {
+        return OriginPolicyDecision::Allow;
     }
     evaluate_urls(
         policy,
@@ -2254,7 +2628,15 @@ mod tests {
         );
         assert_eq!(
             classify_target("mousemove", &json!({}), (10.0, 20.0)),
+            ActionTarget::Coordinates(vec![(10.0, 20.0)])
+        );
+        assert_eq!(
+            classify_target("mousemove", &json!({}), (0.0, 0.0)),
             ActionTarget::Coordinates(vec![(0.0, 0.0)])
+        );
+        assert_eq!(
+            classify_target("evalhandle", &json!({}), (0.0, 0.0)),
+            ActionTarget::TopFrame
         );
         assert_eq!(
             classify_target("mousedown", &json!({}), (10.0, 20.0)),
@@ -2516,7 +2898,9 @@ mod tests {
                 origin: Some("https://ask.example".to_string()),
             }
         );
-        let confirmed: HashSet<String> = ["click".to_string()].into_iter().collect();
+        let confirmed: HashSet<String> = ["click@https://ask.example".to_string()]
+            .into_iter()
+            .collect();
         assert_eq!(
             evaluate_resolution(
                 &policy,
@@ -2755,5 +3139,82 @@ mod tests {
             }
             other => panic!("expected deny, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn confirmation_key_binds_an_action_to_its_origin() {
+        assert_eq!(
+            confirmation_key("click", Some("https://a.example")),
+            "click@https://a.example"
+        );
+        assert_eq!(confirmation_key("click", None), "click");
+        assert_eq!(confirmation_key("click", Some("")), "click");
+        let policy = policy(
+            r#"{"default":"allow","origins":{"https://ask.example":{"confirm":["click"]}}}"#,
+        );
+        let confirmed: HashSet<String> = ["click@https://a.example".to_string()]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            evaluate_resolution(
+                &policy,
+                &confirmed,
+                "click",
+                &actions(&["click"]),
+                &resolved("frame-2", "https://ask.example")
+            ),
+            OriginPolicyDecision::RequiresConfirmation {
+                action: "click".to_string(),
+                frame: Some("frame-2".to_string()),
+                origin: Some("https://ask.example".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn unresolved_frame_denies_origin_restricted_actions() {
+        let restricted = policy(
+            r#"{"default":"allow","origins":{"https://restricted.example":{"deny":["click"]}}}"#,
+        );
+        let resolution = FrameResolution::Unresolved {
+            frame: "frame-9".to_string(),
+            reason: "hit-test failed".to_string(),
+        };
+        match evaluate_resolution(
+            &restricted,
+            &HashSet::new(),
+            "click",
+            &actions(&["click"]),
+            &resolution,
+        ) {
+            OriginPolicyDecision::Deny(message) => {
+                assert!(message.contains("frame-9"), "{message}");
+                assert!(message.contains("hit-test failed"), "{message}");
+            }
+            other => panic!("expected deny, got {other:?}"),
+        }
+        let plain = policy(
+            r#"{"default":"allow","origins":{"https://restricted.example":{"deny":["navigate"]}}}"#,
+        );
+        assert_eq!(
+            evaluate_resolution(
+                &plain,
+                &HashSet::new(),
+                "click",
+                &actions(&["click"]),
+                &resolution
+            ),
+            OriginPolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn check_url_allows_plain_policies_without_origins() {
+        let mut state = DaemonState::new();
+        state.policy = Some(policy(r#"{"deny":["navigate"]}"#));
+        assert_eq!(
+            check_url(&state, "click", "navigate", "https://pay.example/next"),
+            OriginPolicyDecision::Allow
+        );
     }
 }

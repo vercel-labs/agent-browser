@@ -112,6 +112,7 @@ const AUTH_LOGIN_SESSION_CLOSED_ERROR: &str =
 
 pub struct PendingConfirmation {
     pub action: String,
+    approval_key: String,
     pub cmd: Value,
     approved_actions: Vec<String>,
     /// The flow a `flow_run` was checked against, so the confirmed run
@@ -4500,6 +4501,7 @@ fn park_unconfirmed_flow_write(
     let flow = run_flow?;
     let policy_action = unconfirmed_flow_write(cmd, flow, state)?;
     state.pending_confirmation = Some(PendingConfirmation {
+        approval_key: policy_action.clone(),
         action: policy_action.clone(),
         cmd: parked_confirmation_cmd(cmd),
         approved_actions: state.confirmed_policy_actions.iter().cloned().collect(),
@@ -5238,24 +5240,24 @@ async fn current_browser_product(state: &mut DaemonState) -> Option<String> {
     Some(product)
 }
 
-/// Parks a confirmation discovered inside a handler and returns its response `data` object.
-fn park_handler_confirmation(
+/// Stores a pending confirmation bound to the resolved action and target origin and returns its
+/// response `data` object.
+fn park_confirmation_data(
+    confirm_id: &str,
     cmd: &Value,
     state: &mut DaemonState,
     policy_action: String,
     frame: Option<String>,
     origin: Option<String>,
+    run_flow: Option<Box<super::flow::Flow>>,
 ) -> Value {
-    let confirm_id = cmd
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let approval_key = origin_policy::confirmation_key(&policy_action, origin.as_deref());
     state.pending_confirmation = Some(PendingConfirmation {
         action: policy_action.clone(),
+        approval_key,
         cmd: parked_confirmation_cmd(cmd),
         approved_actions: state.confirmed_policy_actions.iter().cloned().collect(),
-        flow: None,
+        flow: run_flow,
     });
     let mut data = json!({
         "confirmation_required": true,
@@ -5271,6 +5273,22 @@ fn park_handler_confirmation(
     data
 }
 
+/// Parks a confirmation discovered inside a handler and returns its response `data` object.
+pub(crate) fn park_handler_confirmation(
+    cmd: &Value,
+    state: &mut DaemonState,
+    policy_action: String,
+    frame: Option<String>,
+    origin: Option<String>,
+) -> Value {
+    let confirm_id = cmd
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    park_confirmation_data(&confirm_id, cmd, state, policy_action, frame, origin, None)
+}
+
 /// Parks a command awaiting policy confirmation and builds the daemon reply.
 #[allow(clippy::too_many_arguments)]
 fn park_policy_confirmation(
@@ -5283,23 +5301,7 @@ fn park_policy_confirmation(
     state: &mut DaemonState,
     settings_outcome: &SettingsOutcome,
 ) -> Value {
-    state.pending_confirmation = Some(PendingConfirmation {
-        action: policy_action.clone(),
-        cmd: parked_confirmation_cmd(cmd),
-        approved_actions: state.confirmed_policy_actions.iter().cloned().collect(),
-        flow: run_flow,
-    });
-    let mut data = json!({
-        "confirmation_required": true,
-        "confirmation_id": id,
-        "action": policy_action,
-    });
-    if let Some(frame) = frame {
-        data["frame"] = json!(frame);
-    }
-    if let Some(origin) = origin {
-        data["origin"] = json!(origin);
-    }
+    let data = park_confirmation_data(id, cmd, state, policy_action, frame, origin, run_flow);
     let mut resp = json!({
         "id": id,
         "success": true,
@@ -5626,6 +5628,7 @@ async fn execute_command_inner(
             }
             if ca.requires_confirmation(policy_action) {
                 state.pending_confirmation = Some(PendingConfirmation {
+                    approval_key: policy_action.to_string(),
                     action: policy_action.to_string(),
                     cmd: parked_confirmation_cmd(cmd),
                     approved_actions: state.confirmed_policy_actions.iter().cloned().collect(),
@@ -21350,8 +21353,8 @@ pub(crate) async fn handle_confirm(_cmd: &Value, state: &mut DaemonState) -> Res
         .ok_or("No pending confirmation")?;
 
     let mut approved_actions = pending.approved_actions.clone();
-    if !approved_actions.iter().any(|a| a == &pending.action) {
-        approved_actions.push(pending.action.clone());
+    if !approved_actions.iter().any(|a| a == &pending.approval_key) {
+        approved_actions.push(pending.approval_key.clone());
     }
     let previous_confirmed = std::mem::replace(
         &mut state.confirmed_policy_actions,
@@ -22531,6 +22534,7 @@ pub(crate) mod tests {
         state.confirm_actions = None;
         let pending = || PendingConfirmation {
             action: "session_info".into(),
+            approval_key: "session_info".into(),
             cmd: json!({"action": "session_info", "id": "pending"}),
             approved_actions: Vec::new(),
             flow: None,

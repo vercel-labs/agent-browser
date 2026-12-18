@@ -243,6 +243,20 @@ async fn run_subaction(
         let text = call_on_target(&ff.bidi, target, &element_text_js()).await?;
         return Ok(json!({ "text": text.as_str().unwrap_or("") }));
     }
+    match crate::native::origin_policy::check_bidi_context(state, subaction, &target.context).await
+    {
+        crate::native::origin_policy::OriginPolicyDecision::Allow => {}
+        crate::native::origin_policy::OriginPolicyDecision::Deny(reason) => return Err(reason),
+        crate::native::origin_policy::OriginPolicyDecision::RequiresConfirmation {
+            action,
+            frame,
+            origin,
+        } => {
+            return Ok(crate::native::actions::park_handler_confirmation(
+                cmd, state, action, frame, origin,
+            ));
+        }
+    }
     let ref_num = state.ref_map.next_ref_num();
     let ref_id = format!("e{ref_num}");
     let ff = session(state)?;

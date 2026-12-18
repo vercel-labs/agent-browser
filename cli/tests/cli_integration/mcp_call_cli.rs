@@ -187,6 +187,72 @@ fn action_policy_unknown_key_fails_closed_in_mcp() {
     assert_eq!(responses[2]["id"], 2, "{:?}", responses[2]);
 }
 
+/// An origin rule denying navigation blocks an MCP open of that origin before launch.
+#[test]
+fn action_policy_origin_deny_enforced_in_mcp() {
+    let home = tempfile::tempdir().unwrap();
+    let policy = home.path().join("policy.json");
+    std::fs::write(
+        &policy,
+        r#"{"origins":{"https://blocked.example":{"deny":["navigate"]}}}"#,
+    )
+    .unwrap();
+
+    let requests = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "policy-tests", "version": "1"}
+            }
+        }),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "agent_browser_open",
+                "arguments": {"url": "https://blocked.example/"}
+            }
+        }),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "shutdown"}),
+    ];
+    let input: String = requests
+        .iter()
+        .map(|request| format!("{request}\n"))
+        .collect();
+    let output = run(
+        command(&home)
+            .env("AGENT_BROWSER_ACTION_POLICY", &policy)
+            .env("AGENT_BROWSER_IDLE_TIMEOUT_MS", "5000")
+            .args(["mcp", "--tools", "core"]),
+        &input,
+    );
+    let _ = run(command(&home).args(["close"]), "");
+    assert!(output.status.success(), "{output:?}");
+    let responses: Vec<Value> = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(responses.len(), 3, "{responses:?}");
+    assert_eq!(responses[0]["id"], 0, "{:?}", responses[0]);
+    let call = &responses[1];
+    assert_eq!(call["id"], 1, "{call}");
+    let result = &call["result"];
+    assert_eq!(result["isError"], true, "{result}");
+    let error = result["structuredContent"]["response"]["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{result}"));
+    assert!(error.contains("denied by policy"), "{error}");
+    assert!(error.contains("https://blocked.example"), "{error}");
+    assert_eq!(responses[2]["id"], 2, "{:?}", responses[2]);
+}
+
 #[test]
 fn mcp_call_prints_the_tool_result_and_version() {
     let (code, result) = mcp_call(&["agent_browser_tools_profiles"], None);

@@ -203,7 +203,7 @@ mod tests {
     }
 
     #[test]
-    fn action_policy_with_origins_fails_closed() {
+    fn action_policy_with_valid_origins_passes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("policy.json");
         fs::write(
@@ -212,11 +212,9 @@ mod tests {
         )
         .unwrap();
         let result = action_policy_check(Some(path.to_str().unwrap()));
-        assert_eq!(result.status, Status::Fail);
+        assert_eq!(result.status, Status::Pass);
         assert!(
-            result
-                .message
-                .contains("Action policy 'origins' rules are not enforced in this build yet"),
+            result.message.contains("Action policy:"),
             "{}",
             result.message
         );

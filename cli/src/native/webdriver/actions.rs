@@ -32,8 +32,11 @@ use crate::native::state as saved_state;
 const TAB_GONE: &str =
     "tab_gone: the pinned tab was closed; run tab_new or tab_switch to select another tab";
 
-/// Runs one action against the WebDriver session in `state`.
-pub async fn execute(action: &str, cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+/// Repairs the pinned window and caller frame chain before a policy check or action.
+pub(crate) async fn prepare_session_for_policy(
+    action: &str,
+    state: &mut DaemonState,
+) -> Result<(), String> {
     let skips_pin = matches!(
         action,
         "tab_list" | "tab_new" | "tab_switch" | "window_new" | "close"
@@ -50,6 +53,12 @@ pub async fn execute(action: &str, cmd: &Value, state: &mut DaemonState) -> Resu
             wb.ensure_active_frames().await?;
         }
     }
+    Ok(())
+}
+
+/// Runs one action against the WebDriver session in `state`.
+pub async fn execute(action: &str, cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    prepare_session_for_policy(action, state).await?;
     if let Some(command) = command_spec::shared(action) {
         return page_commands::run(command, cmd, state).await;
     }

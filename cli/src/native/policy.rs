@@ -759,11 +759,6 @@ impl ActionPolicy {
             .map_err(|e| format!("Failed to read policy file: {}", e))?;
         let mut policy: ActionPolicy =
             serde_json::from_str(&contents).map_err(|e| format!("Invalid policy JSON: {}", e))?;
-        if !policy.parsed_origins.is_empty() {
-            return Err(
-                "Action policy 'origins' rules are not enforced in this build yet".to_string(),
-            );
-        }
         policy.path = path_buf;
         Ok(policy)
     }
@@ -904,10 +899,61 @@ impl ActionPolicy {
         })
     }
 
-    fn is_globally_denied(&self, action: &str) -> bool {
+    /// Whether the policy carries any per-origin rules.
+    pub fn has_origins(&self) -> bool {
+        !self.parsed_origins.is_empty()
+    }
+
+    /// Whether the policy file failed to load and every action except `close` is denied.
+    pub fn has_load_error(&self) -> bool {
+        self.load_error.is_some()
+    }
+
+    /// Whether the global deny list covers `action`, which no origin rule can override.
+    pub fn is_globally_denied(&self, action: &str) -> bool {
         self.deny
             .as_ref()
             .is_some_and(|deny| deny.iter().any(|entry| entry_matches(entry, action)))
+    }
+
+    /// Whether the policy can deny or require confirmation for `action` on some origin.
+    pub fn could_be_restricted_by_origin(&self, action: &str) -> bool {
+        if self.check(action) != PolicyResult::Allow {
+            return true;
+        }
+        self.parsed_origins.iter().any(|(_, rule)| {
+            rule.deny
+                .as_ref()
+                .is_some_and(|deny| deny.iter().any(|entry| entry_matches(entry, action)))
+                || rule
+                    .confirm
+                    .as_ref()
+                    .is_some_and(|confirm| confirm.iter().any(|entry| entry_matches(entry, action)))
+                || rule.allow.as_ref().is_some_and(|allow| {
+                    !allow.is_empty() && !allow.iter().any(|entry| entry_matches(entry, action))
+                })
+        })
+    }
+
+    /// Whether `action` can be allowed or confirmed on some origin or globally.
+    pub fn could_be_allowed_or_confirmed(&self, action: &str) -> bool {
+        if self.load_error.is_some() {
+            return action == "close";
+        }
+        if self.is_globally_denied(action) {
+            return false;
+        }
+        if !matches!(self.check(action), PolicyResult::Deny(_)) {
+            return true;
+        }
+        let covers = |entries: &Option<Vec<String>>| {
+            entries
+                .as_ref()
+                .is_some_and(|list| list.iter().any(|entry| entry_matches(entry, action)))
+        };
+        self.parsed_origins
+            .iter()
+            .any(|(_, rule)| covers(&rule.allow) || covers(&rule.confirm))
     }
 
     fn is_default_deny(&self) -> bool {
@@ -1640,7 +1686,7 @@ mod tests {
     }
 
     #[test]
-    fn load_fails_closed_when_origins_are_present() {
+    fn load_accepts_valid_origins() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("policy.json");
         fs::write(
@@ -1649,14 +1695,13 @@ mod tests {
         )
         .unwrap();
         let path = path.to_string_lossy().to_string();
-        let error = ActionPolicy::load(&path).unwrap_err();
-        assert_eq!(
-            error,
-            "Action policy 'origins' rules are not enforced in this build yet"
-        );
-        let policy = ActionPolicy::from_path(&path);
+        let policy = ActionPolicy::load(&path).unwrap();
         assert_eq!(policy.check("close"), PolicyResult::Allow);
-        assert!(matches!(policy.check("click"), PolicyResult::Deny(_)));
+        assert_eq!(policy.check("click"), PolicyResult::Allow);
+        assert!(matches!(
+            policy.check_for_origin("click", Some("https://pay.example")),
+            PolicyResult::Deny(_)
+        ));
     }
 
     #[test]

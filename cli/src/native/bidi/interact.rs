@@ -710,7 +710,7 @@ async fn click_with(
         .and_then(Value::as_str)
         .ok_or("Missing 'selector' parameter")?;
     let ClickPlan::Pointer(spec) = plan else {
-        return click_new_tab(selector, state).await;
+        return click_new_tab(cmd, selector, state).await;
     };
     let target = resolve_target(state, selector).await?;
     let top_context = {
@@ -801,7 +801,11 @@ async fn release_modifiers(
 }
 
 /// Opens the target link in a new tab, returning Chrome's `{clicked, newTab, url}` shape.
-async fn click_new_tab(selector: &str, state: &mut DaemonState) -> Result<Value, String> {
+async fn click_new_tab(
+    cmd: &Value,
+    selector: &str,
+    state: &mut DaemonState,
+) -> Result<Value, String> {
     let target = resolve_target(state, selector).await?;
     let href = session(state)?
         .bidi
@@ -817,6 +821,19 @@ async fn click_new_tab(selector: &str, state: &mut DaemonState) -> Result<Value,
             "Element '{selector}' does not have an href attribute. --new-tab only works on links."
         ));
     };
+    match crate::native::origin_policy::check_url(state, "click", "navigate", &href) {
+        crate::native::origin_policy::OriginPolicyDecision::Allow => {}
+        crate::native::origin_policy::OriginPolicyDecision::Deny(reason) => return Err(reason),
+        crate::native::origin_policy::OriginPolicyDecision::RequiresConfirmation {
+            action,
+            frame,
+            origin,
+        } => {
+            return Ok(crate::native::actions::park_handler_confirmation(
+                cmd, state, action, frame, origin,
+            ));
+        }
+    }
     super::tabs::tab_new(&json!({ "url": href }), state).await?;
     Ok(json!({ "clicked": selector, "newTab": true, "url": href }))
 }
