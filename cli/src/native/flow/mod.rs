@@ -2652,9 +2652,6 @@ fn looks_like_email(value: &str) -> bool {
 /// recorded body or query can hold a session or API token under a key the PII
 /// list does not know, and reaching a hint is enough to leak it.
 pub(crate) fn is_credential_param_name(name: &str) -> bool {
-    if recorder::has_secret_marker(name) {
-        return true;
-    }
     const CREDENTIAL: &[&str] = &[
         "token",
         "tokens",
@@ -2704,6 +2701,21 @@ pub(crate) fn is_credential_param_name(name: &str) -> bool {
         "pin",
         "mfa",
     ];
+    let lower = name.to_lowercase();
+    if lower.contains("contraseña")
+        || lower.contains("contrasena")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("passphrase")
+        || lower.contains("passcode")
+        || lower.contains("secret")
+        || lower.contains("token")
+        || lower.contains("cvv")
+        || lower.contains("cvc")
+        || lower.contains("card")
+    {
+        return true;
+    }
     let tokens = param_name_tokens(name);
     if tokens.is_empty() {
         return false;
@@ -2712,7 +2724,9 @@ pub(crate) fn is_credential_param_name(name: &str) -> bool {
     let compact = tokens.join("");
     CREDENTIAL.contains(&joined.as_str())
         || CREDENTIAL.contains(&compact.as_str())
-        || tokens.iter().any(|t| CREDENTIAL.contains(&t.as_str()))
+        || tokens.iter().any(|t| {
+            CREDENTIAL.contains(&t.as_str()) || t.starts_with("pass") || t.ends_with("pass")
+        })
 }
 
 /// A value shaped like a credential, whatever its key is called: an auth
@@ -3052,18 +3066,20 @@ fn mask_path_segments(path: &str) -> String {
                     .or_else(|| decoded.strip_suffix(".xml"))
                     .or_else(|| decoded.strip_suffix(".html"))
                     .unwrap_or(&decoded);
+                let key_segment = is_sensitive_path_key(&decoded);
                 let value_is_personal = contains_email(&decoded)
                     || contains_email(stem)
                     || looks_like_credential(&decoded)
                     || looks_like_credential(stem)
                     || looks_like_phone_or_ssn(&decoded)
                     || looks_like_phone_or_ssn(stem);
-                let after_sensitive_key = prev_sensitive && !is_static_route_word(stem);
+                let after_sensitive_key =
+                    prev_sensitive && !key_segment && !is_static_route_word(stem);
                 if value_is_personal || after_sensitive_key {
-                    prev_sensitive = false;
+                    prev_sensitive = key_segment;
                     "<value>".to_string()
                 } else {
-                    prev_sensitive = is_sensitive_path_key(&decoded);
+                    prev_sensitive = key_segment;
                     head.to_string()
                 }
             };
@@ -6137,6 +6153,14 @@ mod tests {
         assert_eq!(
             mask_pii_query_in_url("https://app.test/api/search?email={{email}}"),
             "https://app.test/api/search?email={{email}}"
+        );
+        assert_eq!(
+            mask_pii_query_in_url("https://app.test/api/shopping/users/ada.lovelace/orders"),
+            "https://app.test/api/shopping/users/<value>/orders"
+        );
+        assert_eq!(
+            mask_pii_query_in_url("https://app.test/api/token/users/ada.lovelace/orders"),
+            "https://app.test/api/token/users/<value>/orders"
         );
         assert!(hides_pair("q", "555-123-4567"));
     }
