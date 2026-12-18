@@ -238,6 +238,39 @@ async fn run_subaction(
         .get("subaction")
         .and_then(Value::as_str)
         .unwrap_or("click");
+    let policy_action = if subaction == "text" {
+        "gettext"
+    } else {
+        subaction
+    };
+    let descend_iframe = matches!(subaction, "click" | "dblclick" | "hover" | "focus");
+    match crate::native::origin_policy::check_bidi_target_element(
+        state,
+        policy_action,
+        &target.context,
+        &target.shared_id,
+        descend_iframe,
+    )
+    .await
+    {
+        crate::native::origin_policy::OriginPolicyDecision::Allow => {}
+        crate::native::origin_policy::OriginPolicyDecision::Deny(reason) => return Err(reason),
+        crate::native::origin_policy::OriginPolicyDecision::RequiresConfirmation {
+            action,
+            frame,
+            origin,
+            approval_key,
+        } => {
+            return Ok(crate::native::actions::park_handler_confirmation(
+                cmd,
+                state,
+                action,
+                frame,
+                origin,
+                approval_key,
+            ));
+        }
+    }
     if subaction == "text" {
         let ff = session(state)?;
         let text = call_on_target(&ff.bidi, target, &element_text_js()).await?;
@@ -292,9 +325,16 @@ pub async fn getbyrole(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
     let name = cmd.get("name").and_then(Value::as_str);
     let exact = cmd.get("exact").and_then(Value::as_bool).unwrap_or(false);
     let index = cmd.get("index").and_then(Value::as_i64);
+    let allowed_contexts = super::snapshot::permitted_contexts_for_action(state, "getbyrole").await;
     let ff = session(state)?;
     let context = ff.contexts.active().to_string();
     let target = if chrome::is_presentational_role(role) || role.eq_ignore_ascii_case("directory") {
+        if allowed_contexts
+            .as_ref()
+            .is_some_and(|allowed| !allowed.contains(&context))
+        {
+            return Err("Action 'getbyrole' denied by policy on target frame".to_string());
+        }
         let locator = chrome::build_presentational_role_locator_js(role, name, exact, index);
         let js = format!("function() {{ return ({locator})(document); }}");
         let found = ff.bidi.call_function(&context, &js, None, vec![]).await?;
@@ -303,7 +343,8 @@ pub async fn getbyrole(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
             shared_id: shared_id.to_string(),
         })
     } else {
-        let (nodes, mut targets) = super::snapshot::role_nodes(ff, &context).await?;
+        let (nodes, mut targets) =
+            super::snapshot::role_nodes(ff, &context, allowed_contexts.as_ref()).await?;
         let (backend_node_id, _) = chrome::find_ax_node_by_role(&nodes, role, name, exact, index)?;
         let (context, shared_id) = targets.swap_remove(backend_node_id as usize);
         Some(Target { context, shared_id })

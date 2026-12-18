@@ -1334,6 +1334,9 @@ pub async fn request_detail(cmd: &Value, state: &mut DaemonState) -> Result<Valu
         "request detail cannot be shown",
     )?;
     let mut result = chrome::handle_request_detail(cmd, state).await?;
+    if result.get("confirmation_required").is_some() {
+        return Ok(result);
+    }
     if let (Some(ff), Some(id)) = (
         state.bidi.as_ref(),
         cmd.get("requestId").and_then(Value::as_str),
@@ -1364,9 +1367,11 @@ pub async fn responsebody(cmd: &Value, state: &mut DaemonState) -> Result<Value,
         .get("timeout")
         .and_then(Value::as_u64)
         .unwrap_or(state.default_timeout_ms);
-    let ff = session(state)?;
-    collect_bodies(ff, DataCollectorMode::HarAndRequests).await;
-    let mut rx = ff.bidi.subscribe_buffered();
+    {
+        let ff = session(state)?;
+        collect_bodies(ff, DataCollectorMode::HarAndRequests).await;
+    }
+    let mut rx = session(state)?.bidi.subscribe_buffered();
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
     loop {
         let event = match tokio::time::timeout_at(deadline, rx.recv()).await {
@@ -1380,15 +1385,34 @@ pub async fn responsebody(cmd: &Value, state: &mut DaemonState) -> Result<Value,
                 .as_str()
                 .is_some_and(|u| u.contains(pattern));
         if matches
-            && ff
+            && session(state)?
                 .active_tab_contains(p["context"].as_str().unwrap_or(""))
                 .await
         {
-            let (body, _) = data(&ff.bidi, request_id(p), "response").await?;
+            let resp_url = p["response"]["url"].as_str().unwrap_or("").to_string();
+            let req_id = request_id(p).to_string();
+            let status = p["response"]["status"].as_i64().unwrap_or(0);
+            let headers = clip_bidi_header_object(&p["response"]["headers"]);
+            if resp_url.is_empty() && state.policy.as_ref().is_some_and(|p| p.has_origins()) {
+                return Err(
+                    "Action 'responsebody' denied by policy: response URL unavailable".to_string(),
+                );
+            }
+            if let Some(parked) = crate::native::actions::enforce_urls_or_park(
+                cmd,
+                state,
+                "responsebody",
+                &["responsebody"],
+                &[resp_url],
+            )? {
+                return Ok(parked);
+            }
+            let ff = session(state)?;
+            let (body, _) = data(&ff.bidi, &req_id, "response").await?;
             return Ok(json!({
                 "body": body,
-                "status": p["response"]["status"].as_i64().unwrap_or(0),
-                "headers": clip_bidi_header_object(&p["response"]["headers"]),
+                "status": status,
+                "headers": headers,
             }));
         }
     }

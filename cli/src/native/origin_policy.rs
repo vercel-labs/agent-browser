@@ -1888,6 +1888,18 @@ async fn enforce_live_target(
     command_action: &str,
     policy_actions: &[String],
 ) -> OriginPolicyDecision {
+    if let Some(ff) = state.bidi.as_ref() {
+        return enforce_bidi(
+            ff,
+            &state.ref_map,
+            policy,
+            &state.confirmed_policy_actions,
+            command_action,
+            policy_actions,
+            target,
+        )
+        .await;
+    }
     if let Some(mgr) = state.browser.as_ref() {
         if let Ok(top_session_id) = mgr.active_session_id() {
             return enforce_cdp(
@@ -1929,8 +1941,8 @@ async fn dispatch_target(
     if let Some(deny) = session_wide_denial(policy, command_action, policy_actions) {
         return deny;
     }
-    if state.bidi.is_some() || state.webdriver.is_some() {
-        return OriginPolicyDecision::Deny(format!("Action '{command_action}' denied by policy: origin-scoped policy enforcement for this engine is not enabled yet"));
+    if state.webdriver.is_some() {
+        return OriginPolicyDecision::Deny(format!("Action '{command_action}' denied by policy: origin-scoped policy enforcement for WebDriver Classic is not enabled yet"));
     }
     match target {
         ActionTarget::DeferredDestination => deferred_destination_decision(
@@ -2083,8 +2095,32 @@ pub(crate) async fn check_at_dispatch(
     {
         return OriginPolicyDecision::Allow;
     }
-    let _tracked = matches!(action, "mousedown" | "mouseup");
-    let pointer = omitted_pointer(state);
+    let tracked = matches!(action, "mousedown" | "mouseup");
+    let pointer = if state.bidi.is_some()
+        && matches!(action, "input_mouse" | "wheel" | "mousedown" | "mouseup")
+        && (tracked
+            || cmd.get("x").and_then(Value::as_f64).is_none()
+            || cmd.get("y").and_then(Value::as_f64).is_none())
+    {
+        match super::bidi::interact::local_mouse_position(state).await {
+            Ok(p) => p,
+            Err(e) => {
+                let res = FrameResolution::Unresolved {
+                    frame: "main".into(),
+                    reason: format!("BiDi mouse position failed: {e}"),
+                };
+                return evaluate_resolution(
+                    &policy,
+                    &state.confirmed_policy_actions,
+                    action,
+                    policy_actions,
+                    &res,
+                );
+            }
+        }
+    } else {
+        omitted_pointer(state)
+    };
     let target = classify_target(action, cmd, pointer, state);
     let source = dispatch_target(state, &policy, &target, action, policy_actions).await;
     if !needs_dest || matches!(&source, OriginPolicyDecision::Deny(_)) {
@@ -2137,6 +2173,674 @@ pub(crate) async fn check_selector(
         descend_iframe,
     }]);
     dispatch_target(state, &policy, &target, action, &policy_actions).await
+}
+
+fn collect_bidi_tree_rec(
+    contexts: &Value,
+    urls: &mut HashMap<String, String>,
+    children: &mut HashMap<String, HashSet<String>>,
+) {
+    let Some(entries) = contexts.as_array() else {
+        return;
+    };
+    for e in entries {
+        if let Some(c) = e.get("context").and_then(Value::as_str) {
+            urls.insert(
+                c.to_string(),
+                e.get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            );
+            let child_ids: HashSet<String> = e
+                .get("children")
+                .and_then(Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|ch| ch.get("context").and_then(Value::as_str))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            children.insert(c.to_string(), child_ids);
+        }
+        if let Some(ch) = e.get("children") {
+            collect_bidi_tree_rec(ch, urls, children);
+        }
+    }
+}
+
+async fn bidi_tree_info(
+    ff: &BidiSession,
+) -> Option<(HashMap<String, String>, HashMap<String, HashSet<String>>)> {
+    let t = ff
+        .bidi
+        .send("browsingContext.getTree", json!({}))
+        .await
+        .ok()?;
+    let contexts = t.get("contexts")?;
+    let mut urls = HashMap::new();
+    let mut children = HashMap::new();
+    collect_bidi_tree_rec(contexts, &mut urls, &mut children);
+    Some((urls, children))
+}
+
+async fn collect_bidi_context_urls(ff: &BidiSession) -> HashMap<String, String> {
+    bidi_tree_info(ff)
+        .await
+        .map(|(urls, _)| urls)
+        .unwrap_or_default()
+}
+
+async fn bidi_subtree_contexts(ff: &BidiSession, root: &str) -> Option<Vec<String>> {
+    let tree = ff
+        .bidi
+        .send("browsingContext.getTree", json!({ "root": root }))
+        .await
+        .ok()?;
+    let roots = tree.get("contexts").and_then(Value::as_array)?;
+    let mut contexts = Vec::new();
+    collect_bidi_contexts(roots, &mut contexts);
+    let ids: Vec<String> = contexts
+        .iter()
+        .filter_map(|c| c.get("context").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    (!ids.is_empty()).then_some(ids)
+}
+
+const BIDI_FRAME_NAMES_JS: &str =
+    "() => Array.from(document.querySelectorAll('iframe,frame')).map(f => [f.name, f.contentWindow])";
+
+fn collect_bidi_contexts<'a>(contexts: &'a [Value], out: &mut Vec<&'a Value>) {
+    for context in contexts {
+        out.push(context);
+        if let Some(children) = context.get("children").and_then(Value::as_array) {
+            collect_bidi_contexts(children, out);
+        }
+    }
+}
+
+/// The active tab's first descendant context whose frame name equals `name` or whose URL contains
+/// `url`, matching the matching rules of `bidi::query::frame`.
+async fn find_bidi_frame(
+    ff: &BidiSession,
+    name: Option<&str>,
+    url: Option<&str>,
+) -> Result<Option<String>, String> {
+    let tree = ff
+        .bidi
+        .send(
+            "browsingContext.getTree",
+            json!({ "root": ff.contexts.active_tab() }),
+        )
+        .await?;
+    let roots = tree
+        .get("contexts")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut contexts = Vec::new();
+    collect_bidi_contexts(roots, &mut contexts);
+    let mut names = HashMap::new();
+    if name.is_some() {
+        for context in &contexts {
+            let has_children = context
+                .get("children")
+                .and_then(Value::as_array)
+                .is_some_and(|children| !children.is_empty());
+            let Some(id) = context.get("context").and_then(Value::as_str) else {
+                continue;
+            };
+            if !has_children {
+                continue;
+            }
+            let Ok(reply) = ff
+                .bidi
+                .call_function_in_sandbox(id, SANDBOX, BIDI_FRAME_NAMES_JS, vec![])
+                .await
+            else {
+                continue;
+            };
+            for pair in reply.as_array().into_iter().flatten() {
+                if let (Some(frame_name), Some(child)) = (
+                    pair.get(0).and_then(Value::as_str),
+                    pair.get(1).and_then(Value::as_str),
+                ) {
+                    names.insert(child.to_string(), frame_name.to_string());
+                }
+            }
+        }
+    }
+    for context in contexts {
+        let Some(id) = context.get("context").and_then(Value::as_str) else {
+            continue;
+        };
+        let by_name = name.is_some_and(|n| names.get(id).map(String::as_str) == Some(n));
+        let by_url = url.is_some_and(|u| {
+            context
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(|frame_url| frame_url.contains(u))
+        });
+        if by_name || by_url {
+            return Ok(Some(id.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+async fn probe_bidi_context(
+    ff: &BidiSession,
+    ctx: &str,
+    urls: &HashMap<String, String>,
+) -> FrameResolution {
+    let reply = match ff
+        .bidi
+        .call_function_in_sandbox(ctx, SANDBOX, BIDI_PROBE_LOCATION_JS, vec![])
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return FrameResolution::Unresolved {
+                frame: frame_label(ctx),
+                reason: format!("BiDi location probe failed: {e}"),
+            }
+        }
+    };
+    let doc_o = reply.get("origin").and_then(Value::as_str).unwrap_or("");
+    let doc_u = reply.get("url").and_then(Value::as_str).unwrap_or("");
+    let url = if doc_u.is_empty() {
+        urls.get(ctx).map(String::as_str).unwrap_or("")
+    } else {
+        doc_u
+    };
+    if doc_o.is_empty() && url.is_empty() {
+        return FrameResolution::Unresolved {
+            frame: frame_label(ctx),
+            reason: "page location could not be resolved".into(),
+        };
+    }
+    let (origin, _) = effective_frame_origin(Some(doc_o), url, None);
+    FrameResolution::Resolved(FrameOrigin {
+        frame_id: ctx.into(),
+        origin,
+    })
+}
+
+async fn bidi_iframe_child(
+    ff: &BidiSession,
+    ctx: &str,
+    this: Value,
+) -> Result<Option<String>, String> {
+    let r = ff
+        .bidi
+        .call_function_on_in_sandbox(ctx, SANDBOX, BIDI_FRAME_CHILD_JS, this)
+        .await
+        .map_err(|e| format!("iframe probe failed: {e}"))?;
+    if r.get("frame").and_then(Value::as_bool) == Some(false) {
+        return Ok(None);
+    }
+    r.get("child")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|s| Some(s.to_string()))
+        .ok_or_else(|| "iframe child context unresolved".into())
+}
+
+async fn bidi_stale_ref(
+    ff: &BidiSession,
+    ref_id: &str,
+    label: &str,
+    ctx: &str,
+    urls: &HashMap<String, String>,
+) -> FrameResolution {
+    let origin = match probe_bidi_context(ff, ctx, urls).await {
+        FrameResolution::Resolved(f) => f.origin,
+        _ => urls.get(ctx).and_then(|u| url_origin(u)),
+    };
+    FrameResolution::StaleRef {
+        ref_id: ref_id.into(),
+        frame_label: label.into(),
+        origin,
+    }
+}
+
+async fn resolve_bidi_selector(
+    ff: &BidiSession,
+    ref_map: &RefMap,
+    target: &SelectorTarget,
+    urls: &HashMap<String, String>,
+    children: &HashMap<String, HashSet<String>>,
+) -> FrameResolution {
+    let active = ff.contexts.active().to_string();
+    if let Some(ref_id) = element::parse_ref(&target.selector) {
+        let entry = match ref_map.resolve_entry(&active, &ref_id) {
+            Ok(e) => e,
+            Err(_) => {
+                let lbl = ref_map
+                    .stale_entry(&active, &ref_id)
+                    .and_then(|e| e.frame_id.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| active.clone());
+                return bidi_stale_ref(ff, &ref_id, &lbl, &active, urls).await;
+            }
+        };
+        let lbl = entry
+            .frame_id
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| active.clone());
+        let Some(nid) = entry.backend_node_id else {
+            return bidi_stale_ref(ff, &ref_id, &lbl, &active, urls).await;
+        };
+        let Some((ctx, sid, did)) = ff
+            .refs
+            .iter()
+            .find(|(_, v)| **v == nid)
+            .map(|((c, s, d), _)| (c.clone(), s.clone(), d.clone()))
+        else {
+            return bidi_stale_ref(ff, &ref_id, &lbl, &active, urls).await;
+        };
+        if super::bidi::target::current_document_id(ff, &ctx)
+            .await
+            .as_deref()
+            != Some(did.as_str())
+        {
+            return bidi_stale_ref(ff, &ref_id, &ctx, &ctx, urls).await;
+        }
+        let Ok(val) = ff
+            .bidi
+            .call_function_on_in_sandbox(
+                &ctx,
+                SANDBOX,
+                NODE_DOCUMENT_JS,
+                json!({ "sharedId": sid }),
+            )
+            .await
+        else {
+            return bidi_stale_ref(ff, &ref_id, &ctx, &ctx, urls).await;
+        };
+        if val.get("connected").and_then(Value::as_bool) != Some(true) {
+            return bidi_stale_ref(ff, &ref_id, &ctx, &ctx, urls).await;
+        }
+        let (doc_o, doc_u, tag) = (
+            val.get("origin").and_then(Value::as_str).unwrap_or(""),
+            val.get("url").and_then(Value::as_str).unwrap_or(""),
+            val.get("tagName").and_then(Value::as_str).unwrap_or(""),
+        );
+        if target.descend_iframe && is_frame_tag(tag) {
+            return match bidi_iframe_child(ff, &ctx, json!({ "sharedId": sid })).await {
+                Ok(Some(ch)) => probe_bidi_context(ff, &ch, urls).await,
+                Ok(None) => FrameResolution::Unresolved {
+                    frame: frame_label(&ctx),
+                    reason: "iframe child context unresolved".into(),
+                },
+                Err(e) => FrameResolution::Unresolved {
+                    frame: frame_label(&ctx),
+                    reason: e,
+                },
+            };
+        }
+        let url = if doc_u.is_empty() {
+            urls.get(&ctx).map(String::as_str).unwrap_or("")
+        } else {
+            doc_u
+        };
+        let (origin, _) = effective_frame_origin(Some(doc_o), url, None);
+        return FrameResolution::Resolved(FrameOrigin {
+            frame_id: ctx,
+            origin,
+        });
+    }
+    if target.descend_iframe {
+        let find = element::build_find_element_js(&target.selector);
+        let js = format!(
+            "() => {{ const el = {find}; if (!el) return {{ found: false }}; const t = (el.tagName || '').toUpperCase(); const frame = t === 'IFRAME' || t === 'FRAME'; const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null; return {{ found: true, frame, child: frame ? (el.contentWindow || null) : null, x: r ? r.left + r.width / 2 : null, y: r ? r.top + r.height / 2 : null }}; }}"
+        );
+        let probe = match ff
+            .bidi
+            .call_function_in_sandbox(&active, SANDBOX, &js, vec![])
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return FrameResolution::Unresolved {
+                    frame: frame_label(&active),
+                    reason: format!("selector probe failed: {e}"),
+                }
+            }
+        };
+        if probe.get("found").and_then(Value::as_bool) != Some(true) {
+            return FrameResolution::Unresolved {
+                frame: frame_label(&active),
+                reason: "selector did not resolve".into(),
+            };
+        }
+        if probe.get("frame").and_then(Value::as_bool) == Some(true) {
+            return match probe
+                .get("child")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                Some(child) => probe_bidi_context(ff, child, urls).await,
+                None => FrameResolution::Unresolved {
+                    frame: frame_label(&active),
+                    reason: "iframe child context unresolved".into(),
+                },
+            };
+        }
+        if children.get(&active).is_some_and(|c| !c.is_empty()) {
+            let (Some(cx), Some(cy)) = (
+                probe.get("x").and_then(Value::as_f64),
+                probe.get("y").and_then(Value::as_f64),
+            ) else {
+                return FrameResolution::Unresolved {
+                    frame: frame_label(&active),
+                    reason: "element bounds unavailable for iframe hit-test".into(),
+                };
+            };
+            return resolve_bidi_coord(ff, &active, cx, cy, urls, children).await;
+        }
+    }
+    probe_bidi_context(ff, &active, urls).await
+}
+
+async fn resolve_bidi_coord(
+    ff: &BidiSession,
+    start: &str,
+    x: f64,
+    y: f64,
+    urls: &HashMap<String, String>,
+    children: &HashMap<String, HashSet<String>>,
+) -> FrameResolution {
+    let (mut ctx, mut px, mut py, mut seen) =
+        (start.to_string(), x, y, HashSet::from([start.to_string()]));
+    for _ in 0..MAX_FRAME_DESCENT {
+        let Ok(r) = ff
+            .bidi
+            .call_function_in_sandbox(&ctx, SANDBOX, BIDI_HIT_TEST_JS, vec![json!(px), json!(py)])
+            .await
+        else {
+            return FrameResolution::Unresolved {
+                frame: frame_label(&ctx),
+                reason: "BiDi hit-test failed".into(),
+            };
+        };
+        if r.get("iframe").and_then(Value::as_bool) != Some(true) {
+            let seen: HashSet<&str> = r
+                .get("seen")
+                .and_then(Value::as_array)
+                .map(|list| list.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let win_frames = r.get("winFrames").and_then(Value::as_u64).unwrap_or(0) as usize;
+            if win_frames > seen.len()
+                || children
+                    .get(&ctx)
+                    .is_some_and(|exp| exp.iter().any(|id| !seen.contains(id.as_str())))
+            {
+                return FrameResolution::Unresolved {
+                    frame: frame_label(&ctx),
+                    reason: "uninspected child iframe (closed shadow root) cannot be hit-tested"
+                        .into(),
+                };
+            }
+            return probe_bidi_context(ff, &ctx, urls).await;
+        }
+        let Some(ch) = r
+            .get("child")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return FrameResolution::Unresolved {
+                frame: frame_label(&ctx),
+                reason: "iframe hit-test missing child".into(),
+            };
+        };
+        if !seen.insert(ch.to_string()) {
+            return FrameResolution::Unresolved {
+                frame: frame_label(ch),
+                reason: "iframe hit-test cycle".into(),
+            };
+        }
+        ctx = ch.to_string();
+        px = r.get("x").and_then(Value::as_f64).unwrap_or(px);
+        py = r.get("y").and_then(Value::as_f64).unwrap_or(py);
+    }
+    FrameResolution::Unresolved {
+        frame: frame_label(&ctx),
+        reason: "iframe hit-test depth limit".into(),
+    }
+}
+
+async fn enforce_bidi(
+    ff: &BidiSession,
+    ref_map: &RefMap,
+    policy: &ActionPolicy,
+    confirmed: &HashSet<String>,
+    command_action: &str,
+    policy_actions: &[String],
+    target: &ActionTarget,
+) -> OriginPolicyDecision {
+    let eval = |res: &FrameResolution| {
+        evaluate_resolution(policy, confirmed, command_action, policy_actions, res)
+    };
+    match target {
+        ActionTarget::DeferredDestination => {
+            return global_denial(policy, command_action, policy_actions)
+                .unwrap_or(OriginPolicyDecision::Allow)
+        }
+        ActionTarget::GlobalOnly => {
+            return evaluate_actions_without_origin(policy, confirmed, policy_actions)
+        }
+        ActionTarget::Urls(u) => {
+            return evaluate_urls(policy, confirmed, command_action, policy_actions, u)
+        }
+        ActionTarget::CookieTargets { urls, domains, .. } => {
+            return evaluate_cookie_targets(
+                policy,
+                confirmed,
+                command_action,
+                policy_actions,
+                urls,
+                domains,
+            )
+        }
+        _ => {}
+    }
+    let Some((urls, children)) = bidi_tree_info(ff).await else {
+        return eval(&FrameResolution::Unresolved {
+            frame: "main".into(),
+            reason: "BiDi frame tree unavailable".into(),
+        });
+    };
+    match target {
+        ActionTarget::ActiveFrame => {
+            eval(&probe_bidi_context(ff, ff.contexts.active(), &urls).await)
+        }
+        ActionTarget::TopFrame => {
+            eval(&probe_bidi_context(ff, ff.contexts.active_tab(), &urls).await)
+        }
+        ActionTarget::AllFrames => {
+            let Some(contexts) = bidi_subtree_contexts(ff, ff.contexts.active_tab()).await else {
+                return eval(&FrameResolution::Unresolved {
+                    frame: "main".into(),
+                    reason: "BiDi capture context tree unavailable".into(),
+                });
+            };
+            let mut pending = None;
+            for ctx in contexts {
+                let res = probe_bidi_context(ff, &ctx, &urls).await;
+                if let Some(deny) = merge_decision(&mut pending, eval(&res)) {
+                    return deny;
+                }
+            }
+            pending.unwrap_or(OriginPolicyDecision::Allow)
+        }
+        ActionTarget::KeyboardFocus { from_top } => {
+            let start = if *from_top {
+                ff.contexts.active_tab().to_string()
+            } else {
+                ff.contexts.active().to_string()
+            };
+            let res = match super::bidi::forms::focused_context_checked(
+                &ff.bidi, &start, &children, None,
+            )
+            .await
+            {
+                Ok(ctx) => probe_bidi_context(ff, &ctx, &urls).await,
+                Err(e) => FrameResolution::Unresolved {
+                    frame: frame_label(&start),
+                    reason: format!("BiDi focus probe failed: {e}"),
+                },
+            };
+            eval(&res)
+        }
+        ActionTarget::FrameLookup { name, url } => {
+            let res = match find_bidi_frame(ff, name.as_deref(), url.as_deref()).await {
+                Ok(Some(ctx)) => probe_bidi_context(ff, &ctx, &urls).await,
+                Ok(None) => return OriginPolicyDecision::Allow,
+                Err(reason) => FrameResolution::Unresolved {
+                    frame: name
+                        .clone()
+                        .or_else(|| url.clone())
+                        .unwrap_or_else(|| "frame".to_string()),
+                    reason,
+                },
+            };
+            eval(&res)
+        }
+        ActionTarget::Selectors(sels) => {
+            let mut pending = None;
+            for sel in sels {
+                let res = resolve_bidi_selector(ff, ref_map, sel, &urls, &children).await;
+                if let Some(deny) = merge_decision(&mut pending, eval(&res)) {
+                    return deny;
+                }
+            }
+            pending.unwrap_or(OriginPolicyDecision::Allow)
+        }
+        ActionTarget::Coordinates(pts) if !pts.is_empty() => {
+            let active = ff.contexts.active().to_string();
+            let mut pending = None;
+            for &(x, y) in pts {
+                let res = resolve_bidi_coord(ff, &active, x, y, &urls, &children).await;
+                if let Some(deny) = merge_decision(&mut pending, eval(&res)) {
+                    return deny;
+                }
+            }
+            pending.unwrap_or(OriginPolicyDecision::Allow)
+        }
+        ActionTarget::Coordinates(_) => {
+            eval(&probe_bidi_context(ff, ff.contexts.active(), &urls).await)
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Checks the policy for an action whose BiDi browsing context was already resolved.
+pub(crate) async fn check_bidi_context(
+    state: &mut DaemonState,
+    action: &str,
+    context: &str,
+) -> OriginPolicyDecision {
+    let Some(policy) = state.policy.clone() else {
+        return OriginPolicyDecision::Allow;
+    };
+    let policy_actions = [action.to_string()];
+    if !policy.has_origins() || policy.has_load_error() {
+        return evaluate_actions_without_origin(
+            &policy,
+            &state.confirmed_policy_actions,
+            &policy_actions,
+        );
+    }
+    if !policy.could_be_restricted_by_origin(action) {
+        return OriginPolicyDecision::Allow;
+    }
+    if let Some(deny) = global_denial(&policy, action, &policy_actions) {
+        return deny;
+    }
+    let Some(ff) = state.bidi.as_ref() else {
+        return evaluate_resolution(
+            &policy,
+            &state.confirmed_policy_actions,
+            action,
+            &policy_actions,
+            &FrameResolution::Unresolved {
+                frame: frame_label(context),
+                reason: "no active BiDi session".into(),
+            },
+        );
+    };
+    let urls = collect_bidi_context_urls(ff).await;
+    let res = probe_bidi_context(ff, context, &urls).await;
+    evaluate_resolution(
+        &policy,
+        &state.confirmed_policy_actions,
+        action,
+        &policy_actions,
+        &res,
+    )
+}
+
+/// Checks a semantic BiDi target element against its own context or the iframe child it owns.
+pub(crate) async fn check_bidi_target_element(
+    state: &DaemonState,
+    action: &str,
+    context: &str,
+    shared_id: &str,
+    descend_iframe: bool,
+) -> OriginPolicyDecision {
+    let Some(policy) = state.policy.clone() else {
+        return OriginPolicyDecision::Allow;
+    };
+    let policy_actions = [action.to_string()];
+    if !policy.has_origins() || policy.has_load_error() {
+        return evaluate_actions_without_origin(
+            &policy,
+            &state.confirmed_policy_actions,
+            &policy_actions,
+        );
+    }
+    if !policy.could_be_restricted_by_origin(action) {
+        return OriginPolicyDecision::Allow;
+    }
+    if let Some(deny) = global_denial(&policy, action, &policy_actions) {
+        return deny;
+    }
+    let eval = |res: &FrameResolution| {
+        evaluate_resolution(
+            &policy,
+            &state.confirmed_policy_actions,
+            action,
+            &policy_actions,
+            res,
+        )
+    };
+    let Some(ff) = state.bidi.as_ref() else {
+        return eval(&FrameResolution::Unresolved {
+            frame: frame_label(context),
+            reason: "no active BiDi session".into(),
+        });
+    };
+    let Some((urls, _children)) = bidi_tree_info(ff).await else {
+        return eval(&FrameResolution::Unresolved {
+            frame: frame_label(context),
+            reason: "BiDi frame tree unavailable".into(),
+        });
+    };
+    if descend_iframe {
+        match bidi_iframe_child(ff, context, json!({ "sharedId": shared_id })).await {
+            Ok(Some(child_ctx)) => eval(&probe_bidi_context(ff, &child_ctx, &urls).await),
+            Ok(None) => eval(&probe_bidi_context(ff, context, &urls).await),
+            Err(reason) => eval(&FrameResolution::Unresolved {
+                frame: frame_label(context),
+                reason,
+            }),
+        }
+    } else {
+        eval(&probe_bidi_context(ff, context, &urls).await)
+    }
 }
 
 /// Evaluates an action policy against a collected CDP frame node, honoring confirmed keys.
