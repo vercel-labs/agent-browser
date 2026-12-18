@@ -137,6 +137,16 @@ impl Contexts {
         !matches!(self.pin, PinState::Off)
     }
 
+    /// The context the pin holds the session to, which `pinned()` alone does not prove: it is
+    /// also true for a pin that found no tab to bind. `None` once that tab is gone.
+    #[cfg(test)]
+    pub fn pinned_context(&self) -> Option<&str> {
+        match &self.pin {
+            PinState::Bound(tab) => Some(tab.as_str()),
+            PinState::Off | PinState::Unbound | PinState::Gone { .. } => None,
+        }
+    }
+
     /// Context id and sanitized last URL once a pinned tab has been destroyed.
     pub fn pinned_gone(&self) -> Option<(&str, &str)> {
         match &self.pin {

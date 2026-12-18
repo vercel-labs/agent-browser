@@ -6126,8 +6126,9 @@ Options:
                              Selenium Grid or Appium (or AGENT_BROWSER_CAPABILITIES env)
                              The env value applies only to the default --cdp or --provider
                              endpoint; connect <target> needs an explicit --capabilities
-  --pin-tab                  Pin the session to its bound tab (CDP, owned Firefox BiDi, and
-                             owned local Safari/Ladybird/iOS; attached BiDi and WebDriver reject it)
+  --pin-tab                  Pin the session to its bound tab (CDP, Firefox BiDi whether attached
+                             or launched, and owned local Safari/Ladybird/iOS; attached WebDriver
+                             Classic sessions reject it)
                              (or AGENT_BROWSER_PIN_TAB env)
                              Commands fail with a tab_gone error instead of falling back
                              to another tab when the bound tab is closed. JSON includes
@@ -6178,11 +6179,11 @@ Options:
                              profiles, extensions, --args, --allow-file-access, --webgpu, --ca-cert,
                              --enable, --init-script, and --capture flow. An attached Firefox
                              ignores the options that describe a browser agent-browser launches,
-                             including extensions and --webgpu, and rejects --pin-tab,
-                             --allowed-domains, --ca-cert, --enable, --init-script, and
-                             --capture flow. Authenticated proxies work through --proxy with
-                             credentials. Firefox takes http://, socks4://, and socks5:// proxies
-                             and rejects https:// proxies instead of connecting to them without TLS.
+                             including extensions and --webgpu, and rejects --allowed-domains,
+                             --ca-cert, --enable, --init-script, and --capture flow. Authenticated
+                             proxies work through --proxy with credentials. Firefox takes http://,
+                             socks4://, and socks5:// proxies and rejects https:// proxies instead
+                             of connecting to them without TLS.
                              Zen Browser, a Gecko fork, is a fallback: an installed Firefox
                              wins, and Zen is found on PATH and in its standard GUI install
                              locations.
