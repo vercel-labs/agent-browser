@@ -167,6 +167,18 @@ impl SessionParents {
     }
 }
 
+fn clear_attached_iframes(
+    sessions: &Arc<std::sync::Mutex<HashMap<String, String>>>,
+    target_id: Option<&str>,
+    gone: &[String],
+) {
+    let mut sessions = sessions.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(tid) = target_id {
+        sessions.remove(tid);
+    }
+    sessions.retain(|_, sid| !gone.iter().any(|g| g == sid));
+}
+
 type CrashedSessionSet = Arc<std::sync::Mutex<HashSet<Option<String>>>>;
 
 const TARGET_CRASHED_MESSAGE: &str = "Target crashed: reload the page or navigate to bring it back";
@@ -562,6 +574,7 @@ pub struct CdpClient {
     method_taps: MethodTaps,
     detached_sessions: DetachedSessionSet,
     crashed_sessions: CrashedSessionSet,
+    iframe_sessions: Arc<std::sync::Mutex<HashMap<String, String>>>,
     /// Gate serializing `Page.captureScreenshot` against other screenshots,
     /// input dispatch, and device-metrics updates while screenshot-mode
     /// recording is active. `None` when no screenshot-mode recording is running.
@@ -792,6 +805,8 @@ impl CdpClient {
         let method_taps: MethodTaps = Arc::new(std::sync::Mutex::new(Vec::new()));
         let detached_sessions: DetachedSessionSet = Arc::default();
         let crashed_sessions: CrashedSessionSet = Arc::default();
+        let iframe_sessions: Arc<std::sync::Mutex<HashMap<String, String>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
         let screenshot_gate: ScreenshotGateSlot =
             Arc::new(std::sync::Mutex::new(ScreenshotGateState {
                 gate: None,
@@ -808,6 +823,7 @@ impl CdpClient {
         let taps_clone = method_taps.clone();
         let detached_clone = detached_sessions.clone();
         let crashed_clone = crashed_sessions.clone();
+        let iframe_sessions_clone = iframe_sessions.clone();
 
         // Notify used to stop the keepalive task when the reader loop exits.
         let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
@@ -939,6 +955,7 @@ impl CdpClient {
                     match (event.method.as_str(), target_session) {
                         ("Target.detachedFromTarget", Some(sid)) => {
                             let gone = parents.take_subtree(sid);
+                            clear_attached_iframes(&iframe_sessions_clone, None, &gone);
                             release_detached_sessions(
                                 &pending_clone,
                                 &raw_pending_clone,
@@ -957,6 +974,20 @@ impl CdpClient {
                                     .and_then(Value::as_str);
                                 parents.insert(sid, parent, target_id);
                             }
+                            if let Some(ti) = event.params.get("targetInfo") {
+                                if ti.get("type").and_then(Value::as_str) == Some("iframe") {
+                                    if let Some(tid) = ti
+                                        .get("targetId")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        iframe_sessions_clone
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .insert(tid.to_string(), sid.to_string());
+                                    }
+                                }
+                            }
                             detached_clone
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -970,6 +1001,7 @@ impl CdpClient {
                             if let Some(tid) = event.params.get("targetId").and_then(Value::as_str)
                             {
                                 let gone = parents.take_target(tid);
+                                clear_attached_iframes(&iframe_sessions_clone, Some(tid), &gone);
                                 if !gone.is_empty() {
                                     release_detached_sessions(
                                         &pending_clone,
@@ -1101,8 +1133,17 @@ impl CdpClient {
             method_taps,
             detached_sessions,
             crashed_sessions,
+            iframe_sessions,
             screenshot_gate,
         })
+    }
+
+    /// Returns currently attached iframe `(frame_id, session_id)` pairs seen by this client.
+    pub fn attached_iframe_sessions(&self) -> HashMap<String, String> {
+        self.iframe_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Enable the screenshot gate for the duration of a screenshot-mode
