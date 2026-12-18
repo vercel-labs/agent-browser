@@ -21,7 +21,7 @@ agent-browser checks two locations, merged in priority order:
   </tbody>
 </table>
 
-Allowed project-level values override user-level values. Environment variables override both. CLI flags always win. The auto-discovered `./agent-browser.json` accepts only `headed`, `json`, `debug`, `userAgent`, `hideScrollbars`, `annotate`, `colorScheme`, `maxOutput`, `screenshotQuality`, `screenshotFormat`, and `idleTimeout`. Other runtime keys, including `extensions`, `initScripts`, state, trust, policy, session, connection, and path settings, are ignored with a warning. The `$schema` metadata key is ignored silently. Put advanced settings in `~/.agent-browser/config.json` or load a trusted file with `--config` or `AGENT_BROWSER_CONFIG`.
+Allowed project-level values override user-level values. Environment variables override both. CLI flags always win. The auto-discovered `./agent-browser.json` accepts only `headed`, `json`, `debug`, `userAgent`, `hideScrollbars`, `annotate`, `colorScheme`, `maxOutput`, `screenshotQuality`, `screenshotFormat`, `idleTimeout`, and `cdpTransport`. Other runtime keys, including `extensions`, `initScripts`, state, trust, policy, session, connection, and path settings, are ignored with a warning. The `$schema` metadata key is ignored silently. Put advanced settings in `~/.agent-browser/config.json` or load a trusted file with `--config` or `AGENT_BROWSER_CONFIG`.
 
 Use `--config <path>` or the `AGENT_BROWSER_CONFIG` environment variable to load only a specific trusted config file, replacing default discovery. Environment variables and CLI flags still override its values:
 
@@ -41,7 +41,8 @@ AGENT_BROWSER_CONFIG=./ci-config.json agent-browser open example.com
   "maxOutput": 50000,
   "screenshotQuality": 80,
   "screenshotFormat": "png",
-  "idleTimeout": "30m"
+  "idleTimeout": "30m",
+  "cdpTransport": "websocket"
 }
 ```
 
@@ -116,6 +117,7 @@ Global options can be set in a trusted config file using their camelCase equival
     <tr><td><code>screenshotQuality</code></td><td><code>--screenshot-quality</code></td><td>number (0-100)</td></tr>
     <tr><td><code>screenshotFormat</code></td><td><code>--screenshot-format</code></td><td>string (<code>png</code>, <code>jpeg</code>)</td></tr>
     <tr><td><code>idleTimeout</code></td><td><code>--idle-timeout</code></td><td>string (<code>10s</code>, <code>3m</code>, <code>1h</code>, or raw ms); defaults to <code>1h</code>, while <code>0</code> disables idle shutdown</td></tr>
+    <tr><td><code>cdpTransport</code></td><td><code>--cdp-transport</code></td><td><code>websocket</code> (default) or <code>pipe</code> for locally launched Chrome on Linux and macOS</td></tr>
     <tr><td><code>noAutoDialog</code></td><td><code>--no-auto-dialog</code></td><td>boolean</td></tr>
     <tr><td><code>model</code></td><td><code>--model</code></td><td>string</td></tr>
     <tr><td><code>headers</code></td><td><code>--headers</code></td><td>string (JSON)</td></tr>
@@ -124,6 +126,19 @@ Global options can be set in a trusted config file using their camelCase equival
 </table>
 
 Values too large to convert to milliseconds produce a warning and are ignored.
+
+## CDP Pipe Transport
+
+WebSocket remains the default CDP transport. On Linux and macOS, locally launched Chrome can instead use Chromium's inherited debugging pipe:
+
+```bash
+agent-browser --cdp-transport pipe open about:blank
+AGENT_BROWSER_CDP_TRANSPORT=pipe agent-browser open about:blank
+```
+
+Set `"cdpTransport": "pipe"` in a trusted config file to make it a default. The MCP `agent_browser_open` tool also accepts `cdpTransport: "pipe"`. Pipe selection is explicit and fails closed if the local Chrome pipe cannot start; it does not fall back to WebSocket. Pipe transport is limited to agent-browser-launched Chrome. It is not available for external CDP endpoints, browser providers, Firefox, Lightpanda, or Obscura. The WebSocket URL and the WebSocket inspect proxy are unavailable in pipe mode.
+
+Pipe transport removes the CDP control channel's loopback TCP listener. It does not disable page network access or other agent-browser listeners; the daemon's separate stream server may still open its own TCP listener. Pipe transport does not change operating-system sandbox policy.
 
 ## Common Configurations
 

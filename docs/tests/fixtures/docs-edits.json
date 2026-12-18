@@ -237,7 +237,7 @@
       },
       {
         "from": "{\n  \"headed\": true,\n  \"proxy\": \"http://localhost:8080\",\n  \"profile\": \"./browser-data\",\n  \"userAgent\": \"my-agent/1.0\",\n  \"hideScrollbars\": false,\n  \"ignoreHttpsErrors\": true\n}",
-        "to": "{\n  \"headed\": true,\n  \"userAgent\": \"my-agent/1.0\",\n  \"hideScrollbars\": false,\n  \"colorScheme\": \"dark\",\n  \"maxOutput\": 50000,\n  \"screenshotQuality\": 80,\n  \"screenshotFormat\": \"png\",\n  \"idleTimeout\": \"30m\"\n}"
+        "to": "{\n  \"headed\": true,\n  \"userAgent\": \"my-agent/1.0\",\n  \"hideScrollbars\": false,\n  \"colorScheme\": \"dark\",\n  \"maxOutput\": 50000,\n  \"screenshotQuality\": 80,\n  \"screenshotFormat\": \"png\",\n  \"idleTimeout\": \"30m\",\n  \"cdpTransport\": \"websocket\"\n}"
       },
       {
         "from": "Global launch, output, provider, and chat options can be set in the config file using their camelCase equivalent. Command-scoped flags such as `screenshot --full` remain command arguments.",

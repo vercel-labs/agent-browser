@@ -46,6 +46,8 @@ pub(crate) fn full_flags() -> Flags {
     f.executable_path = Some("/bin/chrome".to_string());
     f.cdp = Some("ws://127.0.0.1:9333/devtools".to_string());
     f.cli_cdp = true;
+    f.cdp_transport = Some("pipe".to_string());
+    f.cli_cdp_transport = true;
     f.cdp_headers = Some(r#"{"Authorization":"Bearer x"}"#.to_string());
     f.extensions = vec!["/ext/a".to_string(), "/ext/b".to_string()];
     f.init_scripts = vec!["/init/a.js".to_string()];
@@ -151,7 +153,14 @@ fn credentials_are_secret() {
 
 #[test]
 fn launch_class_is_what_changes_the_browser() {
-    for key in [Key::Profile, Key::Args, Key::Engine, Key::Proxy, Key::Cdp] {
+    for key in [
+        Key::Profile,
+        Key::Args,
+        Key::Engine,
+        Key::Proxy,
+        Key::Cdp,
+        Key::CdpTransport,
+    ] {
         assert_eq!(spec(key).effect, Effect::Launch, "{:?}", key);
     }
     for key in [

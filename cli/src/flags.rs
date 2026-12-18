@@ -20,6 +20,7 @@ pub(crate) const PROJECT_CONFIG_ALLOWED_KEYS: &[&str] = &[
     "screenshotQuality",
     "screenshotFormat",
     "idleTimeout",
+    "cdpTransport",
 ];
 
 const MISSING_ALLOWED_DOMAINS_VALUE: &str = "--allowed-domains needs a value";
@@ -340,6 +341,7 @@ pub struct Config {
     pub allow_file_access: Option<bool>,
     pub cdp: Option<String>,
     pub cdp_headers: Option<String>,
+    pub cdp_transport: Option<String>,
     pub capabilities: Option<String>,
     pub auto_connect: Option<bool>,
     pub pin_tab: Option<bool>,
@@ -433,6 +435,7 @@ impl Config {
             allow_file_access: other.allow_file_access.or(self.allow_file_access),
             cdp: other.cdp.or(self.cdp),
             cdp_headers: other.cdp_headers.or(self.cdp_headers),
+            cdp_transport: other.cdp_transport.or(self.cdp_transport),
             capabilities: other.capabilities.or(self.capabilities),
             auto_connect: other.auto_connect.or(self.auto_connect),
             pin_tab: other.pin_tab.or(self.pin_tab),
@@ -606,6 +609,7 @@ pub(crate) fn extract_config_path(args: &[String]) -> Option<Option<String>> {
         "--executable-path",
         "--cdp",
         "--cdp-headers",
+        "--cdp-transport",
         "--capabilities",
         "--extension",
         "--init-script",
@@ -710,6 +714,7 @@ pub struct Flags {
     /// JSON object of WebSocket headers for `--cdp` connect (e.g. Authorization).
     /// Distinct from page/origin `--headers`.
     pub cdp_headers: Option<String>,
+    pub cdp_transport: Option<String>,
     /// JSON object of protocol capabilities for an attached endpoint.
     pub capabilities: Option<String>,
     pub extensions: Vec<String>,
@@ -794,6 +799,7 @@ pub struct Flags {
     /// session default.
     pub cli_cdp: bool,
     pub cli_cdp_headers: bool,
+    pub cli_cdp_transport: bool,
     /// True when `--capabilities` was passed on the command line.
     pub cli_capabilities: bool,
     /// The endpoint the environment or config names, kept when `--cdp`
@@ -1048,6 +1054,9 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         cdp_headers: env::var("AGENT_BROWSER_CDP_HEADERS")
             .ok()
             .or(config.cdp_headers),
+        cdp_transport: env::var("AGENT_BROWSER_CDP_TRANSPORT")
+            .ok()
+            .or(config.cdp_transport),
         capabilities: env::var("AGENT_BROWSER_CAPABILITIES")
             .ok()
             .or(config.capabilities),
@@ -1179,6 +1188,7 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         cli_auto_connect: false,
         cli_cdp: false,
         cli_cdp_headers: false,
+        cli_cdp_transport: false,
         cli_capabilities: false,
         default_cdp: None,
         default_provider: None,
@@ -1385,6 +1395,19 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
                     flags.cdp_headers = Some(h.clone());
                     flags.cli_cdp_headers = true;
                     i += 1;
+                }
+            }
+            "--cdp-transport" => {
+                if let Some(value) = args.get(i + 1) {
+                    flags.cdp_transport = Some(value.clone());
+                    flags.cli_cdp_transport = true;
+                    i += 1;
+                }
+            }
+            s if s.starts_with("--cdp-transport=") => {
+                if let Some(value) = s.strip_prefix("--cdp-transport=") {
+                    flags.cdp_transport = Some(value.to_string());
+                    flags.cli_cdp_transport = true;
                 }
             }
             s if s.starts_with("--cdp-headers=") => {
@@ -1835,6 +1858,7 @@ pub(crate) const GLOBAL_FLAGS_WITH_VALUE: &[&str] = &[
     "--executable-path",
     "--cdp",
     "--cdp-headers",
+    "--cdp-transport",
     "--capabilities",
     "--extension",
     "--init-script",
@@ -1889,7 +1913,10 @@ pub fn clean_args(args: &[String]) -> Vec<String> {
             result.extend_from_slice(&args[i..]);
             break;
         }
-        if arg.starts_with("--restore=") || arg.starts_with("--cdp-headers=") {
+        if arg.starts_with("--restore=")
+            || arg.starts_with("--cdp-headers=")
+            || arg.starts_with("--cdp-transport=")
+        {
             i += 1;
             continue;
         }
@@ -2246,6 +2273,28 @@ mod tests {
             flags.cdp_headers.as_deref(),
             Some(r#"{"Authorization":"Bearer t"}"#)
         );
+    }
+
+    #[test]
+    fn test_parse_cdp_transport_flag() {
+        let args = vec![
+            "--cdp-transport=pipe".to_string(),
+            "open".to_string(),
+            "about:blank".to_string(),
+        ];
+        let flags = parse_flags(&args);
+        assert_eq!(flags.cdp_transport.as_deref(), Some("pipe"));
+        assert!(flags.cli_cdp_transport);
+        assert_eq!(clean_args(&args), ["open", "about:blank"]);
+
+        let args = vec![
+            "open".to_string(),
+            "--cdp-transport".to_string(),
+            "websocket".to_string(),
+        ];
+        let flags = parse_flags(&args);
+        assert_eq!(flags.cdp_transport.as_deref(), Some("websocket"));
+        assert!(flags.cli_cdp_transport);
     }
 
     #[test]
@@ -2829,6 +2878,7 @@ mod tests {
                 "screenshotQuality": 80,
                 "screenshotFormat": "jpeg",
                 "idleTimeout": "10s",
+                "cdpTransport": "pipe",
                 "observe": true,
                 "session": "test-session",
                 "executablePath": "/test/chrome",
@@ -2856,6 +2906,7 @@ mod tests {
         assert_eq!(project.screenshot_quality, Some(80));
         assert_eq!(project.screenshot_format.as_deref(), Some("jpeg"));
         assert_eq!(project.idle_timeout.as_deref(), Some("10000"));
+        assert_eq!(project.cdp_transport.as_deref(), Some("pipe"));
         // Untrusted project config cannot turn on an observation.
         assert!(project.observe.is_none());
         assert!(project.session.is_none());
@@ -2913,6 +2964,7 @@ mod tests {
             "screenshotQuality",
             "screenshotFormat",
             "idleTimeout",
+            "cdpTransport",
         ];
         for key in schema["properties"]
             .as_object()

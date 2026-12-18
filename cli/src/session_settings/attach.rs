@@ -45,6 +45,7 @@ pub fn placement(key: Key) -> Where {
         Key::SmoothScrolling => Where::AttachInPlace,
         Key::AllowFileAccess
         | Key::Args
+        | Key::CdpTransport
         | Key::ExecutablePath
         | Key::Extensions
         | Key::Headed
