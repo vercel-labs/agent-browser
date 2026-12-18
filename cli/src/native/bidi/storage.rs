@@ -234,23 +234,68 @@ async fn get_all_cookies(ff: &BidiSession, tab: &str) -> Result<Vec<Cookie>, Str
 
 /// Returns cookies for requested URLs or active page and frames when omitted.
 pub async fn cookies_get(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let ff = session(state)?;
-    let tab = ff.storage_tab()?.to_string();
-    let urls = match cmd.get("urls") {
-        Some(value) => value
-            .as_array()
-            .ok_or("Invalid 'urls' parameter: expected an array")?
-            .iter()
-            .map(|value| {
-                let value = value
-                    .as_str()
-                    .ok_or("Invalid URL in 'urls': expected a string")?;
-                url::Url::parse(value).map_err(|error| format!("Invalid URL '{value}': {error}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?,
-        None => cookie_urls(ff, &tab).await?,
+    let _ = session(state)?;
+    let explicit_urls = match cmd.get("urls") {
+        Some(value) => {
+            let entries = value
+                .as_array()
+                .ok_or("Invalid 'urls' parameter: expected an array")?;
+            if entries.is_empty() {
+                None
+            } else {
+                Some(
+                    entries
+                        .iter()
+                        .map(|value| {
+                            let value = value
+                                .as_str()
+                                .ok_or("Invalid URL in 'urls': expected a string")?;
+                            url::Url::parse(value)
+                                .map_err(|error| format!("Invalid URL '{value}': {error}"))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                )
+            }
+        }
+        None => None,
     };
-    let mut cookies = get_all_cookies(ff, &tab).await?;
+    let implicit = explicit_urls.is_none();
+    let (mut urls, mut cookies) = {
+        let ff = session(state)?;
+        let tab = ff.storage_tab()?.to_string();
+        let urls = match explicit_urls {
+            Some(urls) => urls,
+            None => cookie_urls(ff, &tab).await?,
+        };
+        let cookies = get_all_cookies(ff, &tab).await?;
+        (urls, cookies)
+    };
+    if implicit {
+        if let Some(policy) = state.policy.as_ref().filter(|policy| policy.has_origins()) {
+            urls.retain(|url| {
+                matches!(
+                    crate::native::origin_policy::check_url(
+                        state,
+                        "cookies_get",
+                        "cookies_get",
+                        url.as_str(),
+                    ),
+                    crate::native::origin_policy::OriginPolicyDecision::Allow
+                )
+            });
+            cookies.retain(|cookie| {
+                matches!(
+                    policy.cookie_domain_decision(
+                        "cookies_get",
+                        &cookie.domain,
+                        cookie.secure,
+                        &state.confirmed_policy_actions,
+                    ),
+                    crate::native::policy::PolicyResult::Allow
+                )
+            });
+        }
+    }
     cookies.retain(|cookie| urls.iter().any(|url| cookie_applies_to_url(cookie, url)));
     Ok(json!({ "cookies": cookies }))
 }
@@ -471,11 +516,10 @@ fn merge_previous_origins(
     }
 }
 
-async fn write_state_to(
+async fn collect_state_for_save(
     ff: &mut BidiSession,
-    path: &str,
     previous_path: Option<&str>,
-) -> Result<String, String> {
+) -> Result<StorageState, String> {
     let tab = ff.storage_tab()?.to_string();
     let cookies = get_all_cookies(ff, &tab).await?;
     let (origins, mut seen, temporary) = collect_origins(ff, &tab).await?;
@@ -488,8 +532,21 @@ async fn write_state_to(
             serde_json::from_str(&json).map_err(|e| format!("Invalid state file: {e}"))?;
         merge_previous_origins(&mut state, previous.origins, &temporary, &mut seen);
     }
-    let json = serde_json::to_string_pretty(&state)
-        .map_err(|e| format!("Failed to serialize state: {e}"))?;
+    Ok(state)
+}
+
+fn serialize_state(storage: &StorageState) -> Result<String, String> {
+    serde_json::to_string_pretty(storage).map_err(|e| format!("Failed to serialize state: {e}"))
+}
+
+#[cfg(test)]
+async fn write_state_to(
+    ff: &mut BidiSession,
+    path: &str,
+    previous_path: Option<&str>,
+) -> Result<String, String> {
+    let storage = collect_state_for_save(ff, previous_path).await?;
+    let json = serialize_state(&storage)?;
     state::write_state_json(path, &json)
 }
 
@@ -529,7 +586,7 @@ pub async fn state_save(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
     let explicit_path = cmd.get("path").and_then(Value::as_str);
     let session_name = state.session_name.clone();
     let session_id = state.session_id.clone();
-    let ff = session(state)?;
+    let _ = session(state)?;
     let path = match explicit_path {
         Some(path) => path.to_string(),
         None => {
@@ -542,11 +599,18 @@ pub async fn state_save(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
                 .to_string()
         }
     };
-    let saved_path = write_state_to(ff, &path, None).await?;
+    let mut storage = {
+        let ff = session(state)?;
+        collect_state_for_save(ff, None).await?
+    };
+    crate::native::origin_policy::filter_storage_state_for_save(state, &mut storage);
+    let json = serialize_state(&storage)?;
+    let saved_path = state::write_state_json(&path, &json)?;
     Ok(json!({ "saved": true, "path": saved_path }))
 }
 
 /// Saves the `--session-name` state file used by restore-on-close/autosave.
+#[cfg(test)]
 pub async fn save_auto_state(
     ff: &mut BidiSession,
     session_name: &str,
@@ -557,6 +621,25 @@ pub async fn save_auto_state(
     let candidate_path = candidate_path.to_string_lossy().to_string();
     let final_path = final_path.to_string_lossy().to_string();
     let candidate_path = write_state_to(ff, &candidate_path, Some(&final_path)).await?;
+    state::promote_auto_state_candidate(&candidate_path, std::path::Path::new(&final_path))
+}
+
+/// Saves the `--session-name` state file for autosave, filtered to origins the policy allows.
+pub async fn save_auto_state_for_state(
+    state: &mut DaemonState,
+    session_name: &str,
+    session_id: &str,
+) -> Result<String, String> {
+    let (candidate_path, final_path) = state::auto_state_paths(session_name, session_id)?;
+    let candidate_path = candidate_path.to_string_lossy().to_string();
+    let final_path = final_path.to_string_lossy().to_string();
+    let mut storage = {
+        let ff = session(state)?;
+        collect_state_for_save(ff, Some(&final_path)).await?
+    };
+    crate::native::origin_policy::filter_storage_state_for_save(state, &mut storage);
+    let json = serialize_state(&storage)?;
+    let candidate_path = state::write_state_json(&candidate_path, &json)?;
     state::promote_auto_state_candidate(&candidate_path, std::path::Path::new(&final_path))
 }
 
@@ -575,10 +658,15 @@ const RESTORE_STORAGE_JS: &str = r#"(expectedOrigin, payload) => {
 /// does not support, like Chrome's `handle_state_load`. Origins that cannot be loaded, or that
 /// land somewhere else, are skipped and returned.
 pub async fn load_state_path(state: &mut DaemonState, path: &str) -> Result<Vec<String>, String> {
-    let json_str = state::read_state_json(path)?;
-    let saved: StorageState =
-        serde_json::from_str(&json_str).map_err(|e| format!("Invalid state file: {e}"))?;
+    let saved = state::read_storage_state(path)?;
+    crate::native::actions::check_saved_state_destinations(state, &saved)?;
+    load_saved_state(state, saved).await
+}
 
+async fn load_saved_state(
+    state: &mut DaemonState,
+    saved: StorageState,
+) -> Result<Vec<String>, String> {
     let mut command = json!({ "partition": session(state)?.active_partition()? });
     for cookie in &saved.cookies {
         command["cookie"] = state_cookie_to_bidi(cookie);
@@ -645,7 +733,13 @@ pub async fn state_load(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
         "state load",
     )
     .await?;
-    let skipped = load_state_path(state, path).await?;
+    let saved = state::read_storage_state(path)?;
+    if let Some(parked) =
+        crate::native::actions::enforce_storage_state_for_load(cmd, state, &saved)?
+    {
+        return Ok(parked);
+    }
+    let skipped = load_saved_state(state, saved).await?;
     crate::native::actions::mark_explicit_storage_state_loaded(state, path);
     Ok(json!({ "loaded": true, "path": path, "skippedOrigins": skipped }))
 }

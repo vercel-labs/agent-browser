@@ -274,6 +274,7 @@ fn capture_frame_tree_recursive<'a>(
     depth: usize,
     visited: &'a mut HashSet<String>,
     budget: &'a mut usize,
+    allowed: Option<&'a HashSet<String>>,
 ) -> Pin<Box<dyn Future<Output = Result<WalkCapture, String>> + Send + 'a>> {
     Box::pin(async move {
         if !visited.insert(context.to_string()) {
@@ -352,6 +353,9 @@ fn capture_frame_tree_recursive<'a>(
                         .to_string(),
                 );
             }
+            if allowed.is_some_and(|allowed| !allowed.contains(&child_context)) {
+                continue;
+            }
             let child = capture_frame_tree_recursive(
                 ff,
                 &child_context,
@@ -363,6 +367,7 @@ fn capture_frame_tree_recursive<'a>(
                 depth + 1,
                 visited,
                 budget,
+                allowed,
             )
             .await?;
             merge_capture(&mut capture, iframe_index, child);
@@ -393,6 +398,7 @@ async fn capture_frame_tree(
     with_urls: bool,
     keep_all_elements: bool,
     modal_scope: bool,
+    allowed: Option<&HashSet<String>>,
 ) -> Result<WalkCapture, String> {
     prepare_snapshot(ff, context).await?;
     let scope_nodes = match selector {
@@ -412,6 +418,7 @@ async fn capture_frame_tree(
         0,
         &mut visited,
         &mut budget,
+        allowed,
     )
     .await?;
     validate_walked_graph(&capture.nodes)?;
@@ -441,8 +448,13 @@ fn backend_ids_and_metadata(capture: WalkCapture) -> (Vec<AXNode>, Vec<(String, 
 pub(crate) async fn role_nodes(
     ff: &mut BidiSession,
     context: &str,
+    allowed_contexts: Option<&HashSet<String>>,
 ) -> Result<(Vec<AXNode>, Vec<(String, String)>), String> {
-    let capture = capture_frame_tree(ff, context, None, false, true, false).await?;
+    if allowed_contexts.is_some_and(|allowed| !allowed.contains(context)) {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let capture =
+        capture_frame_tree(ff, context, None, false, true, false, allowed_contexts).await?;
     Ok(backend_ids_and_metadata(capture))
 }
 /// Ref tracking captured before a snapshot so it can be rolled back.
@@ -488,6 +500,7 @@ pub async fn take_snapshot(
             options.urls,
             false,
             options.selector.is_none(),
+            options.allowed_frames.as_ref(),
         )
         .await?;
         let root_document = capture.root_document_id.clone().ok_or_else(|| {
@@ -605,20 +618,64 @@ pub async fn take_snapshot(
     result
 }
 
+/// Returns the browsing contexts allowed for `action`, or `None` when no origin rule restricts it.
+pub(crate) async fn permitted_contexts_for_action(
+    state: &mut DaemonState,
+    action: &str,
+) -> Option<HashSet<String>> {
+    let restricted = state
+        .policy
+        .as_ref()
+        .is_some_and(|policy| policy.has_origins() && policy.could_be_restricted_by_origin(action));
+    if !restricted {
+        return None;
+    }
+    let contexts = {
+        let ff = state.bidi.as_mut()?;
+        let _ = ff.refresh_frame_tree().await;
+        ff.contexts.in_tab(ff.contexts.active_tab())
+    };
+    let mut allowed = HashSet::new();
+    for context in contexts {
+        let decision =
+            crate::native::origin_policy::check_bidi_context(state, action, &context).await;
+        if matches!(
+            decision,
+            crate::native::origin_policy::OriginPolicyDecision::Allow
+        ) {
+            allowed.insert(context);
+        }
+    }
+    Some(allowed)
+}
+
+/// Restricts `snapshot` to the browsing contexts whose origin allows or confirms it.
+pub(crate) async fn allow_permitted_contexts(
+    state: &mut DaemonState,
+    options: &mut SnapshotOptions,
+) {
+    if let Some(allowed) = permitted_contexts_for_action(state, "snapshot").await {
+        options.allowed_frames = Some(allowed);
+    }
+}
+
 /// Takes a staged snapshot, restoring the capture when it fails.
 pub(crate) async fn stage_snapshot(
     state: &mut DaemonState,
     options: &SnapshotOptions,
     mut staged: RefMap,
 ) -> Result<(SnapshotOutput, RefMap), String> {
+    let mut options = options.clone();
+    allow_permitted_contexts(state, &mut options).await;
     let ff = state.bidi.as_mut().ok_or("Browser not launched")?;
-    let tree = Box::pin(take_snapshot(ff, options, &mut staged)).await?;
+    let tree = Box::pin(take_snapshot(ff, &options, &mut staged)).await?;
     Ok((tree, staged))
 }
 
 /// Handles the `snapshot` action.
 pub async fn snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let options = chrome::snapshot_options(cmd);
+    let mut options = chrome::snapshot_options(cmd);
+    allow_permitted_contexts(state, &mut options).await;
     let ff = state.bidi.as_mut().ok_or("Browser not launched")?;
     let previous_refs = state.ref_map.ref_ids();
     let mut staged_ref_map = state.ref_map.for_snapshot();
@@ -646,7 +703,8 @@ pub async fn diff_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
         .active_tab()
         .to_string();
     let scope = chrome::diff_snapshot_scope(cmd, state, &session_id)?;
-    let options = scope.options();
+    let mut options = scope.options();
+    allow_permitted_contexts(state, &mut options).await;
     let ff = state.bidi.as_mut().ok_or("Browser not launched")?;
     let checkpoint = SnapshotCheckpoint::capture(ff);
     let mut current_ref_map = state.ref_map.for_snapshot();
@@ -833,7 +891,7 @@ mod tests {
     async fn role_nodes_keeps_live_elements_for_unnamed_landmarks() {
         let (mut ff, walkers) = landmark_session().await;
 
-        let (nodes, targets) = role_nodes(&mut ff, "ctx-active").await.unwrap();
+        let (nodes, targets) = role_nodes(&mut ff, "ctx-active", None).await.unwrap();
 
         assert_eq!(
             walkers.lock().unwrap()[0]["arguments"][7],

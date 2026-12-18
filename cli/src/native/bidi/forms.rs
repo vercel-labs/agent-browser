@@ -1,6 +1,6 @@
 //! Firefox keyboard and form commands.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -84,9 +84,20 @@ pub(super) const LITERAL_EDIT_JS: &str = r#"function(text, replace, useActive) {
 const SAME_DOCUMENT_JS: &str = "function() { return this.ownerDocument === document; }";
 
 pub(super) const FOCUSED_FRAME_CONTEXT_JS: &str = r#"() => {
+    const isFrame = (el) => (el instanceof HTMLIFrameElement || el instanceof HTMLFrameElement || el instanceof HTMLObjectElement || el instanceof HTMLEmbedElement) && !!el.contentWindow;
+    const collectFrames = (node, out) => {
+        for (const el of node.querySelectorAll('*')) {
+            if (isFrame(el)) out.push(el.contentWindow);
+            if (el.shadowRoot) collectFrames(el.shadowRoot, out);
+        }
+    };
     let el = document.activeElement;
     while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
-    if (!el || !el.matches('iframe,frame')) return { iframe: false, child: null };
+    if (!el || (!isFrame(el) && !el.matches('iframe,frame'))) {
+        const seen = [];
+        collectFrames(document, seen);
+        return { iframe: false, child: null, seen, winFrames: window.frames.length };
+    }
     return { iframe: true, child: el.contentWindow || null };
 }"#;
 
@@ -99,11 +110,10 @@ fn require<'a>(cmd: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("Missing '{key}' parameter"))
 }
 
-/// Walks focused child frames from `start` inside the BiDi sandbox and fails closed
-/// when a focused iframe cannot be resolved to a child browsing context.
-pub(super) async fn focused_context(
+async fn focused_context_inner(
     bidi: &BidiClient,
     start: &str,
+    children: Option<&HashMap<String, HashSet<String>>>,
     timeout: Option<Duration>,
 ) -> Result<String, String> {
     let mut focused = start.to_string();
@@ -136,11 +146,50 @@ pub(super) async fn focused_context(
             continue;
         }
         if reply["iframe"].as_bool() == Some(false) {
+            if let Some(children) = children {
+                let seen: HashSet<&str> = reply["seen"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let win_frames = reply["winFrames"].as_u64().unwrap_or(0) as usize;
+                if win_frames > seen.len()
+                    || children
+                        .get(&focused)
+                        .is_some_and(|exp| exp.iter().any(|id| !seen.contains(id.as_str())))
+                {
+                    return Err(
+                        "Uninspected child iframe (closed shadow root) may hold focus".to_string(),
+                    );
+                }
+            }
             return Ok(focused);
         }
         return Err("Focused frame probe returned an unexpected value".to_string());
     }
     Err("Focused iframe chain contains a cycle".to_string())
+}
+
+/// Walks focused child frames from `start` inside the BiDi sandbox and fails closed
+/// when a focused iframe cannot be resolved to a child browsing context.
+pub(crate) async fn focused_context(
+    bidi: &BidiClient,
+    start: &str,
+    timeout: Option<Duration>,
+) -> Result<String, String> {
+    focused_context_inner(bidi, start, None, timeout).await
+}
+
+/// Walks focused child frames from `start` and fails closed when the focus may sit in a child
+/// frame the walker cannot inspect, such as one inside a closed shadow root.
+pub(crate) async fn focused_context_checked(
+    bidi: &BidiClient,
+    start: &str,
+    children: &HashMap<String, HashSet<String>>,
+    timeout: Option<Duration>,
+) -> Result<String, String> {
+    focused_context_inner(bidi, start, Some(children), timeout).await
 }
 
 /// The context an edit runs in: the target's own, or without a target the tab or the frame

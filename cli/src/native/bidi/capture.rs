@@ -191,11 +191,12 @@ pub async fn screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
 
     if annotate {
         state.ref_map.begin_snapshot();
-        let ff = state.bidi.as_mut().ok_or("Browser not launched")?;
-        let snapshot_options = SnapshotOptions {
+        let mut snapshot_options = SnapshotOptions {
             interactive: true,
             ..SnapshotOptions::default()
         };
+        super::snapshot::allow_permitted_contexts(state, &mut snapshot_options).await;
+        let ff = state.bidi.as_mut().ok_or("Browser not launched")?;
         Box::pin(super::snapshot::take_snapshot(
             ff,
             &snapshot_options,
