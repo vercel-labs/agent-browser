@@ -136,6 +136,8 @@ On `close`, a session that recorded a task writes a flow named after the page an
 
 Nothing is saved from a session that typed a secret, met a password field, ran a login, cookie, storage, credential, header, or `state load` command, saved a flow by hand, or outgrew the passive budget. A flow with no params is skipped, as is one whose typed value reached no saved request or whose answer reports a failure.
 
+The saved flow keeps the reach of its start host: a `localhost` or `*.localhost` session saves a `loopback` flow, and one whose host the browser reached directly at local addresses saves a `local` flow, so `flow run` sends it only to local addresses. A session whose start host the recording cannot confirm as local is not saved.
+
 `AGENT_BROWSER_FLOW_AUTO` changes what a passive recording does:
 
 <table>

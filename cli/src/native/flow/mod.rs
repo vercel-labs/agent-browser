@@ -34,7 +34,7 @@ pub use hint::*;
 pub use hosts::*;
 pub use http::*;
 pub use model::*;
-pub use net::{is_non_public_ip, recorded_local_host, Reach, RecordedReach};
+pub use net::{is_local_by_name, is_non_public_ip, recorded_local_host, Reach, RecordedReach};
 pub use outcome::*;
 pub use recorder::*;
 pub use replay::*;

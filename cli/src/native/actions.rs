@@ -18990,7 +18990,7 @@ async fn auto_compile_flow(state: &mut DaemonState) -> Option<String> {
                 .start_host_addresses(Some(from), None, &state.passive_entries)
         {
             let reach = super::flow::recorded_local_host(&host, port, &addrs).await;
-            match auto_classify_reach(&addrs, reach) {
+            match auto_classify_reach(&host, &addrs, reach) {
                 AutoReachDecision::Public => {}
                 AutoReachDecision::Local(r) => {
                     candidate_local_names
@@ -19021,6 +19021,7 @@ enum AutoReachDecision {
 }
 
 fn auto_classify_reach(
+    host: &str,
     addrs: &[std::net::SocketAddr],
     reach: super::flow::RecordedReach,
 ) -> AutoReachDecision {
@@ -19028,6 +19029,18 @@ fn auto_classify_reach(
         super::flow::RecordedReach::Local(r) => AutoReachDecision::Local(r),
         super::flow::RecordedReach::Unconfirmed(_) => AutoReachDecision::Refuse,
         super::flow::RecordedReach::Unknown => {
+            // A `localhost` or `*.localhost` start host is local by its name,
+            // so a recording that reached it only at loopback addresses is a
+            // loopback flow: the name alone already restricts a run to this
+            // machine. `recorded_local_host` reports `Unknown` for those names
+            // because the start URL decides, and without this branch every
+            // local development workflow was refused here and never saved.
+            if super::flow::is_local_by_name(host)
+                && !addrs.is_empty()
+                && addrs.iter().all(|a| a.ip().is_loopback())
+            {
+                return AutoReachDecision::Local(super::flow::Reach::Loopback);
+            }
             if addrs.iter().any(|a| super::flow::is_non_public_ip(a.ip())) {
                 AutoReachDecision::Refuse
             } else {
@@ -45385,6 +45398,12 @@ mod passive_flow_tests {
     /// A passive recording that would save, so a skipped save says which gate
     /// stopped it.
     fn ready_passive_session() -> DaemonState {
+        passive_session_at("https://shop.test/table/")
+    }
+
+    /// A passive recording on `page`, with one typed search fill and the JSON
+    /// rows request it made.
+    fn passive_session_at(page: &str) -> DaemonState {
         let mut state = DaemonState::new();
         state.policy = None;
         state.confirm_actions = None;
@@ -45392,7 +45411,7 @@ mod passive_flow_tests {
         state.flow.begin_passive(None);
         state.flow.begin(
             "navigate",
-            &json!({ "action": "navigate", "url": "https://shop.test/table/" }),
+            &json!({ "action": "navigate", "url": page }),
             &RefMap::new(),
             None,
             None,
@@ -45423,12 +45442,12 @@ mod passive_flow_tests {
                 hint: "search items".to_string(),
             }),
         );
-        let mut rows = entry("rows", "https://shop.test/table/api/rows?q=Kettle", "Fetch");
+        let mut rows = entry("rows", &format!("{page}api/rows?q=Kettle"), "Fetch");
         rows.request_id = "rows".to_string();
         rows.method = "GET".to_string();
         rows.response_body = Some(r#"{"rows":[{"id":1,"name":"Kettle"}],"total":1}"#.to_string());
         state.passive_entries.push(rows);
-        state.passive_page = Some("https://shop.test/table/".to_string());
+        state.passive_page = Some(page.to_string());
         state
     }
 
@@ -45983,11 +46002,12 @@ mod passive_flow_tests {
         // Unconfirmed private peer (e.g. DNS unavailable or rebounded) refuses
         // to silently save an unclassified public flow.
         assert_eq!(
-            auto_classify_reach(&addrs, crate::native::flow::RecordedReach::Unknown),
+            auto_classify_reach(&host, &addrs, crate::native::flow::RecordedReach::Unknown),
             AutoReachDecision::Refuse
         );
         assert_eq!(
             auto_classify_reach(
+                &host,
                 &addrs,
                 crate::native::flow::RecordedReach::Unconfirmed("proxy".to_string())
             ),
@@ -45995,6 +46015,7 @@ mod passive_flow_tests {
         );
         assert_eq!(
             auto_classify_reach(
+                &host,
                 &addrs,
                 crate::native::flow::RecordedReach::Local(crate::native::flow::Reach::Local)
             ),
@@ -46022,6 +46043,53 @@ mod passive_flow_tests {
         assert_eq!(name, "table-rows");
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(saved["reach"], "local");
+    }
+
+    #[tokio::test]
+    async fn an_auto_flow_saves_a_localhost_session_as_loopback() {
+        let (_guard, flows) = watch_flows();
+        let mut state = passive_session_at("http://localhost:3000/table/");
+        let loopback: std::net::SocketAddr = "127.0.0.1:3000".parse().unwrap();
+        assert!(!state
+            .flow
+            .note_peer_addr(None, 0.0, "http://localhost:3000/table/", loopback));
+
+        // A `localhost` start host carries no reach of its own, so only the
+        // recorded loopback peer proves the recording is a local one.
+        assert_eq!(
+            auto_classify_reach(
+                "localhost",
+                &[loopback],
+                crate::native::flow::RecordedReach::Unknown
+            ),
+            AutoReachDecision::Local(crate::native::flow::Reach::Loopback)
+        );
+
+        let name = auto_compile_flow(&mut state)
+            .await
+            .expect("a local development workflow is saved");
+        assert_eq!(name, "table-rows");
+        let written = files_under(flows.path());
+        assert_eq!(written.len(), 1, "{written:?}");
+        let saved: crate::native::flow::Flow =
+            serde_json::from_str(&std::fs::read_to_string(&written[0]).unwrap()).unwrap();
+        // The name already marks the flow loopback, so the file needs no reach
+        // field and `flow run` still sends it only to this machine.
+        assert!(saved.reach.is_none());
+        assert_eq!(
+            crate::native::flow::Reach::of_start(&saved.start_url),
+            crate::native::flow::Reach::Loopback
+        );
+
+        // A `localhost` name the browser reached at a private address stays
+        // refused: a loopback flow would never reach the recorded target.
+        let mut elsewhere = passive_session_at("http://localhost:3000/table/");
+        let private: std::net::SocketAddr = "10.0.0.5:3000".parse().unwrap();
+        elsewhere
+            .flow
+            .note_peer_addr(None, 0.0, "http://localhost:3000/table/", private);
+        assert!(auto_compile_flow(&mut elsewhere).await.is_none());
+        assert_eq!(files_under(flows.path()).len(), 1);
     }
 
     #[tokio::test]
@@ -46077,11 +46145,11 @@ mod passive_flow_tests {
         let wide_reach =
             crate::native::flow::net::recorded_reach_of("shop.test", 443, &wide_addrs, &resolved);
         assert_eq!(
-            auto_classify_reach(&narrow_addrs, narrow_reach),
+            auto_classify_reach("shop.test", &narrow_addrs, narrow_reach),
             AutoReachDecision::Local(crate::native::flow::Reach::Loopback)
         );
         assert_eq!(
-            auto_classify_reach(&wide_addrs, wide_reach),
+            auto_classify_reach("shop.test", &wide_addrs, wide_reach),
             AutoReachDecision::Refuse
         );
 

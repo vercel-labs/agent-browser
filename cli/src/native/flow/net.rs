@@ -202,13 +202,20 @@ pub enum RecordedReach {
     Unconfirmed(String),
 }
 
+/// Whether a start host is local by its name: `localhost` and `*.localhost`
+/// reach only this machine, so a flow recorded against one runs against
+/// loopback addresses whatever the recording shows.
+pub fn is_local_by_name(host: &str) -> bool {
+    host == "localhost" || host.ends_with(".localhost")
+}
+
 pub fn recorded_reach_of(
     host: &str,
     port: u16,
     recorded: &[SocketAddr],
     resolved: &[IpAddr],
 ) -> RecordedReach {
-    let local_by_name = host == "localhost" || host.ends_with(".localhost");
+    let local_by_name = is_local_by_name(host);
     let resolves_locally =
         !resolved.is_empty() && resolved.iter().all(|ip| is_non_public(ip.to_canonical()));
     if local_by_name || !resolves_locally {
