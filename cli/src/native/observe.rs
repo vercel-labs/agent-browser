@@ -212,6 +212,28 @@ async fn attach_with(
         return;
     }
 
+    match super::origin_policy::check_at_dispatch(
+        state,
+        "snapshot",
+        &json!({}),
+        &["snapshot".to_string()],
+    )
+    .await
+    {
+        super::origin_policy::OriginPolicyDecision::Allow => {}
+        super::origin_policy::OriginPolicyDecision::Deny(_) => {
+            data_slot(resp).insert("observation".to_string(), json!({ "skipped": "policy" }));
+            return;
+        }
+        super::origin_policy::OriginPolicyDecision::RequiresConfirmation { .. } => {
+            data_slot(resp).insert(
+                "observation".to_string(),
+                json!({ "skipped": "confirmation_required" }),
+            );
+            return;
+        }
+    }
+
     // Classic WebDriver sessions hold a stateful driver-side frame cursor that
     // cannot be rolled back atomically if an observation times out mid-walk.
     if state.webdriver.is_some() {
