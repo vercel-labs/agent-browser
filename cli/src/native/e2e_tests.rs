@@ -35450,6 +35450,233 @@ async fn e2e_flow_a_route_limited_by_resource_type_applies_the_same_on_both_tier
     let _ = exec(&run(&mut n, json!({ "action": "close" })), &mut state).await;
 }
 
+/// A visitor is signed in only by the login click, so a cold run sends the
+/// saved request with no cookies: it must ask for a session instead of
+/// blaming the login, and must not launch a browser that has none either.
+#[tokio::test]
+#[ignore]
+async fn e2e_flow_cold_auth_returns_session_required_without_launching_browser() {
+    const PAGE: &str = r#"<!doctype html><html><body>
+<button id="login">Sign in</button>
+<button id="me">Load me</button>
+<script>
+document.getElementById("login").addEventListener("click", () => { fetch("/login", { method: "POST" }); });
+document.getElementById("me").addEventListener("click", () => { fetch("/api/me"); });
+</script>
+</body></html>"#;
+
+    /// Reads one request, head and body, so a cookie can be asserted.
+    async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
+        let mut data = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            if let Some(head_end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&data[..head_end]).to_string();
+                let length = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                if data.len() >= head_end + 4 + length {
+                    break;
+                }
+            }
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => data.extend_from_slice(&buf[..n]),
+            }
+        }
+        String::from_utf8_lossy(&data).into_owned()
+    }
+
+    async fn serve(mut stream: tokio::net::TcpStream, hits: Arc<AtomicUsize>) {
+        let request = read_request(&mut stream).await;
+        let head_end = request.find("\r\n\r\n").unwrap_or(request.len());
+        let head = &request[..head_end];
+        let mut lines = head.lines();
+        let first = lines.next().unwrap_or("").to_string();
+        let mut parts = first.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let path = parts.next().unwrap_or("").to_string();
+        let route = path.split('?').next().unwrap_or("").to_string();
+        let signed_in =
+            lines.any(|l| l.to_ascii_lowercase().starts_with("cookie:") && l.contains("sid=ok"));
+        let (status, ctype, extra, body) = match (method.as_str(), route.as_str()) {
+            ("GET", "/") => ("200 OK", "text/html", "", PAGE),
+            ("POST", "/login") => (
+                "200 OK",
+                "application/json",
+                "Set-Cookie: sid=ok; Path=/\r\n",
+                r#"{"ok":true}"#,
+            ),
+            ("GET", "/api/me") => {
+                hits.fetch_add(1, Ordering::SeqCst);
+                match signed_in {
+                    true => ("200 OK", "application/json", "", r#"{"user":"ana"}"#),
+                    false => ("401 Unauthorized", "application/json", "", "{}"),
+                }
+            }
+            _ => ("404 Not Found", "application/json", "", "{}"),
+        };
+        let response = format!(
+            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\n{}Connection: close\r\n\r\n{}",
+            status,
+            ctype,
+            body.len(),
+            extra,
+            body
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let server_hits = hits.clone();
+    let server = LazyServer(tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        for _ in 0..200 {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else {
+                        break;
+                    };
+                    connections.spawn(serve(stream, server_hits.clone()));
+                }
+                _ = connections.join_next(), if !connections.is_empty() => {}
+            }
+        }
+    }));
+
+    let dir = tempfile::tempdir().unwrap();
+    let guard = EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+    guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+    let mut state = DaemonState::new();
+    state.policy = None;
+    state.confirm_actions = None;
+    let mut n = 0;
+    fn run(n: &mut u32, mut cmd: Value) -> Value {
+        *n += 1;
+        cmd["id"] = json!(format!("c{}", n));
+        cmd
+    }
+    for cmd in [
+        json!({ "action": "launch", "headless": true, "capture": ["flow"] }),
+        json!({ "action": "navigate", "url": format!("{}/", site) }),
+        json!({ "action": "click", "selector": "#login" }),
+    ] {
+        assert_success(&exec(&run(&mut n, cmd), &mut state).await);
+    }
+    let signed = exec(
+        &run(&mut n, json!({ "action": "click", "selector": "#me" })),
+        &mut state,
+    )
+    .await;
+    assert_success(&signed);
+    let seq = signed["recorded"]["seq"]
+        .as_u64()
+        .expect("a recorded click");
+    let saved = exec(
+        &run(
+            &mut n,
+            json!({ "action": "flow_save", "name": "me", "from": seq, "to": seq }),
+        ),
+        &mut state,
+    )
+    .await;
+    assert_success(&saved);
+    let requests = saved["data"]["requests"].as_array().unwrap();
+    let me_id = requests
+        .iter()
+        .find(|r| r["url"].as_str().unwrap_or("").ends_with("/api/me"))
+        .and_then(|r| r["id"].as_str())
+        .expect("the saved flow holds the read")
+        .to_string();
+    let resaved = exec(
+        &run(
+            &mut n,
+            json!({ "action": "flow_save", "name": "me", "from": seq, "to": seq, "output": me_id }),
+        ),
+        &mut state,
+    )
+    .await;
+    assert_success(&resaved);
+    let path = dir.path().join("127.0.0.1").join("me.json");
+    let flow: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(flow["output"], json!(me_id), "{flow}");
+    assert_eq!(
+        flow["writes"].as_array().map(Vec::len),
+        Some(0),
+        "a read-only flow: {flow}"
+    );
+    let recorded = hits.load(Ordering::SeqCst);
+    assert_eq!(recorded, 1, "the signed-in click was answered: {flow}");
+
+    let _ = exec(&run(&mut n, json!({ "action": "close" })), &mut state).await;
+    assert!(state.browser.is_none(), "the session closed its browser");
+
+    // Cold: the saved request goes out with no cookies, and the run asks for
+    // a session instead of launching a browser that has none.
+    let cold = exec(
+        &run(
+            &mut n,
+            json!({ "action": "flow_run", "name": "me", "params": {} }),
+        ),
+        &mut state,
+    )
+    .await;
+    assert_eq!(cold["success"], json!(false), "{cold}");
+    assert_eq!(cold["code"], json!("session_required"), "{cold}");
+    let error = cold["error"].as_str().unwrap_or("");
+    assert!(
+        error.contains("(http)"),
+        "stopped on the first tier: {error}"
+    );
+    assert!(error.contains("no browser session is open"), "{cold}");
+    assert!(
+        !error.contains("Sign in again"),
+        "the run must not blame the login: {error}"
+    );
+    assert!(
+        state.browser.is_none(),
+        "a cold denial launches no browser: {cold}"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        recorded + 1,
+        "one anonymous request, then the run stopped: {cold}"
+    );
+
+    // Signed in again in the session: the same flow answers with data.
+    for cmd in [
+        json!({ "action": "launch", "headless": true }),
+        json!({ "action": "navigate", "url": format!("{}/", site) }),
+        json!({ "action": "click", "selector": "#login" }),
+    ] {
+        assert_success(&exec(&run(&mut n, cmd), &mut state).await);
+    }
+    let warm = exec(
+        &run(
+            &mut n,
+            json!({ "action": "flow_run", "name": "me", "params": {} }),
+        ),
+        &mut state,
+    )
+    .await;
+    assert_eq!(warm["data"]["ok"], json!(true), "{warm}");
+    assert_eq!(warm["data"]["data"]["user"], json!("ana"), "{warm}");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        recorded + 2,
+        "the signed-in read answered: {warm}"
+    );
+    let _ = exec(&run(&mut n, json!({ "action": "close" })), &mut state).await;
+    drop(server);
+}
+
 struct PublicAddressForTest;
 
 impl PublicAddressForTest {
