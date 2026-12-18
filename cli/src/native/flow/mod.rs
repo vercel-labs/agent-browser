@@ -2652,6 +2652,9 @@ fn looks_like_email(value: &str) -> bool {
 /// recorded body or query can hold a session or API token under a key the PII
 /// list does not know, and reaching a hint is enough to leak it.
 pub(crate) fn is_credential_param_name(name: &str) -> bool {
+    if recorder::has_secret_marker(name) {
+        return true;
+    }
     const CREDENTIAL: &[&str] = &[
         "token",
         "tokens",
@@ -2659,10 +2662,16 @@ pub(crate) fn is_credential_param_name(name: &str) -> bool {
         "clientsecret",
         "appsecret",
         "secretkey",
+        "pass",
+        "passcode",
         "password",
         "passwd",
         "pwd",
         "passphrase",
+        "contrasena",
+        "cvv",
+        "cvc",
+        "card",
         "apikey",
         "accesskey",
         "privatekey",
@@ -14194,7 +14203,56 @@ mod tests {
             let fixed = fixed_request_inputs(&req);
             assert!(!fixed.contains_key("note"), "token-shaped value skipped");
             assert!(!fixed.contains_key("ref"), "JWT-shaped value skipped");
-            assert_eq!(fixed.get("label").and_then(Value::as_str), Some("kettle"));
+            // Prefilled short credentials under recorder secret markers
+            // (including `pass`, `cvv`, `card`, `contraseña`) must never reach
+            // fixedInputs or navigation hints.
+            req.body = Some(
+                r#"{"id":"kettle","pass":"h2","userPass":"x9","cvv":"999","card":"4242","contraseña":"sec","method":"standard"}"#
+                    .to_string(),
+            );
+            req.url = "https://shop.test/api/order?limit=20&pass=q2".to_string();
+            let fixed = fixed_request_inputs(&req);
+            for key in ["pass", "userPass", "cvv", "card", "contraseña"] {
+                assert!(!fixed.contains_key(key), "secret marker key {key} skipped");
+            }
+            assert_eq!(fixed.get("id").and_then(Value::as_str), Some("kettle"));
+            assert_eq!(
+                fixed.get("method").and_then(Value::as_str),
+                Some("standard")
+            );
+            let flow = flow_of(json!({
+                "name": "order",
+                "origin": "shop.test",
+                "startUrl": "https://shop.test/",
+                "output": "s1r1",
+                "writes": [
+                    { "id": "s1r1", "method": "POST", "url": "https://shop.test/api/order?pass=q2", "kind": "explicit", "step": 1 }
+                ],
+                "steps": [
+                    {
+                        "seq": 1,
+                        "command": { "action": "click" },
+                        "requests": [{
+                            "id": "s1r1",
+                            "method": "POST",
+                            "url": "https://shop.test/api/order?pass=q2",
+                            "body": r#"{"id":"kettle","pass":"h2","cvv":"999"}"#,
+                        }],
+                    }
+                ],
+            }));
+            let summary = flow_summary(&StoredFlow {
+                dir_origin: "shop.test".to_string(),
+                flow,
+            });
+            let cli_hint =
+                crate::output::format_flow_hint(&json!({ "flows": [summary.clone()] })).unwrap();
+            let summary_json = summary.to_string();
+            for text in [&cli_hint, &summary_json] {
+                for secret in ["h2", "q2", "999"] {
+                    assert!(!text.contains(secret), "leaked {secret} in: {text}");
+                }
+            }
         }
     }
 }
