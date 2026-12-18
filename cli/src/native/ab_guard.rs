@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Isolated-world `ab_guard` input shield that cancels trusted key and mouse events
 //! inside frames whose origin denies input actions.
 
