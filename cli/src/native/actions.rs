@@ -40365,9 +40365,10 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             state.settings.pin_tab(),
             "the pin must be recorded in settings"
         );
-        assert!(
-            state.bidi.as_ref().unwrap().contexts.pinned(),
-            "the pinned tab must be bound in the BiDi context registry"
+        assert_eq!(
+            state.bidi.as_ref().unwrap().contexts.pinned_context(),
+            Some("ctx-active"),
+            "the pinned tab must be bound to the attached browser's active tab"
         );
         assert!(
             !state.bidi.as_ref().unwrap().contexts.follow_opened_tabs(),
@@ -43446,7 +43447,52 @@ mod firefox_routing_tests {
 
         assert!(state.pin_tab);
         assert!(state.settings.pin_tab());
-        assert!(state.bidi.as_ref().unwrap().contexts.pinned());
+        assert_eq!(
+            state.bidi.as_ref().unwrap().contexts.pinned_context(),
+            Some("ctx-active")
+        );
+    }
+
+    /// The end-to-end `tab_gone` path on a browser the daemon attached to, with no owned
+    /// session to fall back on.
+    #[tokio::test]
+    async fn attached_firefox_reports_tab_gone_once_its_pinned_tab_closes() {
+        let _guard = clean_env();
+        let (mut state, _calls) = firefox_state().await;
+        assert!(state.bidi.as_ref().unwrap().is_attached());
+        let patch = Patch::from_entries(vec![(Key::PinTab, Requested::Set(json!(true)))]);
+        apply_settings_patch(&mut state, &patch, SettingsPass::BeforeGates)
+            .await
+            .expect("an attached Firefox must accept the pin");
+        assert_eq!(
+            state.bidi.as_ref().unwrap().contexts.pinned_context(),
+            Some("ctx-active")
+        );
+
+        {
+            let ff = state.bidi.as_mut().unwrap();
+            ff.contexts
+                .set_url("ctx-active", "https://u:p@app.test/timeout?secret=1");
+            ff.contexts.remove("ctx-active");
+        }
+
+        let resp = execute_command(
+            &json!({"id":"1","action":"evaluate","script":"document.cookie"}),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], false, "{resp}");
+        assert_eq!(resp["code"], "tab_gone", "{resp}");
+        assert_eq!(resp["data"]["targetId"], "ctx-active", "{resp}");
+        assert_eq!(
+            resp["data"]["lastUrl"], "https://app.test/timeout",
+            "the sanitized last URL travels with the error: {resp}"
+        );
+        assert_eq!(
+            state.bidi.as_ref().unwrap().contexts.pinned_context(),
+            None,
+            "a gone pinned tab is no longer bound"
+        );
     }
 
     #[tokio::test]
@@ -43833,8 +43879,9 @@ mod firefox_routing_tests {
             .as_ref()
             .expect("the attach must keep its session");
         assert!(ff.is_attached());
-        assert!(
-            ff.contexts.pinned(),
+        assert_eq!(
+            ff.contexts.pinned_context(),
+            Some("ctx-a"),
             "an attached BiDi browser must bind the pinned tab"
         );
         assert_eq!(ff.contexts.active(), "ctx-a");
