@@ -200,20 +200,29 @@ pub enum PolicyResult {
     RequiresConfirmation,
 }
 
+fn reject_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
 /// Policy configuration loaded from a JSON file.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ActionPolicy {
     #[serde(skip)]
     path: PathBuf,
     #[serde(skip)]
     load_error: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "reject_null")]
     default: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "reject_null")]
     allow: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "reject_null")]
     deny: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "reject_null")]
     confirm: Option<Vec<String>>,
 }
 
@@ -257,8 +266,19 @@ impl ActionPolicy {
         let path_buf = PathBuf::from(path);
         let contents = fs::read_to_string(&path_buf)
             .map_err(|e| format!("Failed to read policy file: {}", e))?;
+        if !contents.trim_start().starts_with('{') {
+            return Err("Invalid policy JSON: expected a JSON object".to_string());
+        }
         let mut policy: ActionPolicy =
             serde_json::from_str(&contents).map_err(|e| format!("Invalid policy JSON: {}", e))?;
+        if let Some(ref default) = policy.default {
+            if !default.eq_ignore_ascii_case("allow") && !default.eq_ignore_ascii_case("deny") {
+                return Err(format!(
+                    "Invalid policy default '{}': expected 'allow' or 'deny'",
+                    default
+                ));
+            }
+        }
         policy.path = path_buf;
         Ok(policy)
     }
@@ -952,5 +972,27 @@ mod tests {
         assert!(ca.requires_confirmation("click"));
         assert!(ca.requires_confirmation("fill"));
         assert!(!ca.requires_confirmation("screenshot"));
+    }
+
+    #[test]
+    fn strict_policy_validation_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+        let path_str = path.to_str().unwrap();
+
+        for (raw, expected) in [
+            (r#"{"default":"allow","dney":["click"]}"#, "unknown field"),
+            (r#"{"default":"allow","default":"deny"}"#, "duplicate field"),
+            (r#"{"default":"warn"}"#, "expected 'allow' or 'deny'"),
+            (r#"{"default":null}"#, "expected a string"),
+            (r#"[]"#, "expected a JSON object"),
+        ] {
+            fs::write(&path, raw).unwrap();
+            let err = ActionPolicy::load(path_str).unwrap_err();
+            assert!(err.contains(expected), "raw={raw} err={err}");
+            let loaded = ActionPolicy::from_path(path_str);
+            assert!(matches!(loaded.check("click"), PolicyResult::Deny(_)));
+            assert_eq!(loaded.check("close"), PolicyResult::Allow);
+        }
     }
 }

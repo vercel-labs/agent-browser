@@ -2910,6 +2910,8 @@ struct ServerSettings {
     /// `n > 0` caps, `Some(0)` is the explicit unlimited override, and `None`
     /// leaves the subprocess to its own environment and config.
     max_sessions: Option<usize>,
+    /// Action policy path inherited by every tool subprocess.
+    action_policy: Option<String>,
 }
 
 static SERVER_SETTINGS: std::sync::OnceLock<ServerSettings> = std::sync::OnceLock::new();
@@ -2933,6 +2935,7 @@ impl ServerSettings {
             // positive cap in the server's environment or config reach the
             // subprocess after the server's command line said otherwise.
             max_sessions: flags.max_sessions,
+            action_policy: flags.action_policy.clone(),
         }
     }
 
@@ -2949,6 +2952,7 @@ impl ServerSettings {
             max_sessions: env::var(crate::admission::MAX_SESSIONS_ENV)
                 .ok()
                 .and_then(|value| value.trim().parse::<usize>().ok()),
+            action_policy: env::var("AGENT_BROWSER_ACTION_POLICY").ok(),
         }
     }
 
@@ -5317,6 +5321,9 @@ fn run_cli(args: &[String], stdin_body: Option<String>, timeout_ms: u64) -> Resu
     // inherit or read from config, instead of the override stopping here.
     if let Some(limit) = server_settings().max_sessions {
         command.env(crate::admission::MAX_SESSIONS_ENV, limit.to_string());
+    }
+    if let Some(policy) = server_settings().action_policy {
+        command.env("AGENT_BROWSER_ACTION_POLICY", policy);
     }
     run_command(command, stdin_body, timeout_ms)
 }
@@ -10669,6 +10676,7 @@ mod flag_shaped_values {
             max_output: None,
             pinned_session: pinned_session.map(str::to_string),
             max_sessions: None,
+            action_policy: None,
         }
     }
 
