@@ -44,6 +44,7 @@ use super::forms;
 use super::inspect_server::InspectServer;
 use super::interaction;
 use super::network::{self, DomainFilter, EventTracker};
+use super::origin_policy::{self, OriginPolicyDecision};
 use super::pointer::{ClickPlan, ClickSpec, MouseButton};
 use super::policy::{ActionPolicy, ConfirmActions, PolicyResult};
 use super::providers;
@@ -111,6 +112,8 @@ const AUTH_LOGIN_SESSION_CLOSED_ERROR: &str =
 
 pub struct PendingConfirmation {
     pub action: String,
+    confirmation_id: String,
+    approval_key: String,
     pub cmd: Value,
     approved_actions: Vec<String>,
     /// The flow a `flow_run` was checked against, so the confirmed run
@@ -323,6 +326,7 @@ struct DrainedEvents {
     /// Sessions whose dialog closed, including background tabs, so the press
     /// that dialog blocked can finish releasing its keys.
     closed_dialog_sessions: Vec<Option<String>>,
+    any_frame_navigated: bool,
 }
 
 fn is_active_iframe_network_event(
@@ -2524,6 +2528,76 @@ impl DaemonState {
         result
     }
 
+    /// Prepares an auto-attached iframe session and resumes it only once its controls install.
+    pub(crate) async fn setup_attached_iframe_session(
+        &mut self,
+        frame_id: &str,
+        iframe_sid: &str,
+        waiting_for_debugger: bool,
+    ) -> Result<(), String> {
+        self.iframe_sessions
+            .insert(frame_id.to_string(), iframe_sid.to_string());
+        let filter = self.domain_filter.read().await.clone();
+        let has_proxy_creds = self.proxy_credentials.read().await.is_some();
+        let controls_active = filter.is_some() || has_proxy_creds;
+        let client = match self.browser.as_ref() {
+            Some(mgr) => mgr.client.clone(),
+            None => return Ok(()),
+        };
+        if let Err(error) =
+            bounded_auto_attached_setup("ab_guard", iframe_sid, async { Ok(()) }).await
+        {
+            eprintln!("Warning: failed to prepare iframe session guard: {}", error);
+        }
+        let setup_result = bounded_auto_attached_setup("session", iframe_sid, async {
+            if let Some(mgr) = self.browser.as_ref() {
+                mgr.prepare_domains_pub(iframe_sid).await?;
+            }
+            let _ = client
+                .send_command_no_params("DOM.enable", Some(iframe_sid))
+                .await;
+            let _ = client
+                .send_command_no_params("Accessibility.enable", Some(iframe_sid))
+                .await;
+            if controls_active {
+                install_network_controls_for_session(
+                    &client,
+                    iframe_sid,
+                    filter.as_ref(),
+                    has_proxy_creds,
+                    waiting_for_debugger,
+                )
+                .await?;
+            }
+            if let Some(mgr) = self.browser.as_ref() {
+                mgr.resume_if_waiting_pub(iframe_sid).await?;
+            }
+            Ok(())
+        })
+        .await;
+        match setup_result {
+            Ok(()) => Ok(()),
+            Err(error) if is_session_detached_error(&error) => {
+                log_detached_during_setup("iframe", &error);
+                self.iframe_sessions.retain(|_, sid| sid != iframe_sid);
+                self.active_iframe_sessions.remove(iframe_sid);
+                self.frame_contexts.retain(|(s, _), _| s != iframe_sid);
+                Ok(())
+            }
+            Err(error) if controls_active => close_after_network_control_failure(self, error).await,
+            Err(error) => {
+                eprintln!(
+                    "Warning: failed to prepare iframe session controls: {}",
+                    error
+                );
+                if let Some(ref mgr) = self.browser {
+                    let _ = mgr.resume_if_waiting_pub(iframe_sid).await;
+                }
+                Ok(())
+            }
+        }
+    }
+
     async fn apply_drained_events_inner(&mut self, drained: DrainedEvents) -> Result<(), String> {
         let previous_active_session = self
             .browser
@@ -2576,64 +2650,9 @@ impl DaemonState {
 
         // Track cross-origin iframe sessions
         for (frame_id, iframe_sid) in &drained.attached_iframe_sessions {
-            self.iframe_sessions
-                .insert(frame_id.clone(), iframe_sid.clone());
-            let filter = self.domain_filter.read().await.clone();
-            let has_proxy_creds = self.proxy_credentials.read().await.is_some();
-            let controls_active = filter.is_some() || has_proxy_creds;
-            let setup_result = if let Some(ref mgr) = self.browser {
-                bounded_auto_attached_setup("session", iframe_sid, async {
-                    mgr.prepare_domains_pub(iframe_sid).await?;
-                    let _ = mgr
-                        .client
-                        .send_command_no_params("DOM.enable", Some(iframe_sid.as_str()))
-                        .await;
-                    let _ = mgr
-                        .client
-                        .send_command_no_params("Accessibility.enable", Some(iframe_sid.as_str()))
-                        .await;
-                    if controls_active {
-                        install_network_controls_for_session(
-                            &mgr.client,
-                            iframe_sid,
-                            filter.as_ref(),
-                            has_proxy_creds,
-                            // A frame still paused before its first document
-                            // takes the patch from the new document.
-                            drained.waiting_for_debugger_sessions.contains(iframe_sid),
-                        )
-                        .await?;
-                    }
-                    mgr.resume_if_waiting_pub(iframe_sid).await
-                })
-                .await
-            } else {
-                Ok(())
-            };
-            match setup_result {
-                Ok(()) => {}
-                // Only this session is dropped; other frames keep theirs.
-                Err(error) if is_session_detached_error(&error) => {
-                    log_detached_during_setup("iframe", &error);
-                    self.iframe_sessions.retain(|_, sid| sid != iframe_sid);
-                    self.active_iframe_sessions.remove(iframe_sid);
-                    self.frame_contexts.retain(|(s, _), _| s != iframe_sid);
-                }
-                Err(error) if controls_active => {
-                    return close_after_network_control_failure(self, error).await;
-                }
-                Err(error) => {
-                    eprintln!(
-                        "Warning: failed to prepare iframe session controls: {}",
-                        error
-                    );
-                    // No controls depend on the pause, so do not leave the
-                    // frame stopped before its first script.
-                    if let Some(ref mgr) = self.browser {
-                        let _ = mgr.resume_if_waiting_pub(iframe_sid).await;
-                    }
-                }
-            }
+            let waiting = drained.waiting_for_debugger_sessions.contains(iframe_sid);
+            self.setup_attached_iframe_session(frame_id, iframe_sid, waiting)
+                .await?;
         }
 
         // Register top-level pages that browser-level auto-attach paused before
@@ -2829,6 +2848,12 @@ impl DaemonState {
         let mut detached_from_active_scope = false;
         for sid in &drained.detached_iframe_sessions {
             detached_from_active_scope |= self.active_iframe_sessions.remove(sid);
+            let _gone: Vec<String> = self
+                .iframe_sessions
+                .iter()
+                .filter(|(_, v)| v.as_str() == sid)
+                .map(|(fid, _)| fid.clone())
+                .collect();
             self.iframe_sessions.retain(|_, v| v != sid);
             self.frame_contexts.retain(|(s, _), _| s != sid);
         }
@@ -3043,11 +3068,12 @@ impl DaemonState {
             .and_then(|browser| browser.active_session_id().ok())
             .map(ToString::to_string)
             != previous_active_session;
-        if active_frame_scope_may_have_changed(
+        let frame_scope_changed = active_frame_scope_may_have_changed(
             &drained,
             active_session_changed,
             detached_from_active_scope,
-        ) {
+        );
+        if frame_scope_changed {
             self.refresh_active_iframe_sessions().await;
             for (sid, method, params) in &drained.early_iframe_console_events {
                 if self.active_iframe_sessions.contains(sid) {
@@ -3110,6 +3136,7 @@ impl DaemonState {
         let mut har_finished_requests: Vec<(String, Option<String>)> = Vec::new();
         let mut early_iframe_console_events: Vec<(String, String, Value)> = Vec::new();
         let mut closed_dialog_sessions: Vec<Option<String>> = Vec::new();
+        let mut any_frame_navigated = false;
 
         loop {
             match rx.try_recv() {
@@ -3444,6 +3471,7 @@ impl DaemonState {
                             self.webmcp.apply_response(event.params.clone());
                         }
                         "Page.frameNavigated" => {
+                            any_frame_navigated = true;
                             if let Some(frame) = event.params.get("frame") {
                                 let session_id = event.session_id.as_deref().unwrap_or_default();
                                 if frame.get("parentId").is_none() {
@@ -3834,6 +3862,7 @@ impl DaemonState {
             har_finished_requests,
             early_iframe_console_events,
             closed_dialog_sessions,
+            any_frame_navigated,
         }
     }
 }
@@ -4498,20 +4527,20 @@ fn park_unconfirmed_flow_write(
     }
     let flow = run_flow?;
     let policy_action = unconfirmed_flow_write(cmd, flow, state)?;
-    state.pending_confirmation = Some(PendingConfirmation {
-        action: policy_action.clone(),
-        cmd: parked_confirmation_cmd(cmd),
-        approved_actions: state.confirmed_policy_actions.iter().cloned().collect(),
-        flow: Some(Box::new(flow.clone())),
-    });
+    let data = park_confirmation_data(
+        id,
+        cmd,
+        state,
+        policy_action.clone(),
+        None,
+        None,
+        policy_action,
+        Some(Box::new(flow.clone())),
+    );
     Some(json!({
         "id": id,
         "success": true,
-        "data": {
-            "confirmation_required": true,
-            "confirmation_id": id,
-            "action": policy_action,
-        },
+        "data": data,
     }))
 }
 
@@ -4555,8 +4584,8 @@ fn dispatch_cdp_action<'a>(
             "select" => handle_select(cmd, state).await,
             "check" => handle_check(cmd, state).await,
             "uncheck" => handle_uncheck(cmd, state).await,
-            "back" => Box::pin(handle_history(state, -1)).await,
-            "forward" => Box::pin(handle_history(state, 1)).await,
+            "back" => Box::pin(handle_history_cmd(cmd, state, -1)).await,
+            "forward" => Box::pin(handle_history_cmd(cmd, state, 1)).await,
             "reload" => handle_reload(state).await,
             "cookies_get" => handle_cookies_get(cmd, state).await,
             "cookies_set" => handle_cookies_set(cmd, state).await,
@@ -4935,8 +4964,7 @@ pub(crate) fn observation_skip_reason(state: &DaemonState) -> Option<&'static st
     let confirmed = state.confirmed_policy_actions.contains("snapshot");
     if let Some(policy) = state.policy.as_ref() {
         if policy.has_origins() {
-            if super::origin_policy::global_denial(policy, "snapshot", &["snapshot".to_string()])
-                .is_some()
+            if origin_policy::global_denial(policy, "snapshot", &["snapshot".to_string()]).is_some()
             {
                 return Some("policy");
             }
@@ -4991,18 +5019,20 @@ impl DaemonState {
     }
 
     /// The same gate as [`observation_skip_reason`], without a reason: a denied
-    /// or unconfirmed signal is left out while the observation still runs.
+    /// or unconfirmed signal is left out while the observation still runs. An
+    /// origin rule that could restrict the signal fails closed, because signals
+    /// carry no origin to check.
     fn observation_allows(&self, action: &str) -> bool {
         let confirmed = self.confirmed_policy_actions.contains(action);
         if let Some(policy) = self.policy.as_ref() {
-            if policy.has_origins() && policy.could_be_restricted_by_origin(action) {
-                return false;
-            }
             match policy.check(action) {
                 PolicyResult::Allow => {}
                 PolicyResult::Deny(_) => return false,
                 PolicyResult::RequiresConfirmation if !confirmed => return false,
                 PolicyResult::RequiresConfirmation => {}
+            }
+            if policy.has_origins() && policy.could_be_restricted_by_origin(action) {
+                return false;
             }
         }
         !self
@@ -5246,6 +5276,101 @@ async fn current_browser_product(state: &mut DaemonState) -> Option<String> {
     let product = version.get("product").and_then(|v| v.as_str())?.to_string();
     state.browser_product = Some(product.clone());
     Some(product)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn park_confirmation_data(
+    confirm_id: &str,
+    cmd: &Value,
+    state: &mut DaemonState,
+    policy_action: String,
+    frame: Option<String>,
+    origin: Option<String>,
+    approval_key: String,
+    run_flow: Option<Box<super::flow::Flow>>,
+) -> Value {
+    static NEXT_CONFIRM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = NEXT_CONFIRM_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let confirmation_id = if confirm_id.is_empty() {
+        format!("confirm-{seq}")
+    } else {
+        format!("{confirm_id}-c{seq}")
+    };
+    state.pending_confirmation = Some(PendingConfirmation {
+        action: policy_action.clone(),
+        confirmation_id: confirmation_id.clone(),
+        approval_key,
+        cmd: parked_confirmation_cmd(cmd),
+        approved_actions: state.confirmed_policy_actions.iter().cloned().collect(),
+        flow: run_flow,
+    });
+    let mut desc = format!("Action '{policy_action}' requires confirmation");
+    if let Some(ref f) = frame {
+        desc.push_str(&format!(" on frame '{f}'"));
+    }
+    if let Some(ref o) = origin {
+        desc.push_str(&format!(" (origin '{o}')"));
+    }
+    let mut data = json!({
+        "confirmation_required": true,
+        "confirmation_id": confirmation_id,
+        "action": policy_action,
+        "description": desc,
+    });
+    if let Some(frame) = frame {
+        data["frame"] = json!(frame);
+    }
+    if let Some(origin) = origin {
+        data["origin"] = json!(origin);
+    }
+    data
+}
+
+pub(crate) fn park_handler_confirmation(
+    cmd: &Value,
+    state: &mut DaemonState,
+    policy_action: String,
+    frame: Option<String>,
+    origin: Option<String>,
+    approval_key: String,
+) -> Value {
+    let id = cmd.get("id").and_then(Value::as_str).unwrap_or("");
+    park_confirmation_data(
+        id,
+        cmd,
+        state,
+        policy_action,
+        frame,
+        origin,
+        approval_key,
+        None,
+    )
+}
+
+pub(crate) fn enforce_urls_or_park(
+    cmd: &Value,
+    state: &mut DaemonState,
+    command_action: &str,
+    policy_actions: &[&str],
+    urls: &[String],
+) -> Result<Option<Value>, String> {
+    match origin_policy::check_urls_for_actions(state, command_action, policy_actions, urls) {
+        OriginPolicyDecision::Allow => Ok(None),
+        OriginPolicyDecision::Deny(reason) => Err(reason),
+        OriginPolicyDecision::RequiresConfirmation {
+            action,
+            frame,
+            origin,
+            approval_key,
+        } => Ok(Some(park_handler_confirmation(
+            cmd,
+            state,
+            action,
+            frame,
+            origin,
+            approval_key,
+        ))),
+    }
 }
 
 async fn execute_command_inner(
@@ -5526,54 +5651,30 @@ async fn execute_command_inner(
         }
     }
 
-    // Hot-reload and check action policy
-    if let Some(ref mut policy) = state.policy {
-        policy.reload();
-        if policy.has_origins() {
-            let mut resp = error_response(
-                &id,
-                "Action denied by policy: origin-scoped policy rules require origin-aware dispatch",
-            );
+    match origin_policy::check_before_launch(state, action, cmd, &policy_actions) {
+        OriginPolicyDecision::Allow => {}
+        OriginPolicyDecision::Deny(reason) => {
+            let mut resp = error_response(&id, &reason);
             attach_settings_outcome(&mut resp, &settings_outcome);
             return resp;
         }
-        let mut confirmation_required: Option<String> = None;
-        for policy_action in &policy_actions {
-            match policy.check(policy_action) {
-                PolicyResult::Allow => {}
-                PolicyResult::Deny(reason) => {
-                    let mut resp = error_response(
-                        &id,
-                        &format!("Action '{}' denied by policy: {}", policy_action, reason),
-                    );
-                    attach_settings_outcome(&mut resp, &settings_outcome);
-                    return resp;
-                }
-                PolicyResult::RequiresConfirmation => {
-                    if !state.confirmed_policy_actions.contains(policy_action)
-                        && confirmation_required.is_none()
-                    {
-                        confirmation_required = Some(policy_action.to_string());
-                    }
-                }
-            }
-        }
-        if let Some(policy_action) = confirmation_required {
-            state.pending_confirmation = Some(PendingConfirmation {
-                action: policy_action.clone(),
-                cmd: parked_confirmation_cmd(cmd),
-                approved_actions: state.confirmed_policy_actions.iter().cloned().collect(),
-                flow: run_flow.clone(),
-            });
-            let mut resp = json!({
-                "id": id,
-                "success": true,
-                "data": {
-                    "confirmation_required": true,
-                    "confirmation_id": id,
-                    "action": policy_action
-                },
-            });
+        OriginPolicyDecision::RequiresConfirmation {
+            action: policy_action,
+            frame,
+            origin,
+            approval_key,
+        } => {
+            let data = park_confirmation_data(
+                &id,
+                cmd,
+                state,
+                policy_action,
+                frame,
+                origin,
+                approval_key,
+                run_flow.clone(),
+            );
+            let mut resp = json!({ "id": id, "success": true, "data": data });
             attach_settings_outcome(&mut resp, &settings_outcome);
             return resp;
         }
@@ -5592,21 +5693,17 @@ async fn execute_command_inner(
                 continue;
             }
             if ca.requires_confirmation(policy_action) {
-                state.pending_confirmation = Some(PendingConfirmation {
-                    action: policy_action.to_string(),
-                    cmd: parked_confirmation_cmd(cmd),
-                    approved_actions: state.confirmed_policy_actions.iter().cloned().collect(),
-                    flow: run_flow.clone(),
-                });
-                let mut resp = json!({
-                    "id": id,
-                    "success": true,
-                    "data": {
-                        "confirmation_required": true,
-                        "confirmation_id": id,
-                        "action": policy_action,
-                    },
-                });
+                let data = park_confirmation_data(
+                    &id,
+                    cmd,
+                    state,
+                    policy_action.to_string(),
+                    None,
+                    None,
+                    policy_action.to_string(),
+                    run_flow.clone(),
+                );
+                let mut resp = json!({ "id": id, "success": true, "data": data });
                 attach_settings_outcome(&mut resp, &settings_outcome);
                 return resp;
             }
@@ -5897,6 +5994,42 @@ async fn execute_command_inner(
     }
 
     state.set_follow_opened_tabs(!state.pin_tab && should_follow_opened_tabs(action, cmd));
+
+    let dispatch_cmd = located.as_ref().map(|(cmd, _)| cmd).unwrap_or(cmd);
+    match origin_policy::check_at_dispatch(state, action, dispatch_cmd, &policy_actions).await {
+        OriginPolicyDecision::Allow => {}
+        OriginPolicyDecision::Deny(reason) => {
+            if let Some((_, temp_ref)) = located.take() {
+                state.ref_map.remove(&temp_ref);
+            }
+            let mut resp = error_response(&id, &reason);
+            attach_settings_outcome(&mut resp, &settings_outcome);
+            return resp;
+        }
+        OriginPolicyDecision::RequiresConfirmation {
+            action: policy_action,
+            frame,
+            origin,
+            approval_key,
+        } => {
+            if let Some((_, temp_ref)) = located.take() {
+                state.ref_map.remove(&temp_ref);
+            }
+            let data = park_confirmation_data(
+                &id,
+                cmd,
+                state,
+                policy_action,
+                frame,
+                origin,
+                approval_key,
+                run_flow.clone(),
+            );
+            let mut resp = json!({ "id": id, "success": true, "data": data });
+            attach_settings_outcome(&mut resp, &settings_outcome);
+            return resp;
+        }
+    }
 
     let dispatch_cmd = located.as_ref().map(|(cmd, _)| cmd).unwrap_or(cmd);
     let mut result = match action {
@@ -8259,18 +8392,29 @@ async fn load_state_path_for_engine(
     if state.bidi.is_some() {
         return Some(bidi::storage::load_state_path(state, path).await);
     }
-    if let Some(mgr) = state.browser.as_mut() {
-        if let Ok(session_id) = mgr.active_session_id().map(ToString::to_string) {
-            return Some(
-                match state::load_state_with_origins(&mgr.client, &session_id, path).await {
-                    Ok((skipped, restored)) => {
-                        mgr.record_visited_origins(restored);
-                        Ok(skipped)
-                    }
-                    Err(err) => Err(err),
-                },
-            );
+    if let Some(session_id) = state
+        .browser
+        .as_ref()
+        .and_then(|mgr| mgr.active_session_id().ok())
+        .map(ToString::to_string)
+    {
+        let saved = match state::read_storage_state(path) {
+            Ok(saved) => saved,
+            Err(err) => return Some(Err(err)),
+        };
+        if let Err(err) = check_saved_state_destinations(state, &saved) {
+            return Some(Err(err));
         }
+        let mgr = state.browser.as_mut()?;
+        return Some(
+            match state::load_storage_state_with_origins(&mgr.client, &session_id, saved).await {
+                Ok((skipped, restored)) => {
+                    mgr.record_visited_origins(restored);
+                    Ok(skipped)
+                }
+                Err(err) => Err(err),
+            },
+        );
     }
     None
 }
@@ -8534,22 +8678,24 @@ pub(crate) async fn auto_save_restore_state(
         include_unpinned_browser_targets: mgr.owns_browser() && !mgr.is_pin_tab(),
     };
 
-    let save_res = match state::collect_storage_state(
+    let collected = state::collect_storage_state(
         &mgr.client,
         &active_session_id,
         &state.session_id,
         mgr.visited_origins(),
         &target_scope,
     )
-    .await
-    {
-        Ok(mut storage) => {
-            super::origin_policy::filter_storage_state_for_save(state, &mut storage);
-            state::write_auto_state_transactional(&storage, &session_name, &state.session_id)
+    .await;
+    let mut storage = match collected {
+        Ok(storage) => storage,
+        Err(err) => {
+            state.restore_save_status = "error".to_string();
+            state.restore_saved_path = None;
+            return Err(err);
         }
-        Err(err) => Err(err),
     };
-    match save_res {
+    origin_policy::filter_storage_state_for_save(state, &mut storage);
+    match state::write_auto_state_transactional(&storage, &session_name, &state.session_id) {
         Ok(path) => {
             state.restore_save_status = "saved".to_string();
             state.restore_saved_path = Some(path.clone());
@@ -8564,6 +8710,146 @@ pub(crate) async fn auto_save_restore_state(
             Err(err)
         }
     }
+}
+
+/// Rejects saved storage replay when a destination origin is denied or needs confirmation.
+pub(crate) fn check_saved_state_destinations(
+    state: &DaemonState,
+    saved: &state::StorageState,
+) -> Result<(), String> {
+    let Some(policy) = state.policy.as_ref() else {
+        return Ok(());
+    };
+    let domains: Vec<(String, bool)> = saved
+        .cookies
+        .iter()
+        .map(|cookie| (cookie.domain.clone(), cookie.secure))
+        .collect();
+    let origins = state::storage_state_origins(saved);
+    let state_load = ["state_load".to_string()];
+    if domains.is_empty() && origins.is_empty() {
+        return match origin_policy::evaluate_actions_without_origin(
+            policy,
+            &state.confirmed_policy_actions,
+            &state_load,
+        ) {
+            OriginPolicyDecision::Allow => Ok(()),
+            OriginPolicyDecision::Deny(reason) => Err(reason),
+            OriginPolicyDecision::RequiresConfirmation { .. } => {
+                Err("Saved state destination requires policy confirmation".to_string())
+            }
+        };
+    }
+    if !domains.is_empty() {
+        match origin_policy::evaluate_cookie_targets(
+            policy,
+            &state.confirmed_policy_actions,
+            "state_load",
+            &state_load,
+            &[],
+            &domains,
+        ) {
+            OriginPolicyDecision::Allow => {}
+            OriginPolicyDecision::Deny(reason) => return Err(reason),
+            OriginPolicyDecision::RequiresConfirmation { .. } => {
+                return Err("Saved state destination requires policy confirmation".to_string())
+            }
+        }
+    }
+    if origins.is_empty() {
+        return Ok(());
+    }
+    match origin_policy::check_urls_for_actions(
+        state,
+        "state_load",
+        &["state_load", "navigate"],
+        &origins,
+    ) {
+        OriginPolicyDecision::Allow => Ok(()),
+        OriginPolicyDecision::Deny(reason) => Err(reason),
+        OriginPolicyDecision::RequiresConfirmation { .. } => {
+            Err("Saved state destination requires policy confirmation".to_string())
+        }
+    }
+}
+
+/// Applies the active policy to a storage state load, returning a parked confirmation when needed.
+pub(crate) fn enforce_storage_state_for_load(
+    cmd: &Value,
+    state: &mut DaemonState,
+    storage_state: &state::StorageState,
+) -> Result<Option<Value>, String> {
+    let Some(policy) = state.policy.clone() else {
+        return Ok(None);
+    };
+    let domains: Vec<(String, bool)> = storage_state
+        .cookies
+        .iter()
+        .map(|cookie| (cookie.domain.clone(), cookie.secure))
+        .collect();
+    let origins = state::storage_state_origins(storage_state);
+    let state_load = ["state_load".to_string()];
+    if domains.is_empty() && origins.is_empty() {
+        return match origin_policy::evaluate_actions_without_origin(
+            &policy,
+            &state.confirmed_policy_actions,
+            &state_load,
+        ) {
+            OriginPolicyDecision::Allow => Ok(None),
+            OriginPolicyDecision::Deny(reason) => Err(reason),
+            OriginPolicyDecision::RequiresConfirmation {
+                action,
+                frame,
+                origin,
+                approval_key,
+            } => Ok(Some(park_handler_confirmation(
+                cmd,
+                state,
+                action,
+                frame,
+                origin,
+                approval_key,
+            ))),
+        };
+    }
+    if !domains.is_empty() {
+        match origin_policy::evaluate_cookie_targets(
+            &policy,
+            &state.confirmed_policy_actions,
+            "state_load",
+            &state_load,
+            &[],
+            &domains,
+        ) {
+            OriginPolicyDecision::Allow => {}
+            OriginPolicyDecision::Deny(reason) => return Err(reason),
+            OriginPolicyDecision::RequiresConfirmation {
+                action,
+                frame,
+                origin,
+                approval_key,
+            } => {
+                return Ok(Some(park_handler_confirmation(
+                    cmd,
+                    state,
+                    action,
+                    frame,
+                    origin,
+                    approval_key,
+                )))
+            }
+        }
+    }
+    if origins.is_empty() {
+        return Ok(None);
+    }
+    enforce_urls_or_park(
+        cmd,
+        state,
+        "state_load",
+        &["state_load", "navigate"],
+        &origins,
+    )
 }
 
 /// Load storage state if a path is configured.
@@ -11335,7 +11621,8 @@ pub(crate) async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Res
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
 
-    let options = snapshot_options(cmd);
+    let mut options = snapshot_options(cmd);
+    snapshot::mark_allowed_frames(state, &mgr.client, &session_id, &mut options).await;
 
     let previous_refs = state.ref_map.ref_ids();
     let (output, refs) = snapshot::stage_snapshot(
@@ -11685,13 +11972,16 @@ async fn handle_screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
         let session_id = mgr.active_session_id()?.to_string();
         let staged_refs = if annotate {
+            let mut snapshot_options = SnapshotOptions {
+                interactive: true,
+                ..SnapshotOptions::default()
+            };
+            snapshot::mark_allowed_frames(state, &mgr.client, &session_id, &mut snapshot_options)
+                .await;
             let (_, refs) = snapshot::stage_snapshot(
                 &mgr.client,
                 &session_id,
-                &SnapshotOptions {
-                    interactive: true,
-                    ..SnapshotOptions::default()
-                },
+                &snapshot_options,
                 &state.ref_map,
                 state.active_frame_id.as_deref(),
                 &state.iframe_sessions,
@@ -11808,6 +12098,16 @@ async fn handle_click(
                 )
                 })?
                 .to_string();
+
+            if let Some(parked) = enforce_urls_or_park(
+                cmd,
+                state,
+                "click",
+                &["navigate"],
+                std::slice::from_ref(&href),
+            )? {
+                return Ok(parked);
+            }
 
             let domain_filter = state.domain_filter.read().await.clone();
             let has_proxy_creds = state.proxy_credentials.read().await.is_some();
@@ -12331,7 +12631,23 @@ enum HistoryOutcome {
     TimedOut,
 }
 
+#[cfg(test)]
 async fn handle_history(state: &mut DaemonState, delta: i64) -> Result<Value, String> {
+    let action = if delta < 0 { "back" } else { "forward" };
+    handle_history_cmd(&json!({ "action": action }), state, delta).await
+}
+
+async fn handle_history_cmd(
+    cmd: &Value,
+    state: &mut DaemonState,
+    delta: i64,
+) -> Result<Value, String> {
+    let action = if delta < 0 { "back" } else { "forward" };
+    let restricted_destination = state.policy.as_ref().is_some_and(|policy| {
+        policy.has_origins()
+            && (policy.could_be_restricted_by_origin("navigate")
+                || policy.could_be_restricted_by_origin(action))
+    });
     state.drain_cdp_events_background().await?;
     let session_id = state
         .browser
@@ -12361,14 +12677,18 @@ async fn handle_history(state: &mut DaemonState, delta: i64) -> Result<Value, St
             fetched
         }
     };
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let auto_dismiss_dialogs = state.dialog_handler_task.is_some();
-    let mut rx = mgr.client.subscribe();
-    let history = mgr
-        .client
-        .send_command_no_params("Page.getNavigationHistory", Some(&session_id))
-        .await;
-    let used_cdp_history = match history {
+    let (mut rx, history) = {
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        let rx = mgr.client.subscribe();
+        let history = mgr
+            .client
+            .send_command_no_params("Page.getNavigationHistory", Some(&session_id))
+            .await;
+        (rx, history)
+    };
+    let mut destination_checked = false;
+    let target_entry_id = match history {
         Ok(history) => {
             let current_index = history
                 .get("currentIndex")
@@ -12380,14 +12700,44 @@ async fn handle_history(state: &mut DaemonState, delta: i64) -> Result<Value, St
                 .ok_or("Page.getNavigationHistory returned no entries")?;
             let target_idx = current_index + delta;
             if target_idx < 0 || target_idx >= entries.len() as i64 {
-                let url = mgr.get_url().await.unwrap_or_default();
+                let url = state
+                    .browser
+                    .as_ref()
+                    .ok_or("Browser not launched")?
+                    .get_url()
+                    .await
+                    .unwrap_or_default();
                 let refs_valid = state.ref_map.has_active_refs(&session_id);
                 return Ok(json!({ "url": url, "refsValid": refs_valid }));
             }
-            let entry_id = entries[target_idx as usize]
+            let target_entry = &entries[target_idx as usize];
+            if let Some(dest_url) = target_entry
+                .get("url")
+                .and_then(Value::as_str)
+                .filter(|u| !u.is_empty())
+            {
+                if let Some(parked) =
+                    enforce_urls_or_park(cmd, state, action, &[action], &[dest_url.to_string()])?
+                {
+                    return Ok(parked);
+                }
+                destination_checked = true;
+            } else if restricted_destination {
+                return Err(format!(
+                    "Action '{action}' denied by policy: could not determine history destination origin"
+                ));
+            }
+            let entry_id = target_entry
                 .get("id")
                 .and_then(Value::as_i64)
                 .ok_or("Page.getNavigationHistory returned an entry without an id")?;
+            Ok(Some(entry_id))
+        }
+        Err(error) => Err(error),
+    };
+    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+    let used_cdp_history = match target_entry_id {
+        Ok(Some(entry_id)) => {
             match mgr
                 .client
                 .send_command(
@@ -12414,8 +12764,19 @@ async fn handle_history(state: &mut DaemonState, delta: i64) -> Result<Value, St
                 }
             }
         }
+        Ok(None) => false,
+        Err(_) if restricted_destination => {
+            return Err(
+                "Cannot verify history destination origin under origin-scoped policy".to_string(),
+            );
+        }
         Err(_) => false,
     };
+    if !used_cdp_history && restricted_destination && !destination_checked {
+        return Err(
+            "Cannot verify history destination origin under origin-scoped policy".to_string(),
+        );
+    }
     if !used_cdp_history {
         let expression = if delta < 0 {
             "history.back()"
@@ -13109,13 +13470,49 @@ async fn handle_cookies_get(cmd: &Value, state: &DaemonState) -> Result<Value, S
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
 
-    let urls = cmd.get("urls").and_then(|v| v.as_array()).map(|arr| {
+    let urls: Option<Vec<String>> = cmd.get("urls").and_then(|v| v.as_array()).map(|arr| {
         arr.iter()
             .filter_map(|v| v.as_str().map(String::from))
             .collect()
     });
 
-    let cookies_list = cookies::get_cookies(&mgr.client, &session_id, urls).await?;
+    let has_urls = urls.as_ref().is_some_and(|list| !list.is_empty());
+    let cookies_list = if !has_urls {
+        if let Some(policy) = state.policy.as_ref().filter(|policy| {
+            policy.has_origins() && policy.could_be_restricted_by_origin("cookies_get")
+        }) {
+            let tree =
+                origin_policy::collect_frame_tree(&mgr.client, &session_id, &state.iframe_sessions)
+                    .await;
+            let allowed_urls: Vec<String> = tree
+                .frames()
+                .filter(|node| {
+                    matches!(
+                        origin_policy::evaluate_frame_node(
+                            policy,
+                            &state.confirmed_policy_actions,
+                            "cookies_get",
+                            node,
+                        ),
+                        OriginPolicyDecision::Allow
+                    )
+                })
+                .filter_map(|node| {
+                    let url = (!node.url.is_empty()).then_some(node.url.as_str());
+                    url.or(node.effective_origin.as_deref()).map(str::to_string)
+                })
+                .collect();
+            if allowed_urls.is_empty() {
+                Vec::new()
+            } else {
+                cookies::get_cookies(&mgr.client, &session_id, Some(allowed_urls)).await?
+            }
+        } else {
+            cookies::get_cookies(&mgr.client, &session_id, urls).await?
+        }
+    } else {
+        cookies::get_cookies(&mgr.client, &session_id, urls).await?
+    };
     Ok(json!({ "cookies": cookies_list }))
 }
 
@@ -13238,6 +13635,11 @@ pub(crate) async fn handle_console(cmd: &Value, state: &mut DaemonState) -> Resu
         state.event_tracker.clear_console();
         Ok(json!({ "cleared": true }))
     } else {
+        if state.policy.as_ref().is_some_and(|policy| {
+            policy.has_origins() && policy.could_be_restricted_by_origin("console")
+        }) {
+            return Err("Action 'console' is denied by policy for this origin".to_string());
+        }
         let result = state.event_tracker.get_console_json();
         Ok(result)
     }
@@ -13250,6 +13652,11 @@ pub(crate) async fn handle_errors(cmd: &Value, state: &mut DaemonState) -> Resul
         state.event_tracker.clear_errors();
         Ok(json!({ "cleared": true }))
     } else {
+        if state.policy.as_ref().is_some_and(|policy| {
+            policy.has_origins() && policy.could_be_restricted_by_origin("errors")
+        }) {
+            return Err("Action 'errors' is denied by policy for this origin".to_string());
+        }
         Ok(state.event_tracker.get_errors_json())
     }
 }
@@ -13302,16 +13709,21 @@ async fn handle_state_save(cmd: &Value, state: &DaemonState) -> Result<Value, St
         include_unpinned_browser_targets: mgr.owns_browser() && !mgr.is_pin_tab(),
     };
 
-    let saved_path = state::save_state(
+    let mut storage_state = state::collect_storage_state(
         &mgr.client,
         &session_id,
-        path,
-        state.session_name.as_deref(),
         &state.session_id,
         mgr.visited_origins(),
         &target_scope,
     )
     .await?;
+    origin_policy::filter_storage_state_for_save(state, &mut storage_state);
+    let saved_path = state::write_storage_state(
+        &storage_state,
+        path,
+        state.session_name.as_deref(),
+        &state.session_id,
+    )?;
 
     Ok(json!({ "saved": true, "path": saved_path }))
 }
@@ -13323,11 +13735,15 @@ async fn handle_state_load(cmd: &Value, state: &mut DaemonState) -> Result<Value
         .ok_or("Missing 'path' parameter")?;
 
     ensure_state_replay_supported_by_active_domain_filter(state, "state load").await?;
+    let storage_state = state::read_storage_state(path)?;
+    if let Some(parked) = enforce_storage_state_for_load(cmd, state, &storage_state)? {
+        return Ok(parked);
+    }
     let skipped = {
         let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
         let session_id = mgr.active_session_id()?.to_string();
         let (skipped, restored) =
-            state::load_state_with_origins(&mgr.client, &session_id, path).await?;
+            state::load_storage_state_with_origins(&mgr.client, &session_id, storage_state).await?;
         mgr.record_visited_origins(restored);
         skipped
     };
@@ -13478,7 +13894,8 @@ async fn handle_diff_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Va
     let session_id = mgr.active_session_id()?.to_string();
 
     let scope = diff_snapshot_scope(cmd, state, &session_id)?;
-    let options = scope.options();
+    let mut options = scope.options();
+    snapshot::mark_allowed_frames(state, &mgr.client, &session_id, &mut options).await;
     let (current, current_ref_map) = snapshot::stage_snapshot(
         &mgr.client,
         &session_id,
@@ -13581,7 +13998,7 @@ async fn handle_diff_url(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         .map(WaitUntil::from_str)
         .unwrap_or(WaitUntil::Load);
 
-    let options = SnapshotOptions {
+    let mut options = SnapshotOptions {
         selector: cmd
             .get("selector")
             .and_then(|v| v.as_str())
@@ -13626,8 +14043,40 @@ async fn handle_diff_url(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         .await?;
     state.drain_cdp_events_background().await?;
     ensure_same_active_target(state, &target_id, &session_id)?;
+    let diff_actions = vec![
+        "diff_url".to_string(),
+        "snapshot".to_string(),
+        "navigate".to_string(),
+    ];
+    match origin_policy::check_landed_capture(
+        state,
+        "diff_url",
+        &diff_actions,
+        screenshot_options.is_some(),
+    )
+    .await
+    {
+        OriginPolicyDecision::Allow => {}
+        OriginPolicyDecision::Deny(msg) => return Err(msg),
+        OriginPolicyDecision::RequiresConfirmation {
+            action: confirm_action,
+            frame,
+            origin,
+            approval_key,
+        } => {
+            return Ok(park_handler_confirmation(
+                cmd,
+                state,
+                confirm_action,
+                frame,
+                origin,
+                approval_key,
+            ));
+        }
+    }
     let (snap1, shot1, mut snap1_ref_map) = {
         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        snapshot::mark_allowed_frames(state, &mgr.client, &session_id, &mut options).await;
         let mut snap1_ref_map = state.ref_map.clone();
         let snap1 = snapshot::take_snapshot(
             &mgr.client,
@@ -13660,8 +14109,35 @@ async fn handle_diff_url(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         .await?;
     state.drain_cdp_events_background().await?;
     ensure_same_active_target(state, &target_id, &session_id)?;
+    match origin_policy::check_landed_capture(
+        state,
+        "diff_url",
+        &diff_actions,
+        screenshot_options.is_some(),
+    )
+    .await
+    {
+        OriginPolicyDecision::Allow => {}
+        OriginPolicyDecision::Deny(msg) => return Err(msg),
+        OriginPolicyDecision::RequiresConfirmation {
+            action: confirm_action,
+            frame,
+            origin,
+            approval_key,
+        } => {
+            return Ok(park_handler_confirmation(
+                cmd,
+                state,
+                confirm_action,
+                frame,
+                origin,
+                approval_key,
+            ));
+        }
+    }
     let (snap2, shot2, snap2_ref_map) = {
         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        snapshot::mark_allowed_frames(state, &mgr.client, &session_id, &mut options).await;
         let mut snap2_ref_map = snap1_ref_map;
         let snap2 = snapshot::take_snapshot(
             &mgr.client,
@@ -16587,6 +17063,38 @@ async fn execute_subaction(
         ));
     }
 
+    let policy_action = if subaction == "text" {
+        "gettext"
+    } else {
+        subaction
+    };
+    match origin_policy::check_selector(
+        state,
+        policy_action,
+        selector,
+        matches!(subaction, "click" | "hover"),
+    )
+    .await
+    {
+        OriginPolicyDecision::Allow => {}
+        OriginPolicyDecision::Deny(reason) => return Err(reason),
+        OriginPolicyDecision::RequiresConfirmation {
+            action: confirm_action,
+            frame,
+            origin,
+            approval_key,
+        } => {
+            return Ok(park_handler_confirmation(
+                cmd,
+                state,
+                confirm_action,
+                frame,
+                origin,
+                approval_key,
+            ));
+        }
+    }
+
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
 
@@ -17778,16 +18286,25 @@ async fn handle_multiselect(cmd: &Value, state: &DaemonState) -> Result<Value, S
     Ok(json!({ "selected": selected }))
 }
 
-async fn handle_responsebody(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
+async fn handle_responsebody(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let session_id = state
+        .browser
+        .as_ref()
+        .ok_or("Browser not launched")?
+        .active_session_id()?
+        .to_string();
     let url_pattern = cmd
         .get("url")
         .and_then(|v| v.as_str())
         .ok_or("Missing 'url' parameter")?;
     let timeout_ms = state.timeout_ms(cmd);
 
-    let mut rx = mgr.client.subscribe();
+    let mut rx = state
+        .browser
+        .as_ref()
+        .ok_or("Browser not launched")?
+        .client
+        .subscribe();
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
 
     loop {
@@ -17811,11 +18328,13 @@ async fn handle_responsebody(cmd: &Value, state: &DaemonState) -> Result<Value, 
                         .and_then(|u| u.as_str())
                     {
                         if resp_url.contains(url_pattern) {
+                            let resp_url_owned = resp_url.to_string();
                             let request_id = event
                                 .params
                                 .get("requestId")
                                 .and_then(|v| v.as_str())
-                                .ok_or("No requestId in response event")?;
+                                .ok_or("No requestId in response event")?
+                                .to_string();
                             let status = event
                                 .params
                                 .get("response")
@@ -17829,7 +18348,20 @@ async fn handle_responsebody(cmd: &Value, state: &DaemonState) -> Result<Value, 
                                 .cloned()
                                 .unwrap_or(json!({}));
 
-                            let body_result = mgr
+                            if let Some(parked) = enforce_urls_or_park(
+                                cmd,
+                                state,
+                                "responsebody",
+                                &["responsebody"],
+                                &[resp_url_owned],
+                            )? {
+                                return Ok(parked);
+                            }
+
+                            let body_result = state
+                                .browser
+                                .as_ref()
+                                .ok_or("Browser not launched")?
                                 .client
                                 .send_command(
                                     "Network.getResponseBody",
@@ -19989,6 +20521,16 @@ pub fn matches_status_filter(status: Option<i64>, filter: &str) -> bool {
     false
 }
 
+/// Whether an approved origin policy key authorizes `action` for `origin`.
+fn origin_action_confirmed(state: &DaemonState, action: &str, origin: &str) -> bool {
+    let origin_field = format!("origin={:?}", origin);
+    state.confirmed_policy_actions.contains(action)
+        || state
+            .confirmed_policy_actions
+            .iter()
+            .any(|key| key.starts_with(&format!("{action}|")) && key.contains(&origin_field))
+}
+
 pub(crate) async fn handle_requests(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     if cmd.get("clear").and_then(|v| v.as_bool()).unwrap_or(false) {
         state.tracked_requests.clear();
@@ -20016,6 +20558,10 @@ pub(crate) async fn handle_requests(cmd: &Value, state: &mut DaemonState) -> Res
     let type_list: Vec<String> = type_filter
         .map(|t| t.split(',').map(|s| s.trim().to_lowercase()).collect())
         .unwrap_or_default();
+    let policy = state
+        .policy
+        .as_ref()
+        .filter(|policy| policy.has_origins() && policy.could_be_restricted_by_origin("requests"));
 
     let requests: Vec<&TrackedRequest> = state
         .tracked_requests
@@ -20039,6 +20585,18 @@ pub(crate) async fn handle_requests(cmd: &Value, state: &mut DaemonState) -> Res
                     return false;
                 }
             }
+            if let Some(policy) = policy {
+                let Some(origin) = origin_policy::url_origin(&r.url) else {
+                    return false;
+                };
+                return match policy.check_for_origin("requests", Some(&origin)) {
+                    PolicyResult::Allow => true,
+                    PolicyResult::Deny(_) => false,
+                    PolicyResult::RequiresConfirmation => {
+                        origin_action_confirmed(state, "requests", &origin)
+                    }
+                };
+            }
             true
         })
         .collect();
@@ -20054,6 +20612,36 @@ pub(crate) async fn handle_request_detail(
         .get("requestId")
         .and_then(|v| v.as_str())
         .ok_or("Missing 'requestId' parameter")?;
+
+    let entry_url = state
+        .tracked_requests
+        .iter()
+        .rev()
+        .find(|r| r.request_id == request_id)
+        .map(|r| r.url.clone())
+        .ok_or("Request not found")?;
+
+    if state
+        .policy
+        .as_ref()
+        .is_some_and(|policy| policy.has_origins())
+    {
+        if entry_url.trim().is_empty() {
+            return Err(
+                "Action 'request_detail' denied by policy: could not determine response origin"
+                    .to_string(),
+            );
+        }
+        if let Some(parked) = enforce_urls_or_park(
+            cmd,
+            state,
+            "request_detail",
+            &["request_detail", "requests"],
+            &[entry_url],
+        )? {
+            return Ok(parked);
+        }
+    }
 
     // Redirect hops share a request id; the last one is the response a body
     // belongs to.
@@ -21043,6 +21631,20 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         ..
     } = cred;
     let expected_origin = auth_login_origin(&url, "credential")?;
+    let auth_actions: &[&str] = if no_navigate {
+        &["auth_login"]
+    } else {
+        &["auth_login", "navigate"]
+    };
+    if let Some(parked) = enforce_urls_or_park(
+        cmd,
+        state,
+        "auth_login",
+        auth_actions,
+        std::slice::from_ref(&url),
+    )? {
+        return Ok(parked);
+    }
 
     // The login fills this password itself; a capture must not keep it.
     state.flow.add_secret(&password);
@@ -21276,15 +21878,30 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
 // Confirmation handlers (stub)
 // ---------------------------------------------------------------------------
 
-pub(crate) async fn handle_confirm(_cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+pub(crate) async fn handle_confirm(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    if let Some(req_id) = cmd
+        .get("confirmationId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if state
+            .pending_confirmation
+            .as_ref()
+            .is_some_and(|p| p.confirmation_id != req_id)
+        {
+            return Err(format!(
+                "Confirmation ID '{req_id}' does not match pending confirmation"
+            ));
+        }
+    }
     let pending = state
         .pending_confirmation
         .take()
         .ok_or("No pending confirmation")?;
 
     let mut approved_actions = pending.approved_actions.clone();
-    if !approved_actions.iter().any(|a| a == &pending.action) {
-        approved_actions.push(pending.action.clone());
+    if !approved_actions.iter().any(|a| a == &pending.approval_key) {
+        approved_actions.push(pending.approval_key.clone());
     }
     let previous_confirmed = std::mem::replace(
         &mut state.confirmed_policy_actions,
@@ -22464,6 +23081,8 @@ pub(crate) mod tests {
         state.confirm_actions = None;
         let pending = || PendingConfirmation {
             action: "session_info".into(),
+            confirmation_id: "pending".into(),
+            approval_key: "session_info".into(),
             cmd: json!({"action": "session_info", "id": "pending"}),
             approved_actions: Vec::new(),
             flow: None,
