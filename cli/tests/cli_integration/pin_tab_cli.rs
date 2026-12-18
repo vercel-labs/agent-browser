@@ -367,7 +367,7 @@ fn e2e_cdp_url_mcp_batch_ignores_provider_configuration() {
 
 #[test]
 #[ignore]
-fn e2e_cdp_url_rejects_dead_external_browser_without_relaunch() {
+fn e2e_external_cdp_disconnect_retires_daemon_and_keeps_attachment() {
     let sessions = Sessions::new();
     let host = "pin-tab-cli-host";
     let victim = "pin-tab-cli-victim";
@@ -378,13 +378,27 @@ fn e2e_cdp_url_rejects_dead_external_browser_without_relaunch() {
     sessions.run_json(victim, &["--cdp", ws_url, "get", "url"]);
     let attached = sessions.run_json(victim, &["get", "cdp-url"]);
     assert_eq!(attached["data"]["cdpUrl"], ws_url);
-    let pid = sessions.pid(victim);
+    let file = |ext: &str| sessions.socket_dir.path().join(format!("{victim}.{ext}"));
+    let attach = std::fs::read(file("attach")).unwrap();
+    let target = std::fs::read(file("target")).unwrap();
+    assert!(file("pid").exists());
+    #[cfg(unix)]
+    assert!(file("sock").exists());
 
     sessions.run_json(host, &["close"]);
-    let response = sessions.run_json_failure(victim, &["get", "cdp-url"]);
+    let start = Instant::now();
+    while file("pid").exists() || file("sock").exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "daemon still running"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(std::fs::read(file("attach")).unwrap(), attach);
+    assert_eq!(std::fs::read(file("target")).unwrap(), target);
 
+    let response = sessions.run_json_failure(victim, &["get", "cdp-url"]);
     assert_eq!(response["error"], "Browser not launched");
-    assert_eq!(sessions.pid(victim), pid);
 }
 
 #[test]

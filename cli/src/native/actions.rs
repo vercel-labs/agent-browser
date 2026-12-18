@@ -1437,6 +1437,12 @@ impl DaemonState {
         }
     }
 
+    pub(super) fn external_browser(&self) -> Option<&BrowserManager> {
+        self.browser
+            .as_ref()
+            .filter(|mgr| !mgr.owns_browser() && !self.active_provider_connection)
+    }
+
     /// True when the default idle timeout must not shut down this session.
     /// WebDriver-backed sessions block it unless they run headless Ladybird
     /// (Safari and iOS are always headed), while CDP sessions delegate the
