@@ -2901,15 +2901,12 @@ fn is_sensitive_path_key(seg: &str) -> bool {
     if seg.contains('.') {
         return false;
     }
+    let matches_key = |s: &str| is_pii_param_name(s) || is_credential_token_name(s);
     let lower = seg.to_ascii_lowercase();
-    if IDENTITY_KEYS.contains(&lower.as_str())
-        || is_pii_param_name(seg)
-        || is_credential_token_name(seg)
-    {
-        return true;
-    }
-    let singular = seg.strip_suffix("es").or_else(|| seg.strip_suffix('s'));
-    singular.is_some_and(|s| is_pii_param_name(s) || is_credential_token_name(s))
+    IDENTITY_KEYS.contains(&lower.as_str())
+        || matches_key(seg)
+        || seg.strip_suffix('s').is_some_and(matches_key)
+        || seg.strip_suffix("es").is_some_and(matches_key)
 }
 
 fn is_static_route_word(seg: &str) -> bool {
@@ -6173,6 +6170,47 @@ mod tests {
             mask_pii_query_in_url("https://app.test/api/surname/lovelace/totp/123456/csrf/abc"),
             "https://app.test/api/surname/<value>/totp/<value>/csrf/<value>"
         );
+        assert_eq!(
+            mask_pii_query_in_url(
+                "https://app.test/api/surnames/lovelace/usernames/ada/addresses/123main"
+            ),
+            "https://app.test/api/surnames/<value>/usernames/<value>/addresses/<value>"
+        );
+        let route_key_flow = flow_of(json!({
+            "name": "verify",
+            "origin": "app.test",
+            "startUrl": "https://app.test/",
+            "output": "s1r1",
+            "writes": [{
+                "id": "s1r1",
+                "method": "POST",
+                "url": "https://app.test/api/surnames/lovelace/totp/847291/csrf/tok99",
+                "kind": "explicit",
+                "step": 1,
+            }],
+            "steps": [{
+                "seq": 1,
+                "command": { "action": "click" },
+                "requests": [{
+                    "id": "s1r1",
+                    "method": "POST",
+                    "url": "https://app.test/api/surnames/lovelace/totp/847291/csrf/tok99",
+                    "body": "{}",
+                }],
+            }],
+        }));
+        let route_summary = flow_summary(&StoredFlow {
+            dir_origin: "app.test".to_string(),
+            flow: route_key_flow,
+        });
+        let route_hint =
+            crate::output::format_flow_hint(&json!({ "flows": [route_summary.clone()] })).unwrap();
+        let route_json = route_summary.to_string();
+        for text in [&route_hint, &route_json] {
+            for leaked in ["lovelace", "847291", "tok99"] {
+                assert!(!text.contains(leaked), "leaked {leaked} in: {text}");
+            }
+        }
         assert!(hides_pair("q", "555-123-4567"));
     }
 
