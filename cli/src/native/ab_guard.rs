@@ -14,61 +14,65 @@ use super::policy::{
 
 const AB_GUARD_WORLD: &str = "ab_guard";
 
-const KEY_INPUT_ACTIONS: &[&str] = &[
-    "fill",
-    "type",
-    "keyboard_type",
-    "inserttext",
-    "press",
-    "keydown",
-    "keyup",
-    "keyboard_key",
-    "input_keyboard",
-];
+const KEY_INPUT_ACTIONS: &[&str] = &["fill", "type", "press"];
 
-const MOUSE_INPUT_ACTIONS: &[&str] = &[
-    "click",
-    "dblclick",
-    "tap",
-    "mousedown",
-    "mouseup",
-    "mousemove",
-    "mouse",
-    "input_mouse",
-    "wheel",
-    "input_touch",
-];
+const MOUSE_INPUT_ACTIONS: &[&str] = &["click"];
+
+const KEY_MASK: u64 = (1u64 << KEY_INPUT_ACTIONS.len()) - 1;
+const MOUSE_MASK: u64 = ((1u64 << MOUSE_INPUT_ACTIONS.len()) - 1) << KEY_INPUT_ACTIONS.len();
 
 const GUARD_INSTALL_JS: &str = r#"function (key, mouse) {
-  const state = globalThis.__abGuard;
-  if (state) {
-    state.key = key;
-    state.mouse = mouse;
+  const existing = globalThis.__abGuard;
+  if (!key && !mouse) {
+    if (existing && Array.isArray(existing.listeners)) {
+      for (const listener of existing.listeners) {
+        window.removeEventListener(listener.type, listener.handler, true);
+      }
+    }
+    delete globalThis.__abGuard;
     return;
   }
-  globalThis.__abGuard = { key, mouse };
+  if (existing && Array.isArray(existing.listeners)) {
+    existing.key = key;
+    existing.mouse = mouse;
+    return;
+  }
+  const state = { key, mouse, listeners: [] };
+  globalThis.__abGuard = state;
   const block = (event, isKey) => {
     if (!event.isTrusted) return;
     const current = globalThis.__abGuard;
+    if (!current) return;
     if ((isKey && current.key) || (!isKey && current.mouse)) {
       event.stopImmediatePropagation();
       event.preventDefault();
     }
   };
+  const attach = (type, isKey) => {
+    const handler = (event) => block(event, isKey);
+    window.addEventListener(type, handler, { capture: true, passive: false });
+    state.listeners.push({ type, handler });
+  };
   for (const type of ["keydown", "keypress", "keyup", "beforeinput", "input", "textInput", "paste"]) {
-    window.addEventListener(type, (event) => block(event, true), { capture: true, passive: false });
+    attach(type, true);
   }
-  for (const type of ["pointerdown", "pointerup", "mousedown", "mouseup", "click", "dblclick", "auxclick", "contextmenu", "wheel"]) {
-    window.addEventListener(type, (event) => block(event, false), { capture: true, passive: false });
+  for (const type of ["click", "mousedown", "mouseup", "dblclick", "contextmenu", "auxclick", "pointerdown", "pointerup", "wheel", "mousemove", "pointermove", "touchstart", "touchmove", "touchend", "touchcancel"]) {
+    attach(type, false);
   }
 }"#;
 
-const ORIGIN_GUARD_EVAL_JS: &str = r#"  const defaultPort = (scheme) =>
-    scheme === "http" || scheme === "ws" ? 80 : scheme === "https" || scheme === "wss" ? 443 : null;
+const ORIGIN_GUARD_EVAL_JS: &str = r#"  const KEY_MASK = config.keyMask;
+  const MOUSE_MASK = config.mouseMask;
+  const defaultPort = (scheme) => {
+    if (scheme === "http" || scheme === "ws") return 80;
+    if (scheme === "https" || scheme === "wss") return 443;
+    if (scheme === "ftp") return 21;
+    return null;
+  };
   const parsePort = (text) => {
     if (!/^[0-9]+$/.test(text)) return null;
     const port = Number(text);
-    return port > 0 && port <= 65535 ? port : null;
+    return port >= 0 && port <= 65535 ? port : null;
   };
   const parseOrigin = (value) => {
     if (!value || value === "null") return null;
@@ -78,12 +82,12 @@ const ORIGIN_GUARD_EVAL_JS: &str = r#"  const defaultPort = (scheme) =>
     const scheme = value.slice(0, split).toLowerCase();
     const authority = value.slice(split + 3);
     if (!authority || /[/?#@\s]/.test(authority)) return null;
-    let host = authority;
+    let rawHost = authority;
     let rawPort = null;
     if (authority.startsWith("[")) {
       const close = authority.indexOf("]");
       if (close < 0) return null;
-      host = authority.slice(0, close + 1);
+      rawHost = authority.slice(0, close + 1);
       const rest = authority.slice(close + 1);
       if (rest) {
         if (!rest.startsWith(":")) return null;
@@ -93,11 +97,18 @@ const ORIGIN_GUARD_EVAL_JS: &str = r#"  const defaultPort = (scheme) =>
       const colon = authority.indexOf(":");
       if (colon >= 0) {
         if (authority.indexOf(":", colon + 1) >= 0) return null;
-        host = authority.slice(0, colon);
+        rawHost = authority.slice(0, colon);
         rawPort = authority.slice(colon + 1);
       }
     }
-    if (!host) return null;
+    if (!rawHost) return null;
+    let host;
+    try {
+      host = new URL("http://" + rawHost + "/").hostname;
+    } catch (error) {
+      return null;
+    }
+    if (!host || host.includes("*")) return null;
     let port = null;
     if (rawPort != null) {
       port = parsePort(rawPort);
@@ -105,57 +116,122 @@ const ORIGIN_GUARD_EVAL_JS: &str = r#"  const defaultPort = (scheme) =>
     }
     const def = defaultPort(scheme);
     if (port != null && port === def) port = null;
-    return { scheme, host: host.toLowerCase(), port };
+    return { scheme, host, port };
   };
-  let origin = "";
-  try {
-    origin = location.origin || "";
-  } catch (error) {
-    origin = "";
-  }
-  if (!origin || origin === "null") {
+  const resolveOrigin = () => {
+    let origin = "";
     try {
-      origin = new URL(location.href).origin || "";
+      origin = window.origin || "";
     } catch (error) {
       origin = "";
     }
-  }
-  if (origin === "null") origin = "";
-  const parsed = parseOrigin(origin);
-  const matches = config.rules.filter((rule) => {
-    const spec = rule.pattern;
-    if (spec.fileOnly) return origin === "file://";
-    if (spec.anyOrigin) return origin.length > 0;
-    if (!parsed || parsed.scheme === "file") return false;
-    if (spec.scheme != null && spec.scheme !== parsed.scheme) return false;
-    if (!spec.anyHost) {
-      if (spec.hostExact != null) {
-        if (spec.hostExact !== parsed.host) return false;
-      } else if (spec.hostSuffix != null) {
-        if (parsed.host !== spec.hostSuffix && !parsed.host.endsWith("." + spec.hostSuffix)) return false;
-      } else {
-        return false;
+    if (!origin || origin === "null") {
+      let href = "";
+      try {
+        href = location.href || "";
+      } catch (error) {
+        href = "";
+      }
+      if (href === "about:blank" || href === "about:srcdoc") {
+        let parent = window.parent;
+        for (let depth = 0; depth < 32 && parent && parent !== window; depth += 1) {
+          try {
+            const parentOrigin = parent.origin;
+            if (parentOrigin && parentOrigin !== "null") {
+              origin = parentOrigin;
+              break;
+            }
+            if (parent === parent.parent) break;
+            parent = parent.parent;
+          } catch (error) {
+            break;
+          }
+        }
+      }
+      if (!origin || origin === "null") {
+        if (/^file:/i.test(href)) {
+          origin = "file://";
+        } else {
+          try {
+            origin = new URL(href).origin || "";
+          } catch (error) {
+            origin = "";
+          }
+        }
       }
     }
-    if (spec.anyPort) return true;
-    if (spec.port == null) return parsed.port == null;
-    const def = defaultPort(parsed.scheme);
-    return (spec.port === def ? null : spec.port) === parsed.port;
-  });
-  const anyField = (field) => matches.some((rule) => rule[field]);
-  const restricted = (field) => matches.some((rule) => rule.hasAllowList && !rule[field]);
-  let blockKey;
-  let blockMouse;
+    if (!origin || origin === "null") {
+      let href = "";
+      try {
+        href = location.href || "";
+      } catch (error) {
+        href = "";
+      }
+      if (/^file:/i.test(href)) origin = "file://";
+    }
+    return origin === "null" ? "" : origin;
+  };
+  const matchingRules = (origin) => {
+    const parsed = parseOrigin(origin);
+    return config.rules.filter((rule) => {
+      const spec = rule.pattern;
+      if (spec.file) return origin === "file://";
+      if (spec.any) return origin.length > 0;
+      if (!parsed || parsed.scheme === "file") return false;
+      if (spec.scheme != null && spec.scheme !== parsed.scheme) return false;
+      if (!spec.hostAny) {
+        if (spec.hostExact != null) {
+          if (spec.hostExact !== parsed.host) return false;
+        } else if (spec.hostSuffix != null) {
+          if (parsed.host !== spec.hostSuffix && !parsed.host.endsWith("." + spec.hostSuffix)) return false;
+        } else {
+          return false;
+        }
+      }
+      if (spec.portAny) return true;
+      if (spec.portExact != null) {
+        const def = defaultPort(parsed.scheme);
+        return (spec.portExact === def ? null : spec.portExact) === parsed.port;
+      }
+      if (spec.portDefault) return parsed.port == null;
+      return false;
+    });
+  };
+  const isDenied = (bit, origin) => {
+    if ((config.globalDeny & bit) !== 0) return true;
+    const matches = matchingRules(origin);
+    for (const rule of matches) {
+      if ((rule.denyMask & bit) !== 0) return true;
+    }
+    if (!config.defaultDeny) {
+      for (const rule of matches) {
+        if ((rule.confirmMask & bit) !== 0) continue;
+        if (rule.hasAllow && (rule.allowMask & bit) === 0) return true;
+      }
+      return false;
+    }
+    if ((config.globalConfirm & bit) !== 0) return false;
+    for (const rule of matches) {
+      if ((rule.confirmMask & bit) !== 0) return false;
+    }
+    if (config.hasGlobalAllow && (config.globalAllow & bit) !== 0) return false;
+    for (const rule of matches) {
+      if ((rule.allowMask & bit) !== 0) return false;
+    }
+    return true;
+  };
+  const origin = resolveOrigin();
+  const allMask = KEY_MASK | MOUSE_MASK;
+  let deniedMask = 0;
   if (config.loadError) {
-    blockKey = true;
-    blockMouse = true;
-  } else if (config.defaultDeny) {
-    blockKey = config.globalDenyKey || anyField("denyKey") || (!config.globalAllowKey && !anyField("allowKey"));
-    blockMouse = config.globalDenyMouse || anyField("denyMouse") || (!config.globalAllowMouse && !anyField("allowMouse"));
+    deniedMask = allMask;
   } else {
-    blockKey = config.globalDenyKey || anyField("denyKey") || restricted("allowKey");
-    blockMouse = config.globalDenyMouse || anyField("denyMouse") || restricted("allowMouse");
-  }"#;
+    for (let bit = 1; bit <= allMask; bit <<= 1) {
+      if (isDenied(bit, origin)) deniedMask |= bit;
+    }
+  }
+  const blockKey = (deniedMask & KEY_MASK) === KEY_MASK;
+  const blockMouse = (deniedMask & MOUSE_MASK) === MOUSE_MASK;"#;
 
 /// Which input classes the page guard blocks for a frame's effective origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -181,7 +257,7 @@ impl GuardMode {
             };
         }
         let blocked = |actions: &[&str]| {
-            actions.iter().any(|action| {
+            actions.iter().all(|action| {
                 matches!(
                     policy.check_for_origin(action, origin),
                     PolicyResult::Deny(_)
@@ -195,33 +271,55 @@ impl GuardMode {
     }
 }
 
+fn action_can_deny(policy: &ActionPolicy, action: &str) -> bool {
+    if policy.has_load_error()
+        || policy.is_globally_denied(action)
+        || policy
+            .origin_rules()
+            .iter()
+            .any(|(_, rule)| rule_matches_action(rule.deny.as_deref(), action))
+    {
+        return true;
+    }
+    if !policy.is_default_deny() {
+        return policy.origin_rules().iter().any(|(_, rule)| {
+            let allow_restricts = rule.allow.as_ref().is_some_and(|allow| {
+                !allow.is_empty() && !rule_matches_action(Some(allow.as_slice()), action)
+            });
+            let confirmed = rule_matches_action(rule.confirm.as_deref(), action);
+            allow_restricts && !confirmed
+        });
+    }
+    if matches!(
+        policy.check(action),
+        PolicyResult::Allow | PolicyResult::RequiresConfirmation
+    ) {
+        return false;
+    }
+    !policy.origin_rules().iter().any(|(pattern, rule)| {
+        pattern.raw() == "*"
+            && (rule_matches_action(rule.allow.as_deref(), action)
+                || rule_matches_action(rule.confirm.as_deref(), action))
+    })
+}
+
 /// Whether the policy can deny key or mouse input for at least one origin, or failed to load.
 fn policy_can_deny_input(policy: Option<&ActionPolicy>) -> bool {
     let Some(policy) = policy else {
         return false;
     };
-    if policy.has_load_error() {
-        return true;
-    }
     KEY_INPUT_ACTIONS
         .iter()
         .chain(MOUSE_INPUT_ACTIONS.iter())
-        .any(|action| {
-            policy.is_globally_denied(action)
-                || matches!(policy.check(action), PolicyResult::Deny(_))
-                || policy.could_be_restricted_by_origin(action)
-        })
+        .any(|action| action_can_deny(policy, action))
 }
 
-/// Whether a frame's current document has the guard armed, and with which mode.
+/// A frame tracked by the guard, including the session and document that received it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum FrameGuardState {
-    Unarmed,
-    Armed {
-        session_id: String,
-        loader_id: String,
-        mode: GuardMode,
-    },
+struct TrackedFrame {
+    session_id: String,
+    doc_key: String,
+    mode: GuardMode,
 }
 
 /// The next guard action required to bring a frame from its current state to its desired mode.
@@ -231,71 +329,53 @@ enum GuardTransition {
     Arm {
         frame_id: String,
         session_id: String,
-        loader_id: String,
+        doc_key: String,
         mode: GuardMode,
     },
     Disarm {
         frame_id: String,
         session_id: String,
-        loader_id: String,
     },
 }
 
 /// Decides whether a frame must be armed, disarmed, or left alone for its current document.
 fn plan_transition(
-    current: &FrameGuardState,
+    current: Option<&TrackedFrame>,
     frame_id: &str,
     session_id: &str,
-    loader_id: &str,
+    doc_key: &str,
     desired: GuardMode,
 ) -> GuardTransition {
+    if !desired.is_active() {
+        return match current {
+            Some(_) => GuardTransition::Disarm {
+                frame_id: frame_id.to_string(),
+                session_id: session_id.to_string(),
+            },
+            None => GuardTransition::NoOp,
+        };
+    }
     match current {
-        FrameGuardState::Unarmed => {
-            if desired.is_active() {
-                GuardTransition::Arm {
-                    frame_id: frame_id.to_string(),
-                    session_id: session_id.to_string(),
-                    loader_id: loader_id.to_string(),
-                    mode: desired,
-                }
-            } else {
-                GuardTransition::NoOp
-            }
+        Some(current)
+            if current.session_id == session_id
+                && current.doc_key == doc_key
+                && current.mode == desired =>
+        {
+            GuardTransition::NoOp
         }
-        FrameGuardState::Armed {
-            session_id: current_session,
-            loader_id: current_loader,
-            mode: current_mode,
-        } => {
-            let same_document = current_session == session_id && current_loader == loader_id;
-            if desired.is_active() {
-                if same_document && *current_mode == desired {
-                    GuardTransition::NoOp
-                } else {
-                    GuardTransition::Arm {
-                        frame_id: frame_id.to_string(),
-                        session_id: session_id.to_string(),
-                        loader_id: loader_id.to_string(),
-                        mode: desired,
-                    }
-                }
-            } else if same_document {
-                GuardTransition::Disarm {
-                    frame_id: frame_id.to_string(),
-                    session_id: session_id.to_string(),
-                    loader_id: loader_id.to_string(),
-                }
-            } else {
-                GuardTransition::NoOp
-            }
-        }
+        _ => GuardTransition::Arm {
+            frame_id: frame_id.to_string(),
+            session_id: session_id.to_string(),
+            doc_key: doc_key.to_string(),
+            mode: desired,
+        },
     }
 }
 
 /// Per-tab record of armed frames, installed init scripts, and the policy they were synced from.
 #[derive(Debug, Default)]
 pub(crate) struct AbGuardTracker {
-    frames: HashMap<String, FrameGuardState>,
+    frames: HashMap<String, TrackedFrame>,
     init_scripts: HashMap<String, (String, String)>,
     bidi_preload_script: Option<(String, String)>,
     policy_signature: Option<String>,
@@ -314,12 +394,8 @@ impl AbGuardTracker {
     }
 
     fn forget_session(&mut self, session_id: &str) {
-        self.frames.retain(|_, state| {
-            !matches!(
-                state,
-                FrameGuardState::Armed { session_id: armed, .. } if armed == session_id
-            )
-        });
+        self.frames
+            .retain(|_, frame| frame.session_id != session_id);
         self.init_scripts.remove(session_id);
     }
 
@@ -346,11 +422,10 @@ fn build_frame_apply_script(mode: GuardMode) -> String {
 #[serde(rename_all = "camelCase")]
 struct JsGuardRule {
     pattern: OriginPatternSpec,
-    deny_key: bool,
-    deny_mouse: bool,
-    allow_key: bool,
-    allow_mouse: bool,
-    has_allow_list: bool,
+    deny_mask: u64,
+    allow_mask: u64,
+    has_allow: bool,
+    confirm_mask: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -358,47 +433,75 @@ struct JsGuardRule {
 struct JsGuardConfig {
     load_error: bool,
     default_deny: bool,
-    global_deny_key: bool,
-    global_deny_mouse: bool,
-    global_allow_key: bool,
-    global_allow_mouse: bool,
+    key_mask: u64,
+    mouse_mask: u64,
+    global_deny: u64,
+    global_allow: u64,
+    has_global_allow: bool,
+    global_confirm: u64,
     rules: Vec<JsGuardRule>,
 }
 
-fn rule_matches_any(list: Option<&[String]>, actions: &[&str]) -> bool {
-    actions
-        .iter()
-        .any(|action| rule_matches_action(list, action))
+struct PolicyLists {
+    allow: Option<Vec<String>>,
+    deny: Option<Vec<String>>,
+    confirm: Option<Vec<String>>,
+}
+
+fn policy_lists(policy: &ActionPolicy) -> PolicyLists {
+    let value = serde_json::to_value(policy).unwrap_or(Value::Null);
+    let list = |field: &str| {
+        value.get(field).and_then(Value::as_array).map(|entries| {
+            entries
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+    };
+    PolicyLists {
+        allow: list("allow"),
+        deny: list("deny"),
+        confirm: list("confirm"),
+    }
+}
+
+fn action_mask(list: Option<&[String]>, actions: &[&str], offset: usize) -> u64 {
+    let mut mask = 0u64;
+    for (index, action) in actions.iter().enumerate() {
+        if rule_matches_action(list, action) {
+            mask |= 1u64 << (offset + index);
+        }
+    }
+    mask
+}
+
+fn combined_mask(list: Option<&[String]>) -> u64 {
+    action_mask(list, KEY_INPUT_ACTIONS, 0)
+        | action_mask(list, MOUSE_INPUT_ACTIONS, KEY_INPUT_ACTIONS.len())
 }
 
 fn build_guard_rule(pattern: &OriginPattern, rule: &OriginRule) -> JsGuardRule {
     JsGuardRule {
         pattern: pattern.to_spec(),
-        deny_key: rule_matches_any(rule.deny.as_deref(), KEY_INPUT_ACTIONS),
-        deny_mouse: rule_matches_any(rule.deny.as_deref(), MOUSE_INPUT_ACTIONS),
-        allow_key: rule_matches_any(rule.allow.as_deref(), KEY_INPUT_ACTIONS),
-        allow_mouse: rule_matches_any(rule.allow.as_deref(), MOUSE_INPUT_ACTIONS),
-        has_allow_list: rule.allow.is_some(),
+        deny_mask: combined_mask(rule.deny.as_deref()),
+        allow_mask: combined_mask(rule.allow.as_deref()),
+        has_allow: rule.allow.as_ref().is_some_and(|allow| !allow.is_empty()),
+        confirm_mask: combined_mask(rule.confirm.as_deref()),
     }
 }
 
 fn build_guard_config(policy: &ActionPolicy) -> JsGuardConfig {
-    let globally_allowed = |actions: &[&str]| {
-        actions
-            .iter()
-            .all(|action| !matches!(policy.check(action), PolicyResult::Deny(_)))
-    };
+    let lists = policy_lists(policy);
     JsGuardConfig {
         load_error: policy.has_load_error(),
         default_deny: policy.is_default_deny(),
-        global_deny_key: KEY_INPUT_ACTIONS
-            .iter()
-            .any(|action| policy.is_globally_denied(action)),
-        global_deny_mouse: MOUSE_INPUT_ACTIONS
-            .iter()
-            .any(|action| policy.is_globally_denied(action)),
-        global_allow_key: globally_allowed(KEY_INPUT_ACTIONS),
-        global_allow_mouse: globally_allowed(MOUSE_INPUT_ACTIONS),
+        key_mask: KEY_MASK,
+        mouse_mask: MOUSE_MASK,
+        global_deny: combined_mask(lists.deny.as_deref()),
+        global_allow: combined_mask(lists.allow.as_deref()),
+        has_global_allow: lists.allow.as_ref().is_some_and(|list| !list.is_empty()),
+        global_confirm: combined_mask(lists.confirm.as_deref()),
         rules: policy
             .origin_rules()
             .iter()
@@ -415,12 +518,56 @@ fn build_init_script(policy: &ActionPolicy) -> String {
     )
 }
 
+async fn sync_init_script(
+    client: &CdpClient,
+    tracker: &mut AbGuardTracker,
+    session_id: &str,
+    source: &str,
+) {
+    if tracker
+        .init_scripts
+        .get(session_id)
+        .is_some_and(|(_, existing)| existing == source)
+    {
+        return;
+    }
+    if let Some((old_identifier, _)) = tracker.init_scripts.get(session_id).cloned() {
+        let removed = client
+            .send_command(
+                "Page.removeScriptToEvaluateOnNewDocument",
+                Some(json!({ "identifier": old_identifier })),
+                Some(session_id),
+            )
+            .await;
+        if removed.is_err() {
+            return;
+        }
+        tracker.init_scripts.remove(session_id);
+    }
+    let added = client
+        .send_command(
+            "Page.addScriptToEvaluateOnNewDocument",
+            Some(json!({ "source": source, "worldName": AB_GUARD_WORLD })),
+            Some(session_id),
+        )
+        .await;
+    if let Ok(result) = added {
+        if let Some(identifier) = result.get("identifier").and_then(Value::as_str) {
+            tracker.init_scripts.insert(
+                session_id.to_string(),
+                (identifier.to_string(), source.to_string()),
+            );
+        }
+    }
+}
+
 /// Syncs the active tab's frames and sessions to the guard mode the current policy requires.
 async fn sync_cdp_tab(
     tracker: &mut AbGuardTracker,
     client: &CdpClient,
     top_session_id: &str,
     iframe_sessions: &HashMap<String, String>,
+    active_iframe_sessions: &HashSet<String>,
     policy: Option<&ActionPolicy>,
 ) {
     tracker.policy_signature = policy_signature(policy);
@@ -429,118 +576,122 @@ async fn sync_cdp_tab(
         return;
     }
     let tree = collect_frame_tree(client, top_session_id, iframe_sessions).await;
+    let live_frames: Vec<&FrameNode> = tree.frames().collect();
+    let live_ids: HashSet<&str> = live_frames
+        .iter()
+        .map(|node| node.frame_id.as_str())
+        .collect();
     let mut sessions = vec![top_session_id.to_string()];
-    for session_id in iframe_sessions.values() {
+    for session_id in active_iframe_sessions {
         if !sessions.iter().any(|known| known == session_id) {
             sessions.push(session_id.clone());
+        }
+    }
+    for node in &live_frames {
+        if !sessions.iter().any(|known| known == &node.session_id) {
+            sessions.push(node.session_id.clone());
         }
     }
     if can_deny {
         let source = build_init_script(policy.expect("checked can_deny above"));
         for session_id in &sessions {
-            let unchanged = tracker
-                .init_scripts
-                .get(session_id)
-                .is_some_and(|(_, existing)| existing == &source);
-            if unchanged {
-                continue;
-            }
-            if let Some((old_identifier, _)) = tracker.init_scripts.remove(session_id) {
-                let _ = client
-                    .send_command(
-                        "Page.removeScriptToEvaluateOnNewDocument",
-                        Some(json!({ "identifier": old_identifier })),
-                        Some(session_id),
-                    )
-                    .await;
-            }
-            let added = client
-                .send_command(
-                    "Page.addScriptToEvaluateOnNewDocument",
-                    Some(json!({ "source": source, "worldName": AB_GUARD_WORLD })),
-                    Some(session_id),
-                )
-                .await;
-            if let Ok(result) = added {
-                if let Some(identifier) = result.get("identifier").and_then(Value::as_str) {
-                    tracker
-                        .init_scripts
-                        .insert(session_id.clone(), (identifier.to_string(), source.clone()));
-                }
-            }
+            sync_init_script(client, tracker, session_id, &source).await;
         }
     } else {
         let registered: Vec<(String, String)> = tracker
             .init_scripts
-            .drain()
-            .map(|(session_id, (identifier, _))| (session_id, identifier))
+            .iter()
+            .map(|(session_id, (identifier, _))| (session_id.clone(), identifier.clone()))
             .collect();
         for (session_id, identifier) in registered {
-            let _ = client
+            let removed = client
                 .send_command(
                     "Page.removeScriptToEvaluateOnNewDocument",
                     Some(json!({ "identifier": identifier })),
                     Some(&session_id),
                 )
                 .await;
+            if removed.is_ok() {
+                tracker.init_scripts.remove(&session_id);
+            }
         }
     }
-    let live_frames: Vec<&FrameNode> = tree.frames().collect();
-    let live_ids: HashSet<&str> = live_frames
-        .iter()
-        .map(|node| node.frame_id.as_str())
-        .collect();
-    tracker
-        .frames
-        .retain(|frame_id, _| live_ids.contains(frame_id.as_str()));
-    for node in live_frames {
-        let desired = GuardMode::for_origin(policy, node.effective_origin.as_deref());
-        let current = tracker
+    if can_deny {
+        let current_sessions: HashSet<&str> = sessions.iter().map(String::as_str).collect();
+        tracker.frames.retain(|frame_id, tracked| {
+            !(current_sessions.contains(tracked.session_id.as_str())
+                && !live_ids.contains(frame_id.as_str()))
+        });
+        for node in live_frames {
+            let desired = GuardMode::for_origin(policy, node.effective_origin.as_deref());
+            let doc_key = node.loader_id.as_deref().unwrap_or_default();
+            let transition = plan_transition(
+                tracker.frames.get(&node.frame_id),
+                &node.frame_id,
+                &node.session_id,
+                doc_key,
+                desired,
+            );
+            match transition {
+                GuardTransition::NoOp => {}
+                GuardTransition::Arm {
+                    frame_id,
+                    session_id,
+                    doc_key,
+                    mode,
+                } => {
+                    if apply_guard_to_frame(client, &session_id, &frame_id, mode)
+                        .await
+                        .is_ok()
+                    {
+                        tracker.frames.insert(
+                            frame_id,
+                            TrackedFrame {
+                                session_id,
+                                doc_key,
+                                mode,
+                            },
+                        );
+                    }
+                }
+                GuardTransition::Disarm {
+                    frame_id,
+                    session_id,
+                } => {
+                    if apply_guard_to_frame(client, &session_id, &frame_id, GuardMode::default())
+                        .await
+                        .is_ok()
+                    {
+                        tracker.frames.remove(&frame_id);
+                    }
+                }
+            }
+        }
+    } else {
+        let mut seen = HashSet::new();
+        let tracked: Vec<(String, TrackedFrame)> = tracker
             .frames
-            .get(&node.frame_id)
-            .cloned()
-            .unwrap_or(FrameGuardState::Unarmed);
-        let transition = plan_transition(
-            &current,
-            &node.frame_id,
-            &node.session_id,
-            node.loader_id.as_deref().unwrap_or_default(),
-            desired,
-        );
-        match transition {
-            GuardTransition::NoOp => {
-                if !desired.is_active() {
-                    tracker.frames.remove(&node.frame_id);
-                }
-            }
-            GuardTransition::Arm {
-                frame_id,
-                session_id,
-                loader_id,
-                mode,
-            } => {
-                if apply_guard_to_frame(client, &session_id, &frame_id, mode)
-                    .await
-                    .is_ok()
-                {
-                    tracker.frames.insert(
-                        frame_id,
-                        FrameGuardState::Armed {
-                            session_id,
-                            loader_id,
-                            mode,
-                        },
-                    );
-                }
-            }
-            GuardTransition::Disarm {
-                frame_id,
-                session_id,
-                ..
-            } => {
-                let _ = apply_guard_to_frame(client, &session_id, &frame_id, GuardMode::default())
-                    .await;
+            .iter()
+            .map(|(frame_id, frame)| (frame_id.clone(), frame.clone()))
+            .collect();
+        for (frame_id, frame) in tracked {
+            seen.insert(frame_id.clone());
+            if apply_guard_to_frame(client, &frame.session_id, &frame_id, GuardMode::default())
+                .await
+                .is_ok()
+            {
                 tracker.frames.remove(&frame_id);
+            }
+        }
+        for node in live_frames {
+            if seen.insert(node.frame_id.clone()) {
+                let _ = apply_guard_to_frame(
+                    client,
+                    &node.session_id,
+                    &node.frame_id,
+                    GuardMode::default(),
+                )
+                .await;
             }
         }
     }
@@ -586,35 +737,6 @@ async fn apply_guard_to_frame(
     Ok(())
 }
 
-async fn prepare_preexisting_iframe_session(client: &CdpClient, session_id: &str) {
-    let _ = client
-        .send_command_no_params("Page.enable", Some(session_id))
-        .await;
-    let _ = client
-        .send_command_no_params("Runtime.enable", Some(session_id))
-        .await;
-    let _ = client
-        .send_command_no_params("DOM.enable", Some(session_id))
-        .await;
-    let _ = client
-        .send_command_no_params("Accessibility.enable", Some(session_id))
-        .await;
-    let _ = client
-        .send_command(
-            "Target.setAutoAttach",
-            Some(json!({
-                "autoAttach": true,
-                "waitForDebuggerOnStart": false,
-                "flatten": true
-            })),
-            Some(session_id),
-        )
-        .await;
-    let _ = client
-        .send_command_no_wait("Runtime.runIfWaitingForDebugger", None, Some(session_id))
-        .await;
-}
-
 async fn seed_attached_iframe_sessions(state: &mut DaemonState) {
     let Some(client) = state.browser.as_ref().map(|mgr| mgr.client.clone()) else {
         return;
@@ -624,7 +746,19 @@ async fn seed_attached_iframe_sessions(state: &mut DaemonState) {
             continue;
         }
         state.iframe_sessions.insert(frame_id, session_id.clone());
-        prepare_preexisting_iframe_session(&client, &session_id).await;
+        if let Some(mgr) = state.browser.as_ref() {
+            let _ = mgr.prepare_domains_pub(&session_id).await;
+            let _ = client
+                .send_command_no_params("DOM.enable", Some(&session_id))
+                .await;
+            let _ = client
+                .send_command_no_params("Accessibility.enable", Some(&session_id))
+                .await;
+        }
+        prepare_new_session(state, &session_id).await;
+        let _ = client
+            .send_command_no_wait("Runtime.runIfWaitingForDebugger", None, Some(&session_id))
+            .await;
     }
 }
 
@@ -693,11 +827,15 @@ async fn sync_bidi_preload_script(
                 .as_ref()
                 .is_some_and(|(_, existing)| existing == &source);
             if !unchanged {
-                if let Some((old_id, _)) = tracker.bidi_preload_script.take() {
-                    let _ = ff
+                if let Some((old_id, _)) = tracker.bidi_preload_script.clone() {
+                    let removed = ff
                         .bidi
                         .send("script.removePreloadScript", json!({ "script": old_id }))
                         .await;
+                    if removed.is_err() {
+                        return;
+                    }
+                    tracker.bidi_preload_script = None;
                 }
                 let added = ff
                     .bidi
@@ -716,11 +854,14 @@ async fn sync_bidi_preload_script(
                 }
             }
         }
-    } else if let Some((old_id, _)) = tracker.bidi_preload_script.take() {
-        let _ = ff
+    } else if let Some((old_id, _)) = tracker.bidi_preload_script.clone() {
+        let removed = ff
             .bidi
             .send("script.removePreloadScript", json!({ "script": old_id }))
             .await;
+        if removed.is_ok() {
+            tracker.bidi_preload_script = None;
+        }
     }
 }
 
@@ -732,6 +873,35 @@ async fn sync_bidi(tracker: &mut AbGuardTracker, ff: &BidiSession, policy: Optio
     }
     sync_bidi_preload_script(tracker, ff, policy, can_deny).await;
     let contexts = collect_bidi_contexts(ff).await;
+    if !can_deny {
+        let mut seen = HashSet::new();
+        let tracked: Vec<(String, TrackedFrame)> = tracker
+            .frames
+            .iter()
+            .map(|(context_id, frame)| (context_id.clone(), frame.clone()))
+            .collect();
+        let script = format!("() => {}", build_frame_apply_script(GuardMode::default()));
+        for (context_id, _) in tracked {
+            seen.insert(context_id.clone());
+            if ff
+                .bidi
+                .call_function_in_sandbox(&context_id, AB_GUARD_WORLD, &script, vec![])
+                .await
+                .is_ok()
+            {
+                tracker.frames.remove(&context_id);
+            }
+        }
+        for (context_id, _) in contexts {
+            if seen.insert(context_id.clone()) {
+                let _ = ff
+                    .bidi
+                    .call_function_in_sandbox(&context_id, AB_GUARD_WORLD, &script, vec![])
+                    .await;
+            }
+        }
+        return;
+    }
     let live: HashSet<&str> = contexts
         .iter()
         .map(|(context, _)| context.as_str())
@@ -745,7 +915,7 @@ async fn sync_bidi(tracker: &mut AbGuardTracker, ff: &BidiSession, policy: Optio
             .call_function_in_sandbox(
                 &context_id,
                 SANDBOX,
-                "() => ({ origin: location.origin, url: location.href })",
+                "() => ({ origin: window.origin || \"\", url: location.href })",
                 vec![],
             )
             .await
@@ -765,22 +935,19 @@ async fn sync_bidi(tracker: &mut AbGuardTracker, ff: &BidiSession, policy: Optio
         let loader_id = super::bidi::target::current_document_id(ff, &context_id)
             .await
             .unwrap_or_else(|| tree_url.clone());
-        let current = tracker
-            .frames
-            .get(&context_id)
-            .cloned()
-            .unwrap_or(FrameGuardState::Unarmed);
-        let transition = plan_transition(&current, &context_id, &context_id, &loader_id, desired);
+        let transition = plan_transition(
+            tracker.frames.get(&context_id),
+            &context_id,
+            &context_id,
+            &loader_id,
+            desired,
+        );
         match transition {
-            GuardTransition::NoOp => {
-                if !desired.is_active() {
-                    tracker.frames.remove(&context_id);
-                }
-            }
+            GuardTransition::NoOp => {}
             GuardTransition::Arm {
                 frame_id,
                 session_id,
-                loader_id,
+                doc_key,
                 mode,
             } => {
                 let script = format!("() => {}", build_frame_apply_script(mode));
@@ -792,9 +959,9 @@ async fn sync_bidi(tracker: &mut AbGuardTracker, ff: &BidiSession, policy: Optio
                 {
                     tracker.frames.insert(
                         frame_id,
-                        FrameGuardState::Armed {
+                        TrackedFrame {
                             session_id,
-                            loader_id,
+                            doc_key,
                             mode,
                         },
                     );
@@ -802,11 +969,14 @@ async fn sync_bidi(tracker: &mut AbGuardTracker, ff: &BidiSession, policy: Optio
             }
             GuardTransition::Disarm { frame_id, .. } => {
                 let script = format!("() => {}", build_frame_apply_script(GuardMode::default()));
-                let _ = ff
+                if ff
                     .bidi
                     .call_function_in_sandbox(&context_id, AB_GUARD_WORLD, &script, vec![])
-                    .await;
-                tracker.frames.remove(&frame_id);
+                    .await
+                    .is_ok()
+                {
+                    tracker.frames.remove(&frame_id);
+                }
             }
         }
     }
@@ -819,6 +989,99 @@ pub(crate) fn policy_changed(state: &DaemonState) -> bool {
 
 /// Clears all guard tracking state.
 pub(crate) fn clear(state: &mut DaemonState) {
+    state.ab_guard.clear();
+}
+
+/// Installs the guard preload script on a new CDP session when the policy can deny input.
+pub(crate) async fn prepare_new_session(state: &mut DaemonState, session_id: &str) {
+    if !policy_can_deny_input(state.policy.as_ref()) {
+        return;
+    }
+    let Some(client) = state.browser.as_ref().map(|mgr| mgr.client.clone()) else {
+        return;
+    };
+    let source = {
+        let Some(policy) = state.policy.as_ref() else {
+            return;
+        };
+        build_init_script(policy)
+    };
+    sync_init_script(&client, &mut state.ab_guard, session_id, &source).await;
+}
+
+/// Disarms every tracked frame and removes all installed preload scripts before a browser closes.
+pub(crate) async fn disarm_all(state: &mut DaemonState) {
+    let tracked: Vec<(String, TrackedFrame)> = state
+        .ab_guard
+        .frames
+        .iter()
+        .map(|(frame_id, frame)| (frame_id.clone(), frame.clone()))
+        .collect();
+    let init_scripts: Vec<(String, String)> = state
+        .ab_guard
+        .init_scripts
+        .iter()
+        .map(|(session_id, (identifier, _))| (session_id.clone(), identifier.clone()))
+        .collect();
+    let bidi_preload = state.ab_guard.bidi_preload_script.clone();
+    if let Some(client) = state.browser.as_ref().map(|mgr| mgr.client.clone()) {
+        let iframe_sessions = state.iframe_sessions.clone();
+        let top_session_id = state
+            .browser
+            .as_ref()
+            .and_then(|mgr| mgr.active_session_id().ok())
+            .map(str::to_string);
+        let mut disarmed = HashSet::new();
+        if let Some(top_session_id) = top_session_id {
+            let tree = collect_frame_tree(&client, &top_session_id, &iframe_sessions).await;
+            for node in tree.frames() {
+                if disarmed.insert(node.frame_id.clone()) {
+                    let _ = apply_guard_to_frame(
+                        &client,
+                        &node.session_id,
+                        &node.frame_id,
+                        GuardMode::default(),
+                    )
+                    .await;
+                }
+            }
+        }
+        for (frame_id, frame) in &tracked {
+            if disarmed.insert(frame_id.clone()) {
+                let _ = apply_guard_to_frame(
+                    &client,
+                    &frame.session_id,
+                    frame_id,
+                    GuardMode::default(),
+                )
+                .await;
+            }
+        }
+        for (session_id, identifier) in &init_scripts {
+            let _ = client
+                .send_command(
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    Some(json!({ "identifier": identifier })),
+                    Some(session_id),
+                )
+                .await;
+        }
+    }
+    if let Some(ff) = state.bidi.as_ref() {
+        if let Some((script_id, _)) = &bidi_preload {
+            let _ = ff
+                .bidi
+                .send("script.removePreloadScript", json!({ "script": script_id }))
+                .await;
+        }
+        for (context_id, _) in &tracked {
+            let script = format!("() => {}", build_frame_apply_script(GuardMode::default()));
+            let _ = ff
+                .bidi
+                .call_function_in_sandbox(context_id, AB_GUARD_WORLD, &script, vec![])
+                .await;
+        }
+    }
     state.ab_guard.clear();
 }
 
@@ -856,6 +1119,7 @@ pub(crate) async fn sync(state: &mut DaemonState) {
             browser,
             ab_guard,
             iframe_sessions,
+            active_iframe_sessions,
             policy,
             ..
         } = state;
@@ -865,6 +1129,7 @@ pub(crate) async fn sync(state: &mut DaemonState) {
                 &mgr.client,
                 &top_session_id,
                 iframe_sessions,
+                active_iframe_sessions,
                 policy.as_ref(),
             )
             .await;
@@ -896,16 +1161,18 @@ mod tests {
 
     #[test]
     fn guard_mode_for_origin_tracks_key_and_mouse_denials() {
-        let fill = policy_from_json(r#"{"origins":{"https://blocked.example":{"deny":["fill"]}}}"#);
+        let keys = policy_from_json(
+            r#"{"origins":{"https://blocked.example":{"deny":["fill","type","press"]}}}"#,
+        );
         assert_eq!(
-            GuardMode::for_origin(Some(&fill), Some("https://blocked.example")),
+            GuardMode::for_origin(Some(&keys), Some("https://blocked.example")),
             GuardMode {
                 block_key: true,
                 block_mouse: false
             }
         );
         assert_eq!(
-            GuardMode::for_origin(Some(&fill), Some("https://safe.example")),
+            GuardMode::for_origin(Some(&keys), Some("https://safe.example")),
             GuardMode::default()
         );
 
@@ -919,10 +1186,11 @@ mod tests {
             }
         );
 
-        let interact =
-            policy_from_json(r#"{"origins":{"https://blocked.example":{"deny":["interact"]}}}"#);
+        let all_input = policy_from_json(
+            r#"{"origins":{"https://blocked.example":{"deny":["click","fill","interact"]}}}"#,
+        );
         assert_eq!(
-            GuardMode::for_origin(Some(&interact), Some("https://blocked.example")),
+            GuardMode::for_origin(Some(&all_input), Some("https://blocked.example")),
             GuardMode {
                 block_key: true,
                 block_mouse: true
@@ -969,68 +1237,63 @@ mod tests {
         };
         let idle = GuardMode::default();
         assert_eq!(
-            plan_transition(&FrameGuardState::Unarmed, "f1", "s1", "l1", idle),
+            plan_transition(None, "f1", "s1", "l1", idle),
             GuardTransition::NoOp
         );
         assert_eq!(
-            plan_transition(&FrameGuardState::Unarmed, "f1", "s1", "l1", active),
+            plan_transition(None, "f1", "s1", "l1", active),
             GuardTransition::Arm {
                 frame_id: "f1".to_string(),
                 session_id: "s1".to_string(),
-                loader_id: "l1".to_string(),
+                doc_key: "l1".to_string(),
                 mode: active
             }
         );
-        let armed = FrameGuardState::Armed {
+        let armed = TrackedFrame {
             session_id: "s1".to_string(),
-            loader_id: "l1".to_string(),
+            doc_key: "l1".to_string(),
             mode: active,
         };
         assert_eq!(
-            plan_transition(&armed, "f1", "s1", "l1", active),
+            plan_transition(Some(&armed), "f1", "s1", "l1", active),
             GuardTransition::NoOp
         );
         assert_eq!(
-            plan_transition(&armed, "f1", "s1", "l1", other),
+            plan_transition(Some(&armed), "f1", "s1", "l1", other),
             GuardTransition::Arm {
                 frame_id: "f1".to_string(),
                 session_id: "s1".to_string(),
-                loader_id: "l1".to_string(),
+                doc_key: "l1".to_string(),
                 mode: other
             }
         );
         assert_eq!(
-            plan_transition(&armed, "f1", "s1", "l2", active),
+            plan_transition(Some(&armed), "f1", "s1", "l2", active),
             GuardTransition::Arm {
                 frame_id: "f1".to_string(),
                 session_id: "s1".to_string(),
-                loader_id: "l2".to_string(),
+                doc_key: "l2".to_string(),
                 mode: active
             }
         );
         assert_eq!(
-            plan_transition(&armed, "f1", "s2", "l1", active),
+            plan_transition(Some(&armed), "f1", "s2", "l1", active),
             GuardTransition::Arm {
                 frame_id: "f1".to_string(),
                 session_id: "s2".to_string(),
-                loader_id: "l1".to_string(),
+                doc_key: "l1".to_string(),
                 mode: active
             }
         );
         assert_eq!(
-            plan_transition(&armed, "f1", "s1", "l1", idle),
+            plan_transition(Some(&armed), "f1", "s1", "l1", idle),
             GuardTransition::Disarm {
                 frame_id: "f1".to_string(),
-                session_id: "s1".to_string(),
-                loader_id: "l1".to_string()
+                session_id: "s1".to_string()
             }
         );
         assert_eq!(
-            plan_transition(&armed, "f1", "s1", "l2", idle),
-            GuardTransition::NoOp
-        );
-        assert_eq!(
-            plan_transition(&armed, "f1", "s2", "l1", idle),
+            plan_transition(None, "f1", "s1", "l1", idle),
             GuardTransition::NoOp
         );
     }
@@ -1044,12 +1307,90 @@ mod tests {
         assert!(script.contains("\"scheme\":\"https\""), "{script}");
         assert!(script.contains("\"hostExact\":\"example.com\""), "{script}");
         assert!(!script.contains("Example.COM"), "{script}");
-        assert!(script.contains("\"denyKey\":true"), "{script}");
-        assert!(script.contains("\"denyMouse\":false"), "{script}");
-        assert!(script.contains("\"anyOrigin\":true"), "{script}");
-        assert!(script.contains("\"hasAllowList\":true"), "{script}");
+        assert!(script.contains("\"denyMask\":"), "{script}");
+        assert!(script.contains("\"allowMask\":"), "{script}");
+        assert!(script.contains("\"confirmMask\":"), "{script}");
+        assert!(script.contains("\"hasAllow\":true"), "{script}");
+        assert!(script.contains("\"any\":true"), "{script}");
         assert!(script.contains("globalThis.__abGuard"), "{script}");
         assert!(script.contains("event.isTrusted"), "{script}");
+        assert!(script.contains("removeEventListener"), "{script}");
+        assert!(script.contains("mousemove"), "{script}");
+    }
+
+    #[test]
+    fn init_script_and_guard_mode_cover_partial_allow_confirm_ipv6_and_file() {
+        let partial =
+            policy_from_json(r#"{"origins":{"https://allow.example":{"allow":["fill"]}}}"#);
+        let partial_config = build_guard_config(&partial);
+        assert_eq!(partial_config.rules.len(), 1);
+        assert!(partial_config.rules[0].has_allow);
+        assert_ne!(partial_config.rules[0].allow_mask & 1, 0);
+        assert_eq!(partial_config.rules[0].allow_mask & MOUSE_MASK, 0);
+        let partial_script = build_init_script(&partial);
+        assert!(
+            partial_script.contains("\"hasAllow\":true"),
+            "{partial_script}"
+        );
+        assert_eq!(
+            GuardMode::for_origin(Some(&partial), Some("https://allow.example")),
+            GuardMode {
+                block_key: false,
+                block_mouse: true
+            }
+        );
+
+        let confirm = policy_from_json(
+            r#"{"confirm":["fill","click"],"origins":{"https://confirm.example":{"confirm":["fill","click"]}}}"#,
+        );
+        assert!(!policy_can_deny_input(Some(&confirm)));
+        assert_eq!(
+            GuardMode::for_origin(Some(&confirm), Some("https://confirm.example")),
+            GuardMode::default()
+        );
+        let confirm_config = build_guard_config(&confirm);
+        assert_ne!(confirm_config.global_confirm & (KEY_MASK | MOUSE_MASK), 0);
+        assert_eq!(confirm_config.global_deny, 0);
+        let confirm_script = build_init_script(&confirm);
+        assert!(
+            confirm_script.contains("\"globalConfirm\":"),
+            "{confirm_script}"
+        );
+
+        let globals =
+            policy_from_json(r#"{"deny":["fill"],"allow":["click"],"confirm":["press"]}"#);
+        let globals_config = build_guard_config(&globals);
+        assert_ne!(globals_config.global_deny & KEY_MASK, 0);
+        assert_ne!(globals_config.global_allow & MOUSE_MASK, 0);
+        assert!(globals_config.has_global_allow);
+        assert_ne!(globals_config.global_confirm & KEY_MASK, 0);
+
+        let ipv6 = policy_from_json(
+            r#"{"origins":{"http://[::ffff:192.0.2.1]":{"deny":["fill","type","press"]}}}"#,
+        );
+        assert_eq!(
+            GuardMode::for_origin(Some(&ipv6), Some("http://[::ffff:c000:201]")),
+            GuardMode {
+                block_key: true,
+                block_mouse: false
+            }
+        );
+        let ipv6_script = build_init_script(&ipv6);
+        assert!(
+            ipv6_script.contains("\"hostExact\":\"[::ffff:c000:201]\""),
+            "{ipv6_script}"
+        );
+
+        let file = policy_from_json(r#"{"origins":{"file://":{"deny":["click"]}}}"#);
+        assert_eq!(
+            GuardMode::for_origin(Some(&file), Some("file://")),
+            GuardMode {
+                block_key: false,
+                block_mouse: true
+            }
+        );
+        let file_script = build_init_script(&file);
+        assert!(file_script.contains("\"file\":true"), "{file_script}");
     }
 
     #[test]
@@ -1131,9 +1472,9 @@ mod tests {
         tracker.bidi_preload_script = Some(("script-id".to_string(), "source".to_string()));
         tracker.frames.insert(
             "frame".to_string(),
-            FrameGuardState::Armed {
+            TrackedFrame {
                 session_id: "session".to_string(),
-                loader_id: "loader".to_string(),
+                doc_key: "loader".to_string(),
                 mode: GuardMode {
                     block_key: true,
                     block_mouse: false,

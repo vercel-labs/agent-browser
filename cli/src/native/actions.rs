@@ -2586,6 +2586,7 @@ impl DaemonState {
             let filter = self.domain_filter.read().await.clone();
             let has_proxy_creds = self.proxy_credentials.read().await.is_some();
             let controls_active = filter.is_some() || has_proxy_creds;
+            super::ab_guard::prepare_new_session(self, iframe_sid).await;
             let setup_result = if let Some(ref mgr) = self.browser {
                 bounded_auto_attached_setup("session", iframe_sid, async {
                     mgr.prepare_domains_pub(iframe_sid).await?;
@@ -4276,6 +4277,7 @@ pub(super) async fn stop_poppy_proxies(state: &mut DaemonState) {
 }
 
 pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(), String> {
+    super::ab_guard::disarm_all(state).await;
     stop_poppy_proxies(state).await;
     let bidi_error = match state.bidi.take() {
         Some(ff) => {

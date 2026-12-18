@@ -191,6 +191,11 @@ fn entry_matches(entry: &str, action: &str) -> bool {
         || action_family(action).is_some_and(|command| entry.eq_ignore_ascii_case(command))
 }
 
+/// Whether any entry in `list` matches `action`, including through its category or command family.
+pub(crate) fn rule_matches_action(list: Option<&[String]>, action: &str) -> bool {
+    list.is_some_and(|entries| entries.iter().any(|entry| entry_matches(entry, action)))
+}
+
 /// Per-origin overrides from the policy file's `origins` table.
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct OriginRule {
@@ -399,6 +404,62 @@ impl OriginPattern {
     pub fn raw(&self) -> &str {
         &self.raw
     }
+
+    /// A serializable view of this pattern for isolated-world bootstrap scripts.
+    pub(crate) fn to_spec(&self) -> OriginPatternSpec {
+        let mut spec = OriginPatternSpec {
+            any: false,
+            file: false,
+            scheme: None,
+            host_exact: None,
+            host_suffix: None,
+            host_any: false,
+            port_any: false,
+            port_exact: None,
+            port_default: false,
+        };
+        let (host, port) = match &self.kind {
+            OriginKind::Any => {
+                spec.any = true;
+                return spec;
+            }
+            OriginKind::File => {
+                spec.file = true;
+                return spec;
+            }
+            OriginKind::Scheme { scheme, host, port } => {
+                spec.scheme = Some(scheme.clone());
+                (host, port)
+            }
+            OriginKind::Host { host, port } => (host, port),
+        };
+        match host {
+            HostPattern::Any => spec.host_any = true,
+            HostPattern::Suffix(suffix) => spec.host_suffix = Some(suffix.clone()),
+            HostPattern::Exact(exact) => spec.host_exact = Some(exact.clone()),
+        }
+        match port {
+            PortPattern::Any => spec.port_any = true,
+            PortPattern::Default => spec.port_default = true,
+            PortPattern::Exact(port) => spec.port_exact = Some(*port),
+        }
+        spec
+    }
+}
+
+/// Serializable representation of a parsed origin pattern for isolated-world bootstrap scripts.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OriginPatternSpec {
+    pub(crate) any: bool,
+    pub(crate) file: bool,
+    pub(crate) scheme: Option<String>,
+    pub(crate) host_exact: Option<String>,
+    pub(crate) host_suffix: Option<String>,
+    pub(crate) host_any: bool,
+    pub(crate) port_any: bool,
+    pub(crate) port_exact: Option<u16>,
+    pub(crate) port_default: bool,
 }
 
 fn valid_scheme(scheme: &str) -> bool {
@@ -956,7 +1017,13 @@ impl ActionPolicy {
             .any(|(_, rule)| covers(&rule.allow) || covers(&rule.confirm))
     }
 
-    fn is_default_deny(&self) -> bool {
+    /// The parsed origin patterns with their rules in policy file order.
+    pub(crate) fn origin_rules(&self) -> &[(OriginPattern, OriginRule)] {
+        &self.parsed_origins
+    }
+
+    /// Whether the policy denies actions not explicitly allowed.
+    pub(crate) fn is_default_deny(&self) -> bool {
         self.default
             .as_deref()
             .map(|d| d.eq_ignore_ascii_case("deny"))

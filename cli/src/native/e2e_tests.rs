@@ -33578,6 +33578,8 @@ async fn start_standalone_chrome() -> StandaloneChrome {
             "--disable-dev-shm-usage",
             "--no-first-run",
             "--no-default-browser-check",
+            "--password-store=basic",
+            "--use-mock-keychain",
             &format!("--user-data-dir={}", profile.path().display()),
             "about:blank",
         ])
@@ -42442,8 +42444,7 @@ async fn e2e_ab_guard_cancels_trusted_key_and_mouse_in_denied_frame_and_disarms_
         let mgr = state.browser.as_ref().unwrap();
         let top_sid = mgr.active_session_id().unwrap().to_string();
         for ev_type in ["mousePressed", "mouseReleased"] {
-            let _ = mgr
-                .client
+            mgr.client
                 .send_command(
                     "Input.dispatchMouseEvent",
                     Some(json!({
@@ -42455,24 +42456,25 @@ async fn e2e_ab_guard_cancels_trusted_key_and_mouse_in_denied_frame_and_disarms_
                     })),
                     Some(&top_sid),
                 )
-                .await;
+                .await
+                .unwrap();
         }
-        let _ = mgr
-            .client
+        mgr.client
             .send_command(
                 "Input.dispatchKeyEvent",
                 Some(json!({ "type": "keyDown", "key": "a", "text": "a" })),
                 Some(&top_sid),
             )
-            .await;
-        let _ = mgr
-            .client
+            .await
+            .unwrap();
+        mgr.client
             .send_command(
                 "Input.dispatchKeyEvent",
                 Some(json!({ "type": "keyUp", "key": "a" })),
                 Some(&top_sid),
             )
-            .await;
+            .await
+            .unwrap();
     }
 
     let status_armed = execute_command(
@@ -42698,8 +42700,7 @@ async fn e2e_ab_guard_arms_already_loaded_oopif_on_cdp_attach() {
         let mgr = attached.browser.as_ref().unwrap();
         let top_sid = mgr.active_session_id().unwrap().to_string();
         for ev_type in ["mousePressed", "mouseReleased"] {
-            let _ = mgr
-                .client
+            mgr.client
                 .send_command(
                     "Input.dispatchMouseEvent",
                     Some(json!({
@@ -42711,7 +42712,8 @@ async fn e2e_ab_guard_arms_already_loaded_oopif_on_cdp_attach() {
                     })),
                     Some(&top_sid),
                 )
-                .await;
+                .await
+                .unwrap();
         }
     }
 
@@ -42752,6 +42754,59 @@ async fn e2e_ab_guard_arms_already_loaded_oopif_on_cdp_attach() {
         &execute_command(&json!({ "id": "a5", "action": "close" }), &mut attached).await,
     );
     drop(attached);
+
+    let mut verify_after_close = DaemonState::new();
+    verify_after_close.session_id = "ab-guard-cdp-verify-close".to_string();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "v1", "action": "launch", "cdpUrl": chrome.ws_url }),
+            &mut verify_after_close,
+        )
+        .await,
+    );
+    {
+        let mgr = verify_after_close.browser.as_ref().unwrap();
+        let top_sid = mgr.active_session_id().unwrap().to_string();
+        for ev_type in ["mousePressed", "mouseReleased"] {
+            mgr.client
+                .send_command(
+                    "Input.dispatchMouseEvent",
+                    Some(json!({
+                        "type": ev_type,
+                        "x": buy_center.0,
+                        "y": buy_center.1,
+                        "button": "left",
+                        "clickCount": 1
+                    })),
+                    Some(&top_sid),
+                )
+                .await
+                .unwrap();
+        }
+    }
+    let after_close = execute_command(
+        &json!({
+            "id": "v2",
+            "action": "evaluate",
+            "script": "window.__probePay()"
+        }),
+        &mut verify_after_close,
+    )
+    .await;
+    assert_success(&after_close);
+    assert_eq!(
+        get_data(&after_close)["result"]["clicks"],
+        1,
+        "{after_close}"
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "v3", "action": "close" }),
+            &mut verify_after_close,
+        )
+        .await,
+    );
+    drop(verify_after_close);
     drop(chrome);
     server.abort();
 }
@@ -42845,7 +42900,6 @@ async fn e2e_firefox_ab_guard_cancels_trusted_input_in_denied_frame() {
 
     let mut state = DaemonState::new();
     launch_firefox(&mut state, json!({})).await;
-    state.policy = Some(super::policy::ActionPolicy::load(policy_path.to_str().unwrap()).unwrap());
     assert_success(
         &firefox_command(
             &mut state,
@@ -42854,46 +42908,57 @@ async fn e2e_firefox_ab_guard_cancels_trusted_input_in_denied_frame() {
         .await,
     );
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    assert_success(&firefox_command(&mut state, json!({ "id": "2", "action": "snapshot" })).await);
 
-    let buy_center = {
-        let eval_res = firefox_command(
-            &mut state,
-            json!({
-                "id": "3",
-                "action": "evaluate",
-                "script": "(() => { const r = document.getElementById('pay').getBoundingClientRect(); return { x: Math.round(r.left + 80), y: Math.round(r.top + 30) }; })()"
-            }),
-        )
-        .await;
-        assert_success(&eval_res);
-        let v = &get_data(&eval_res)["result"];
-        (v["x"].as_i64().unwrap(), v["y"].as_i64().unwrap())
-    };
-
-    {
+    let pay_ctx = {
         let ff = state.bidi.as_ref().unwrap();
-        let tab = ff.contexts.active_tab().to_string();
-        let _ = ff
+        let tree = ff
             .bidi
+            .send("browsingContext.getTree", json!({}))
+            .await
+            .unwrap();
+        tree["contexts"][0]["children"][0]["context"]
+            .as_str()
+            .expect("child pay browsing context")
+            .to_string()
+    };
+    async fn click_pay(ff: &super::bidi::session::BidiSession, ctx: &str) {
+        ff.bidi
             .send(
                 "input.performActions",
                 json!({
-                    "context": tab,
+                    "context": ctx,
                     "actions": [{
                         "type": "pointer",
                         "id": "mouse",
                         "parameters": { "pointerType": "mouse" },
                         "actions": [
-                            { "type": "pointerMove", "x": buy_center.0, "y": buy_center.1, "origin": "viewport" },
+                            { "type": "pointerMove", "x": 80, "y": 30, "origin": "viewport" },
                             { "type": "pointerDown", "button": 0 },
                             { "type": "pointerUp", "button": 0 }
                         ]
                     }]
                 }),
             )
-            .await;
+            .await
+            .unwrap();
     }
+    click_pay(state.bidi.as_ref().unwrap(), &pay_ctx).await;
+    let baseline = firefox_command(
+        &mut state,
+        json!({ "id": "1c", "action": "evaluate", "script": "window.__probePay()" }),
+    )
+    .await;
+    assert_success(&baseline);
+    assert_eq!(
+        get_data(&baseline)["result"]["clicks"],
+        1,
+        "baseline before arm: {baseline}"
+    );
+
+    state.policy = Some(super::policy::ActionPolicy::load(policy_path.to_str().unwrap()).unwrap());
+    assert_success(&firefox_command(&mut state, json!({ "id": "2", "action": "snapshot" })).await);
+
+    click_pay(state.bidi.as_ref().unwrap(), &pay_ctx).await;
 
     let status = firefox_command(
         &mut state,
@@ -42905,7 +42970,7 @@ async fn e2e_firefox_ab_guard_cancels_trusted_input_in_denied_frame() {
     )
     .await;
     assert_success(&status);
-    assert_eq!(get_data(&status)["result"]["clicks"], 0, "{status}");
+    assert_eq!(get_data(&status)["result"]["clicks"], 1, "{status}");
 
     assert_success(
         &firefox_command(
@@ -42922,7 +42987,26 @@ async fn e2e_firefox_ab_guard_cancels_trusted_input_in_denied_frame() {
     assert_success(&host_clicks);
     assert_eq!(get_data(&host_clicks)["result"], 1, "{host_clicks}");
 
+    std::fs::write(&policy_path, json!({ "default": "allow" }).to_string()).unwrap();
+    assert_success(&firefox_command(&mut state, json!({ "id": "7", "action": "snapshot" })).await);
+    click_pay(state.bidi.as_ref().unwrap(), &pay_ctx).await;
+    let after_disarm = firefox_command(
+        &mut state,
+        json!({
+            "id": "8",
+            "action": "evaluate",
+            "script": "window.__probePay()"
+        }),
+    )
+    .await;
+    assert_success(&after_disarm);
+    assert_eq!(
+        get_data(&after_disarm)["result"]["clicks"],
+        2,
+        "{after_disarm}"
+    );
+
     state.policy = None;
-    assert_success(&firefox_command(&mut state, json!({ "id": "7", "action": "close" })).await);
+    assert_success(&firefox_command(&mut state, json!({ "id": "9", "action": "close" })).await);
     server.abort();
 }

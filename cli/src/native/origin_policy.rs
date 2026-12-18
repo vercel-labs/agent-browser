@@ -392,15 +392,15 @@ enum FrameResolution {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct FrameNode {
-    frame_id: String,
-    parent_id: Option<String>,
-    session_id: String,
-    url: String,
-    loader_id: Option<String>,
-    security_origin: Option<String>,
-    effective_origin: Option<String>,
-    is_sandboxed: bool,
+pub(crate) struct FrameNode {
+    pub(crate) frame_id: String,
+    pub(crate) parent_id: Option<String>,
+    pub(crate) session_id: String,
+    pub(crate) url: String,
+    pub(crate) loader_id: Option<String>,
+    pub(crate) security_origin: Option<String>,
+    pub(crate) effective_origin: Option<String>,
+    pub(crate) is_sandboxed: bool,
 }
 
 impl FrameNode {
@@ -416,7 +416,7 @@ impl FrameNode {
 }
 
 #[derive(Debug, Clone, Default)]
-struct FrameTreeIndex {
+pub(crate) struct FrameTreeIndex {
     top_frame_id: String,
     top_session_id: String,
     frames: HashMap<String, FrameNode>,
@@ -607,7 +607,7 @@ async fn probe_runtime_top_frame(client: &CdpClient, session_id: &str) -> Option
 
 /// Reads the active page's frame tree from the top session and every dedicated OOPIF session,
 /// falling back to the runtime location on engines without frame-tree support.
-async fn collect_frame_tree(
+pub(crate) async fn collect_frame_tree(
     client: &CdpClient,
     top_session_id: &str,
     iframe_sessions: &HashMap<String, String>,
@@ -786,6 +786,11 @@ fn frame_label(frame_id: &str) -> String {
 }
 
 impl FrameTreeIndex {
+    /// Iterates over every frame in the indexed tree.
+    pub(crate) fn frames(&self) -> impl Iterator<Item = &FrameNode> + '_ {
+        self.frames.values()
+    }
+
     #[cfg(test)]
     fn top_frame_id(&self) -> &str {
         &self.top_frame_id
