@@ -3,7 +3,8 @@
 //! not composed.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -53,12 +54,91 @@ enum Settle {
     Moving,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ObserveFloor {
+    min_ticks: u64,
+    min_ms: u64,
+}
+
+const DEFAULT_FLOOR: ObserveFloor = ObserveFloor {
+    min_ticks: 2,
+    min_ms: 32,
+};
+const NO_SMOOTH_FLOOR: ObserveFloor = ObserveFloor {
+    min_ticks: 1,
+    min_ms: 0,
+};
+const ALREADY_SETTLED_FLOOR: ObserveFloor = ObserveFloor {
+    min_ticks: 0,
+    min_ms: 0,
+};
+
+#[derive(Default)]
+pub(crate) struct ScrollSettleCache {
+    top_world: Option<CachedWorld>,
+}
+
+struct CachedWorld {
+    client: Weak<CdpClient>,
+    session_id: String,
+    unique_context_id: String,
+}
+
+impl ScrollSettleCache {
+    fn get(&self, client: &Arc<CdpClient>, session_id: &str) -> Option<String> {
+        let entry = self.top_world.as_ref()?;
+        if entry.client.strong_count() > 0
+            && std::ptr::eq(entry.client.as_ptr(), Arc::as_ptr(client))
+            && entry.session_id == session_id
+        {
+            Some(entry.unique_context_id.clone())
+        } else {
+            None
+        }
+    }
+
+    fn set(&mut self, client: &Arc<CdpClient>, session_id: String, unique_context_id: String) {
+        self.top_world = Some(CachedWorld {
+            client: Arc::downgrade(client),
+            session_id,
+            unique_context_id,
+        });
+    }
+
+    fn clear(&mut self) {
+        self.top_world = None;
+    }
+}
+
 /// The CDP connection and frame list a settle run needs, taken from the daemon
 /// state up front so the wait does not borrow the state it reports into.
 struct SettleTarget {
     client: Arc<CdpClient>,
     top_session: String,
     iframe_sessions: HashMap<String, String>,
+    top_observe: ObserveFloor,
+    child_observe: ObserveFloor,
+    cached_top: Option<String>,
+}
+
+fn observe_floors(
+    manager: &super::browser::BrowserManager,
+    top_settled_frame: bool,
+) -> (ObserveFloor, ObserveFloor) {
+    let smooth_disabled = manager.launches_chrome()
+        && manager
+            .launched_chrome_args()
+            .iter()
+            .any(|arg| arg == "--disable-smooth-scrolling");
+    if !smooth_disabled {
+        return (DEFAULT_FLOOR, DEFAULT_FLOOR);
+    }
+    let top = if top_settled_frame {
+        ALREADY_SETTLED_FLOOR
+    } else {
+        NO_SMOOTH_FLOOR
+    };
+    (top, NO_SMOOTH_FLOOR)
 }
 
 /// Waits after an input command until scrolling in the active tab has settled.
@@ -72,7 +152,29 @@ pub(crate) async fn after_input(
     }
     let settled: Option<Result<Settle, tokio::time::error::Elapsed>> = match state.protocol() {
         Some(Protocol::Cdp) => match settle_target(state) {
-            Some(target) => Some(tokio::time::timeout(DEADLINE, settle_chrome(&target)).await),
+            Some(target) => {
+                let client = Arc::clone(&target.client);
+                let top_session = target.top_session.clone();
+                match tokio::time::timeout(DEADLINE, settle_chrome(&target)).await {
+                    Ok((settle, next_cache)) => {
+                        match next_cache {
+                            Some(unique_context_id) => {
+                                state.scroll_settle_cache.set(
+                                    &client,
+                                    top_session,
+                                    unique_context_id,
+                                );
+                            }
+                            None => state.scroll_settle_cache.clear(),
+                        }
+                        Some(Ok(settle))
+                    }
+                    Err(elapsed) => {
+                        state.scroll_settle_cache.clear();
+                        Some(Err(elapsed))
+                    }
+                }
+            }
             None => None,
         },
         Some(Protocol::Bidi) => match state.bidi.as_ref() {
@@ -129,10 +231,16 @@ fn should_settle(state: &DaemonState, action: &str, result: &Result<Value, Strin
 fn settle_target(state: &DaemonState) -> Option<SettleTarget> {
     let manager = state.browser.as_ref()?;
     let top_session = manager.active_session_id().ok()?.to_string();
+    let top_settled_frame = state.last_input_settled_frame.load(Ordering::Relaxed);
+    let (top_observe, child_observe) = observe_floors(manager, top_settled_frame);
+    let cached_top = state.scroll_settle_cache.get(&manager.client, &top_session);
     Some(SettleTarget {
         client: Arc::clone(&manager.client),
         top_session,
         iframe_sessions: state.iframe_sessions.clone(),
+        top_observe,
+        child_observe,
+        cached_top,
     })
 }
 
@@ -165,27 +273,79 @@ async fn settle_bidi(session: &BidiSession, tab: &str) -> Settle {
         Ok(None) | Err(_) => Settle::Done,
     }
 }
-/// Waits on every frame of the active tab, returning early if a dialog opens
-/// because a modal stops the page from reaching a quiet state.
-async fn settle_chrome(target: &SettleTarget) -> Settle {
-    let client = target.client.as_ref();
-    let mut dialog_rx = client.subscribe_methods(&["Page.javascriptDialogOpening"]);
-    let frames = match super::a11y::active_frame_sessions(
-        client,
-        &target.top_session,
-        &target.iframe_sessions,
-    )
-    .await
+
+enum ContextId<'a> {
+    Numeric(i64),
+    Unique(&'a str),
+}
+
+enum ContextOutcome {
+    Settled(Settle),
+    HasFrames,
+    StaleContext,
+    OtherError,
+}
+
+async fn call_settle_context(
+    client: &CdpClient,
+    session_id: &str,
+    context: ContextId<'_>,
+    observe: ObserveFloor,
+    abort_if_frames: bool,
+) -> ContextOutcome {
+    let mut params = json!({
+        "functionDeclaration": SETTLE_JS,
+        "arguments": [
+            { "value": CAP.as_millis() as u64 },
+            { "value": QUIET.as_millis() as u64 },
+            { "value": observe.min_ticks },
+            { "value": observe.min_ms },
+            { "value": abort_if_frames },
+        ],
+        "awaitPromise": true,
+        "returnByValue": true,
+    });
+    match context {
+        ContextId::Numeric(id) => params["executionContextId"] = json!(id),
+        ContextId::Unique(id) => params["uniqueContextId"] = json!(id),
+    }
+    let called = match client
+        .send_command("Runtime.callFunctionOn", Some(params), Some(session_id))
+        .await
     {
-        Ok(frames) if !frames.is_empty() => frames,
-        _ => return Settle::Done,
+        Ok(called) => called,
+        Err(error) => {
+            if error.contains("Cannot find context")
+                || error.contains("Execution context was destroyed")
+            {
+                return ContextOutcome::StaleContext;
+            }
+            return ContextOutcome::OtherError;
+        }
     };
-    let mut sessions: HashSet<String> = HashSet::from([target.top_session.clone()]);
-    sessions.extend(frames.values().cloned());
-    let pending = futures_util::future::join_all(frames.into_iter().map(
-        |(frame_id, session_id)| async move { settle_frame(client, &frame_id, &session_id).await },
-    ));
-    tokio::pin!(pending);
+    if called.get("exceptionDetails").is_some() {
+        return ContextOutcome::Settled(Settle::Done);
+    }
+    match called
+        .get("result")
+        .and_then(|result| result.get("value"))
+        .and_then(Value::as_str)
+    {
+        Some("has_frames") => ContextOutcome::HasFrames,
+        Some("moving") => ContextOutcome::Settled(Settle::Moving),
+        _ => ContextOutcome::Settled(Settle::Done),
+    }
+}
+
+async fn race_dialog<F, T>(
+    dialog_rx: &mut tokio::sync::mpsc::UnboundedReceiver<super::cdp::types::CdpEvent>,
+    sessions: &HashSet<String>,
+    future: F,
+) -> Option<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::pin!(future);
     loop {
         tokio::select! {
             event = dialog_rx.recv() => match event {
@@ -195,18 +355,125 @@ async fn settle_chrome(target: &SettleTarget) -> Settle {
                         .as_deref()
                         .is_none_or(|session_id| sessions.contains(session_id));
                     if relevant {
-                        return Settle::Done;
+                        return None;
                     }
                 }
                 None => break,
             },
-            results = &mut pending => return verdict(results),
+            output = &mut future => return Some(output),
         }
     }
-    verdict(pending.await)
+    Some(future.await)
 }
 
-async fn settle_frame(client: &CdpClient, frame_id: &str, session_id: &str) -> Settle {
+/// Waits on every frame of the active tab, returning early if a dialog opens
+/// because a modal stops the page from reaching a quiet state.
+async fn settle_chrome(target: &SettleTarget) -> (Settle, Option<String>) {
+    let client = target.client.as_ref();
+    let mut dialog_rx = client.subscribe_methods(&["Page.javascriptDialogOpening"]);
+
+    let mut allow_cache = true;
+    if target.iframe_sessions.is_empty() {
+        if let Some(ref unique_id) = target.cached_top {
+            let sessions = HashSet::from([target.top_session.clone()]);
+            let call = call_settle_context(
+                client,
+                &target.top_session,
+                ContextId::Unique(unique_id),
+                target.top_observe,
+                true,
+            );
+            match race_dialog(&mut dialog_rx, &sessions, call).await {
+                None => return (Settle::Done, Some(unique_id.clone())),
+                Some(ContextOutcome::Settled(settle)) => {
+                    return (settle, Some(unique_id.clone()));
+                }
+                Some(ContextOutcome::HasFrames | ContextOutcome::StaleContext) => {}
+                Some(ContextOutcome::OtherError) => {
+                    // Backend may not support `uniqueContextId`; retry through
+                    // numeric isolated-world settling and avoid re-caching.
+                    allow_cache = false;
+                }
+            }
+        }
+    }
+
+    let frames = match super::a11y::active_frame_sessions(
+        client,
+        &target.top_session,
+        &target.iframe_sessions,
+    )
+    .await
+    {
+        Ok(frames) if !frames.is_empty() => frames,
+        _ => return (Settle::Done, None),
+    };
+    let single_top_frame = frames.len() == 1
+        && frames
+            .values()
+            .next()
+            .is_some_and(|sid| sid == &target.top_session);
+    let capture_unique_id = single_top_frame && allow_cache;
+    let mut sessions: HashSet<String> = HashSet::from([target.top_session.clone()]);
+    sessions.extend(frames.values().cloned());
+    let pending =
+        futures_util::future::join_all(
+            frames.into_iter().map(|(frame_id, session_id)| {
+                let observe = if single_top_frame {
+                    target.top_observe
+                } else {
+                    target.child_observe
+                };
+                async move {
+                    settle_frame(client, &frame_id, &session_id, observe, capture_unique_id).await
+                }
+            }),
+        );
+    let Some(results) = race_dialog(&mut dialog_rx, &sessions, pending).await else {
+        return (Settle::Done, None);
+    };
+    let next_cache = if capture_unique_id {
+        results.first().and_then(|(_, uid)| uid.clone())
+    } else {
+        None
+    };
+    let overall = verdict(results.into_iter().map(|(settle, _)| settle).collect());
+    (overall, next_cache)
+}
+
+fn find_unique_context_id(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<super::cdp::types::CdpEvent>,
+    session_id: &str,
+    context_id: i64,
+) -> Option<String> {
+    let mut found = None;
+    while let Ok(event) = rx.try_recv() {
+        if event.session_id.as_deref() != Some(session_id) {
+            continue;
+        }
+        let context = &event.params["context"];
+        if context.get("id").and_then(Value::as_i64) == Some(context_id) {
+            if let Some(unique_id) = context
+                .get("uniqueId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            {
+                found = Some(unique_id.to_string());
+            }
+        }
+    }
+    found
+}
+
+async fn settle_frame(
+    client: &CdpClient,
+    frame_id: &str,
+    session_id: &str,
+    observe: ObserveFloor,
+    capture_unique_id: bool,
+) -> (Settle, Option<String>) {
+    let mut ctx_rx =
+        capture_unique_id.then(|| client.subscribe_methods(&["Runtime.executionContextCreated"]));
     let context_id = client
         .send_command(
             "Page.createIsolatedWorld",
@@ -221,37 +488,23 @@ async fn settle_frame(client: &CdpClient, frame_id: &str, session_id: &str) -> S
         .ok()
         .and_then(|world| world.get("executionContextId").and_then(Value::as_i64));
     let Some(context_id) = context_id else {
-        return Settle::Done;
+        return (Settle::Done, None);
     };
-    let called = client
-        .send_command(
-            "Runtime.callFunctionOn",
-            Some(json!({
-                "functionDeclaration": SETTLE_JS,
-                "executionContextId": context_id,
-                "arguments": [
-                    { "value": CAP.as_millis() as u64 },
-                    { "value": QUIET.as_millis() as u64 },
-                ],
-                "awaitPromise": true,
-                "returnByValue": true,
-            })),
-            Some(session_id),
-        )
-        .await;
-    let Ok(called) = called else {
-        return Settle::Done;
-    };
-    if called.get("exceptionDetails").is_some() {
-        return Settle::Done;
-    }
-    match called
-        .get("result")
-        .and_then(|result| result.get("value"))
-        .and_then(Value::as_str)
+    let unique_id = ctx_rx
+        .as_mut()
+        .and_then(|rx| find_unique_context_id(rx, session_id, context_id));
+    drop(ctx_rx);
+    match call_settle_context(
+        client,
+        session_id,
+        ContextId::Numeric(context_id),
+        observe,
+        false,
+    )
+    .await
     {
-        Some("moving") => Settle::Moving,
-        _ => Settle::Done,
+        ContextOutcome::Settled(settle) => (settle, unique_id),
+        _ => (Settle::Done, None),
     }
 }
 
@@ -623,5 +876,261 @@ mod tests {
         assert_eq!(state.pending_action_warning(), Some(STILL_SCROLLING));
         assert!(state.pending_dialog.is_none());
         assert!(state.bidi.is_some());
+    }
+
+    #[tokio::test]
+    async fn numeric_only_world_without_unique_id_is_not_cached() {
+        let mock = spawn_mock(Call::Value("idle"), "S1").await;
+        let mut state = chrome_state(&mock).await;
+
+        after_input(&mut state, "click", &ok_result()).await;
+        mock.seen.lock().unwrap().clear();
+        after_input(&mut state, "click", &ok_result()).await;
+        assert_eq!(
+            *mock.seen.lock().unwrap(),
+            vec![
+                "Page.getFrameTree",
+                "Page.createIsolatedWorld",
+                "Runtime.callFunctionOn",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn unique_context_id_caches_top_world_and_handles_stale_or_has_frames_fallback() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorded = Arc::clone(&seen);
+        let used_unique = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+        let unique_log = Arc::clone(&used_unique);
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            let (mut tx, mut rx) = ws.split();
+            let mut next_ctx = 7i64;
+            let mut call_num = 0usize;
+            while let Some(Ok(Message::Text(text))) = rx.next().await {
+                let Ok(command) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                let method = command["method"].as_str().unwrap_or_default().to_string();
+                recorded.lock().unwrap().push(method.clone());
+                let id = command["id"].clone();
+                let reply = match method.as_str() {
+                    "Page.getFrameTree" => json!({
+                        "id": id,
+                        "result": { "frameTree": { "frame": { "id": "FTOP", "url": "about:blank" } } },
+                    }),
+                    "Page.createIsolatedWorld" => {
+                        let ctx = next_ctx;
+                        next_ctx += 1;
+                        let event = json!({
+                            "method": "Runtime.executionContextCreated",
+                            "sessionId": "S1",
+                            "params": {
+                                "context": {
+                                    "id": ctx,
+                                    "uniqueId": format!("u-{ctx}"),
+                                    "name": WORLD,
+                                }
+                            }
+                        });
+                        if tx.send(Message::Text(event.to_string())).await.is_err() {
+                            break;
+                        }
+                        json!({ "id": id, "result": { "executionContextId": ctx } })
+                    }
+                    "Runtime.callFunctionOn" => {
+                        unique_log.lock().unwrap().push(
+                            command["params"]["uniqueContextId"]
+                                .as_str()
+                                .map(str::to_string),
+                        );
+                        call_num += 1;
+                        if call_num == 3 {
+                            json!({
+                                "id": id,
+                                "error": { "code": -32000, "message": "Cannot find context with specified id" },
+                            })
+                        } else if call_num == 5 {
+                            json!({ "id": id, "result": { "result": { "type": "string", "value": "has_frames" } } })
+                        } else {
+                            json!({ "id": id, "result": { "result": { "type": "string", "value": "idle" } } })
+                        }
+                    }
+                    _ => json!({ "id": id, "result": {} }),
+                };
+                if tx.send(Message::Text(reply.to_string())).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let mock = MockCdp {
+            url: format!("ws://127.0.0.1:{}/devtools/page/mock", port),
+            seen,
+        };
+        let mut state = chrome_state(&mock).await;
+
+        after_input(&mut state, "click", &ok_result()).await;
+        mock.seen.lock().unwrap().clear();
+
+        // Call 2 hits cache with uniqueContextId ("u-7") in one CDP round-trip.
+        after_input(&mut state, "click", &ok_result()).await;
+        assert_eq!(*mock.seen.lock().unwrap(), vec!["Runtime.callFunctionOn"]);
+        assert_eq!(used_unique.lock().unwrap()[1].as_deref(), Some("u-7"));
+
+        // Call 3 sees stale uniqueContextId and falls back cleanly to a fresh
+        // numeric world while caching its new uniqueContextId ("u-8").
+        mock.seen.lock().unwrap().clear();
+        after_input(&mut state, "click", &ok_result()).await;
+        assert_eq!(
+            *mock.seen.lock().unwrap(),
+            vec![
+                "Runtime.callFunctionOn",
+                "Page.getFrameTree",
+                "Page.createIsolatedWorld",
+                "Runtime.callFunctionOn",
+            ]
+        );
+        assert_eq!(used_unique.lock().unwrap()[3].as_deref(), None);
+
+        // Call 4 uses the refreshed cache ("u-8"), receives "has_frames", and
+        // falls back to full frame discovery.
+        mock.seen.lock().unwrap().clear();
+        after_input(&mut state, "click", &ok_result()).await;
+        assert_eq!(used_unique.lock().unwrap()[4].as_deref(), Some("u-8"));
+        assert_eq!(
+            *mock.seen.lock().unwrap(),
+            vec![
+                "Runtime.callFunctionOn",
+                "Page.getFrameTree",
+                "Page.createIsolatedWorld",
+                "Runtime.callFunctionOn",
+            ]
+        );
+        assert!(state.pending_action_warning().is_none());
+    }
+
+    #[tokio::test]
+    async fn unique_context_id_rejection_falls_back_to_numeric_and_clears_cache() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorded = Arc::clone(&seen);
+        let call_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&call_count);
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            let (mut tx, mut rx) = ws.split();
+            while let Some(Ok(Message::Text(text))) = rx.next().await {
+                let Ok(command) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                let method = command["method"].as_str().unwrap_or_default().to_string();
+                recorded.lock().unwrap().push(method.clone());
+                let id = command["id"].clone();
+                let reply = match method.as_str() {
+                    "Page.getFrameTree" => json!({
+                        "id": id,
+                        "result": { "frameTree": { "frame": { "id": "FTOP", "url": "about:blank" } } },
+                    }),
+                    "Page.createIsolatedWorld" => {
+                        let event = json!({
+                            "method": "Runtime.executionContextCreated",
+                            "sessionId": "S1",
+                            "params": {
+                                "context": {
+                                    "id": 9,
+                                    "uniqueId": "u-9",
+                                    "name": WORLD,
+                                }
+                            }
+                        });
+                        if tx.send(Message::Text(event.to_string())).await.is_err() {
+                            break;
+                        }
+                        json!({ "id": id, "result": { "executionContextId": 9 } })
+                    }
+                    "Runtime.callFunctionOn" => {
+                        if command["params"].get("uniqueContextId").is_some() {
+                            json!({
+                                "id": id,
+                                "error": { "code": -32602, "message": "Invalid parameters: uniqueContextId" },
+                            })
+                        } else {
+                            let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let verdict = if n == 1 { "moving" } else { "idle" };
+                            json!({ "id": id, "result": { "result": { "type": "string", "value": verdict } } })
+                        }
+                    }
+                    _ => json!({ "id": id, "result": {} }),
+                };
+                if tx.send(Message::Text(reply.to_string())).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let mock = MockCdp {
+            url: format!("ws://127.0.0.1:{}/devtools/page/mock", port),
+            seen,
+        };
+        let mut state = chrome_state(&mock).await;
+
+        // Cold call succeeds using numeric executionContextId and caches "u-9".
+        after_input(&mut state, "click", &ok_result()).await;
+        assert!(state.pending_action_warning().is_none());
+        mock.seen.lock().unwrap().clear();
+
+        // Warm call has uniqueContextId rejected (-32602), falls back to
+        // numeric settle (observing "moving"), and clears the cache.
+        after_input(&mut state, "click", &ok_result()).await;
+        assert_eq!(state.pending_action_warning(), Some(STILL_SCROLLING));
+        assert_eq!(
+            *mock.seen.lock().unwrap(),
+            vec![
+                "Runtime.callFunctionOn",
+                "Page.getFrameTree",
+                "Page.createIsolatedWorld",
+                "Runtime.callFunctionOn",
+            ]
+        );
+
+        // Next call goes straight to numeric world without retrying uniqueContextId.
+        mock.seen.lock().unwrap().clear();
+        after_input(&mut state, "click", &ok_result()).await;
+        assert_eq!(
+            *mock.seen.lock().unwrap(),
+            vec![
+                "Page.getFrameTree",
+                "Page.createIsolatedWorld",
+                "Runtime.callFunctionOn",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn observe_floors_keep_default_for_external_and_never_zero_tick_children() {
+        let mock = spawn_mock(Call::Value("idle"), "S1").await;
+        let state = chrome_state(&mock).await;
+        let mgr = state.browser.as_ref().unwrap();
+        assert_eq!(observe_floors(mgr, true), (DEFAULT_FLOOR, DEFAULT_FLOOR));
+        assert_eq!(observe_floors(mgr, false), (DEFAULT_FLOOR, DEFAULT_FLOOR));
+        assert_eq!(NO_SMOOTH_FLOOR.min_ticks, 1);
     }
 }

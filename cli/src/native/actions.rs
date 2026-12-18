@@ -976,6 +976,8 @@ pub struct DaemonState {
     /// The WebDriver capabilities the running session was opened with, keyed
     /// by the endpoint or provider and effective `Host` header they were opened on.
     active_capabilities: Option<(Connection, Option<String>, Value)>,
+    pub(crate) scroll_settle_cache: super::scroll_settle::ScrollSettleCache,
+    pub(crate) last_input_settled_frame: AtomicBool,
 }
 
 fn default_idle_shutdown_is_blocked(
@@ -1432,6 +1434,8 @@ impl DaemonState {
             pin_tab,
             last_persisted_binding: None,
             active_capabilities: None,
+            scroll_settle_cache: super::scroll_settle::ScrollSettleCache::default(),
+            last_input_settled_frame: AtomicBool::new(false),
             settings,
             store,
         }
@@ -5244,6 +5248,9 @@ async fn execute_command_inner(
 ) -> Value {
     state.error_data = None;
     state.pending_action_warning = None;
+    state
+        .last_input_settled_frame
+        .store(false, Ordering::Relaxed);
     let action = cmd.get("action").and_then(|v| v.as_str()).unwrap_or("");
     let id = cmd
         .get("id")
@@ -5421,7 +5428,7 @@ async fn execute_command_inner(
                         .browser
                         .as_mut()
                         .expect("CDP protocol requires a browser");
-                    mgr.has_process_exited() || !mgr.is_connection_alive().await
+                    mgr.has_process_exited() || !mgr.is_connection_ready().await
                 }
                 Some(Protocol::WebDriver) => {
                     let dead = state
@@ -11993,8 +12000,12 @@ async fn handle_press(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
     // The next frame's work belongs to this press; a page that blocks on one
     // must not hold the command open. A dialog in another tab does not block
     // this one, so its settle still runs.
-    if !state.has_pending_dialog_for_session(&session_id) {
-        settle_after_input(&client, &session_id, auto_dialog, &mut events).await;
+    if !state.has_pending_dialog_for_session(&session_id)
+        && settle_after_input(&client, &session_id, auto_dialog, &mut events).await
+    {
+        state
+            .last_input_settled_frame
+            .store(true, Ordering::Relaxed);
     }
     Ok(json!({ "pressed": key }))
 }
@@ -12059,7 +12070,7 @@ async fn settle_after_input(
     session_id: &str,
     auto_dialog: bool,
     events: &mut broadcast::Receiver<CdpEvent>,
-) {
+) -> bool {
     use tokio::sync::broadcast::error::{RecvError, TryRecvError};
     const SETTLE_JS: &str =
         "new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)))";
@@ -12070,13 +12081,13 @@ async fn settle_after_input(
         match events.try_recv() {
             Ok(event) if event.method == "Page.javascriptDialogOpening" => {
                 if interaction::owned_dialog_needs_agent(&event, session_id, auto_dialog) {
-                    return;
+                    return false;
                 }
             }
             Ok(_) => {}
             Err(TryRecvError::Lagged(_)) => {}
             Err(TryRecvError::Empty) => break,
-            Err(TryRecvError::Closed) => return,
+            Err(TryRecvError::Closed) => return false,
         }
     }
 
@@ -12094,17 +12105,17 @@ async fn settle_after_input(
     tokio::pin!(deadline);
     loop {
         tokio::select! {
-            _ = &mut eval => return,
-            _ = &mut deadline => return,
+            res = &mut eval => return res.is_ok_and(|value| value.get("exceptionDetails").is_none()),
+            _ = &mut deadline => return false,
             event = events.recv() => match event {
                 Ok(event) if event.method == "Page.javascriptDialogOpening" => {
                     if interaction::owned_dialog_needs_agent(&event, session_id, auto_dialog) {
-                        return;
+                        return false;
                     }
                 }
                 Ok(_) => {}
                 Err(RecvError::Lagged(_)) => {}
-                Err(RecvError::Closed) => return,
+                Err(RecvError::Closed) => return false,
             },
         }
     }
@@ -13829,8 +13840,13 @@ async fn handle_keyboard(cmd: &Value, state: &DaemonState) -> Result<Value, Stri
             let mut events = mgr.client.subscribe();
             interaction::type_text_into_active_context(&mgr.client, &session_id, text, None)
                 .await?;
-            if !state.has_pending_dialog_for_session(&session_id) {
-                settle_after_input(&mgr.client, &session_id, state.auto_dialog, &mut events).await;
+            if !state.has_pending_dialog_for_session(&session_id)
+                && settle_after_input(&mgr.client, &session_id, state.auto_dialog, &mut events)
+                    .await
+            {
+                state
+                    .last_input_settled_frame
+                    .store(true, Ordering::Relaxed);
             }
             return Ok(json!({ "typed": text }));
         }
@@ -13847,8 +13863,13 @@ async fn handle_keyboard(cmd: &Value, state: &DaemonState) -> Result<Value, Stri
                     Some(&session_id),
                 )
                 .await?;
-            if !state.has_pending_dialog_for_session(&session_id) {
-                settle_after_input(&mgr.client, &session_id, state.auto_dialog, &mut events).await;
+            if !state.has_pending_dialog_for_session(&session_id)
+                && settle_after_input(&mgr.client, &session_id, state.auto_dialog, &mut events)
+                    .await
+            {
+                state
+                    .last_input_settled_frame
+                    .store(true, Ordering::Relaxed);
             }
             return Ok(json!({ "inserted": true }));
         }
@@ -21647,8 +21668,12 @@ async fn handle_inserttext(cmd: &Value, state: &DaemonState) -> Result<Value, St
             Some(&session_id),
         )
         .await?;
-    if !state.has_pending_dialog_for_session(&session_id) {
-        settle_after_input(&mgr.client, &session_id, state.auto_dialog, &mut events).await;
+    if !state.has_pending_dialog_for_session(&session_id)
+        && settle_after_input(&mgr.client, &session_id, state.auto_dialog, &mut events).await
+    {
+        state
+            .last_input_settled_frame
+            .store(true, Ordering::Relaxed);
     }
     Ok(json!({ "inserted": true }))
 }
