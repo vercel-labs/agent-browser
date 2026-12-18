@@ -504,11 +504,19 @@ async fn focus_target(
     Ok(())
 }
 
-/// Empties the control so the next insert replaces its content: an input is
-/// cleared, an editable region has its content selected and deleted. A field
-/// that turned readonly on focus is refused with its value kept.
-async fn clear_control(control: &mut impl FormControl, verb: &str) -> Result<(), CallError> {
-    let js = r#"function() {
+/// Empties the control so the next insert replaces its content: an editable
+/// region has its content selected and deleted, an input is cleared. With
+/// `native`, when nothing is inserted afterwards, an input's content is
+/// selected and deleted too, so the page sees the clear as an edit; an input
+/// that cannot be edited that way, or that the page refills, is cleared by
+/// assignment. Returns whether that deletion ran. A field that turned readonly
+/// on focus is refused with its value kept.
+async fn clear_control(
+    control: &mut impl FormControl,
+    verb: &str,
+    native: bool,
+) -> Result<bool, CallError> {
+    let js = r#"function(native) {
         /*EDITOR*/
         if (!isEditor(this) && this.readOnly) {
             return { refuse: 'read_only', tag: this.localName, type: this.localName === 'input' ? this.type : '' };
@@ -524,15 +532,36 @@ async fn clear_control(control: &mut impl FormControl, verb: &str) -> Result<(),
             return;
         }
         this.select && this.select();
+        // When nothing is inserted afterwards, the clear is the only edit.
+        // Value trackers such as React's ignore an assigned `value`, so the
+        // state would keep the old text; deleting the selection is an edit
+        // they see. `delete` acts on the focused element only. An insert
+        // that follows is itself an edit, so it needs no deletion, whose
+        // input event could let the page move focus before the insert.
+        // The deletion is reported even when the page puts a value back:
+        // its input event may have moved focus, so an insert could reach
+        // another field.
+        let deleted = false;
+        if (native && typeof this.select === 'function' && this.value !== ''
+            && this.getRootNode().activeElement === this
+            && typeof this.ownerDocument.execCommand === 'function') {
+            try {
+                deleted = this.ownerDocument.execCommand('delete');
+            } catch (e) {}
+        }
+        if (deleted && this.value === '') {
+            return { deleted: true };
+        }
         this.value = '';
         this.dispatchEvent(new Event('input', { bubbles: true }));
+        return { deleted };
     }"#
     .replace("/*EDITOR*/", EDITOR_JS);
-    let Some(value) = inspect(control, &js, Vec::new()).await? else {
-        return Ok(());
+    let Some(value) = inspect(control, &js, vec![json!(native)]).await? else {
+        return Ok(false);
     };
     if value.get("refuse").and_then(Value::as_str) != Some("read_only") {
-        return Ok(());
+        return Ok(value.get("deleted").and_then(Value::as_bool) == Some(true));
     }
     let field = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or("");
     let (code, reason) = refusal("read_only", verb);
@@ -785,8 +814,14 @@ async fn fill_steps(control: &mut impl FormControl, value: &str) -> Result<FormO
     }
 
     focus_target(control, "filled", true).await?;
-    clear_control(control, "filled").await?;
-    control.insert_text(value).await?;
+    let deleted = clear_control(control, "filled", value.is_empty()).await?;
+    // After a deletion there is nothing left to insert, and an empty insert is
+    // not a no-op: Chrome deletes the selection of whatever has focus, which
+    // the deletion may have moved to another field. Without one, the empty
+    // insert still clears a field the target delegates focus to on Firefox.
+    if !(value.is_empty() && deleted) {
+        control.insert_text(value).await?;
+    }
 
     let read = read_after(probe(control)).await?;
     let warning = match &read {
@@ -836,7 +871,7 @@ async fn type_steps(
     };
     focus_target(control, verb, clear || !keys_only).await?;
     if clear {
-        clear_control(control, verb).await?;
+        clear_control(control, verb, text.is_empty()).await?;
     }
 
     // A field may select its content on focus; that content is replaced by
