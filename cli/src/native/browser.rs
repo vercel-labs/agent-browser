@@ -2029,6 +2029,16 @@ impl BrowserManager {
             .ok_or_else(|| "No active page".to_string())
     }
 
+    /// True when connected to a pre-existing browser instead of launching one.
+    pub fn is_attached(&self) -> bool {
+        self.browser_process.is_none()
+    }
+
+    /// CDP session ids of every tracked page tab, active or background.
+    pub fn page_session_ids(&self) -> Vec<String> {
+        self.pages.iter().map(|p| p.session_id.clone()).collect()
+    }
+
     // -----------------------------------------------------------------------
     // Session-to-tab binding
     // -----------------------------------------------------------------------

@@ -971,6 +971,7 @@ pub struct DaemonState {
     browser_product: Option<String>,
     /// Actions already approved while replaying a confirmed command.
     pub(crate) confirmed_policy_actions: HashSet<String>,
+    pub(crate) ab_guard: super::ab_guard::AbGuardTracker,
     /// Strict session-to-tab binding (`--pin-tab` / AGENT_BROWSER_PIN_TAB).
     /// Sticky per session: persisted in the binding file so later commands
     /// and daemon restarts keep the strict semantics.
@@ -1433,6 +1434,7 @@ impl DaemonState {
             browser_security_checked: None,
             browser_product: None,
             confirmed_policy_actions: HashSet::new(),
+            ab_guard: super::ab_guard::AbGuardTracker::default(),
             pin_tab,
             last_persisted_binding: None,
             active_capabilities: None,
