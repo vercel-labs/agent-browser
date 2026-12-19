@@ -129,6 +129,7 @@ pub const ACTION_CATEGORIES: &[(&str, &[&str])] = &[
             "unroute",
             "requests",
             "request_detail",
+            "network_wait",
             "responsebody",
             "har_start",
             "har_stop",
