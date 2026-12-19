@@ -701,18 +701,18 @@ pub async fn take_snapshot(
     frame_id: Option<&str>,
     iframe_sessions: &HashMap<String, String>,
 ) -> Result<SnapshotOutput, String> {
-    client
-        .send_command_no_params("DOM.enable", Some(session_id))
-        .await?;
-    client
-        .send_command_no_params("Accessibility.enable", Some(session_id))
-        .await?;
+    let (dom_enabled, accessibility_enabled) = tokio::join!(
+        client.send_command_no_params("DOM.enable", Some(session_id)),
+        client.send_command_no_params("Accessibility.enable", Some(session_id)),
+    );
+    dom_enabled?;
+    accessibility_enabled?;
 
     let selector_backend_ids: Option<HashMap<i64, usize>> =
         if let Some(ref selector) = options.selector {
             let resolved = resolve_selector_backend_ids(client, session_id, selector).await;
             let _ = client
-                .send_command(
+                .send_command_no_wait(
                     "Runtime.releaseObjectGroup",
                     Some(serde_json::json!({ "objectGroup": SELECTOR_SCOPE_GROUP })),
                     Some(session_id),
@@ -1039,12 +1039,10 @@ async fn take_snapshot_inner(
     // Ensure domains are enabled on the iframe session (defensive fallback
     // in case the attach-time enable in execute_command was missed).
     if effective_session_id != session_id {
-        let _ = client
-            .send_command_no_params("DOM.enable", Some(effective_session_id))
-            .await;
-        let _ = client
-            .send_command_no_params("Accessibility.enable", Some(effective_session_id))
-            .await;
+        let _ = tokio::join!(
+            client.send_command_no_params("DOM.enable", Some(effective_session_id)),
+            client.send_command_no_params("Accessibility.enable", Some(effective_session_id)),
+        );
     }
     // The full tree of a large page runs to megabytes, so the response is
     // parsed once, straight from its text, instead of through a Value.
@@ -1590,36 +1588,94 @@ pub(crate) const HINT_FUNCTION: &str = r#"function() {
     };
 }"#;
 
-/// Calls `function` on each DOM node in parallel and returns the values it produced.
+/// Calls `function` on each DOM node and returns the values it produced.
+///
+/// Every node is resolved to a remote object, then one call runs the function
+/// for the whole list, so Chrome answers one call per node and one reply
+/// instead of two calls per node.
 async fn call_on_nodes(
     client: &CdpClient,
     session_id: &str,
     nodes: &[(usize, i64)],
     function: &str,
 ) -> Vec<(usize, Value)> {
-    let calls = nodes.iter().map(|&(idx, bid)| async move {
-        let node = client
+    if nodes.is_empty() {
+        return Vec::new();
+    }
+    let resolved = futures_util::future::join_all(nodes.iter().map(|&(_, bid)| async move {
+        client
             .send_command(
                 "DOM.resolveNode",
                 Some(serde_json::json!({ "backendNodeId": bid })),
                 Some(session_id),
             )
             .await
-            .ok()?;
-        let result = client
-            .send_command(
-                "Runtime.callFunctionOn",
-                Some(serde_json::json!({
-                    "objectId": node["object"]["objectId"],
-                    "functionDeclaration": function,
-                    "returnByValue": true,
-                })),
-                Some(session_id),
-            )
-            .await
-            .ok()?;
-        let value = result.get("result")?.get("value")?.clone();
-        (!value.is_null() && value.as_str() != Some("")).then_some((idx, value))
+            .ok()
+            .and_then(|node| node["object"]["objectId"].as_str().map(str::to_string))
+    }))
+    .await;
+    let targets: Vec<(usize, String)> = nodes
+        .iter()
+        .zip(resolved)
+        .filter_map(|(&(idx, _), object_id)| object_id.map(|id| (idx, id)))
+        .collect();
+    if targets.is_empty() {
+        return Vec::new();
+    }
+
+    let batched = format!(
+        "function() {{ const target = {function}; return Array.prototype.map.call(arguments, function(node) {{ try {{ return target.call(node); }} catch (error) {{ return null; }} }}); }}"
+    );
+    let arguments: Vec<Value> = targets
+        .iter()
+        .map(|(_, object_id)| serde_json::json!({ "objectId": object_id }))
+        .collect();
+    let result = client
+        .send_command(
+            "Runtime.callFunctionOn",
+            Some(serde_json::json!({
+                "objectId": targets[0].1,
+                "functionDeclaration": batched,
+                "arguments": arguments,
+                "returnByValue": true,
+            })),
+            Some(session_id),
+        )
+        .await;
+    if let Some(values) = result
+        .ok()
+        .and_then(|reply| reply.get("result")?.get("value")?.as_array().cloned())
+    {
+        if values.len() == targets.len() {
+            return targets
+                .iter()
+                .zip(values)
+                .filter_map(|((idx, _), value)| {
+                    (!value.is_null() && value.as_str() != Some("")).then_some((*idx, value))
+                })
+                .collect();
+        }
+    }
+
+    let calls = targets.iter().map(|(idx, object_id)| {
+        let idx = *idx;
+        let object_id = object_id.clone();
+        async move {
+            let result = client
+                .send_command(
+                    "Runtime.callFunctionOn",
+                    Some(serde_json::json!({
+                        "objectId": object_id,
+                        "functionDeclaration": function,
+                        "returnByValue": true,
+                    })),
+                    Some(session_id),
+                )
+                .await
+                .ok()?;
+            let value = result.get("result")?.get("value")?.clone();
+            (!value.is_null() && value.as_str() != Some("")).then_some((idx, value))
+        }
     });
     futures_util::future::join_all(calls)
         .await
@@ -1905,7 +1961,7 @@ async fn find_cursor_interactive_elements(
 ) -> Result<HashMap<i64, CursorElementInfo>, String> {
     let scanned = scan_cursor_interactive_elements(client, session_id).await;
     let _ = client
-        .send_command(
+        .send_command_no_wait(
             "Runtime.releaseObjectGroup",
             Some(serde_json::json!({ "objectGroup": CURSOR_SCAN_GROUP })),
             Some(session_id),
