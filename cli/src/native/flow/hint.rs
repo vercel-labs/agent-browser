@@ -30,7 +30,7 @@ pub fn attach_availability(
         return;
     }
     *hinted = Some(site);
-    let mut flows = list_flows(Some(&host));
+    let mut flows = hint_flows(Some(&host));
     flows.retain(|f| {
         !saved_here
             .iter()

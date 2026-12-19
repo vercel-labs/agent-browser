@@ -870,14 +870,14 @@ async fn replay_tier(
     }
     if run.is_none() {
         // A replay repeats every recorded command, so it also sends the
-        // writes no kept request covers; each must be approved.
-        for w in flow.replay_only_writes() {
-            if let Err(reason) = browser.write_approved(w) {
-                return fail(Failure::unavailable(format!(
-                    "replaying the recorded commands would also send {} {} ({}): {}",
-                    w.method, w.url, w.id, reason
-                )));
-            }
+        // writes no kept request covers; every one of them must be approved.
+        let replay_only = flow.replay_only_writes();
+        if let Err(reason) = browser.writes_approved(&replay_only) {
+            let listed = listed_writes(&replay_only);
+            return fail(Failure::unavailable(format!(
+                "replaying the recorded commands would also send {}: {}",
+                listed, reason
+            )));
         }
         // A write another tier already sent would go out a second time.
         if let Some(id) = ctx.ledger.first_repeated_by_replay(flow) {
@@ -1604,7 +1604,7 @@ mod tests {
 
         async fn end_capture(&mut self) {}
 
-        fn write_approved(&self, _: &Write) -> Result<(), String> {
+        fn writes_approved(&self, _: &[&Write]) -> Result<(), String> {
             Ok(())
         }
 

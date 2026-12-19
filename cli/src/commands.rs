@@ -2998,10 +2998,10 @@ fn parse_command_inner(
     }
 }
 
-/// Parse `flow <steps|save|run|list>`: save a task captured with `--capture flow`, run it by sending its requests directly, from the page, or by replaying the recorded commands.
+/// Parse `flow <steps|save|run|list|delete|clear>`: save a task captured with `--capture flow`, run it by sending its requests directly, from the page, or by replaying the recorded commands.
 fn parse_flow(rest: &[&str], id: &str, batch_item: bool) -> Result<Value, ParseError> {
-    const VALID: &[&str] = &["steps", "save", "run", "list"];
-    const USAGE: &str = "flow <steps [--json]|save <name> [--from <seq>] [--to <seq>] [--param k=v]... [--output <id>] [--description <text>]|run <name> [--param k=v]... [--origin <host>] [--allow-write <all|id,...>]|list [--origin <host>]>";
+    const VALID: &[&str] = &["steps", "save", "run", "list", "delete", "clear"];
+    const USAGE: &str = "flow <steps [--json]|save <name> [--from <seq>] [--to <seq>] [--param k=v]... [--output <id>] [--description <text>]|run <name> [--param k=v]... [--origin <host>] [--allow-write <all|id,...>]|list [--origin <host>]|delete <name> [--origin <host>]|clear [--origin <host>] [--auto]>";
 
     fn params(args: &[&str], usage: &'static str) -> Result<Value, ParseError> {
         let mut out = serde_json::Map::new();
@@ -3214,6 +3214,110 @@ fn parse_flow(rest: &[&str], id: &str, batch_item: bool) -> Result<Value, ParseE
                 }
             }
             let mut cmd = json!({ "id": id, "action": "flow_list" });
+            if let Some(origin) = origin {
+                cmd["origin"] = json!(origin);
+            }
+            Ok(cmd)
+        }
+        Some("delete") => {
+            const USAGE: &str = "flow delete <name> [--origin <host>]";
+            const FLAGS: &[FlagSpec] = &[FlagSpec {
+                name: "--origin",
+                aliases: &[],
+                takes_value: true,
+            }];
+            let name = rest.get(1).filter(|a| !a.starts_with('-')).ok_or_else(|| {
+                ParseError::MissingArguments {
+                    context: "flow delete".to_string(),
+                    usage: USAGE,
+                }
+            })?;
+            let mut origin = None;
+            let mut scanner = ArgScanner::new(
+                &rest[2..],
+                FLAGS,
+                "flow delete",
+                USAGE,
+                batch_item,
+                DashPolicy::Reject,
+            );
+            while let Some(arg) = scanner.next()? {
+                match arg {
+                    ScannedArg::ValueFlag {
+                        name: "--origin",
+                        value,
+                    } => {
+                        if origin.is_none() {
+                            origin = Some(value);
+                        }
+                    }
+                    ScannedArg::Data(_) => {
+                        return Err(ParseError::InvalidValue {
+                            message: "flow delete takes one flow name".to_string(),
+                            usage: USAGE,
+                        })
+                    }
+                    ScannedArg::BoolFlag(name) | ScannedArg::ValueFlag { name, .. } => {
+                        unreachable!("flow delete flag {name} has no handler")
+                    }
+                }
+            }
+            let mut cmd = json!({ "id": id, "action": "flow_delete", "name": name });
+            if let Some(origin) = origin {
+                cmd["origin"] = json!(origin);
+            }
+            Ok(cmd)
+        }
+        Some("clear") => {
+            const USAGE: &str = "flow clear [--origin <host>] [--auto]";
+            const FLAGS: &[FlagSpec] = &[
+                FlagSpec {
+                    name: "--auto",
+                    aliases: &[],
+                    takes_value: false,
+                },
+                FlagSpec {
+                    name: "--origin",
+                    aliases: &[],
+                    takes_value: true,
+                },
+            ];
+            let mut origin = None;
+            let mut auto = false;
+            let mut scanner = ArgScanner::new(
+                &rest[1..],
+                FLAGS,
+                "flow clear",
+                USAGE,
+                batch_item,
+                DashPolicy::Reject,
+            );
+            while let Some(arg) = scanner.next()? {
+                match arg {
+                    ScannedArg::BoolFlag("--auto") => auto = true,
+                    ScannedArg::ValueFlag {
+                        name: "--origin",
+                        value,
+                    } => {
+                        if origin.is_none() {
+                            origin = Some(value);
+                        }
+                    }
+                    ScannedArg::Data(_) => {
+                        return Err(ParseError::InvalidValue {
+                            message: "flow clear takes no positional arguments; use --origin <host> or --auto, or `flow delete <name>`".to_string(),
+                            usage: USAGE,
+                        })
+                    }
+                    ScannedArg::BoolFlag(name) | ScannedArg::ValueFlag { name, .. } => {
+                        unreachable!("flow clear flag {name} has no handler")
+                    }
+                }
+            }
+            let mut cmd = json!({ "id": id, "action": "flow_clear" });
+            if auto {
+                cmd["auto"] = json!(true);
+            }
             if let Some(origin) = origin {
                 cmd["origin"] = json!(origin);
             }
@@ -6092,6 +6196,45 @@ mod tests {
             parse_flow(&["steps"], "1", false).unwrap()["action"],
             "flow_steps"
         );
+    }
+
+    #[test]
+    fn flow_delete_takes_one_name_and_flow_clear_takes_origin_and_auto() {
+        let cmd = parse_flow(&["delete", "cart"], "1", false).unwrap();
+        assert_eq!(cmd["action"], "flow_delete");
+        assert_eq!(cmd["name"], "cart");
+        assert!(cmd.get("origin").is_none());
+        let cmd = parse_flow(&["delete", "cart", "--origin", "a.test"], "1", false).unwrap();
+        assert_eq!(cmd["origin"], "a.test");
+        // A name is required and an unknown flag is refused.
+        assert!(parse_flow(&["delete"], "1", false).is_err());
+        assert!(parse_flow(&["delete", "--origin", "a.test"], "1", false).is_err());
+        assert!(parse_flow(&["delete", "cart", "--auto"], "1", false).is_err());
+
+        let cmd = parse_flow(&["clear"], "1", false).unwrap();
+        assert_eq!(cmd["action"], "flow_clear");
+        assert!(cmd.get("auto").is_none());
+        let cmd = parse_flow(&["clear", "--auto", "--origin", "a.test"], "1", false).unwrap();
+        assert_eq!(cmd["auto"], true);
+        assert_eq!(cmd["origin"], "a.test");
+        assert!(parse_flow(&["clear", "--auto"], "1", false)
+            .unwrap()
+            .get("auto")
+            .is_some());
+        // Neither subcommand takes a stray positional.
+        match parse_flow(&["clear", "cart"], "1", false).unwrap_err() {
+            ParseError::InvalidValue { message, .. } => assert!(
+                message.contains("takes no positional arguments"),
+                "{message}"
+            ),
+            other => panic!("flow clear cart parsed as {other:?}"),
+        }
+        match parse_flow(&["delete", "a", "b"], "1", false).unwrap_err() {
+            ParseError::InvalidValue { message, .. } => {
+                assert!(message.contains("takes one flow name"), "{message}")
+            }
+            other => panic!("flow delete a b parsed as {other:?}"),
+        }
     }
 
     #[test]

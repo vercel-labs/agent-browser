@@ -374,6 +374,8 @@ mod tests {
         "emulatemedia",
         "errors",
         "find",
+        "flow_clear",
+        "flow_delete",
         "flow_list",
         "flow_run",
         "flow_save",

@@ -162,6 +162,8 @@ const TOOL_FLOW_STEPS: &str = "agent_browser_flow_steps";
 const TOOL_FLOW_SAVE: &str = "agent_browser_flow_save";
 const TOOL_FLOW_RUN: &str = "agent_browser_flow_run";
 const TOOL_FLOW_LIST: &str = "agent_browser_flow_list";
+const TOOL_FLOW_DELETE: &str = "agent_browser_flow_delete";
+const TOOL_FLOW_CLEAR: &str = "agent_browser_flow_clear";
 const TOOL_WEBMCP_INVOKE: &str = "agent_browser_webmcp_invoke";
 const TOOL_WEBMCP_RESULT: &str = "agent_browser_webmcp_result";
 const TOOL_WEBMCP_CANCEL: &str = "agent_browser_webmcp_cancel";
@@ -351,6 +353,8 @@ const CORE_PROFILE_TOOLS: &[&str] = &[
     TOOL_FLOW_RUN,
     TOOL_FLOW_STEPS,
     TOOL_FLOW_SAVE,
+    TOOL_FLOW_DELETE,
+    TOOL_FLOW_CLEAR,
     TOOL_READ,
     TOOL_SNAPSHOT,
     TOOL_BACK,
@@ -917,6 +921,26 @@ fn tools() -> Vec<Value> {
                 "timeout": { "type": "integer", "minimum": 1, "description": "Milliseconds to wait for requests the last step started that have no response yet." }
             }),
             &["name"],
+        ),
+        tool(
+            TOOL_FLOW_DELETE,
+            "Delete saved flow",
+            "Experimental. Delete one task saved with flow save. Fails when the same name is saved for more than one site until you pass origin.",
+            json!({
+                "name": { "type": "string" },
+                "origin": { "type": "string", "description": "The host of the site whose flow to delete." }
+            }),
+            &["name"],
+        ),
+        tool(
+            TOOL_FLOW_CLEAR,
+            "Clear saved flows",
+            "Experimental. Delete every saved flow, or only the auto-recorded ones with auto, for one site or for every site. Flows saved by hand are kept when auto is set.",
+            json!({
+                "origin": { "type": "string", "description": "Only flows for this host's site." },
+                "auto": { "type": "boolean", "description": "Delete only flows agent-browser recorded itself. Manual flows are kept." }
+            }),
+            &[],
         ),
         tool(
             TOOL_WEBMCP_LIST,
@@ -2746,6 +2770,8 @@ fn call_tool(params: Option<&Value>, config: &McpConfig) -> Result<Value, Protoc
         TOOL_FLOW_RUN => call_cli_tool(arguments, flow_args(arguments, "run")?, None),
         TOOL_FLOW_STEPS => call_cli_tool(arguments, flow_args(arguments, "steps")?, None),
         TOOL_FLOW_SAVE => call_cli_tool(arguments, flow_args(arguments, "save")?, None),
+        TOOL_FLOW_DELETE => call_cli_tool(arguments, flow_args(arguments, "delete")?, None),
+        TOOL_FLOW_CLEAR => call_cli_tool(arguments, flow_args(arguments, "clear")?, None),
         TOOL_WEBMCP_INVOKE => call_webmcp_invoke(arguments),
         TOOL_WEBMCP_RESULT => call_webmcp_result(arguments),
         TOOL_WEBMCP_CANCEL => call_one_string(arguments, "webmcp cancel", "invocationId"),
@@ -3489,8 +3515,11 @@ fn call_open(arguments: &Value) -> Result<Value, ProtocolError> {
 
 fn flow_args(arguments: &Value, sub: &str) -> Result<Vec<String>, ProtocolError> {
     let mut args = vec!["flow".to_string(), sub.to_string()];
-    if matches!(sub, "run" | "save") {
+    if matches!(sub, "run" | "save" | "delete") {
         args.push(required_string(arguments, "name")?);
+    }
+    if sub == "clear" && arguments.get("auto").and_then(Value::as_bool) == Some(true) {
+        args.push("--auto".to_string());
     }
     let pairs = |key: &str, flag: &str, args: &mut Vec<String>| -> Result<(), ProtocolError> {
         if let Some(map) = arguments.get(key) {
@@ -5443,9 +5472,15 @@ fn tool_text(
                     text.push_str(&rendered);
                 }
             }
-            for context in contexts.into_iter().chain(flow_hint) {
+            for context in contexts {
                 text.push_str("\n\n");
                 text.push_str(&context);
+            }
+            // The hint quotes saved flow names, descriptions and recorded URLs,
+            // so it is guarded like page text when boundaries are on.
+            if let Some(hint) = flow_hint {
+                text.push_str("\n\n");
+                text.push_str(&guard_page_text(&hint, &primary, opts, &nonce));
             }
             text
         }
@@ -6661,6 +6696,8 @@ mod tests {
         let cases = [
             (TOOL_FLOW_RUN, "run", "flow_run"),
             (TOOL_FLOW_SAVE, "save", "flow_save"),
+            (TOOL_FLOW_DELETE, "delete", "flow_delete"),
+            (TOOL_FLOW_CLEAR, "clear", "flow_clear"),
         ];
         for (tool_name, sub, action) in cases {
             let tool = tools()
@@ -6679,6 +6716,7 @@ mod tests {
                 }
                 let value = match (key.as_str(), prop["type"].as_str()) {
                     ("allowWrite", _) => json!("all"),
+                    (_, Some("boolean")) => json!(true),
                     (_, Some("integer")) => json!(7),
                     (_, Some("object")) => json!({ "k": "v" }),
                     _ => json!("x"),
@@ -9042,6 +9080,19 @@ mod tests {
             ]
         );
         assert!(flow_args(&json!({}), "save").is_err());
+        assert_eq!(
+            flow_args(&json!({ "name": "cart", "origin": "a.test" }), "delete").unwrap(),
+            vec!["flow", "delete", "cart", "--origin", "a.test"]
+        );
+        assert!(flow_args(&json!({}), "delete").is_err());
+        assert_eq!(
+            flow_args(&json!({ "auto": true, "origin": "a.test" }), "clear").unwrap(),
+            vec!["flow", "clear", "--auto", "--origin", "a.test"]
+        );
+        assert_eq!(
+            flow_args(&json!({ "auto": false }), "clear").unwrap(),
+            vec!["flow", "clear"]
+        );
         let names: Vec<String> = tools()
             .iter()
             .filter_map(|t| t["name"].as_str().map(String::from))
@@ -9604,6 +9655,31 @@ mod tests {
         assert_eq!(skills_get["annotations"]["openWorldHint"], false);
         assert_eq!(webmcp_list["annotations"]["readOnlyHint"], true);
         assert_eq!(webmcp_invoke["annotations"]["readOnlyHint"], false);
+    }
+
+    /// Deleting saved flows changes files on disk, so a host must not treat
+    /// the two tools as read-only.
+    #[test]
+    fn flow_delete_and_clear_are_not_read_only() {
+        let tools = tools();
+        for name in [TOOL_FLOW_DELETE, TOOL_FLOW_CLEAR] {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"].as_str() == Some(name))
+                .unwrap_or_else(|| panic!("{name} is missing"));
+            assert_ne!(
+                tool["annotations"]["readOnlyHint"], true,
+                "{name} must not be read-only: {tool}"
+            );
+        }
+        // The listing tools stay read-only.
+        for name in [TOOL_FLOW_LIST, TOOL_FLOW_STEPS] {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"].as_str() == Some(name))
+                .unwrap();
+            assert_eq!(tool["annotations"]["readOnlyHint"], true, "{name}");
+        }
     }
 
     #[test]
