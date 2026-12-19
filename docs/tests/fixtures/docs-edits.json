@@ -620,6 +620,30 @@
       {
         "from": "Also available as the AGENT_BROWSER_WEBGPU environment variable or \"webgpu\": true in agent-browser.json.",
         "to": "Also available as the AGENT_BROWSER_WEBGPU environment variable, or as \"webgpu\": true in ~/.agent-browser/config.json or a file loaded with --config."
+      },
+      {
+        "from": "    <tr><td>Windows</td><td>works (hardware D3D)</td><td>headless captures black — use <code>--headed</code> on a logged-in desktop</td></tr>",
+        "to": "    <tr><td>Windows</td><td>works (hardware D3D)</td><td>works headless in a logged-in interactive desktop session; captures black in Session 0 (SSH, services, non-interactive runners) — use <code>--headed</code> there</td></tr>"
+      },
+      {
+        "from": "headless captures black — use --headed on a logged-in desktop",
+        "to": "works headless in a logged-in interactive desktop session; captures black in Session 0 (SSH, services, non-interactive runners) — use --headed there"
+      },
+      {
+        "from": "The Windows/Linux screenshot gap is an upstream headless-Chrome limitation: WebGPU canvas *presentation* never reaches the headless compositor even though rendering works (verifiable by pixel readback). No flag combination is known to fix it.",
+        "to": "On Linux, and on Windows in Session 0, the screenshot gap is an upstream headless-Chrome limitation: WebGPU canvas *presentation* never reaches the headless compositor even though rendering works (verifiable by pixel readback). No flag combination is known to fix it. A logged-in interactive Windows desktop session does not have this gap: headless screenshots capture the canvas there."
+      },
+      {
+        "from": "The Windows/Linux screenshot gap is an upstream headless-Chrome limitation: WebGPU canvas presentation never reaches the headless compositor even though rendering works (verifiable by pixel readback). No flag combination is known to fix it.",
+        "to": "On Linux, and on Windows in Session 0, the screenshot gap is an upstream headless-Chrome limitation: WebGPU canvas presentation never reaches the headless compositor even though rendering works (verifiable by pixel readback). No flag combination is known to fix it. A logged-in interactive Windows desktop session does not have this gap: headless screenshots capture the canvas there."
+      },
+      {
+        "from": "On Windows, the headed session must run in a logged-in desktop session — launching from an ssh/service context is not enough (schedule the launch on the interactive desktop with `schtasks /IT`, then drive the session from anywhere).",
+        "to": "On Windows, headless capture works in a logged-in interactive desktop session. From an ssh/service (Session 0) context it captures black, so schedule the launch on the interactive desktop with `schtasks /IT`, then drive the session from anywhere; `--headed` is only needed when you cannot get an interactive session."
+      },
+      {
+        "from": "On Windows, the headed session must run in a logged-in desktop session — launching from an ssh/service context is not enough (schedule the launch on the interactive desktop with schtasks /IT, then drive the session from anywhere).",
+        "to": "On Windows, headless capture works in a logged-in interactive desktop session. From an ssh/service (Session 0) context it captures black, so schedule the launch on the interactive desktop with schtasks /IT, then drive the session from anywhere; --headed is only needed when you cannot get an interactive session."
       }
     ],
     "/engines/lightpanda": [
