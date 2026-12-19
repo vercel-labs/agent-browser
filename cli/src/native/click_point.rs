@@ -185,8 +185,16 @@ pub async fn place_label_in_dispatch_viewport(
     let (origin_x, origin_y) = viewport_origin(client, dispatch_session).await?;
     let mut refusal = None;
     for point in points.drain(..) {
-        let receiver =
-            hit_test(client, dispatch_session, point, origin_x, origin_y, target).await?;
+        let receiver = hit_test(
+            client,
+            dispatch_session,
+            &root_frame,
+            point,
+            origin_x,
+            origin_y,
+            target,
+        )
+        .await?;
         match confirm_receiver(
             client,
             dispatch_session,
@@ -236,7 +244,16 @@ async fn place_in_dispatch_viewport_with_relation(
     )
     .await?;
     let (origin_x, origin_y) = viewport_origin(client, dispatch_session).await?;
-    let receiver = hit_test(client, dispatch_session, point, origin_x, origin_y, target).await?;
+    let receiver = hit_test(
+        client,
+        dispatch_session,
+        &root_frame,
+        point,
+        origin_x,
+        origin_y,
+        target,
+    )
+    .await?;
     let through_label = confirm_receiver(
         client,
         dispatch_session,
@@ -447,9 +464,14 @@ async fn viewport_origin(client: &CdpClient, session: &str) -> Result<(f64, f64)
     Ok((x, y))
 }
 
+/// The node and frame the browser says would receive a press at `point`.
+/// A browser that does not implement `DOM.getNodeForLocation` (Lightpanda) is
+/// asked through the page's own hit test instead; any other failure refuses
+/// the press.
 async fn hit_test(
     client: &CdpClient,
     session: &str,
+    root_frame: &str,
     point: ClickPoint,
     origin_x: f64,
     origin_y: f64,
@@ -461,7 +483,7 @@ async fn hit_test(
             point.x, point.y, target, detail
         )
     };
-    let hit = client
+    let hit = match client
         .send_command(
             "DOM.getNodeForLocation",
             Some(serde_json::json!({
@@ -473,7 +495,15 @@ async fn hit_test(
             Some(session),
         )
         .await
-        .map_err(|error| refusal(&error.to_string()))?;
+    {
+        Ok(hit) => hit,
+        Err(error) if is_missing_node_for_location(&error) => {
+            return page_hit_test(client, session, root_frame, point)
+                .await
+                .map_err(|detail| refusal(&detail));
+        }
+        Err(error) => return Err(refusal(&error)),
+    };
     let frame_id = hit
         .get("frameId")
         .and_then(Value::as_str)
@@ -485,6 +515,71 @@ async fn hit_test(
     Ok(Receiver {
         backend_node_id,
         frame_id: frame_id.to_string(),
+    })
+}
+
+/// Whether `DOM.getNodeForLocation` failed because the browser does not
+/// implement it, as opposed to failing for this point. Only the whole error
+/// that `send_command` returns for an unknown method matches.
+fn is_missing_node_for_location(error: &str) -> bool {
+    matches!(
+        error.strip_prefix("CDP error (DOM.getNodeForLocation): "),
+        Some("'DOM.getNodeForLocation' wasn't found" | "Method not found")
+    )
+}
+
+/// The receiver of a press at `point`, named by `document.elementFromPoint`
+/// in an isolated world of the session's root frame, so page script cannot
+/// redefine it. It takes the same viewport coordinates as the press. It cannot
+/// see into a child frame: a point over a frame names the frame's owner in the
+/// root frame, so a ref inside a child frame is refused, never pressed
+/// unconfirmed.
+async fn page_hit_test(
+    client: &CdpClient,
+    session: &str,
+    root_frame: &str,
+    point: ClickPoint,
+) -> Result<Receiver, String> {
+    let context_id = isolated_context(client, session, root_frame).await?;
+    let hit = client
+        .send_command(
+            "Runtime.evaluate",
+            Some(serde_json::json!({
+                "expression": format!("document.elementFromPoint({}, {})", point.x, point.y),
+                "contextId": context_id,
+                "returnByValue": false,
+            })),
+            Some(session),
+        )
+        .await?;
+    let Some(object_id) = hit
+        .pointer("/result/objectId")
+        .and_then(Value::as_str)
+        .map(String::from)
+    else {
+        return Err("the page names no element at that point".to_string());
+    };
+    let described = client
+        .send_command(
+            "DOM.describeNode",
+            Some(serde_json::json!({ "objectId": object_id, "depth": 0 })),
+            Some(session),
+        )
+        .await;
+    let _ = client
+        .send_command(
+            "Runtime.releaseObject",
+            Some(serde_json::json!({ "objectId": object_id })),
+            Some(session),
+        )
+        .await;
+    let backend_node_id = described?
+        .pointer("/node/backendNodeId")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "the page named no node".to_string())?;
+    Ok(Receiver {
+        backend_node_id,
+        frame_id: root_frame.to_string(),
     })
 }
 
@@ -913,5 +1008,126 @@ mod tests {
             ]
         );
         assert!(ordered_quad_centers(std::iter::empty()).is_empty());
+    }
+
+    #[test]
+    fn missing_node_for_location_matches_only_an_unknown_method() {
+        assert!(is_missing_node_for_location(
+            "CDP error (DOM.getNodeForLocation): 'DOM.getNodeForLocation' wasn't found"
+        ));
+        assert!(is_missing_node_for_location(
+            "CDP error (DOM.getNodeForLocation): Method not found"
+        ));
+        for error in [
+            "CDP error (DOM.getNodeForLocation): No node found at given location",
+            "CDP command timed out: DOM.getNodeForLocation",
+            "CDP error (DOM.getNodeForLocation): Target closed: CDP session S1 detached",
+            "CDP error (DOM.getContentQuads): 'DOM.getNodeForLocation' wasn't found",
+            "'DOM.getNodeForLocation' wasn't found",
+        ] {
+            assert!(!is_missing_node_for_location(error), "{error}");
+        }
+    }
+
+    /// A CDP endpoint shaped like Lightpanda for a click on node 42 in the root
+    /// frame. `node_for_location` answers `DOM.getNodeForLocation`, and
+    /// `page_hit` is the node `document.elementFromPoint` names. The relation
+    /// script accepts nothing, so only a hit on node 42 itself passes.
+    async fn hit_test_server(
+        node_for_location: Value,
+        page_hit: i64,
+    ) -> (crate::native::test_wire::MockServer, CdpClient) {
+        use serde_json::json;
+        let server = crate::native::test_wire::spawn_ws(move |message: Value| {
+            let id = message.get("id").cloned()?;
+            let method = message["method"].as_str().unwrap_or_default();
+            let reply = match method {
+                "DOM.getNodeForLocation" => {
+                    let mut reply = node_for_location.clone();
+                    reply["id"] = id;
+                    return Some(reply);
+                }
+                "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "FRAME-ROOT" } } }),
+                "DOM.getContentQuads" => json!({ "quads": [[0, 20, 38, 20, 38, 40, 0, 40]] }),
+                "Page.getLayoutMetrics" => json!({ "visualViewport": { "pageX": 0, "pageY": 0 } }),
+                "Page.createIsolatedWorld" => json!({ "executionContextId": 7 }),
+                "Runtime.evaluate" => json!({ "result": { "type": "object", "objectId": "HIT" } }),
+                "DOM.describeNode" => {
+                    json!({ "node": { "backendNodeId": page_hit, "localName": "div" } })
+                }
+                "DOM.resolveNode" => json!({ "object": { "type": "object", "objectId": "NODE" } }),
+                "Runtime.callFunctionOn" => json!({ "result": { "type": "string", "value": "" } }),
+                _ => json!({}),
+            };
+            Some(json!({ "id": id, "result": reply }))
+        })
+        .await;
+        let client = CdpClient::connect(&format!(
+            "ws://127.0.0.1:{}/devtools/browser/mock",
+            server.port
+        ))
+        .await
+        .unwrap();
+        (server, client)
+    }
+
+    fn sent(server: &crate::native::test_wire::MockServer, method: &str) -> Vec<Value> {
+        server
+            .messages()
+            .into_iter()
+            .filter(|message| message["method"] == method)
+            .collect()
+    }
+
+    fn missing_method() -> Value {
+        serde_json::json!({
+            "error": { "code": -32601, "message": "'DOM.getNodeForLocation' wasn't found" }
+        })
+    }
+
+    #[tokio::test]
+    async fn a_browser_without_node_for_location_confirms_the_press_in_the_page() {
+        let (server, client) = hit_test_server(missing_method(), 42).await;
+        let mut point = ClickPoint { x: 1.0, y: 1.0 };
+        let through_label = place_in_dispatch_viewport(&client, "S1", None, 42, &mut point, "@e1")
+            .await
+            .expect("the page's own hit test names the ref");
+        assert!(!through_label);
+        assert_eq!(point, ClickPoint { x: 19.0, y: 30.0 });
+        let evaluated = sent(&server, "Runtime.evaluate");
+        assert_eq!(evaluated.len(), 1, "{evaluated:?}");
+        assert_eq!(
+            evaluated[0]["params"]["expression"],
+            "document.elementFromPoint(19, 30)"
+        );
+        assert_eq!(evaluated[0]["params"]["contextId"], 7);
+        assert_eq!(sent(&server, "Runtime.releaseObject").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_browser_without_node_for_location_still_refuses_a_covered_press() {
+        let (_server, client) = hit_test_server(missing_method(), 9).await;
+        let mut point = ClickPoint { x: 1.0, y: 1.0 };
+        let error = place_in_dispatch_viewport(&client, "S1", None, 42, &mut point, "@e1")
+            .await
+            .expect_err("a press the page hit test names another node for is refused");
+        assert!(error.contains("is covered by <div>"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_node_for_location_refuses_the_press_without_a_page_hit_test() {
+        let failure = serde_json::json!({
+            "error": { "code": -32000, "message": "No node found at given location" }
+        });
+        let (server, client) = hit_test_server(failure, 42).await;
+        let mut point = ClickPoint { x: 1.0, y: 1.0 };
+        let error = place_in_dispatch_viewport(&client, "S1", None, 42, &mut point, "@e1")
+            .await
+            .expect_err("a hit test that fails for this point refuses the press");
+        assert!(
+            error.starts_with("Cannot confirm which element would receive a click at (19, 30)"),
+            "{error}"
+        );
+        assert!(sent(&server, "Runtime.evaluate").is_empty());
     }
 }
