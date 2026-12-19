@@ -1121,15 +1121,16 @@ async fn placed_node_click_point(
     require_actionable: bool,
     relation: Relation,
 ) -> Result<Option<PlacedClickPoint>, String> {
-    let relation = match relation {
-        Relation::Element
-            if require_actionable
-                && is_native_check_control(client, session_id, object_id).await =>
-        {
-            Relation::FormControl
+    let mut relation = relation;
+    if require_actionable && matches!(relation, Relation::Element) {
+        match click_control(client, session_id, object_id, true).await {
+            ClickControl::NativeCheck => relation = Relation::FormControl,
+            ClickControl::Combobox(control) => {
+                return combobox_point(client, session_id, frame_id, &control, target).await;
+            }
+            ClickControl::Ordinary => {}
         }
-        relation => relation,
-    };
+    }
     let mut point =
         match node_click_point(client, session_id, object_id, target, require_actionable).await {
             Ok(Some(point)) => point,
@@ -1189,27 +1190,108 @@ async fn placed_node_click_point(
     }
 }
 
-/// Whether the resolved node is a native checkbox or radio, whose presses only
-/// the strict form relation may accept.
-async fn is_native_check_control(client: &CdpClient, session_id: &str, object_id: &str) -> bool {
-    client
+enum ClickControl {
+    Ordinary,
+    NativeCheck,
+    Combobox(String),
+}
+
+/// Classify inputs in one CDP call. Only a replacement control needs a remote handle.
+async fn click_control(
+    client: &CdpClient,
+    session_id: &str,
+    object_id: &str,
+    actionable: bool,
+) -> ClickControl {
+    let Ok(response) = client
         .send_command(
             "Runtime.callFunctionOn",
             Some(serde_json::json!({
                 "objectId": object_id,
-                "functionDeclaration": NATIVE_CHECK_CONTROL_JS,
-                "returnByValue": true,
-                "awaitPromise": false,
+                "functionDeclaration": CLICK_CONTROL_JS,
+                "arguments": [{"value": actionable}],
+                "returnByValue": false,
             })),
             Some(session_id),
         )
         .await
-        .ok()
-        .and_then(|result| result.pointer("/result/value").and_then(Value::as_bool))
-        .unwrap_or(false)
+    else {
+        return ClickControl::Ordinary;
+    };
+    let result = &response["result"];
+    if result["value"] == true {
+        ClickControl::NativeCheck
+    } else if let Some(id) = result["objectId"]
+        .as_str()
+        .filter(|_| result["subtype"] == "node")
+    {
+        ClickControl::Combobox(id.to_owned())
+    } else {
+        ClickControl::Ordinary
+    }
 }
 
-const NATIVE_CHECK_CONTROL_JS: &str = "function() { return Boolean(this && this.nodeType === 1 && this.localName === 'input' && (this.type === 'checkbox' || this.type === 'radio')); }";
+/// React Select exposes a scaled, shifted input for keyboard focus. Only use
+/// its control when the input has no usable center inside that control.
+const CLICK_CONTROL_JS: &str = r#"function(actionable) {
+    if (this.localName !== 'input') return false;
+    if (this.type === 'checkbox' || this.type === 'radio') return true;
+    if (!actionable || !this.matches('[role="combobox"][inputmode="none"]') || this.matches(':disabled') ||
+        this.closest('[aria-disabled="true"]') || !this.isConnected ||
+        getComputedStyle(this).visibility !== 'visible') return false;
+    let control = this.parentElement;
+    while (control && !Array.from(control.classList).some(c => c.endsWith('-control') || c.endsWith('__control'))) {
+        control = control.parentElement;
+    }
+    if (!control) return false;
+    const box = this.getBoundingClientRect();
+    if (!box.width && !box.height) return false;
+    const rect = control.getBoundingClientRect();
+    const x = box.left + box.width / 2, y = box.top + box.height / 2;
+    if (box.width < 1 || box.height < 1 || x < rect.left || x >= rect.right ||
+        y < rect.top || y >= rect.bottom) return control;
+    return false;
+}"#;
+
+/// Use the same control for geometry and receiver validation, including in frames.
+async fn combobox_point(
+    client: &CdpClient,
+    session_id: &str,
+    frame_id: Option<&str>,
+    control: &str,
+    target: &str,
+) -> Result<Option<PlacedClickPoint>, String> {
+    let result = async {
+        let node = object_backend_node(client, session_id, control).await?;
+        let Some(mut point) = node_click_point(client, session_id, control, target, true).await?
+        else {
+            return Ok(None);
+        };
+        place_with_relation(
+            client,
+            session_id,
+            frame_id,
+            node,
+            &mut point,
+            target,
+            Relation::Element,
+        )
+        .await?;
+        Ok(Some(PlacedClickPoint {
+            point,
+            through_label: false,
+        }))
+    }
+    .await;
+    let _ = client
+        .send_command(
+            "Runtime.releaseObject",
+            Some(serde_json::json!({ "objectId": control })),
+            Some(session_id),
+        )
+        .await;
+    result
+}
 
 /// A zero-area or clipped native checkbox or radio is pressed through its
 /// associated label's geometry, and the browser must still deliver the press to
@@ -2052,7 +2134,14 @@ async fn resolve_by_selector(
         // relation: the page-script blocker check accepts a wrapper that only
         // surrounds the control, which a clipped nonzero-size input would turn
         // into a click on the wrapper.
-        if is_native_check_control(client, session_id, &object_id).await {
+        let control = click_control(client, session_id, &object_id, require_actionable).await;
+        if let ClickControl::Combobox(id) = &control {
+            let placed = combobox_point(client, session_id, None, id, selector)
+                .await?
+                .ok_or_else(|| format!("Element not found: {}", selector))?;
+            return Ok((placed.point.x, placed.point.y));
+        }
+        if matches!(control, ClickControl::NativeCheck) {
             let placed = placed_node_click_point(
                 client,
                 session_id,
