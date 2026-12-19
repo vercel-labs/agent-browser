@@ -309,6 +309,32 @@ impl FormControl for CdpControl<'_> {
         Ok(())
     }
 
+    async fn delete_selection(&mut self) -> Result<(), CallError> {
+        dispatch_single_key_event(self.client, self.page_session, "Backspace", "keyDown", None)
+            .await
+            .map_err(cdp_error)?;
+        dispatch_single_key_event(self.client, self.page_session, "Backspace", "keyUp", None)
+            .await
+            .map_err(cdp_error)?;
+        Ok(())
+    }
+
+    async fn collapse_selection_to_end(&mut self) -> Result<(), CallError> {
+        dispatch_single_key_event(
+            self.client,
+            self.page_session,
+            "ArrowRight",
+            "keyDown",
+            None,
+        )
+        .await
+        .map_err(cdp_error)?;
+        dispatch_single_key_event(self.client, self.page_session, "ArrowRight", "keyUp", None)
+            .await
+            .map_err(cdp_error)?;
+        Ok(())
+    }
+
     async fn type_text(&mut self, text: &str, delay_ms: Option<u64>) -> Result<(), CallError> {
         type_text_into_active_context(self.client, self.page_session, text, delay_ms)
             .await
@@ -1207,7 +1233,39 @@ pub async fn scroll(
 
 pub(crate) const CLEAR_VALUE_JS: &str = r#"function() {
                     this.focus();
-                    this.value = '';
+                    const doc = this.ownerDocument || document;
+                    const isText = this.localName === 'input' || this.localName === 'textarea';
+                    if (!isText && this.isContentEditable) {
+                        const range = doc.createRange();
+                        range.selectNodeContents(this);
+                        const root = this.getRootNode && this.getRootNode();
+                        const sel = (root && root !== doc && typeof root.getSelection === 'function' && root.getSelection())
+                            || (doc.defaultView && doc.defaultView.getSelection && doc.defaultView.getSelection())
+                            || (doc.getSelection && doc.getSelection());
+                        if (sel) {
+                            sel.removeAllRanges();
+                            sel.addRange(range);
+                        }
+                        if (!(doc.execCommand && doc.execCommand('delete'))) {
+                            this.textContent = '';
+                            this.dispatchEvent(new Event('input', { bubbles: true }));
+                        }
+                        this.dispatchEvent(new Event('change', { bubbles: true }));
+                        return;
+                    }
+                    if (isText) {
+                        const proto = this.localName === 'textarea'
+                            ? HTMLTextAreaElement.prototype
+                            : HTMLInputElement.prototype;
+                        const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+                        if (desc && desc.set) {
+                            desc.set.call(this, '');
+                        } else {
+                            this.value = '';
+                        }
+                    } else {
+                        this.value = '';
+                    }
                     this.dispatchEvent(new Event('input', { bubbles: true }));
                     this.dispatchEvent(new Event('change', { bubbles: true }));
                 }"#;
@@ -1217,11 +1275,17 @@ pub(crate) const SELECT_ALL_JS: &str = r#"function() {
                     if (typeof this.select === 'function') {
                         this.select();
                     } else {
-                        const range = document.createRange();
+                        const doc = this.ownerDocument || document;
+                        const range = doc.createRange();
                         range.selectNodeContents(this);
-                        const sel = window.getSelection();
-                        sel.removeAllRanges();
-                        sel.addRange(range);
+                        const root = this.getRootNode && this.getRootNode();
+                        const sel = (root && root !== doc && typeof root.getSelection === 'function' && root.getSelection())
+                            || (doc.defaultView && doc.defaultView.getSelection && doc.defaultView.getSelection())
+                            || (doc.getSelection && doc.getSelection());
+                        if (sel) {
+                            sel.removeAllRanges();
+                            sel.addRange(range);
+                        }
                     }
                 }"#;
 
@@ -2447,5 +2511,15 @@ console.log(JSON.stringify(results));
         assert_eq!(results["rtlSmoothAsync"]["scrolled"], true);
         assert_eq!(results["rtlSmoothAsync"]["x"], -120.0);
         assert_eq!(results["rtlSmoothWindowX"], 0.0);
+    }
+
+    #[test]
+    fn clear_value_js_handles_contenteditable_and_react_prototype_setter() {
+        assert!(CLEAR_VALUE_JS.contains("isContentEditable"));
+        assert!(CLEAR_VALUE_JS.contains("selectNodeContents"));
+        assert!(CLEAR_VALUE_JS.contains("HTMLInputElement.prototype"));
+        assert!(CLEAR_VALUE_JS.contains("HTMLTextAreaElement.prototype"));
+        assert!(CLEAR_VALUE_JS.contains("Object.getOwnPropertyDescriptor"));
+        assert!(SELECT_ALL_JS.contains("ownerDocument"));
     }
 }
