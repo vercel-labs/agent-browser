@@ -1299,6 +1299,16 @@ fn try_launch_chrome_with_seed(
     })
 }
 
+/// Extracts a `ws://` or `wss://` endpoint from a Chrome stderr line containing
+/// `"DevTools listening on ..."`. Handles interleaved prefixes, `\r`, and
+/// ignores empty or non-WebSocket values.
+fn parse_devtools_listening_url(line: &str) -> Option<String> {
+    let idx = line.find(DEVTOOLS_LISTENING_PREFIX)?;
+    let rest = &line[idx + DEVTOOLS_LISTENING_PREFIX.len()..];
+    let url = rest.split_whitespace().next()?;
+    (url.starts_with("ws://") || url.starts_with("wss://")).then(|| url.to_string())
+}
+
 /// Reads Chrome stderr for the life of the process, so a full pipe can never
 /// block Chrome. The DevTools URL goes to `ws_tx` and the last lines stay in
 /// `tail` for launch diagnostics.
@@ -1315,8 +1325,8 @@ fn spawn_chrome_stderr_reader(
         .spawn(move || {
             for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
                 let line = String::from_utf8_lossy(&line);
-                if let Some(url) = line.strip_prefix(DEVTOOLS_LISTENING_PREFIX) {
-                    let _ = ws_tx.send(url.trim().to_string());
+                if let Some(url) = parse_devtools_listening_url(&line) {
+                    let _ = ws_tx.send(url);
                 }
                 let mut tail = tail.lock().unwrap_or_else(|e| e.into_inner());
                 if tail.len() == STDERR_TAIL_LINES {
@@ -1356,8 +1366,10 @@ fn collect_stderr_tail(
 /// Waits for Chrome to publish its DevTools endpoint, bounded by `deadline`.
 ///
 /// The endpoint comes from DevToolsActivePort or from the stderr line the
-/// reader forwards. A silent launch is reported at the deadline instead of
-/// blocking on a pipe, so a wedged Chrome cannot outlast the caller.
+/// reader forwards. Already-delivered endpoints are checked before enforcing
+/// `deadline`, so a URL printed to stderr is never dropped at the boundary.
+/// A silent launch is reported at the deadline instead of blocking on a pipe,
+/// so a wedged Chrome cannot outlast the caller.
 fn wait_for_devtools_endpoint(
     child: &mut Child,
     user_data_dir: &Path,
@@ -1366,15 +1378,12 @@ fn wait_for_devtools_endpoint(
 ) -> Result<String, String> {
     let mut stderr_closed = false;
     loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            return Err("Timeout waiting for the Chrome DevTools endpoint".to_string());
-        }
-
-        match ws_rx.recv_timeout(remaining.min(CHROME_READINESS_POLL)) {
-            Ok(url) => return Ok(url),
-            Err(mpsc::RecvTimeoutError::Disconnected) => stderr_closed = true,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        if !stderr_closed {
+            match ws_rx.try_recv() {
+                Ok(url) => return Ok(url),
+                Err(mpsc::TryRecvError::Disconnected) => stderr_closed = true,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
         }
 
         if let Some((port, ws_path)) = read_devtools_active_port(user_data_dir) {
@@ -1392,8 +1401,20 @@ fn wait_for_devtools_endpoint(
             ));
         }
 
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("Timeout waiting for the Chrome DevTools endpoint".to_string());
+        }
+
+        let wait = remaining.min(CHROME_READINESS_POLL);
         if stderr_closed {
-            std::thread::sleep(remaining.min(CHROME_READINESS_POLL));
+            std::thread::sleep(wait);
+        } else {
+            match ws_rx.recv_timeout(wait) {
+                Ok(url) => return Ok(url),
+                Err(mpsc::RecvTimeoutError::Disconnected) => stderr_closed = true,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
         }
     }
 }
@@ -2830,6 +2851,150 @@ exec sleep 60
             "stderr flood blocked the launch, took {elapsed:?}"
         );
         drop(chrome);
+    }
+
+    #[test]
+    fn test_parse_devtools_listening_url() {
+        assert_eq!(
+            parse_devtools_listening_url(
+                "DevTools listening on ws://127.0.0.1:41234/devtools/browser/abc\r"
+            ),
+            Some("ws://127.0.0.1:41234/devtools/browser/abc".to_string())
+        );
+        assert_eq!(
+            parse_devtools_listening_url(
+                "  DevTools listening on wss://127.0.0.1:41234/devtools/browser/tls  "
+            ),
+            Some("wss://127.0.0.1:41234/devtools/browser/tls".to_string())
+        );
+        assert_eq!(
+            parse_devtools_listening_url(
+                "snap warningDevTools listening on ws://[::1]:9222/devtools/browser/v6 trailing"
+            ),
+            Some("ws://[::1]:9222/devtools/browser/v6".to_string())
+        );
+        assert_eq!(parse_devtools_listening_url("DevTools listening on "), None);
+        assert_eq!(
+            parse_devtools_listening_url("DevTools listening on http://127.0.0.1:9222"),
+            None
+        );
+        assert_eq!(parse_devtools_listening_url("unrelated stderr line"), None);
+    }
+
+    /// Simulates snap Chromium (private /tmp): Chrome never writes
+    /// DevToolsActivePort to the host user-data-dir and only prints
+    /// "DevTools listening on ws://..." to stderr. Launch must pick up the
+    /// endpoint promptly instead of waiting out the full timeout (#2673).
+    #[cfg(unix)]
+    #[test]
+    fn test_stderr_only_endpoint_without_active_port_succeeds_promptly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let executable = fixture.path().join("chrome");
+        std::fs::write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+printf '[snap] confinement notice\n' >&2
+printf 'DevTools listening on ws://127.0.0.1:43210/devtools/browser/snap-only\n' >&2
+exec sleep 60
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let options = LaunchOptions {
+            headless: true,
+            executable_path: Some(executable.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        let start = std::time::Instant::now();
+        let chrome =
+            launch_chrome(&options, std::time::Instant::now() + CHROME_STARTUP_BUDGET).unwrap();
+        let elapsed = start.elapsed();
+
+        assert_eq!(
+            chrome.ws_url,
+            "ws://127.0.0.1:43210/devtools/browser/snap-only"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "stderr-only launch should not wait for DevToolsActivePort timeout, took {elapsed:?}"
+        );
+        drop(chrome);
+    }
+
+    /// An endpoint already forwarded from stderr must be returned even if
+    /// `deadline` has already been reached before the poll checks the channel.
+    #[cfg(unix)]
+    #[test]
+    fn test_wait_for_devtools_endpoint_reads_ready_stderr_url_at_expired_deadline() {
+        let user_data_dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exec sleep 60"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let (ws_tx, ws_rx) = mpsc::channel();
+        ws_tx
+            .send("ws://127.0.0.1:9222/devtools/browser/ready".to_string())
+            .unwrap();
+
+        let expired = std::time::Instant::now() - Duration::from_secs(1);
+        let result = wait_for_devtools_endpoint(&mut child, user_data_dir.path(), &ws_rx, expired);
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert_eq!(
+            result.unwrap(),
+            "ws://127.0.0.1:9222/devtools/browser/ready"
+        );
+    }
+
+    /// When Chrome exits early without publishing an endpoint, launch must fail
+    /// promptly and surface both the exit code and stderr diagnostics.
+    #[cfg(unix)]
+    #[test]
+    fn test_early_chrome_exit_reports_exit_code_and_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let executable = fixture.path().join("chrome");
+        std::fs::write(
+            &executable,
+            r#"#!/bin/sh
+printf 'FATAL: Failed to move to new namespace: permission denied\n' >&2
+exit 42
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let options = LaunchOptions {
+            headless: true,
+            ..Default::default()
+        };
+
+        let start = std::time::Instant::now();
+        let error = try_launch_chrome(&executable, &options, Duration::from_secs(10))
+            .err()
+            .expect("early exit must fail launch");
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "early exit should not wait for timeout, took {elapsed:?}"
+        );
+        assert!(
+            error.contains("exit code: 42"),
+            "missing exit code: {error}"
+        );
+        assert!(
+            error.contains("Failed to move to new namespace"),
+            "missing stderr diagnostic: {error}"
+        );
     }
 
     fn prepared_nss_home() -> PreparedNssHome {
