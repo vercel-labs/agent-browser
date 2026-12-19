@@ -1727,7 +1727,7 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_STATE_LOAD,
             "State load",
-            "Load cookies and storage state. Origins whose page does not stay on the saved origin are skipped and listed in skippedOrigins.",
+            "Load cookies and storage state. The response lists skipped origins in skippedOrigins and gives their reasons in storageFailures.",
             json!({ "path": { "type": "string" } }),
             &["path"],
         ),
@@ -1956,7 +1956,7 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_SESSION_INFO,
             "Session info",
-            "Show session, daemon, launch, and restore diagnostics.",
+            "Show session, daemon, launch, and restore diagnostics, including skipped storage origins and reasons.",
             json!({}),
             &[],
         ),
@@ -6015,6 +6015,30 @@ fn response_text(value: &Value) -> Option<String> {
             if data.get("flows").is_some() && data.get("url").is_none() {
                 return crate::output::format_flow_text(Some("flow_list"), data);
             }
+            if let Some(failures) = data
+                .get("storageFailures")
+                .and_then(|v| v.as_array())
+                .filter(|v| !v.is_empty())
+            {
+                let details: Vec<String> = failures
+                    .iter()
+                    .filter_map(|failure| {
+                        let origin = failure.get("origin").and_then(Value::as_str)?;
+                        let reason = failure
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("storage was not restored");
+                        Some(format!("{origin}: {reason}"))
+                    })
+                    .collect();
+                return Some(format!(
+                    "{}\nSkipped storage for origins: {}",
+                    data.get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default(),
+                    details.join("; ")
+                ));
+            }
             if let Some(skipped) = data
                 .get("skippedOrigins")
                 .and_then(|v| v.as_array())
@@ -7578,19 +7602,37 @@ mod tests {
     }
 
     #[test]
-    fn response_text_reports_skipped_state_origins() {
-        let text = response_text(&json!({
+    fn tool_text_preserves_restore_warnings_for_launch_and_state_load() {
+        let warning = "Skipped storage for http://127.0.0.1:8001: Browser does not support CDP DOMStorage.setDOMStorageItem";
+        for (data, primary) in [
+            (
+                json!({ "url": "http://127.0.0.1:8001" }),
+                "http://127.0.0.1:8001",
+            ),
+            (json!({ "path": "./state.json" }), "./state.json"),
+        ] {
+            let response = json!({ "success": true, "data": data, "warning": warning });
+            assert_eq!(
+                tool_text(Some(&response), "", "", &Default::default()),
+                format!("{primary}\n\nwarning: {warning}")
+            );
+        }
+        let response = json!({
             "success": true,
             "data": {
                 "loaded": true,
                 "path": "./state.json",
-                "skippedOrigins": ["http://127.0.0.1:8001"]
-            }
-        }))
-        .unwrap();
-
-        assert!(text.starts_with("./state.json\n"));
-        assert!(text.contains("http://127.0.0.1:8001"));
+                "skippedOrigins": ["https://example.com"],
+                "storageFailures": [{
+                    "origin": "https://example.com",
+                    "reason": "Browser does not support CDP DOMStorage.setDOMStorageItem",
+                }],
+            },
+        });
+        assert_eq!(
+            tool_text(Some(&response), "", "", &Default::default()),
+            "./state.json\nSkipped storage for origins: https://example.com: Browser does not support CDP DOMStorage.setDOMStorageItem"
+        );
     }
 
     #[test]
