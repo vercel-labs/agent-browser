@@ -1013,7 +1013,7 @@ fn tools() -> Vec<Value> {
         tool(
             TOOL_TYPE,
             "Type text",
-            "Type text into an element by @ref or CSS selector. Fails for disabled fields, for readonly fields when `clear` is set (clearing would empty them), and for elements that can never take text (select, option, button, a label without a control, checkbox, radio, file, hidden, image, button, submit, reset, color, range and date-type inputs; use fill for date, time, color and range inputs, keyboard type for a focused element, press for a single key); warns if the page does not show the text.",
+            "Type text into an element by @ref or CSS selector. With Chrome and Firefox, text typed into an input or textarea is added at the end of its value, and one that already has focus keeps its caret; email and number inputs and editable regions keep the caret focus gave them; with Chrome, text the page selects on focus is replaced. Fails for disabled fields, for readonly fields when `clear` is set (clearing would empty them), and for elements that can never take text (select, option, button, a label without a control, checkbox, radio, file, hidden, image, button, submit, reset, color, range and date-type inputs; use fill for date, time, color and range inputs, keyboard type for a focused element, press for a single key); warns if the page does not show the text.",
             json!({
                 "selector": selector_schema(),
                 "text": { "type": "string", "description": "Text to type." },
