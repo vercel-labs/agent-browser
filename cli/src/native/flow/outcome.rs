@@ -7,6 +7,9 @@ use super::*;
 pub enum Stop {
     /// A 401 or 403: the session is signed out or lacks access.
     AuthExpired,
+    /// A 401 or 403 with no signed-in session to blame: no browser was open,
+    /// the open one is not a CDP session, or this run launched a fresh one.
+    SessionRequired,
     /// A 401 or 403 for a request that needed a credential the file cannot hold.
     CredentialNotSendable,
     /// A 401 or 403 for a request that carries a recorded signature or timestamp.
@@ -29,6 +32,7 @@ impl Stop {
     pub fn code(self) -> &'static str {
         match self {
             Stop::AuthExpired => "auth_expired",
+            Stop::SessionRequired => "session_required",
             Stop::CredentialNotSendable => "credential_not_sendable",
             Stop::RequestSigned => "request_signed",
             Stop::RateLimited => "rate_limited",
@@ -42,6 +46,9 @@ impl Stop {
     fn advice(self) -> &'static str {
         match self {
             Stop::AuthExpired => "Sign in again in the browser, then rerun",
+            Stop::SessionRequired => {
+                "Open the site in a signed-in session (`agent-browser open <url>`, or `--profile`/`--state`), then rerun"
+            }
             Stop::CredentialNotSendable => {
                 "The flow cannot send the credential this request needs; use the page UI for this task"
             }
@@ -205,6 +212,13 @@ impl Failure {
             skipped: false,
         }
     }
+
+    /// The site answered 2xx with a body that says the call failed: a recorded
+    /// `ok` or `success` flag flipped, or an error key the recording did not
+    /// have. The shape is intact, so the run treats it as drift, never as data.
+    pub fn soft_error(status: u16, reason: String) -> Failure {
+        Failure::new(true, Some(status), reason)
+    }
 }
 
 /// Challenge pages are HTML; a JSON body that mentions a captcha is data.
@@ -360,6 +374,104 @@ fn classify_signature_headers(
     (signed, unsure)
 }
 
+/// A 2xx body can report a failure and keep the recorded shape: a flag the
+/// recording saw flipped, or an error key the recording did not have. A body
+/// that says no is not data, whatever its keys look like.
+fn soft_error(expect: &Expect, body: &Value) -> Option<String> {
+    let root = body.as_object();
+    for (key, recorded) in &expect.ok_flags {
+        let seen = root.and_then(|o| o.get(key));
+        match seen.and_then(Value::as_bool) {
+            Some(value) if value == *recorded => {}
+            Some(value) => {
+                return Some(format!(
+                    "soft error: the response reports {}={}, the recording had {}={}",
+                    key, value, key, recorded
+                ))
+            }
+            None if seen.is_some() => {
+                return Some(format!(
+                    "soft error: the response reports {} as something other than a boolean, the recording had {}={}",
+                    key, key, recorded
+                ))
+            }
+            None => {
+                return Some(format!(
+                    "soft error: the response no longer reports {}={}",
+                    key, recorded
+                ))
+            }
+        }
+    }
+    // A file written before flags were recorded gets the same check: a flag
+    // the recording never kept is still one a run must not accept as `false`.
+    for key in ["ok", "success"] {
+        if expect.ok_flags.iter().any(|(recorded, _)| recorded == key) {
+            continue;
+        }
+        if root
+            .and_then(|o| o.get(key))
+            .is_some_and(|value| value.as_bool() == Some(false))
+        {
+            return Some(format!("soft error: the response reports {}=false", key));
+        }
+    }
+    for key in ["error", "errors"] {
+        let Some(live) = root.and_then(|o| o.get(key)).filter(|v| reports_failure(v)) else {
+            continue;
+        };
+        return Some(format!(
+            "soft error: the response reports {}",
+            describe_report(key, live)
+        ));
+    }
+    None
+}
+
+/// Whether an `error` value says something went wrong: null, `false`, an empty
+/// string, and an empty list or object do not.
+fn reports_failure(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        Value::Number(n) => n.as_f64() != Some(0.0),
+    }
+}
+
+/// Widest server text a reason quotes.
+const MAX_REPORT_CHARS: usize = 120;
+
+/// The first thing an error value says, for a one-line reason. The text comes
+/// from the site, so it is escaped before it is cut down to a line.
+fn describe_report(key: &str, value: &Value) -> String {
+    let said = match value {
+        Value::Array(items) => items.first().map(|first| {
+            first
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| first.to_string())
+        }),
+        Value::Object(_) => value
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        Value::String(_) => value.as_str().map(str::to_string),
+        other => Some(other.to_string()),
+    };
+    match said {
+        Some(text) if !text.trim().is_empty() => {
+            let escaped = crate::output::escape_inline(&text);
+            let shown: String = escaped.chars().take(MAX_REPORT_CHARS).collect();
+            format!("{} ({})", key, shown)
+        }
+        _ => key.to_string(),
+    }
+}
+
 /// Judge a response the same way on every tier: blocked, rejected input,
 /// changed shape, or data.
 pub fn check_response(
@@ -367,16 +479,19 @@ pub fn check_response(
     status: u16,
     text: &str,
 ) -> Result<(Value, bool), Failure> {
-    check_response_on(Tier::Http, req, status, text)
+    check_response_on(Tier::Http, req, status, text, true)
 }
 
 /// The recorded credential and signature headers describe what the first
 /// tiers send; the replay sends whatever the page's own scripts produce.
+/// `sent` is false for an answer a session route made up: no write left the
+/// machine, so its body does not say the write was or was not applied.
 fn check_response_on(
     tier: Tier,
     req: &PreparedRequest,
     status: u16,
     text: &str,
+    sent: bool,
 ) -> Result<(Value, bool), Failure> {
     let recorded = tier != Tier::Replay;
     if (matches!(status, 401 | 403 | 429) || (200..300).contains(&status))
@@ -458,6 +573,18 @@ fn check_response_on(
     }
     let parsed: Value = serde_json::from_str(text)
         .map_err(|_| Failure::new(true, Some(status), "response is not JSON".to_string()))?;
+    if let Some(reason) = soft_error(&req.expect, &parsed) {
+        let mut f = Failure::soft_error(status, reason);
+        // A write the site answered may still have been applied: the site was
+        // reached and the answer is not the recorded one. It is never sent
+        // again, and the run says its outcome is unknown instead.
+        if sent && req.write {
+            f.stop = Some(Stop::OutcomeUnknown);
+            f.drift = false;
+            f.reason = format!("{}: the write may have been applied", f.reason);
+        }
+        return Err(f);
+    }
     let current = signature(&parsed);
     // The signature is only a few levels deep; a list below that is checked by path.
     let gone = req
@@ -545,7 +672,7 @@ pub fn tier_result_of(
         None => outcome,
     };
     let checked = outcome.and_then(|(status, text)| {
-        check_response_on(tier, req, status, &text).map(|body| (status, body))
+        check_response_on(tier, req, status, &text, sent).map(|body| (status, body))
     });
     match checked {
         Ok((status, (body, empty))) => TierResult {
@@ -627,6 +754,76 @@ pub(crate) fn with_retry_after(mut result: TierResult, retry_after: Option<Strin
     if result.stop == Some(Stop::RateLimited) {
         result.retry_after = retry_after.filter(|v| !v.trim().is_empty());
     }
+    result
+}
+
+/// What a 401 or 403 says about the session that answered it. A denial with no
+/// signed-in session open is not an expired login, so the run asks for a
+/// session instead of sending the next tier after a login the user never had.
+/// A soft denial is left alone: the page or the replay may still supply the
+/// credential the file does not keep, and an anonymous guest token is a real
+/// way to get through.
+pub(crate) fn require_session(
+    result: TierResult,
+    session: SessionKind,
+    identity: Option<&'static str>,
+    launched_by_run: bool,
+) -> TierResult {
+    if !matches!(result.status, Some(401 | 403)) || result.stop != Some(Stop::AuthExpired) {
+        return result;
+    }
+    // A browser this run launched began with no session of the user's, so a
+    // denial in it is a missing session, never a login that expired.
+    let launched_anonymous = launched_by_run && identity.is_none();
+    match result.tier {
+        // Replaying in a browser this run launched: it never had a session. A
+        // configured profile, state, restore or attach is the user's own
+        // session, so a denial there is a real expired login.
+        Tier::Replay if launched_anonymous => stop_for_session(result, LAUNCHED_HAS_NO_SESSION),
+        Tier::Replay => result,
+        // The cookies of a CDP session were read for the request, so a denial
+        // there is about the session itself: the user's own login expired, or
+        // the run has no session because it launched that browser on a
+        // fallback to replay, which is the session the next request sends from.
+        Tier::Http if session == SessionKind::Cdp && launched_anonymous => {
+            stop_for_session(result, LAUNCHED_HAS_NO_SESSION)
+        }
+        Tier::Http if session == SessionKind::Cdp => result,
+        // A session of another protocol holds its cookies where the run cannot
+        // read them, so the request went out without them.
+        Tier::Http if session == SessionKind::Other => stop_for_session(
+            result,
+            "; the open session is not a Chrome DevTools Protocol session, so its cookies are not sent",
+        ),
+        // No browser session was open at all.
+        Tier::Http => {
+            let hint = session_hint(identity);
+            stop_for_session(result, &hint)
+        }
+        Tier::Page => result,
+    }
+}
+
+/// What a denial says about a browser the run launched with no configured
+/// identity: there was no session in it to begin with.
+const LAUNCHED_HAS_NO_SESSION: &str = " (the browser this run launched has no session)";
+
+/// What the run names about the session it did not have: the way the user
+/// configured one, since loading it is the fix.
+fn session_hint(identity: Option<&str>) -> String {
+    match identity {
+        Some("attach") => "; the configured browser connection is not open".to_string(),
+        Some(kind) => format!("; --{} is configured but not loaded", kind),
+        None => "; no browser session is open".to_string(),
+    }
+}
+
+fn stop_for_session(mut result: TierResult, hint: &str) -> TierResult {
+    let reason = result.reason.take().unwrap_or_default();
+    result.reason = Some(format!("{}{}", reason, hint));
+    result.stop = Some(Stop::SessionRequired);
+    result.soft_stop = None;
+    result.drift = false;
     result
 }
 
@@ -853,7 +1050,13 @@ impl RunOutcome {
         let examples = flow
             .params
             .iter()
-            .map(|p| format!("{}={}", p.name, p.example.as_deref().unwrap_or("")))
+            .map(|p| {
+                format!(
+                    "{}={}",
+                    p.name,
+                    hint_example(&p.name, p.example.as_deref()).unwrap_or_default()
+                )
+            })
             .collect::<Vec<_>>()
             .join(" ");
         RunOutcome::Failed {
@@ -939,5 +1142,195 @@ impl RunOutcome {
             } => Some(json!({ "status": "drifted", "flow": name, "step": step })),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::flow::tests::prepared;
+
+    /// A request whose recording saw `recorded`, the way a save keeps it.
+    fn request_of(recorded: Value) -> PreparedRequest {
+        PreparedRequest {
+            expect: Expect {
+                signature: signature(&recorded),
+                ok_flags: ok_flags(&recorded),
+                ..Expect::default()
+            },
+            ..prepared("s1r1")
+        }
+    }
+
+    /// A request saved before flags were kept: shape only.
+    fn legacy_request(recorded: Value) -> PreparedRequest {
+        PreparedRequest {
+            expect: Expect {
+                signature: signature(&recorded),
+                ..Expect::default()
+            },
+            ..prepared("s1r1")
+        }
+    }
+
+    fn read(req: &PreparedRequest, body: &str) -> Result<(Value, bool), Failure> {
+        check_response(req, 200, body)
+    }
+
+    fn http_attempt(req: &PreparedRequest, body: &str) -> TierResult {
+        tier_result(req, Tier::Http, Instant::now(), Ok((200, body.to_string())))
+    }
+
+    fn read_flow() -> Flow {
+        flow_of(json!({
+            "output": "s1r1",
+            "verifiedAt": "before",
+            "steps": [{ "requests": [{ "id": "s1r1", "method": "GET", "url": "https://a.test/x" }] }],
+        }))
+    }
+
+    #[test]
+    fn a_v1_flow_without_flags_still_catches_a_false_ok_or_success() {
+        let req = legacy_request(json!({ "ok": true, "data": { "id": 1 } }));
+        assert!(req.expect.ok_flags.is_empty());
+        let err = read(&req, r#"{"ok":false,"data":null}"#).unwrap_err();
+        assert!(err.drift && !err.shape_changed, "{err:?}");
+        assert!(err.reason.contains("ok=false"), "{}", err.reason);
+        let req = legacy_request(json!({ "success": true, "items": [{ "id": 1 }] }));
+        let err = read(&req, r#"{"success":false,"items":[]}"#).unwrap_err();
+        assert!(err.reason.contains("success=false"), "{}", err.reason);
+        assert!(read(&req, r#"{"success":true,"items":[{"id":2}]}"#).is_ok());
+    }
+
+    #[test]
+    fn a_recorded_error_baseline_still_fails_a_live_error() {
+        let req = request_of(json!({ "data": null, "errors": [{ "message": "partial" }] }));
+        assert!(req.expect.ok_flags.is_empty());
+        let err = read(&req, r#"{"data":null,"errors":[{"message":"partial"}]}"#).unwrap_err();
+        assert!(err.reason.contains("partial"), "{}", err.reason);
+    }
+
+    #[test]
+    fn the_server_error_text_cannot_move_the_cursor_or_reorder_the_line() {
+        let req = request_of(json!({ "data": { "id": 1 } }));
+        let body = serde_json::to_string(&json!({
+            "data": { "id": 1 },
+            "error": "\u{1b}[31mred\u{1b}[0m\r\n\u{202e}mailformed \u{200f}end",
+        }))
+        .unwrap();
+        let err = read(&req, &body).unwrap_err();
+        let reason = err.reason;
+        assert!(reason.contains("soft error"), "{reason}");
+        assert!(
+            !reason.chars().any(|c| c.is_control()
+                || matches!(
+                    c as u32,
+                    0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069 | 0x2028 | 0x2029
+                )),
+            "{reason:?}"
+        );
+        // The quoted text is escaped, then cut down to one bounded line.
+        let long = describe_report("error", &json!("x".repeat(500)));
+        assert_eq!(long.chars().count(), "error ()".len() + MAX_REPORT_CHARS);
+    }
+
+    #[test]
+    fn a_flipped_ok_flag_fails_a_read_that_kept_the_recorded_shape() {
+        let req = request_of(json!({ "ok": true, "items": [{ "id": 1 }] }));
+        assert_eq!(req.expect.ok_flags, vec![("ok".to_string(), true)]);
+        assert!(read(&req, r#"{"ok":true,"items":[{"id":2}]}"#).is_ok());
+        let err = read(&req, r#"{"ok":false,"items":[]}"#).unwrap_err();
+        assert!(err.drift && !err.shape_changed, "{err:?}");
+        assert!(err.reason.contains("reports ok=false"), "{}", err.reason);
+        let result = http_attempt(&req, r#"{"ok":false,"items":[]}"#);
+        assert!(!result.ok && !result.empty && result.drift && !result.shape_changed);
+        let mut flow = read_flow();
+        let out = finish_run(&mut flow, &[result], "now", 1, &Shape::default());
+        assert_eq!(out["verified"], false);
+        assert_eq!(flow.verified_at, None);
+    }
+
+    #[test]
+    fn a_null_body_with_an_error_key_fails_a_read() {
+        let req = request_of(json!({ "ok": true, "data": { "id": 1 } }));
+        let err = read(&req, r#"{"ok":false,"data":null,"error":"forbidden"}"#).unwrap_err();
+        assert!(err.drift && !err.shape_changed, "{err:?}");
+        assert!(err.reason.contains("reports ok=false"), "{}", err.reason);
+        // With no recorded flag at all, the error key alone is the sign.
+        let req = request_of(json!({ "data": { "id": 1 } }));
+        let err = read(&req, r#"{"data":{"id":1},"error":"forbidden"}"#).unwrap_err();
+        assert!(err.reason.contains("forbidden"), "{}", err.reason);
+    }
+
+    #[test]
+    fn graphql_errors_fail_a_read() {
+        let req = request_of(json!({ "data": { "user": { "name": "a" } } }));
+        let err = read(
+            &req,
+            r#"{"data":null,"errors":[{"message":"unauthenticated"}]}"#,
+        )
+        .unwrap_err();
+        assert!(err.drift && !err.shape_changed, "{err:?}");
+        assert!(err.reason.contains("unauthenticated"), "{}", err.reason);
+    }
+
+    #[test]
+    fn a_recorded_empty_error_list_still_catches_a_new_error() {
+        let req = request_of(json!({ "data": { "user": { "name": "a" } }, "errors": [] }));
+        assert!(req.expect.ok_flags.is_empty());
+        let err = read(
+            &req,
+            r#"{"data":{"user":{"name":"b"}},"errors":[{"message":"partial"}]}"#,
+        )
+        .unwrap_err();
+        assert!(err.reason.contains("partial"), "{}", err.reason);
+        assert!(read(&req, r#"{"data":{"user":{"name":"b"}},"errors":[]}"#).is_ok());
+    }
+
+    #[test]
+    fn an_error_that_is_null_or_empty_is_not_a_failure() {
+        let req = request_of(json!({ "data": [{ "id": 1 }], "error": null, "errors": [] }));
+        for body in [
+            r#"{"data":[{"id":1}],"error":null,"errors":[]}"#,
+            r#"{"data":[{"id":2}],"error":null,"errors":[]}"#,
+        ] {
+            assert!(read(&req, body).is_ok(), "{body}");
+        }
+        let err = read(&req, r#"{"data":[{"id":1}],"error":"bad","errors":[]}"#).unwrap_err();
+        assert!(err.reason.contains("bad"), "{}", err.reason);
+    }
+
+    #[test]
+    fn a_write_answered_with_a_soft_error_is_unknown_and_is_never_sent_again() {
+        let req = PreparedRequest {
+            write: true,
+            ..request_of(json!({ "ok": true }))
+        };
+        let result = http_attempt(&req, r#"{"ok":false,"error":"duplicate"}"#);
+        assert!(!result.ok);
+        assert_eq!(result.stop, Some(Stop::OutcomeUnknown));
+        assert!(!result.drift, "{:?}", result.reason);
+        assert!(
+            result
+                .reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("may have been applied"),
+            "{:?}",
+            result.reason
+        );
+        let mut ledger = WriteLedger::default();
+        ledger.record(&req, &result);
+        assert!(ledger.already_sent("s1r1"));
+        let flow = flow_of(json!({
+            "output": "s1r1",
+            "writes": [{ "id": "s1r1", "method": "POST", "kind": "explicit", "step": 1 }],
+            "steps": [{ "requests": [{ "id": "s1r1", "method": "POST", "url": "https://a.test/x" }] }],
+        }));
+        assert_eq!(
+            next_tier(&flow, &req, std::slice::from_ref(&result), &ledger),
+            None
+        );
+        assert_eq!(next_tier(&flow, &req, &[], &ledger), None);
     }
 }

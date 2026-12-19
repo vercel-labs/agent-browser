@@ -242,7 +242,7 @@ export default function PipPage() {
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!frame || !canvas) return;
-    const bin = atob(frame);
+    const bin = atob(frame.data);
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     let cancelled = false;

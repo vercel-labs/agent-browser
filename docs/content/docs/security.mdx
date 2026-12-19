@@ -34,7 +34,7 @@ These features are designed to mitigate the following threats when an LLM-based 
 - **Domain filter timing on cloud providers.** Cloud providers run outside the local Chrome process, so resources loaded by provider-side startup behavior before agent-browser connects are not retroactively blocked. agent-browser rejects pre-existing browser attach modes, Chrome profiles, direct-page provider plugins, restore/state replay, and raw startup Chrome args when the allowlist is active.
 - **The domain allowlist is not an operating-system firewall.** Locally launched Chrome disables non-proxied WebRTC UDP in addition to blocking `RTCPeerConnection` in page JavaScript. Combine the allowlist with host, container, or network egress controls when you require a boundary below the browser process.
 - **Pre-existing attach modes, profiles, saved state, and startup args do not support the domain allowlist.** agent-browser rejects `--allowed-domains` with `--cdp`, `--auto-connect`, `--profile`, `--restore`, `--state`, `state load`, and raw Chrome args that select profiles, restore sessions, or open startup pages because pages or saved origins may run before agent-browser can verify containment.
-- **iOS, Safari, and direct-page provider plugins do not support the domain allowlist.** agent-browser rejects `--allowed-domains` with these providers because their automation backends cannot install the Chromium network controls or enforce equivalent WebRTC containment.
+- **iOS, Safari, Ladybird, and direct-page provider plugins do not support the domain allowlist.** agent-browser rejects `--allowed-domains` with these providers because their automation backends cannot install the Chromium network controls or enforce equivalent WebRTC containment.
 - **Content boundaries are defense-in-depth.** They rely on the LLM and orchestrator respecting the structural markers. A sufficiently capable adversarial page could attempt to mimic the boundary format, though the per-process CSPRNG nonce makes this impractical to predict.
 - **Plugins are local executables.** Install credential plugins only from maintainers you trust. agent-browser limits the data it sends to plugins and supports policy gates, but it does not sandbox arbitrary local executables.
 - **Plugin config is not secret storage.** Do not put vault tokens or passwords in plugin command args. Use the vendor's own login/session mechanism or environment outside agent-browser config.
@@ -78,7 +78,7 @@ agent-browser click "a[href='/login']"
 agent-browser auth login work --no-navigate
 ```
 
-No-navigation mode requires an existing active top-level HTTP(S) page. It compares the page origin with the effective credential URL by scheme, host, and effective port before either credential is filled, and rechecks before each credential-bearing fill. Paths, queries, and fragments may differ. The flag suppresses only the initial navigation; selector waits, fills, the submit click, and submit-triggered navigation remain enabled. A command-level `--url` takes precedence over profile or provider URL metadata and becomes the origin constraint.
+`auth login` checks the origin in both modes. Default navigation compares the loaded page origin with the effective credential URL by scheme, host, and effective port before either credential is filled, and `--no-navigate` applies the same check to the existing active top-level HTTP(S) page. Both recheck the origin before each credential-bearing fill. Paths, queries, and fragments may differ. `--no-navigate` suppresses only the initial navigation; selector waits, fills, the submit click, and submit-triggered navigation remain enabled. A command-level `--url` takes precedence over profile or provider URL metadata and becomes the origin constraint.
 
 Custom selectors can be specified if auto-detection fails:
 
@@ -190,6 +190,8 @@ export AGENT_BROWSER_CONTENT_BOUNDARIES=1
 
 Affected output types: `snapshot`, `get text`, `get html`, `eval`, `console`.
 
+A command's error and warning, and the output of `dialog status`, are wrapped the same way in text output, because they can quote page text such as the id of an element covering a click target or the message of an open dialog.
+
 In `--json` mode, boundary metadata is injected into the JSON response as a `_boundary` object containing `nonce` and `origin` fields, allowing orchestrators to verify provenance programmatically:
 
 ```json
@@ -211,6 +213,10 @@ export AGENT_BROWSER_ALLOWED_DOMAINS="example.com,*.example.com"
 ```
 
 Supports exact match (`github.com`) and wildcard prefix (`*.example.com`, which also matches the bare domain `example.com`). Both page navigations and sub-resource requests (scripts, images, fetch, XHR, etc.) to non-allowed domains are blocked. WebSocket and EventSource connections are blocked via constructor-level patching, and `sendBeacon` returns `false` for blocked destinations. Dedicated and shared workers are guarded with a bootstrap wrapper; if a page CSP forbids that wrapper, the worker fails closed rather than running without the allowlist guard. WebRTC peer connections are disabled entirely in supported Chromium sessions while the allowlist is active because STUN, TURN, and DNS traffic do not pass through CDP Fetch interception. Locally launched Chrome also uses `disable_non_proxied_udp` as a second layer. Pre-existing CDP sessions, auto-connect, Chrome profiles, direct-page provider plugins, agent-browser restore or state-file replay, raw Chrome args that select profiles, restore sessions, or open startup pages, iOS, and Safari reject this option because agent-browser cannot install equivalent containment before page scripts run. Non-http(s) sub-resources such as data URIs and blobs remain allowed. When a request is blocked, the command returns an error.
+
+Firefox also blocks non-HTTP document navigations other than `about:blank` while the allowlist is active, and disables WebRTC through the `media.peerconnection.enabled` preference.
+
+An allowlist that is supplied but lists no domain is rejected: `--allowed-domains ""`, `--allowed-domains ","`, an empty `AGENT_BROWSER_ALLOWED_DOMAINS`, an empty `allowedDomains` config array, and an empty `allowedDomains` MCP array all fail with an error instead of running without containment, and a config file that sets `allowedDomains` to anything unusable (including `null` or `""`) fails to load instead of being skipped. Omit the option to run unrestricted. A live session cannot drop its allowlist: `--relaunch` keeps it and `close` removes it. `close` still works while `AGENT_BROWSER_ALLOWED_DOMAINS` is blank, with a warning.
 
 > **Note:** WebSocket and EventSource blocking is best-effort because it overrides browser constructors via an init script. If the `eval` action category is allowed, page scripts could theoretically restore those original constructors. The WebRTC replacement is installed as a non-configurable constructor, with the Chrome UDP policy providing defense in depth for local launches. For maximum protection, deny the `eval` category via `--action-policy` and enforce operating-system egress policy when using `--allowed-domains`.
 
@@ -259,6 +265,10 @@ Example policy (restrictive):
 ```
 
 A missing or invalid policy file blocks every command until it is fixed (`close --all` can still shut the daemon down); an empty `allow` list falls back to `default`.
+
+A `find` command is checked as two actions: its locator (`getbyrole`, `getbytext`, `getbylabel`, `getbyplaceholder`, `getbyalttext`, `getbytitle`, `getbytestid`, or `nth`) and the action it runs on the match (`click`, `fill`, `check`, `hover`, or `gettext` for `text`). A policy that denies `click` therefore also denies `find role button click`. A command that loads a page before it reads it is checked as `navigate` too: `a11y <url>`, `vitals` (which loads its URL, or reloads the current page when it has none), and `diff url`. `--confirm-actions` applies the same rules.
+
+A `wait` that runs page script is checked as `eval` as well as `wait`, so `wait --fn` stays denied, or asking for confirmation, whenever `eval` is. A `keyboard` command is checked as `fill` when it types text and as `interact` when it dispatches a key event, and a `keyboard` entry covers both. A `record start` or `record restart` that takes a URL is checked as `navigate` too, because it loads that URL first, and so is an `auth login` that loads a sign-in page. The state file commands (`state list`, `state show`, `state clear`, `state clean`, `state rename`) run through the daemon whenever a policy or confirmation gate is configured, so they answer to the `state` category like the rest.
 
 <table>
   <thead>
