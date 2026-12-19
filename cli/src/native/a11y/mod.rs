@@ -10,13 +10,16 @@
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 use super::cdp::client::CdpClient;
 use super::cdp::types::{EvaluateResult, RemoteObject};
 
 /// Unmodified axe-core build, injected via `Runtime.evaluate` (which is
 /// not subject to the page's CSP, unlike a CDN `<script>` tag).
-pub const AXE_JS: &str = include_str!("axe.min.js");
+static AXE_JS: LazyLock<String> = LazyLock::new(|| {
+    super::assets::script(include_bytes!(concat!(env!("OUT_DIR"), "/axe.min.js")))
+});
 
 /// Version of the vendored axe-core build. Keep this in sync with `axe.min.js`.
 pub const AXE_VERSION: &str = "4.12.1";
@@ -66,7 +69,7 @@ fn private_engine_setup() -> String {
       delete window.axe;
     }}
   }}"#,
-        axe_js = AXE_JS,
+        axe_js = AXE_JS.as_str(),
     )
 }
 
@@ -874,6 +877,7 @@ mod tests {
 
     #[test]
     fn test_axe_js_embedded() {
+        assert!(AXE_JS.as_str() == include_str!("axe.min.js"));
         assert!(AXE_JS.contains("axe"));
         assert!(AXE_JS.contains(&format!("axe.version=\"{}\"", AXE_VERSION)));
         assert!(AXE_JS.len() > 100_000);

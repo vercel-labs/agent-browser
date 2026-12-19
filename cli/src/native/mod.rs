@@ -2,6 +2,7 @@
 pub mod a11y;
 #[allow(dead_code)]
 pub mod actions;
+mod assets;
 pub mod attach_record;
 #[allow(dead_code)]
 pub mod auth;

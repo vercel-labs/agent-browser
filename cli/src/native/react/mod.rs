@@ -26,4 +26,6 @@ pub use tree::{format_tree, TreeNode};
 /// `window.__REACT_DEVTOOLS_GLOBAL_HOOK__` before any page JS runs. React
 /// detects the hook on boot and registers its renderers against it, which
 /// enables every `react …` command.
-pub const INSTALL_HOOK_JS: &str = include_str!("installHook.js");
+pub static INSTALL_HOOK_JS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    super::assets::script(include_bytes!(concat!(env!("OUT_DIR"), "/installHook.js")))
+});
