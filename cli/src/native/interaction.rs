@@ -1238,7 +1238,9 @@ pub(crate) const CLEAR_VALUE_JS: &str = r#"function() {
                     if (!isText && this.isContentEditable) {
                         const range = doc.createRange();
                         range.selectNodeContents(this);
-                        const sel = (doc.defaultView && doc.defaultView.getSelection && doc.defaultView.getSelection())
+                        const root = this.getRootNode && this.getRootNode();
+                        const sel = (root && root !== doc && typeof root.getSelection === 'function' && root.getSelection())
+                            || (doc.defaultView && doc.defaultView.getSelection && doc.defaultView.getSelection())
                             || (doc.getSelection && doc.getSelection());
                         if (sel) {
                             sel.removeAllRanges();
@@ -1276,7 +1278,9 @@ pub(crate) const SELECT_ALL_JS: &str = r#"function() {
                         const doc = this.ownerDocument || document;
                         const range = doc.createRange();
                         range.selectNodeContents(this);
-                        const sel = (doc.defaultView && doc.defaultView.getSelection && doc.defaultView.getSelection())
+                        const root = this.getRootNode && this.getRootNode();
+                        const sel = (root && root !== doc && typeof root.getSelection === 'function' && root.getSelection())
+                            || (doc.defaultView && doc.defaultView.getSelection && doc.defaultView.getSelection())
                             || (doc.getSelection && doc.getSelection());
                         if (sel) {
                             sel.removeAllRanges();

@@ -156,7 +156,20 @@ const PROBE_JS: &str = r#"function() {
         else if (tag === 'input' || tag === 'textarea') value = el.type === 'password' ? '' : el.value;
         let selected = 0;
         try {
-            if (tag === 'input' || tag === 'textarea') selected = Math.max(0, el.selectionEnd - el.selectionStart) || 0;
+            if (tag === 'input' || tag === 'textarea') {
+                if (typeof el.selectionStart === 'number' && typeof el.selectionEnd === 'number') {
+                    selected = Math.max(0, el.selectionEnd - el.selectionStart) || 0;
+                } else {
+                    const doc = el.ownerDocument;
+                    const root = el.getRootNode && el.getRootNode();
+                    if (root && root.activeElement === el) {
+                        const sel = (root !== doc && typeof root.getSelection === 'function' && root.getSelection())
+                            || (doc && doc.defaultView && doc.defaultView.getSelection && doc.defaultView.getSelection())
+                            || (doc && doc.getSelection && doc.getSelection());
+                        if (sel) selected = sel.toString().length;
+                    }
+                }
+            }
         } catch (e) {}
         return {
             tag, type,
@@ -539,8 +552,12 @@ async fn select_control(control: &mut impl FormControl, verb: &str) -> Result<bo
         }
         if (isEditor(target)) {
             const doc = target.ownerDocument;
-            const selection = (doc.defaultView && doc.defaultView.getSelection && doc.defaultView.getSelection())
+            const root = target.getRootNode && target.getRootNode();
+            const inShadow = !!(root && root !== doc);
+            const docSelection = (doc.defaultView && doc.defaultView.getSelection && doc.defaultView.getSelection())
                 || (doc.getSelection && doc.getSelection());
+            const selection = (inShadow && typeof root.getSelection === 'function' && root.getSelection())
+                || docSelection;
             if (selection) {
                 const range = doc.createRange();
                 range.selectNodeContents(target);
@@ -549,7 +566,22 @@ async fn select_control(control: &mut impl FormControl, verb: &str) -> Result<bo
             }
             const hasNodes = target.textContent !== ''
                 || Array.from(target.childNodes).some((n) => n.nodeType === 1 && n.localName !== 'br');
-            const hasContent = hasNodes && (!selection || !selection.isCollapsed);
+            let collapsed = false;
+            if (selection) {
+                if (inShadow && selection === docSelection) {
+                    try {
+                        if (typeof selection.getComposedRanges === 'function') {
+                            const ranges = selection.getComposedRanges({ shadowRoots: [root] });
+                            if (ranges.length > 0) {
+                                collapsed = ranges[0].collapsed;
+                            }
+                        }
+                    } catch (e) {}
+                } else {
+                    collapsed = selection.isCollapsed;
+                }
+            }
+            const hasContent = hasNodes && !collapsed;
             return { ok: true, hasContent };
         }
         if (isTextControl(target)) {
@@ -610,12 +642,31 @@ async fn move_caret_to_end(control: &mut impl FormControl) -> Result<(), CallErr
             : this;
         if (isEditor(target)) {
             const targetDoc = target.ownerDocument || doc;
-            const selection = (targetDoc.defaultView && targetDoc.defaultView.getSelection && targetDoc.defaultView.getSelection())
+            const root = target.getRootNode && target.getRootNode();
+            const inShadow = !!(root && root !== targetDoc);
+            const docSelection = (targetDoc.defaultView && targetDoc.defaultView.getSelection && targetDoc.defaultView.getSelection())
                 || (targetDoc.getSelection && targetDoc.getSelection());
+            const selection = (inShadow && typeof root.getSelection === 'function' && root.getSelection())
+                || docSelection;
             if (selection) {
-                const inside = selection.rangeCount > 0
-                    && target.contains(selection.getRangeAt(0).commonAncestorContainer);
-                if (!inside || selection.isCollapsed) {
+                let inside = false;
+                let collapsed = true;
+                if (inShadow && selection === docSelection) {
+                    try {
+                        if (typeof selection.getComposedRanges === 'function') {
+                            const ranges = selection.getComposedRanges({ shadowRoots: [root] });
+                            if (ranges.length > 0) {
+                                inside = target.contains(ranges[0].startContainer)
+                                    && target.contains(ranges[0].endContainer);
+                                collapsed = ranges[0].collapsed;
+                            }
+                        }
+                    } catch (e) {}
+                } else if (selection.rangeCount > 0) {
+                    inside = target.contains(selection.getRangeAt(0).commonAncestorContainer);
+                    collapsed = selection.isCollapsed;
+                }
+                if (!inside || collapsed) {
                     const range = targetDoc.createRange();
                     range.selectNodeContents(target);
                     range.collapse(false);
@@ -646,13 +697,22 @@ async fn move_caret_to_end(control: &mut impl FormControl) -> Result<(), CallErr
             }
             // Input types such as `email` and `number` do not support
             // `setSelectionRange`, so select all and let the engine collapse
-            // the selection to the end with a right-arrow key event.
+            // the selection to the end with a right-arrow key event unless
+            // a selection is already active (e.g. from a focus handler).
             const hasContent = target.value !== '' || !!(target.validity && target.validity.badInput);
             if (hasContent && typeof target.select === 'function') {
-                try {
-                    target.select();
-                    return { needsCollapse: true };
-                } catch (e) {}
+                const targetDoc = target.ownerDocument || doc;
+                const root = target.getRootNode && target.getRootNode();
+                const selection = (root && root !== targetDoc && typeof root.getSelection === 'function' && root.getSelection())
+                    || (targetDoc.defaultView && targetDoc.defaultView.getSelection && targetDoc.defaultView.getSelection())
+                    || (targetDoc.getSelection && targetDoc.getSelection());
+                const hasSelection = !!(selection && (selection.type === 'Range' || selection.toString() !== ''));
+                if (!hasSelection) {
+                    try {
+                        target.select();
+                        return { needsCollapse: true };
+                    } catch (e) {}
+                }
             }
         }
         return { needsCollapse: false };
@@ -2154,6 +2214,60 @@ mod tests {
         assert_eq!(cleared.deletes, 1);
         assert_eq!(cleared.collapses, 0);
         assert_eq!(cleared.typed, vec!["fresh"]);
+    }
+
+    #[tokio::test]
+    async fn shadow_selection_and_focus_selected_non_selectable_inputs_are_preserved() {
+        let mut fill_ctrl = FakeControl::new(None);
+        fill_ctrl.target = "#shadow_ce".to_string();
+        fill_ctrl.select_reply = json!({ "ok": true, "hasContent": true });
+        fill_ctrl
+            .probes
+            .push_back(text_probe_json("div", "", "old shadow", true));
+        fill_ctrl
+            .probes
+            .push_back(text_probe_json("div", "", "", true));
+
+        let outcome = fill(&mut fill_ctrl, "").await.unwrap();
+        assert!(outcome.warning.is_none());
+        assert_eq!(fill_ctrl.deletes, 1);
+        assert!(
+            fill_ctrl.called_js.iter().any(|js| {
+                js.contains("root.getSelection") && js.contains("getComposedRanges")
+            }),
+            "select_control must inspect shadow-root selections via root.getSelection/getComposedRanges"
+        );
+
+        let mut email_sel = FakeControl::new(None);
+        email_sel.target = "#em_sel".to_string();
+        email_sel.caret_reply = json!({ "needsCollapse": false });
+        email_sel
+            .probes
+            .push_back(text_probe_json("input", "email", "a@b.com", false));
+        email_sel
+            .probes
+            .push_back(text_probe_json("input", "email", "a@b.com", false));
+        email_sel
+            .probes
+            .push_back(text_probe_json("input", "email", "x@y.org", false));
+
+        let outcome = type_text(&mut email_sel, "x@y.org", false, None)
+            .await
+            .unwrap();
+        assert!(outcome.warning.is_none());
+        assert_eq!(email_sel.collapses, 0);
+        assert_eq!(email_sel.typed, vec!["x@y.org"]);
+        assert!(
+            email_sel.called_js.iter().any(|js| {
+                js.contains("selection.type === 'Range' || selection.toString() !== ''")
+                    && js.contains("getComposedRanges")
+            }),
+            "move_caret_to_end must preserve active selection on non-selectable inputs and shadow editors"
+        );
+        assert!(
+            PROBE_JS.contains("sel.toString().length"),
+            "PROBE_JS must read active selection length for non-selectable inputs"
+        );
     }
 
     #[tokio::test]

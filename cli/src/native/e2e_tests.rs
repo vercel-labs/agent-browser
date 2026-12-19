@@ -5592,6 +5592,8 @@ async fn e2e_fill_and_type_contenteditable_react_and_caret_end() {
         "<textarea id='area'>old line</textarea>",
         "<input id='em' type='email' value='a@b.com'>",
         "<input id='num' type='number' value='42'>",
+        "<input id='em_sel' type='email' maxlength='7' value='a@b.com' onfocus='this.select()'>",
+        "<input id='num_sel' type='number' value='42' onfocus='this.select()'>",
         "<div id='editor' contenteditable='true'>old text</div>",
         "<div id='editor_multi' contenteditable='true'><p>line 1</p><p>line 2</p></div>",
         "<div id='editor_fmt' contenteditable='true'><b>bold</b> <i>italic</i></div>",
@@ -5604,6 +5606,8 @@ async fn e2e_fill_and_type_contenteditable_react_and_caret_end() {
         "<textarea id='react_area'>old area</textarea>",
         "<input id='react_clear' value='clear me'>",
         "<div id='shadow_host'></div>",
+        "<div id='shadow_ce_host'></div>",
+        "<div id='shadow_ce_sel_host'></div>",
         "<script>",
         "function trackReactControl(el, proto, stateKey, countKey) {",
         "  const desc = Object.getOwnPropertyDescriptor(proto, 'value');",
@@ -5629,6 +5633,18 @@ async fn e2e_fill_and_type_contenteditable_react_and_caret_end() {
         "trackReactControl(document.getElementById('react_clear'), HTMLInputElement.prototype, 'reactClearState', 'reactClearCount');",
         "const sr = document.getElementById('shadow_host').attachShadow({ mode: 'open', delegatesFocus: true });",
         "sr.innerHTML = '<input id=\"inner\" value=\"shadow old\">';",
+        "const ceSr = document.getElementById('shadow_ce_host').attachShadow({ mode: 'open', delegatesFocus: true });",
+        "ceSr.innerHTML = '<div id=\"ce_inner\" contenteditable=\"true\">shadow ce old</div>';",
+        "const ceSelSr = document.getElementById('shadow_ce_sel_host').attachShadow({ mode: 'open', delegatesFocus: true });",
+        "ceSelSr.innerHTML = '<div id=\"ce_sel_inner\" contenteditable=\"true\">shadow select me</div>';",
+        "const ceSelInner = ceSelSr.firstElementChild;",
+        "ceSelInner.addEventListener('focus', () => {",
+        "  const r = document.createRange();",
+        "  r.selectNodeContents(ceSelInner);",
+        "  const s = ceSelSr.getSelection ? ceSelSr.getSelection() : document.getSelection();",
+        "  s.removeAllRanges();",
+        "  s.addRange(r);",
+        "});",
         "</script></body></html>"
     );
     let resp = execute_command(
@@ -5677,6 +5693,24 @@ async fn e2e_fill_and_type_contenteditable_react_and_caret_end() {
             "shadow_host.shadowRoot.querySelector('#inner').value",
             "",
         ),
+        (
+            "#shadow_ce_host",
+            "shadow ce new",
+            "shadow_ce_host.shadowRoot.querySelector('#ce_inner').innerText",
+            "shadow ce new",
+        ),
+        (
+            "#shadow_ce_host",
+            "",
+            "shadow_ce_host.shadowRoot.querySelector('#ce_inner').textContent",
+            "",
+        ),
+        (
+            "#shadow_ce_host",
+            "shadow ce again",
+            "shadow_ce_host.shadowRoot.querySelector('#ce_inner').innerText",
+            "shadow ce again",
+        ),
     ] {
         let resp = execute_command(
             &json!({ "id": "x", "action": "fill", "selector": selector, "value": value }),
@@ -5687,6 +5721,23 @@ async fn e2e_fill_and_type_contenteditable_react_and_caret_end() {
         if resp["success"] != true || got != json!(expected) || resp["warning"].is_string() {
             failures.push(format!("fill {selector} {value:?}: {resp} -> {got}"));
         }
+    }
+
+    // Empty `type --clear` on a shadow-root contenteditable must delete existing text.
+    let resp = execute_command(
+        &json!({ "id": "x", "action": "type", "selector": "#shadow_ce_host", "text": "", "clear": true }),
+        &mut state,
+    )
+    .await;
+    let got = evaluate_value(
+        &mut state,
+        "shadow_ce_host.shadowRoot.querySelector('#ce_inner').textContent",
+    )
+    .await;
+    if resp["success"] != true || got != json!("") || resp["warning"].is_string() {
+        failures.push(format!(
+            "type --clear empty #shadow_ce_host: {resp} -> {got}"
+        ));
     }
 
     // 2. `fill` and `type --clear` on React-like controlled input & textarea (non-empty and empty).
@@ -5742,6 +5793,15 @@ async fn e2e_fill_and_type_contenteditable_react_and_caret_end() {
         ("#area", " more", "area.value", "old line more"),
         ("#em", ".uk", "em.value", "a@b.com.uk"),
         ("#num", "9", "num.value", "429"),
+        // Email/number inputs that select their contents on focus must replace instead of appending.
+        ("#em_sel", "x@y.org", "em_sel.value", "x@y.org"),
+        ("#num_sel", "99", "num_sel.value", "99"),
+        (
+            "#shadow_ce_sel_host",
+            "replaced shadow",
+            "shadow_ce_sel_host.shadowRoot.querySelector('#ce_sel_inner').innerText",
+            "replaced shadow",
+        ),
         (
             "#editor_type",
             " more",
