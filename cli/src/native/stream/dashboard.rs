@@ -46,9 +46,20 @@ impl DashboardProxyError {
     }
 }
 
+use super::http::{validate_browser_command, ControlError, ControlSurface};
+
 const PROXY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const PROXY_MAX_RESPONSE_SIZE: u64 = 16 * 1024 * 1024;
 const DASHBOARD_ACCESS_TOKEN_COOKIE: &str = "__Host-agent-browser-dashboard-token";
+const MAX_DASHBOARD_BODY_SIZE: usize = 10 * 1024 * 1024;
+const ALLOWED_DASHBOARD_ENGINES: &[&str] = &["chrome", "lightpanda", "firefox"];
+const ALLOWED_DASHBOARD_PROVIDERS: &[&str] = &[
+    "agentcore",
+    "browserbase",
+    "browserless",
+    "browser-use",
+    "kernel",
+];
 
 #[cfg(test)]
 static EXEC_CLI_INVOCATIONS: std::sync::atomic::AtomicUsize =
@@ -63,10 +74,97 @@ fn validate_dashboard_session_name(session: &str) -> Result<(), String> {
     if session.is_empty() || session.len() > 64 {
         return Err("Session name must be 1-64 UTF-8 bytes".to_string());
     }
+    if session.starts_with('-') {
+        return Err("Session name cannot start with '-'".to_string());
+    }
     if !crate::validation::is_valid_session_name(session) {
         return Err(crate::validation::session_name_error(session));
     }
     Ok(())
+}
+
+/// Validates dashboard `/api/exec` args using the CLI parser and shared browser boundary.
+fn validate_dashboard_exec_args(args: &[String]) -> Result<Vec<String>, ControlError> {
+    if args.is_empty() {
+        return Err(ControlError::BadRequest("Empty args array".to_string()));
+    }
+    if args.len() < 3 || args[0] != "--session" {
+        return Err(ControlError::Forbidden(
+            "Dashboard commands must start with --session <name>.".to_string(),
+        ));
+    }
+    let session = args[1].as_str();
+    validate_dashboard_session_name(session).map_err(ControlError::BadRequest)?;
+
+    let (selector, cursor) = match (
+        args.get(2).map(String::as_str),
+        args.get(3).map(String::as_str),
+    ) {
+        (Some("--engine"), Some(engine)) if ALLOWED_DASHBOARD_ENGINES.contains(&engine) => {
+            (Some(("--engine", engine)), 4)
+        }
+        (Some("--engine"), _) => {
+            return Err(ControlError::Forbidden(
+                "This engine is not available from the dashboard.".to_string(),
+            ));
+        }
+        (Some("--provider"), Some(provider)) if ALLOWED_DASHBOARD_PROVIDERS.contains(&provider) => {
+            (Some(("--provider", provider)), 4)
+        }
+        (Some("--provider"), _) => {
+            return Err(ControlError::Forbidden(
+                "This provider is not available from the dashboard.".to_string(),
+            ));
+        }
+        _ => (None, 2),
+    };
+
+    let raw_cmd = &args[cursor..];
+    if raw_cmd.is_empty() {
+        return Err(ControlError::Forbidden(
+            "Missing command for dashboard execution.".to_string(),
+        ));
+    }
+    if selector.is_some() && raw_cmd[0] != "open" {
+        return Err(ControlError::Forbidden(
+            "Engine and provider selection only apply to open.".to_string(),
+        ));
+    }
+
+    let cmd_args: Vec<String> = if raw_cmd.len() == 2 && raw_cmd[0] == "eval" {
+        vec![
+            "eval".to_string(),
+            "-b".to_string(),
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &raw_cmd[1]),
+        ]
+    } else {
+        if crate::flags::clean_args(raw_cmd) != raw_cmd {
+            return Err(ControlError::Forbidden(
+                "Global flags are not allowed from the dashboard.".to_string(),
+            ));
+        }
+        raw_cmd.to_vec()
+    };
+
+    let empty_flags = crate::flags::parse_flags(&[]);
+    let (parsed, skipped_host_input) = crate::commands::dry_parse_checked(|| {
+        crate::commands::parse_batch_command(&cmd_args, &empty_flags)
+    });
+    if skipped_host_input {
+        return Err(ControlError::Forbidden(
+            "Local file and stdin inputs are not allowed from the dashboard.".to_string(),
+        ));
+    }
+    let parsed = parsed.map_err(|e| ControlError::Forbidden(e.format()))?;
+    validate_browser_command(&parsed, ControlSurface::DashboardExec)?;
+
+    let mut out = vec!["--session".to_string(), session.to_string()];
+    if let Some((flag, value)) = selector {
+        out.push(flag.to_string());
+        out.push(value.to_string());
+    }
+    out.extend(cmd_args);
+    Ok(out)
 }
 
 async fn write_http_response_inner(
@@ -662,7 +760,15 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
     }
 
     if method == "POST" && path == "/api/chat" {
-        let body_str = read_post_body(&mut stream, &buf, n).await;
+        let Some(body_str) = read_post_body(&mut stream, &buf, n).await else {
+            write_json_error_response_no_cors(
+                &mut stream,
+                "413 Payload Too Large",
+                "Request body exceeds the dashboard size limit.",
+            )
+            .await;
+            return;
+        };
         handle_chat_request(&mut stream, &body_str).await;
         return;
     }
@@ -673,10 +779,31 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
     }
 
     if method == "POST" && (path == "/api/sessions" || path == "/api/exec" || path == "/api/kill") {
-        let body_str = read_post_body(&mut stream, &buf, n).await;
-        let result = if path == "/api/exec" {
-            exec_cli(&body_str).await
-        } else if path == "/api/kill" {
+        let Some(body_str) = read_post_body(&mut stream, &buf, n).await else {
+            write_json_error_response_no_cors(
+                &mut stream,
+                "413 Payload Too Large",
+                "Request body exceeds the dashboard size limit.",
+            )
+            .await;
+            return;
+        };
+        if path == "/api/exec" {
+            let (status, resp_body) = match exec_cli(&body_str).await {
+                Ok(msg) => ("200 OK", msg),
+                Err(ControlError::BadRequest(e)) => ("400 Bad Request", build_json_error_body(&e)),
+                Err(ControlError::Forbidden(e)) => ("403 Forbidden", build_json_error_body(&e)),
+            };
+            write_http_response_no_cors(
+                &mut stream,
+                status,
+                "application/json; charset=utf-8",
+                resp_body.as_bytes(),
+            )
+            .await;
+            return;
+        }
+        let result = if path == "/api/kill" {
             kill_session(&body_str).await
         } else {
             spawn_session(&body_str).await
@@ -753,7 +880,11 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
     write_http_response_no_cors(&mut stream, status, content_type, &body).await;
 }
 
-async fn read_post_body(stream: &mut tokio::net::TcpStream, initial: &[u8], n: usize) -> String {
+async fn read_post_body(
+    stream: &mut tokio::net::TcpStream,
+    initial: &[u8],
+    n: usize,
+) -> Option<String> {
     let header_end = initial[..n]
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -765,14 +896,18 @@ async fn read_post_body(stream: &mut tokio::net::TcpStream, initial: &[u8], n: u
                 .map(|p| p + 2)
         });
     let Some(header_end) = header_end else {
-        return String::new();
+        return Some(String::new());
     };
 
     let header_str = String::from_utf8_lossy(&initial[..header_end]);
     let content_length = super::http::parse_content_length(&header_str).unwrap_or(0);
 
+    if content_length > MAX_DASHBOARD_BODY_SIZE {
+        return None;
+    }
+
     if content_length == 0 {
-        return String::new();
+        return Some(String::new());
     }
 
     let read_body = &initial[header_end..n];
@@ -789,31 +924,39 @@ async fn read_post_body(stream: &mut tokio::net::TcpStream, initial: &[u8], n: u
         }
     }
 
-    String::from_utf8(body).unwrap_or_default()
+    Some(String::from_utf8(body).unwrap_or_default())
 }
 
-async fn exec_cli(body: &str) -> Result<String, String> {
-    let parsed: Value = serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
-    let args: Vec<String> = parsed
+async fn exec_cli(body: &str) -> Result<String, ControlError> {
+    let parsed: Value = serde_json::from_str(body)
+        .map_err(|e| ControlError::BadRequest(format!("Invalid JSON: {}", e)))?;
+    let raw_args = parsed
         .get("args")
         .and_then(|v| v.as_array())
-        .ok_or("Missing \"args\" array")?
-        .iter()
-        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-        .collect();
-
-    if args.is_empty() {
-        return Err("Empty args array".to_string());
+        .ok_or_else(|| ControlError::BadRequest("Missing \"args\" array".to_string()))?;
+    if raw_args.is_empty() {
+        return Err(ControlError::BadRequest("Empty args array".to_string()));
     }
+    let args: Vec<String> = raw_args
+        .iter()
+        .map(|v| {
+            v.as_str().map(str::to_string).ok_or_else(|| {
+                ControlError::BadRequest("Every entry in \"args\" must be a string".to_string())
+            })
+        })
+        .collect::<Result<_, _>>()?;
+
+    let validated = validate_dashboard_exec_args(&args)?;
 
     #[cfg(test)]
     EXEC_CLI_INVOCATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
-    let exe = std::env::current_exe().map_err(|e| format!("Cannot resolve executable: {}", e))?;
+    let exe = std::env::current_exe()
+        .map_err(|e| ControlError::BadRequest(format!("Cannot resolve executable: {}", e)))?;
 
     let mut cmd = tokio::process::Command::new(&exe);
-    cmd.args(&args)
-        .arg("--json")
+    cmd.arg("--json")
+        .args(&validated)
         .env_remove("AGENT_BROWSER_DASHBOARD")
         .env_remove("AGENT_BROWSER_DASHBOARD_PORT")
         .env_remove("AGENT_BROWSER_STREAM_PORT");
@@ -821,7 +964,7 @@ async fn exec_cli(body: &str) -> Result<String, String> {
     let output = cmd
         .output()
         .await
-        .map_err(|e| format!("Failed to execute: {}", e))?;
+        .map_err(|e| ControlError::BadRequest(format!("Failed to execute: {}", e)))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -895,7 +1038,10 @@ pub(super) async fn spawn_session(body: &str) -> Result<String, String> {
     cmd.arg("open")
         .arg("about:blank")
         .arg("--session")
-        .arg(session);
+        .arg(session)
+        .env_remove("AGENT_BROWSER_DASHBOARD")
+        .env_remove("AGENT_BROWSER_DASHBOARD_PORT")
+        .env_remove("AGENT_BROWSER_STREAM_PORT");
 
     cmd.stdout(std::process::Stdio::null());
     cmd.stderr(std::process::Stdio::null());
@@ -947,6 +1093,123 @@ mod tests {
         );
     }
 
+    #[test]
+    fn dashboard_session_name_rejects_leading_dash() {
+        for session in ["-session", "--session", "-", "--args"] {
+            assert_eq!(
+                validate_dashboard_session_name(session),
+                Err("Session name cannot start with '-'".to_string()),
+                "{session}"
+            );
+        }
+    }
+
+    #[test]
+    fn dashboard_exec_accepts_ui_command_shapes() {
+        for cmd in [
+            "--session s --engine chrome open about:blank",
+            "--session s --provider browserbase open about:blank",
+            "--session s navigate https://example.com",
+            "--session s screenshot",
+            "--session s record start demo.webm",
+            "--session s record stop",
+            "--session s network requests --type xhr,fetch",
+            "--session s network har stop capture.har",
+            "--session s wait #spinner --state hidden",
+        ] {
+            let args: Vec<String> = cmd.split_whitespace().map(str::to_string).collect();
+            assert_eq!(validate_dashboard_exec_args(&args).unwrap(), args, "{cmd}");
+        }
+
+        let eval_args: Vec<String> = ["--session", "s", "eval", "--executable-path"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let encoded = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            "--executable-path",
+        );
+        assert_eq!(
+            validate_dashboard_exec_args(&eval_args).unwrap(),
+            vec!["--session", "s", "eval", "-b", &encoded]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn dashboard_exec_rejects_disallowed_commands_without_execution() {
+        let _guard = EnvGuard::new(&[]);
+        EXEC_CLI_INVOCATIONS.store(0, std::sync::atomic::Ordering::SeqCst);
+        for cmd in [
+            "--args --renderer-cmd-prefix=/bin/sh",
+            "--session test open about:blank --args=--remote-debugging-port=9222",
+            "--session test open about:blank --executable-path /bin/sh",
+            "--session test eval 1+1 --executable-path /bin/sh",
+            "--session test --engine appium open about:blank",
+            "--session test --provider custom-plugin open about:blank",
+            "--session test --engine chrome close",
+            "--session test poppy join https://example.com --authorizer id",
+            "--session test install",
+            "--session test confirm c_1",
+            "--session test upload #f /etc/passwd",
+            "--session test screenshot /tmp/x.png",
+            "--session test record start ../evil.webm",
+            "--session test record start payload.txt",
+            "--session test network har stop /tmp/evil.har",
+            "--session test cookies set --curl /etc/passwd",
+            "--session test webmcp invoke tool --params @/etc/passwd",
+            "--session test eval --stdin extra",
+        ] {
+            let args: Vec<&str> = cmd.split_whitespace().collect();
+            let body = serde_json::json!({"args": args}).to_string();
+            let request = dashboard_request(
+                "POST",
+                "/api/exec",
+                "Origin: http://localhost:4848\r\nContent-Type: application/json\r\n",
+                &body,
+            );
+            let response = send_request_to_dashboard_handler(&request).await;
+            assert!(
+                response.starts_with("HTTP/1.1 403 Forbidden"),
+                "{cmd}: {response}"
+            );
+            assert!(!response.contains("Access-Control-Allow-Origin"), "{cmd}");
+            assert_eq!(
+                EXEC_CLI_INVOCATIONS.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{cmd}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn dashboard_exec_rejects_non_string_args_without_execution() {
+        let _guard = EnvGuard::new(&[]);
+        EXEC_CLI_INVOCATIONS.store(0, std::sync::atomic::Ordering::SeqCst);
+        for body in [
+            r#"{"args":["--session","test","close",123]}"#,
+            r#"{"args":["--session","test",true]}"#,
+            r#"{"args":[]}"#,
+            r#"{}"#,
+        ] {
+            let request = dashboard_request(
+                "POST",
+                "/api/exec",
+                "Origin: http://localhost:4848\r\nContent-Type: application/json\r\n",
+                body,
+            );
+            let response = send_request_to_dashboard_handler(&request).await;
+            assert!(
+                response.starts_with("HTTP/1.1 400 Bad Request"),
+                "{body}: {response}"
+            );
+            assert_eq!(
+                EXEC_CLI_INVOCATIONS.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{body}"
+            );
+        }
+    }
+
     async fn send_request_to_dashboard_handler(request: &str) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -978,7 +1241,7 @@ mod tests {
     async fn cross_origin_text_plain_exec_is_rejected_without_execution() {
         let _guard = EnvGuard::new(&[]);
         EXEC_CLI_INVOCATIONS.store(0, std::sync::atomic::Ordering::SeqCst);
-        let body = r#"{"args":["--version"],"z":"="}"#;
+        let body = r#"{"args":["--session","test","close"]}"#;
         let request = dashboard_request(
             "POST",
             "/api/exec",
@@ -1063,7 +1326,7 @@ mod tests {
     async fn dashboard_exec_rejects_missing_origin_or_cross_origin_referer_without_execution() {
         let _guard = EnvGuard::new(&[]);
         EXEC_CLI_INVOCATIONS.store(0, std::sync::atomic::Ordering::SeqCst);
-        let body = r#"{"args":["--version"]}"#;
+        let body = r#"{"args":["--session","test","close"]}"#;
 
         for headers in [
             "Content-Type: application/json\r\n",
@@ -1093,7 +1356,7 @@ mod tests {
     async fn same_origin_dashboard_exec_runs_without_cors() {
         let _guard = EnvGuard::new(&[]);
         EXEC_CLI_INVOCATIONS.store(0, std::sync::atomic::Ordering::SeqCst);
-        let body = r#"{"args":["--version"]}"#;
+        let body = r#"{"args":["--session","test","close"]}"#;
         let request = dashboard_request(
             "POST",
             "/api/exec",
@@ -1131,7 +1394,7 @@ mod tests {
         );
         guard.set("AGENT_BROWSER_DASHBOARD_ACCESS_TOKEN", &token);
         EXEC_CLI_INVOCATIONS.store(0, std::sync::atomic::Ordering::SeqCst);
-        let body = r#"{"args":["--version"]}"#;
+        let body = r#"{"args":["--session","test","close"]}"#;
 
         let without_token = format!(
             "POST /api/exec HTTP/1.1\r\nHost: dashboard.example.com\r\nOrigin: https://dashboard.example.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
@@ -1170,7 +1433,7 @@ mod tests {
         );
         guard.set("AGENT_BROWSER_DASHBOARD_ACCESS_TOKEN", &"a".repeat(64));
         EXEC_CLI_INVOCATIONS.store(0, std::sync::atomic::Ordering::SeqCst);
-        let body = r#"{"args":["--version"]}"#;
+        let body = r#"{"args":["--session","test","close"]}"#;
         let request = format!(
             "POST /api/exec HTTP/1.1\r\nHost: localhost:4848\r\nOrigin: http://localhost:4848\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len(),
@@ -1257,7 +1520,7 @@ mod tests {
 
     #[test]
     fn dashboard_rejects_header_like_body_lines() {
-        let request = "POST /api/exec HTTP/1.1\r\nHost: localhost:4848\r\nContent-Type: text/plain\r\n\r\nOrigin: http://localhost:4848\r\n{\"args\":[\"--version\"]}";
+        let request = "POST /api/exec HTTP/1.1\r\nHost: localhost:4848\r\nContent-Type: text/plain\r\n\r\nOrigin: http://localhost:4848\r\n{\"args\":[\"--session\",\"test\",\"close\"]}";
 
         assert!(!is_same_origin_dashboard_request(request));
     }

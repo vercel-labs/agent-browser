@@ -195,13 +195,25 @@ pub(super) async fn handle_http_request(
             let result = relay_command_to_daemon(session_name, body_str).await;
             let (status, resp_body) = match result {
                 Ok(resp) => ("200 OK", resp),
-                Err(e) => (
-                    "502 Bad Gateway",
-                    format!(
-                        r#"{{"success":false,"error":{}}}"#,
-                        serde_json::to_string(&e).unwrap_or_else(|_| format!("\"{}\"", e))
-                    ),
-                ),
+                Err(error) => {
+                    let (status, message) = match error {
+                        RelayError::Control(ControlError::BadRequest(message)) => {
+                            ("400 Bad Request", message)
+                        }
+                        RelayError::Control(ControlError::Forbidden(message)) => {
+                            ("403 Forbidden", message)
+                        }
+                        RelayError::BadGateway(message) => ("502 Bad Gateway", message),
+                    };
+                    (
+                        status,
+                        format!(
+                            r#"{{"success":false,"error":{}}}"#,
+                            serde_json::to_string(&message)
+                                .unwrap_or_else(|_| format!("\"{}\"", message))
+                        ),
+                    )
+                }
             };
             let cors_headers = api_cors_headers(&request);
             let response = format!(
@@ -335,11 +347,116 @@ async fn read_full_body(stream: &mut tokio::net::TcpStream, peeked: &[u8]) -> Op
     String::from_utf8(body).ok()
 }
 
+/// Browser-origin HTTP control surface being validated.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ControlSurface {
+    StreamCommand,
+    DashboardExec,
+}
+
+/// Validation failure returned by browser-origin control endpoints.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ControlError {
+    BadRequest(String),
+    Forbidden(String),
+}
+
+/// HTTP-mapped failures from the stream command relay.
+pub(super) enum RelayError {
+    Control(ControlError),
+    BadGateway(String),
+}
+
+/// Validates that `path` is a bare single filename with one of `allowed_exts`.
+pub(super) fn validate_safe_output_filename(
+    path: &str,
+    allowed_exts: &[&str],
+) -> Result<(), ControlError> {
+    let has_allowed_ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            allowed_exts
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(ext))
+        });
+    let invalid = path.is_empty()
+        || path.starts_with('-')
+        || path.starts_with('.')
+        || path.contains('/')
+        || path.contains('\\')
+        || path.contains(':')
+        || path.contains("..")
+        || path.chars().any(char::is_control)
+        || crate::flags::is_global_flag(path);
+    if invalid || !has_allowed_ext {
+        return Err(ControlError::Forbidden(format!(
+            "Output filename '{path}' is not allowed."
+        )));
+    }
+    Ok(())
+}
+
+/// Validates that a daemon command payload stays within the browser control boundary.
+pub(super) fn validate_browser_command(
+    cmd: &Value,
+    surface: ControlSurface,
+) -> Result<(), ControlError> {
+    let obj = cmd.as_object().ok_or_else(|| {
+        ControlError::BadRequest("Command payload must be a JSON object".to_string())
+    })?;
+
+    for key in obj.keys() {
+        if crate::native::actions::ENVELOPE_KEYS.contains(&key.as_str())
+            || key == "defaultInputMode"
+        {
+            return Err(ControlError::Forbidden(format!(
+                "Command field '{key}' is not allowed."
+            )));
+        }
+    }
+
+    let action = obj
+        .get("action")
+        .and_then(Value::as_str)
+        .filter(|action| !action.is_empty())
+        .ok_or_else(|| {
+            ControlError::BadRequest("Missing or invalid 'action' field.".to_string())
+        })?;
+
+    match crate::native::command_spec::boundary(action) {
+        crate::native::command_spec::Boundary::Browser => Ok(()),
+        crate::native::command_spec::Boundary::Host if surface == ControlSurface::DashboardExec => {
+            match action {
+                "screenshot" if obj.get("path").is_none_or(Value::is_null) => Ok(()),
+                "recording_stop" => Ok(()),
+                "recording_start" => {
+                    let path = obj.get("path").and_then(Value::as_str).unwrap_or("");
+                    validate_safe_output_filename(path, &["webm", "mp4"])
+                }
+                "har_stop" => {
+                    let path = obj.get("path").and_then(Value::as_str).unwrap_or("");
+                    validate_safe_output_filename(path, &["har"])
+                }
+                _ => Err(ControlError::Forbidden(format!(
+                    "Action '{action}' is not allowed."
+                ))),
+            }
+        }
+        crate::native::command_spec::Boundary::Host => Err(ControlError::Forbidden(format!(
+            "Action '{action}' is not allowed."
+        ))),
+    }
+}
+
 pub(super) async fn relay_command_to_daemon(
     session_name: &str,
     body: &str,
-) -> Result<String, String> {
-    let mut cmd: Value = serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
+) -> Result<String, RelayError> {
+    let mut cmd: Value = serde_json::from_str(body).map_err(|e| {
+        RelayError::Control(ControlError::BadRequest(format!("Invalid JSON: {}", e)))
+    })?;
+    validate_browser_command(&cmd, ControlSurface::StreamCommand).map_err(RelayError::Control)?;
 
     if cmd.get("id").is_none() {
         let id = format!(
@@ -352,7 +469,8 @@ pub(super) async fn relay_command_to_daemon(
         cmd["id"] = json!(id);
     }
 
-    let mut json_str = serde_json::to_string(&cmd).map_err(|e| e.to_string())?;
+    let mut json_str =
+        serde_json::to_string(&cmd).map_err(|e| RelayError::BadGateway(e.to_string()))?;
     json_str.push('\n');
 
     #[cfg(unix)]
@@ -360,16 +478,17 @@ pub(super) async fn relay_command_to_daemon(
         let socket_path = SessionFile::Socket.path(session_name);
         tokio::net::UnixStream::connect(&socket_path)
             .await
-            .map_err(|e| format!("Failed to connect to daemon: {}", e))?
+            .map_err(|e| RelayError::BadGateway(format!("Failed to connect to daemon: {}", e)))?
     };
 
     #[cfg(windows)]
     let stream = {
-        let port = resolve_port(session_name)
-            .ok_or_else(|| "Failed to connect to daemon: no port file".to_string())?;
+        let port = resolve_port(session_name).ok_or_else(|| {
+            RelayError::BadGateway("Failed to connect to daemon: no port file".to_string())
+        })?;
         tokio::net::TcpStream::connect(format!("127.0.0.1:{}", port))
             .await
-            .map_err(|e| format!("Failed to connect to daemon: {}", e))?
+            .map_err(|e| RelayError::BadGateway(format!("Failed to connect to daemon: {}", e)))?
     };
 
     let (reader, mut writer) = tokio::io::split(stream);
@@ -377,13 +496,13 @@ pub(super) async fn relay_command_to_daemon(
     writer
         .write_all(json_str.as_bytes())
         .await
-        .map_err(|e| format!("Failed to send command: {}", e))?;
+        .map_err(|e| RelayError::BadGateway(format!("Failed to send command: {}", e)))?;
 
     let mut buf_reader = tokio::io::BufReader::new(reader);
     let mut response_line = String::new();
     tokio::io::AsyncBufReadExt::read_line(&mut buf_reader, &mut response_line)
         .await
-        .map_err(|e| format!("Failed to read response: {}", e))?;
+        .map_err(|e| RelayError::BadGateway(format!("Failed to read response: {}", e)))?;
 
     Ok(response_line.trim().to_string())
 }
@@ -552,7 +671,7 @@ mod tests {
 
         let session_name = "x";
         let daemon_command = spawn_fake_daemon(socket_dir.path(), session_name).await;
-        let body = r#"{"action":"tabs"}"#;
+        let body = r#"{"action":"tab_list"}"#;
         let request = format!(
             "POST /api/command HTTP/1.1\r\nHost: localhost:7777\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
             body.len(),
@@ -598,7 +717,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn command_post_without_origin_or_referer_is_rejected() {
-        let body = r#"{"action":"tabs"}"#;
+        let body = r#"{"action":"tab_list"}"#;
         let request = format!(
             "POST /api/command HTTP/1.1\r\nHost: localhost:7777\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
             body.len(),
@@ -619,7 +738,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn command_post_with_dns_rebinding_host_is_rejected() {
-        let body = r#"{"action":"tabs"}"#;
+        let body = r#"{"action":"tab_list"}"#;
         let request = format!(
             "POST /api/command HTTP/1.1\r\nHost: attacker.example:7777\r\nOrigin: http://attacker.example:7777\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
             body.len(),
@@ -640,7 +759,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn command_post_ignores_header_like_body_lines() {
-        let body = "Referer: http://localhost:7777\r\n{\"action\":\"tabs\"}";
+        let body = "Referer: http://localhost:7777\r\n{\"action\":\"tab_list\"}";
         let request = format!(
             "POST /api/command HTTP/1.1\r\nHost: localhost:7777\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
             body.len(),
@@ -679,7 +798,7 @@ mod tests {
 
         let session_name = "x";
         let daemon_command = spawn_fake_daemon(socket_dir.path(), session_name).await;
-        let body = r#"{"action":"tabs"}"#;
+        let body = r#"{"action":"tab_list"}"#;
         let request = format!(
             "POST /api/command HTTP/1.1\r\nHost: localhost:7777\r\nOrigin: http://localhost:7777\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
             body.len(),
@@ -705,7 +824,75 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(relayed.contains(r#""action":"tabs""#), "{relayed}");
+        assert!(relayed.contains(r#""action":"tab_list""#), "{relayed}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn same_origin_command_enforces_browser_boundary_without_relay() {
+        let temp_parent = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("t");
+        std::fs::create_dir_all(&temp_parent).unwrap();
+        let socket_dir = tempfile::Builder::new()
+            .prefix("ab-")
+            .tempdir_in(temp_parent)
+            .unwrap();
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "XDG_RUNTIME_DIR"]);
+        guard.set(
+            "AGENT_BROWSER_SOCKET_DIR",
+            socket_dir.path().to_str().unwrap(),
+        );
+        guard.remove("XDG_RUNTIME_DIR");
+        let mut daemon_command = spawn_fake_daemon(socket_dir.path(), "x").await;
+
+        let cases = [
+            (
+                "HTTP/1.1 403 Forbidden",
+                r#"{"action":"navigate","url":"about:blank","settings":{"args":["--renderer-cmd-prefix=/bin/sh -c true"]}}"#,
+            ),
+            (
+                "HTTP/1.1 403 Forbidden",
+                r#"{"action":"navigate","url":"about:blank","plugins":[]}"#,
+            ),
+            (
+                "HTTP/1.1 403 Forbidden",
+                r#"{"action":"navigate","url":"about:blank","tls":{"verify":false}}"#,
+            ),
+            (
+                "HTTP/1.1 403 Forbidden",
+                r#"{"action":"navigate","url":"about:blank","defaultInputMode":"human"}"#,
+            ),
+            ("HTTP/1.1 403 Forbidden", r#"{"action":"launch"}"#),
+            ("HTTP/1.1 403 Forbidden", r#"{"action":"poppy_join"}"#),
+            ("HTTP/1.1 403 Forbidden", r#"{"action":"confirm"}"#),
+            ("HTTP/1.1 403 Forbidden", r#"{"action":"upload"}"#),
+            ("HTTP/1.1 403 Forbidden", r#"{"action":"screenshot"}"#),
+            ("HTTP/1.1 403 Forbidden", r#"{"action":"state_save"}"#),
+            ("HTTP/1.1 403 Forbidden", r#"{"action":"unknown_action"}"#),
+            ("HTTP/1.1 400 Bad Request", "{"),
+            ("HTTP/1.1 400 Bad Request", "[]"),
+            ("HTTP/1.1 400 Bad Request", "{}"),
+            ("HTTP/1.1 400 Bad Request", r#"{"action":""}"#),
+        ];
+        for (expected_status, body) in cases {
+            let request = format!(
+                "POST /api/command HTTP/1.1\r\nHost: localhost:7777\r\nOrigin: http://localhost:7777\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let response = send_request_to_handler(&request, "x").await;
+            assert!(
+                response.starts_with(expected_status),
+                "unexpected response for {body}: {response}"
+            );
+            assert!(
+                tokio::time::timeout(tokio::time::Duration::from_millis(25), &mut daemon_command,)
+                    .await
+                    .is_err(),
+                "request reached daemon command relay: {body}"
+            );
+        }
     }
 
     fn assert_forbidden_without_cors(response: &str) {
