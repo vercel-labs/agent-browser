@@ -102,11 +102,11 @@ impl Connection {
     }
 }
 
-/// Get the base directory for socket/pid files.
+/// Get the base directory for socket/pid files, without applying any namespace.
 /// Priority: AGENT_BROWSER_SOCKET_DIR > XDG_RUNTIME_DIR > ~/.agent-browser > tmpdir
-pub fn get_socket_dir() -> PathBuf {
+fn get_socket_dir_base() -> PathBuf {
     // 1. Explicit override (ignore empty string)
-    let base = if let Ok(dir) = env::var("AGENT_BROWSER_SOCKET_DIR") {
+    if let Ok(dir) = env::var("AGENT_BROWSER_SOCKET_DIR") {
         if !dir.is_empty() {
             PathBuf::from(dir)
         } else if let Ok(runtime_dir) = env::var("XDG_RUNTIME_DIR") {
@@ -134,16 +134,24 @@ pub fn get_socket_dir() -> PathBuf {
         home.join(".agent-browser")
     } else {
         env::temp_dir().join("agent-browser")
-    };
+    }
+}
 
-    if let Ok(namespace) = env::var("AGENT_BROWSER_NAMESPACE") {
-        let namespace = sanitize_session_component(&namespace);
+pub(crate) fn get_socket_dir_for_namespace(namespace: Option<&str>) -> PathBuf {
+    let base = get_socket_dir_base();
+    if let Some(namespace) = namespace {
+        let namespace = sanitize_session_component(namespace);
         if !namespace.is_empty() {
             return base.join("namespaces").join(namespace).join("run");
         }
     }
-
     base
+}
+
+/// Get the base directory for socket/pid files.
+/// Priority: AGENT_BROWSER_SOCKET_DIR > XDG_RUNTIME_DIR > ~/.agent-browser > tmpdir
+pub fn get_socket_dir() -> PathBuf {
+    get_socket_dir_for_namespace(env::var("AGENT_BROWSER_NAMESPACE").ok().as_deref())
 }
 
 #[cfg(unix)]
@@ -772,7 +780,18 @@ pub fn record_daemon_default_timeout(session: &str, timeout: Option<u64>) {
 /// that omits `--connect-timeout` waits on the client as long as the daemon
 /// will while attaching over `--auto-connect` or `--cdp`.
 pub fn running_daemon_connect_timeout(session: &str) -> Option<u64> {
-    let stored = fs::read_to_string(get_config_path(session)).ok()?;
+    running_daemon_connect_timeout_for_namespace(
+        session,
+        env::var("AGENT_BROWSER_NAMESPACE").ok().as_deref(),
+    )
+}
+
+pub(crate) fn running_daemon_connect_timeout_for_namespace(
+    session: &str,
+    namespace: Option<&str>,
+) -> Option<u64> {
+    let path = SessionFile::Config.path_in(&get_socket_dir_for_namespace(namespace), session);
+    let stored = fs::read_to_string(path).ok()?;
     serde_json::from_str::<Value>(&stored)
         .ok()?
         .get("connect_timeout")?

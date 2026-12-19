@@ -2897,7 +2897,13 @@ fn call_cli_tool_at(
             ));
         }
         if arguments.get("timeoutMs").is_none() {
-            if let Some(connect_timeout) = flags.connect_timeout {
+            let connect_timeout = flags.connect_timeout.or_else(|| {
+                crate::connection::running_daemon_connect_timeout_for_namespace(
+                    &flags.session,
+                    flags.namespace.as_deref(),
+                )
+            });
+            if let Some(connect_timeout) = connect_timeout {
                 timeout_ms = timeout_ms.max(connect_timeout.saturating_add(30_000));
             }
         }
@@ -5320,6 +5326,9 @@ thread_local! {
     /// When set, `run_cli` records argv here instead of spawning a child.
     static RECORDED_ARGV: std::cell::RefCell<Option<Vec<Vec<String>>>> =
         const { std::cell::RefCell::new(None) };
+    /// When set alongside `RECORDED_ARGV`, `run_cli` records each call's timeout_ms.
+    static RECORDED_TIMEOUTS: std::cell::RefCell<Option<Vec<u64>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Run tools through the CLI, including its trust restrictions on automatically discovered project config.
@@ -5328,7 +5337,12 @@ fn run_cli(args: &[String], stdin_body: Option<String>, timeout_ms: u64) -> Resu
     if let Some(recorded) =
         RECORDED_ARGV.with(|r| r.borrow_mut().as_mut().map(|runs| runs.push(args.to_vec())))
     {
-        let _ = (recorded, &stdin_body, timeout_ms);
+        RECORDED_TIMEOUTS.with(|r| {
+            if let Some(timeouts) = r.borrow_mut().as_mut() {
+                timeouts.push(timeout_ms);
+            }
+        });
+        let _ = (recorded, &stdin_body);
         return Ok(CliRun {
             exit_code: Some(0),
             stdout: "{\"success\":true,\"data\":{}}".to_string(),
@@ -9305,6 +9319,72 @@ mod tests {
         .unwrap();
         let extra_flags = crate::flags::try_parse_flags(&extra_args).unwrap();
         assert_eq!(extra_flags.connect_timeout, Some(75_000));
+    }
+
+    #[test]
+    fn mcp_call_omitting_connect_timeout_honors_session_retained_connect_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+            "AGENT_BROWSER_SESSION",
+            "AGENT_BROWSER_CONNECT_TIMEOUT",
+            "AGENT_BROWSER_CONFIG",
+        ]);
+        _guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        _guard.remove("XDG_RUNTIME_DIR");
+        _guard.remove("AGENT_BROWSER_NAMESPACE");
+        _guard.remove("AGENT_BROWSER_SESSION");
+        _guard.remove("AGENT_BROWSER_CONNECT_TIMEOUT");
+        _guard.remove("AGENT_BROWSER_CONFIG");
+
+        let record_timeout = |arguments: Value| -> u64 {
+            RECORDED_ARGV.with(|r| *r.borrow_mut() = Some(Vec::new()));
+            RECORDED_TIMEOUTS.with(|r| *r.borrow_mut() = Some(Vec::new()));
+            let result = call_cli_tool(&arguments, vec!["snapshot".to_string()], None);
+            let _ = RECORDED_ARGV.with(|r| r.borrow_mut().take());
+            let timeouts = RECORDED_TIMEOUTS.with(|r| r.borrow_mut().take().unwrap_or_default());
+            result.expect("recorded call should succeed");
+            assert_eq!(timeouts.len(), 1);
+            timeouts[0]
+        };
+
+        // Session retains a 180s connect timeout in its stored daemon config.
+        let session = "mcp-retained-connect";
+        let config_path = crate::session_files::SessionFile::Config.path_in(dir.path(), session);
+        std::fs::write(&config_path, r#"{"debug":false,"connect_timeout":180000}"#).unwrap();
+
+        // Omitting connectTimeout and timeoutMs must extend the subprocess deadline above 120s.
+        assert_eq!(record_timeout(json!({ "session": session })), 210_000);
+
+        // Explicit timeoutMs still caps the call.
+        assert_eq!(
+            record_timeout(json!({ "session": session, "timeoutMs": 45_000 })),
+            45_000
+        );
+
+        // Explicit shorter connectTimeout overrides the retained session value.
+        assert_eq!(
+            record_timeout(json!({ "session": session, "connectTimeout": 60_000 })),
+            DEFAULT_TIMEOUT_MS
+        );
+
+        // Retained connect_timeout in an explicit per-call namespace is also honored.
+        let ns_dir = crate::connection::get_socket_dir_for_namespace(Some("worktree-a"));
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let ns_config = crate::session_files::SessionFile::Config.path_in(&ns_dir, "ns-session");
+        std::fs::write(&ns_config, r#"{"debug":false,"connect_timeout":150000}"#).unwrap();
+        assert_eq!(
+            record_timeout(json!({ "session": "ns-session", "namespace": "worktree-a" })),
+            180_000
+        );
+
+        // A session without a retained connect_timeout stays at the 120s default.
+        assert_eq!(
+            record_timeout(json!({ "session": "fresh-session" })),
+            DEFAULT_TIMEOUT_MS
+        );
     }
 
     #[test]

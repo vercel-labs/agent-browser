@@ -1436,11 +1436,14 @@ impl BrowserManager {
             }
             None => CDP_PROBE_TIMEOUT,
         };
+        // Bound the probe solely by `probe_budget` so a configured connect
+        // timeout above `DEFAULT_CDP_COMMAND_TIMEOUT_SECS` (30s) is not cut
+        // short by `CdpClient::send_command`'s default command timeout.
         let probe = tokio::time::timeout(
             probe_budget,
             prepared
                 .client()
-                .send_command("Browser.getVersion", None, None),
+                .send_command_with_timeout("Browser.getVersion", None, None, None),
         )
         .await;
         match probe {
@@ -5148,6 +5151,98 @@ mod tests {
         assert_eq!(prepared.ws_url(), long_url);
         prepared.close().await;
         let _ = long_server.await;
+    }
+
+    #[tokio::test]
+    async fn resolve_http_cdp_target_honors_connect_timeout_past_default_cdp_command_timeout() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        async fn spawn_http_cdp_with_slow_version(
+            version_delay: Duration,
+        ) -> (u16, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                // First connection: HTTP /json/version discovery.
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let body = format!(
+                        r#"{{"webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/browser/slow"}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+                // Second connection: WebSocket answering Browser.getVersion after version_delay.
+                if let Ok((stream, _)) = listener.accept().await {
+                    if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                        if let Some(Ok(Message::Text(text))) = ws.next().await {
+                            let cmd: Value = serde_json::from_str(&text).unwrap();
+                            tokio::time::sleep(version_delay).await;
+                            let reply = json!({
+                                "id": cmd["id"],
+                                "result": {"protocolVersion": "1.3", "product": "Chrome/148"}
+                            });
+                            let _ = ws.send(Message::Text(reply.to_string())).await;
+                        }
+                        let _ = tokio::time::timeout(Duration::from_millis(500), ws.next()).await;
+                    }
+                }
+            });
+            (port, handle)
+        }
+
+        // Compress the default 30s CDP command timeout to 100ms in this task only so
+        // the test proves Browser.getVersion waits past it when connect_timeout is larger.
+        crate::native::cdp::client::TEST_CDP_COMMAND_TIMEOUT
+            .scope(Duration::from_millis(100), async {
+                let (port, server) =
+                    spawn_http_cdp_with_slow_version(Duration::from_millis(300)).await;
+                let http_url = format!("http://127.0.0.1:{port}");
+                let prepared = BrowserManager::resolve_cdp_target_with_discovery_and_timeout(
+                    &http_url,
+                    None,
+                    &crate::tls::TrustOptions::default(),
+                    true,
+                    Some(Duration::from_secs(2)),
+                )
+                .await
+                .expect("HTTP CDP probe should honor connect_timeout beyond default CDP command timeout");
+                assert_eq!(
+                    prepared.ws_url(),
+                    format!("ws://127.0.0.1:{port}/devtools/browser/slow")
+                );
+                prepared.close().await;
+                let _ = server.await;
+
+                // When connect_timeout itself is shorter than version_delay, the probe fails
+                // with the expected Browser.getVersion timeout error.
+                let (short_port, short_server) =
+                    spawn_http_cdp_with_slow_version(Duration::from_millis(350)).await;
+                let short_url = format!("http://127.0.0.1:{short_port}");
+                let err = BrowserManager::resolve_cdp_target_with_discovery_and_timeout(
+                    &short_url,
+                    None,
+                    &crate::tls::TrustOptions::default(),
+                    true,
+                    Some(Duration::from_millis(120)),
+                )
+                .await
+                .expect_err("probe exceeding connect_timeout should fail");
+                assert!(
+                    err.contains("did not answer Browser.getVersion"),
+                    "unexpected error: {err}"
+                );
+                let _ = short_server.await;
+            })
+            .await;
     }
 
     #[tokio::test]
