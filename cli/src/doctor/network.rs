@@ -111,11 +111,22 @@ pub(super) fn check(checks: &mut Vec<Check>) {
 /// Endpoint the AI Gateway probe targets, or `None` when no usable key is
 /// configured. A blank key counts as unset, matching the provider report, so it
 /// does not schedule a probe that is guaranteed to fail.
+/// Chat uses Atlas Cloud only when the AI Gateway key is unset and an Atlas
+/// Cloud key is set, so the probe follows the same selection.
 fn ai_gateway_probe_url() -> Option<String> {
-    if !env_var_present("AI_GATEWAY_API_KEY") {
-        return None;
+    if env_var_present("AI_GATEWAY_API_KEY") {
+        return Some(
+            env::var("AI_GATEWAY_URL")
+                .unwrap_or_else(|_| "https://ai-gateway.vercel.sh".to_string()),
+        );
     }
-    Some(env::var("AI_GATEWAY_URL").unwrap_or_else(|_| "https://ai-gateway.vercel.sh".to_string()))
+    if env_var_present("ATLASCLOUD_API_KEY") {
+        return Some(
+            env::var("ATLASCLOUD_API_BASE")
+                .unwrap_or_else(|_| "https://api.atlascloud.ai".to_string()),
+        );
+    }
+    None
 }
 
 fn probe_url(
@@ -178,7 +189,12 @@ mod tests {
     use super::*;
     use crate::test_utils::EnvGuard;
 
-    const VARS: &[&str] = &["AI_GATEWAY_API_KEY", "AI_GATEWAY_URL"];
+    const VARS: &[&str] = &[
+        "AI_GATEWAY_API_KEY",
+        "AI_GATEWAY_URL",
+        "ATLASCLOUD_API_KEY",
+        "ATLASCLOUD_API_BASE",
+    ];
 
     /// A missing, empty, or whitespace-only key must not schedule a probe, so
     /// the network report agrees with the provider report that chat is unset.
@@ -187,6 +203,7 @@ mod tests {
         for value in [None, Some(""), Some("   ")] {
             let guard = EnvGuard::new(VARS);
             guard.remove("AI_GATEWAY_URL");
+            guard.remove("ATLASCLOUD_API_KEY");
             match value {
                 Some(v) => guard.set("AI_GATEWAY_API_KEY", v),
                 None => guard.remove("AI_GATEWAY_API_KEY"),
@@ -204,10 +221,31 @@ mod tests {
     fn present_gateway_key_schedules_the_probe_at_the_configured_url() {
         let guard = EnvGuard::new(VARS);
         guard.set("AI_GATEWAY_API_KEY", "gw_test");
+        guard.set("ATLASCLOUD_API_KEY", "atlas_test");
         guard.set("AI_GATEWAY_URL", "http://127.0.0.1:9/gateway");
         assert_eq!(
             ai_gateway_probe_url().as_deref(),
             Some("http://127.0.0.1:9/gateway")
         );
+    }
+
+    #[test]
+    fn atlas_cloud_key_alone_schedules_the_probe_at_the_atlas_base() {
+        let guard = EnvGuard::new(VARS);
+        guard.remove("AI_GATEWAY_API_KEY");
+        guard.remove("AI_GATEWAY_URL");
+        guard.set("ATLASCLOUD_API_KEY", "atlas_test");
+        guard.remove("ATLASCLOUD_API_BASE");
+        assert_eq!(
+            ai_gateway_probe_url().as_deref(),
+            Some("https://api.atlascloud.ai")
+        );
+        guard.set("ATLASCLOUD_API_BASE", "http://127.0.0.1:9/atlas");
+        assert_eq!(
+            ai_gateway_probe_url().as_deref(),
+            Some("http://127.0.0.1:9/atlas")
+        );
+        guard.set("ATLASCLOUD_API_KEY", " ");
+        assert_eq!(ai_gateway_probe_url(), None);
     }
 }
