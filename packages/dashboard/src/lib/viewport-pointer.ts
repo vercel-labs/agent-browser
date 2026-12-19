@@ -66,3 +66,38 @@ export function shouldSynthesizeContextMenuRightClick(
   }
   return true;
 }
+
+type Point = { x: number; y: number };
+
+export interface TouchGesture {
+  pointerId: number;
+  start: Point;
+  previous: Point;
+  scrolling: boolean;
+}
+
+// Measure tap slop in local CSS pixels, and wheel deltas in remote viewport pixels.
+export function touchMouseEvents(
+  gesture: TouchGesture,
+  client: Point,
+  viewport: Point,
+  released: boolean,
+) {
+  if (Math.hypot(client.x - gesture.start.x, client.y - gesture.start.y) >= 6) {
+    gesture.scrolling = true;
+  }
+  if (gesture.scrolling) {
+    const deltaX = gesture.previous.x - viewport.x;
+    const deltaY = gesture.previous.y - viewport.y;
+    gesture.previous = viewport;
+    return deltaX || deltaY
+      ? [{ eventType: "mouseWheel", ...viewport, button: "none", deltaX, deltaY }]
+      : [];
+  }
+  return released
+    ? [
+        { eventType: "mousePressed", ...viewport, button: "left", buttons: 1, clickCount: 1 },
+        { eventType: "mouseReleased", ...viewport, button: "left", buttons: 0, clickCount: 1 },
+      ]
+    : [];
+}
