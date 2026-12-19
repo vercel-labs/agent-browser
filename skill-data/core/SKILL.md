@@ -269,6 +269,7 @@ Run `agent-browser doctor` before anything else when a command fails unexpectedl
 - **Fill or type has no effect**: a custom input is intercepting key events. Run `focus @e1`, then `keyboard inserttext "text"` (or `keyboard type "text"` for raw keystrokes).
 - **Cross-origin iframe missing from the snapshot**: it blocks accessibility access. Select it with `frame "#iframe"`; element commands and `eval` then run inside it.
 - **WebGPU page screenshots black**: relaunch with `--webgpu`, wait for the first rendered frame, then capture. Load `references/webgpu.md` for Linux and Windows.
+- **Repeated navigations hang on SSE-heavy pages**: persistent Server-Sent Events keep the connection busy and queued navigations never settle. For final route verification on those pages, a dedicated Playwright pass with `domcontentloaded` is more reliable.
 
 ## Working safely
 
