@@ -6287,6 +6287,8 @@ Environment:
   AGENT_BROWSER_CLEAR_CA_CERT    Clear CA trust retained by the running browser session
   AGENT_BROWSER_USE_SYSTEM_CA    Use the OS trust store for CLI requests
   AGENT_BROWSER_PROVIDER         Browser provider (ios, safari, ladybird, browserbase, kernel, browseruse, browserless, agentcore, or plugin name)
+  KERNEL_BROWSER_NAME            Reuse a Kernel browser by name or create it if missing.
+                                 Close and idle shutdown disconnect without deleting it.
   BROWSER_USE_API_KEY            Browser Use Cloud API key
   BROWSER_USE_PROFILE_ID         Browser Use profile UUID
   BROWSER_USE_PROXY_COUNTRY      Managed proxy country; none/direct disables proxy
