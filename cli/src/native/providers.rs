@@ -661,6 +661,13 @@ async fn connect_kernel(
             .insert("profile".to_string(), profile);
     }
 
+    // Kernel fixes vault attachments at browser creation.
+    let vault_name = env::var("KERNEL_VAULT_NAME").unwrap_or_default();
+    let vault_name = vault_name.trim();
+    if !vault_name.is_empty() {
+        body["vaults"] = json!([{ "name": vault_name }]);
+    }
+
     let client = provider_http_client(trust)?;
     let mut request = client.post(&url).header("Content-Type", "application/json");
     if let Some(ref key) = api_key {
@@ -1338,6 +1345,7 @@ mod tests {
             "KERNEL_ENDPOINT",
             "KERNEL_PROFILE_NAME",
             "KERNEL_PROFILE_SAVE_CHANGES",
+            "KERNEL_VAULT_NAME",
         ];
         let guard = EnvGuard::new(&vars);
         for name in vars {
@@ -1367,10 +1375,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_kernel_sends_profile_as_object() {
-        let guard = kernel_env();
-        guard.set("KERNEL_PROFILE_NAME", "my-profile");
+    async fn kernel_create_body(guard: &EnvGuard<'_>) -> Value {
         let (base, server) = browser_use_server(
             200,
             r#"{"session_id":"s1","cdp_ws_url":"wss://example.com/cdp"}"#,
@@ -1386,11 +1391,32 @@ mod tests {
 
         let request = server.join().unwrap();
         let (_, body) = request.split_once("\r\n\r\n").unwrap();
-        let body: Value = serde_json::from_str(body).unwrap();
+        serde_json::from_str(body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_kernel_sends_profile_as_object() {
+        let guard = kernel_env();
+        guard.set("KERNEL_PROFILE_NAME", "my-profile");
+        let body = kernel_create_body(&guard).await;
+        assert!(body.get("vaults").is_none());
         assert_eq!(
             body["profile"],
             json!({ "name": "my-profile", "save_changes": false })
         );
+    }
+
+    #[tokio::test]
+    async fn test_kernel_vault_name() {
+        let guard = kernel_env();
+        for name in ["", " \t "] {
+            guard.set("KERNEL_VAULT_NAME", name);
+            assert!(kernel_create_body(&guard).await.get("vaults").is_none());
+        }
+
+        guard.set("KERNEL_VAULT_NAME", " work ");
+        let body = kernel_create_body(&guard).await;
+        assert_eq!(body["vaults"], json!([{ "name": "work" }]));
     }
 
     #[test]
