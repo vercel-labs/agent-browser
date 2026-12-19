@@ -818,8 +818,20 @@ mod tests {
         let mut state = DaemonState::new();
         state.bidi = Some(ff);
 
-        let first = getbyrole(
+        let ambiguous = getbyrole(
             &json!({"role": "button", "name": "Save", "subaction": "text"}),
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            ambiguous.contains("2 elements match role \"button\" and name \"Save\""),
+            "{ambiguous}"
+        );
+        assert!(dispatched.lock().unwrap().is_empty());
+
+        let first = getbyrole(
+            &json!({"role": "button", "name": "Save", "index": 0, "subaction": "text"}),
             &mut state,
         )
         .await

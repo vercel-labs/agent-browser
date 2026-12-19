@@ -4261,6 +4261,10 @@ Options:
                        the accessible name, whose default is a case-insensitive
                        substring. The role value itself always ignores case.
 
+When find role matches more than one element, it returns an error listing the
+matched names instead of acting on the first match. Narrow the match with
+--name or --exact, or run snapshot and act on a @ref.
+
 Global Options:
   --json               Output as JSON
   --session <name>     Session name: Unicode letters/numbers, hyphens, and underscores only
