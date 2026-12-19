@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="708" height="418" viewBox="0 0 708 418" font-family="Inter, system-ui, Arial, sans-serif">
+  <rect width="708" height="418" fill="#0f1115"/>
+  <text x="30" y="42" fill="#e8e8ea" font-size="21" font-weight="700">Custom cursor color presets</text>
+  <text x="30" y="66" fill="#9aa0a6" font-size="13">examples/custom-cursor &#183; set window.__AB_CURSOR_COLOR</text>
+  <g>
+    <rect x="30" y="92" width="150" height="140" rx="14" fill="#1b1f27" stroke="#2a2f3a"/>
+    <circle cx="113" cy="148" r="26" fill="#2b7fff" fill-opacity="0.12" stroke="#2b7fff" stroke-opacity="0.9" stroke-width="3"/>
+    <g transform="translate(77.6 120.6) scale(2.3)">
+      <path d="M5 2.5 L5 19.5 L9.6 14.9 L12.7 21.3 L15.3 20.1 L12.2 13.8 L18.8 13.8 Z" fill="#2b7fff" stroke="#ffffff" stroke-width="1.2" stroke-linejoin="round"/>
+    </g>
+    <text x="105" y="210" text-anchor="middle" font-size="13">
+      <tspan fill="#e8e8ea" font-weight="600">blue</tspan><tspan fill="#9aa0a6" font-family="ui-monospace, monospace" font-size="11">  #2b7fff</tspan>
+    </text>
+  </g>
+  <g>
+    <rect x="196" y="92" width="150" height="140" rx="14" fill="#1b1f27" stroke="#2a2f3a"/>
+    <circle cx="279" cy="148" r="26" fill="#ff3b30" fill-opacity="0.12" stroke="#ff3b30" stroke-opacity="0.9" stroke-width="3"/>
+    <g transform="translate(243.6 120.6) scale(2.3)">
+      <path d="M5 2.5 L5 19.5 L9.6 14.9 L12.7 21.3 L15.3 20.1 L12.2 13.8 L18.8 13.8 Z" fill="#ff3b30" stroke="#ffffff" stroke-width="1.2" stroke-linejoin="round"/>
+    </g>
+    <text x="271" y="210" text-anchor="middle" font-size="13">
+      <tspan fill="#e8e8ea" font-weight="600">red</tspan><tspan fill="#9aa0a6" font-family="ui-monospace, monospace" font-size="11">  #ff3b30</tspan>
+    </text>
+  </g>
+  <g>
+    <rect x="362" y="92" width="150" height="140" rx="14" fill="#1b1f27" stroke="#2a2f3a"/>
+    <circle cx="445" cy="148" r="26" fill="#30c05a" fill-opacity="0.12" stroke="#30c05a" stroke-opacity="0.9" stroke-width="3"/>
+    <g transform="translate(409.6 120.6) scale(2.3)">
+      <path d="M5 2.5 L5 19.5 L9.6 14.9 L12.7 21.3 L15.3 20.1 L12.2 13.8 L18.8 13.8 Z" fill="#30c05a" stroke="#ffffff" stroke-width="1.2" stroke-linejoin="round"/>
+    </g>
+    <text x="437" y="210" text-anchor="middle" font-size="13">
+      <tspan fill="#e8e8ea" font-weight="600">green</tspan><tspan fill="#9aa0a6" font-family="ui-monospace, monospace" font-size="11">  #30c05a</tspan>
+    </text>
+  </g>
+  <g>
+    <rect x="528" y="92" width="150" height="140" rx="14" fill="#1b1f27" stroke="#2a2f3a"/>
+    <circle cx="611" cy="148" r="26" fill="#a855f7" fill-opacity="0.12" stroke="#a855f7" stroke-opacity="0.9" stroke-width="3"/>
+    <g transform="translate(575.6 120.6) scale(2.3)">
+      <path d="M5 2.5 L5 19.5 L9.6 14.9 L12.7 21.3 L15.3 20.1 L12.2 13.8 L18.8 13.8 Z" fill="#a855f7" stroke="#ffffff" stroke-width="1.2" stroke-linejoin="round"/>
+    </g>
+    <text x="603" y="210" text-anchor="middle" font-size="13">
+      <tspan fill="#e8e8ea" font-weight="600">purple</tspan><tspan fill="#9aa0a6" font-family="ui-monospace, monospace" font-size="11">  #a855f7</tspan>
+    </text>
+  </g>
+  <g>
+    <rect x="30" y="248" width="150" height="140" rx="14" fill="#1b1f27" stroke="#2a2f3a"/>
+    <circle cx="113" cy="304" r="26" fill="#ff9500" fill-opacity="0.12" stroke="#ff9500" stroke-opacity="0.9" stroke-width="3"/>
+    <g transform="translate(77.6 276.6) scale(2.3)">
+      <path d="M5 2.5 L5 19.5 L9.6 14.9 L12.7 21.3 L15.3 20.1 L12.2 13.8 L18.8 13.8 Z" fill="#ff9500" stroke="#ffffff" stroke-width="1.2" stroke-linejoin="round"/>
+    </g>
+    <text x="105" y="366" text-anchor="middle" font-size="13">
+      <tspan fill="#e8e8ea" font-weight="600">orange</tspan><tspan fill="#9aa0a6" font-family="ui-monospace, monospace" font-size="11">  #ff9500</tspan>
+    </text>
+  </g>
+  <g>
+    <rect x="196" y="248" width="150" height="140" rx="14" fill="#1b1f27" stroke="#2a2f3a"/>
+    <circle cx="279" cy="304" r="26" fill="#111111" fill-opacity="0.12" stroke="#111111" stroke-opacity="0.9" stroke-width="3"/>
+    <g transform="translate(243.6 276.6) scale(2.3)">
+      <path d="M5 2.5 L5 19.5 L9.6 14.9 L12.7 21.3 L15.3 20.1 L12.2 13.8 L18.8 13.8 Z" fill="#111111" stroke="#ffffff" stroke-width="1.2" stroke-linejoin="round"/>
+    </g>
+    <text x="271" y="366" text-anchor="middle" font-size="13">
+      <tspan fill="#e8e8ea" font-weight="600">black</tspan><tspan fill="#9aa0a6" font-family="ui-monospace, monospace" font-size="11">  #111111</tspan>
+    </text>
+  </g>
+  <g>
+    <rect x="362" y="248" width="150" height="140" rx="14" fill="#1b1f27" stroke="#2a2f3a"/>
+    <circle cx="445" cy="304" r="26" fill="#ffffff" fill-opacity="0.12" stroke="#ffffff" stroke-opacity="0.9" stroke-width="3"/>
+    <g transform="translate(409.6 276.6) scale(2.3)">
+      <path d="M5 2.5 L5 19.5 L9.6 14.9 L12.7 21.3 L15.3 20.1 L12.2 13.8 L18.8 13.8 Z" fill="#ffffff" stroke="#ffffff" stroke-width="1.2" stroke-linejoin="round"/>
+    </g>
+    <text x="437" y="366" text-anchor="middle" font-size="13">
+      <tspan fill="#e8e8ea" font-weight="600">white</tspan><tspan fill="#9aa0a6" font-family="ui-monospace, monospace" font-size="11">  #ffffff</tspan>
+    </text>
+  </g>
+</svg>
