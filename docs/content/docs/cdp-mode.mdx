@@ -52,6 +52,20 @@ For an `https://` CDP URL, discovery keeps the encryption of the input: requests
 
 Root WebSocket endpoints accept query strings with or without an explicit slash, so both `wss://browser-service.com?token=...` and `wss://browser-service.com/?token=...` work.
 
+### Persistent hosted Chrome
+
+Some CDP providers let you attach to an existing browser that stays running between client connections. For example, [Cloudbrowser's connection guide](https://cloudbrowser.tv/docs/connections) explains how to obtain a browser-level WebSocket URL for a running browser you own. Keep the complete URL as a secret.
+
+Set `AGENT_BROWSER_CDP` to the provider-issued URL using your secret manager. Use a new named session so an existing attachment does not override this endpoint:
+
+```bash
+agent-browser --session hosted-check open 'data:text/html,<h1>Hosted fixture</h1>'
+agent-browser --session hosted-check snapshot
+agent-browser --session hosted-check close
+```
+
+The snapshot contains the synthetic heading. Closing the attached session disconnects agent-browser; Cloudbrowser's browser remains running. Stop or pause it through the provider when you are finished. Use an independent, dedicated browser for each unrelated test.
+
 ## WebDriver servers
 
 WebDriver Classic servers, such as Selenium Grid or Appium, work with `connect` and `--cdp` too. Pass the W3C WebDriver capabilities the server needs with `--capabilities <json>`:
