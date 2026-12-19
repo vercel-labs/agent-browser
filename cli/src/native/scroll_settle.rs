@@ -84,6 +84,7 @@ const ALREADY_SETTLED_FLOOR: ObserveFloor = ObserveFloor {
 #[derive(Default)]
 pub(crate) struct ScrollSettleCache {
     top_world: Option<CachedWorld>,
+    unique_context_unsupported: Option<Weak<CdpClient>>,
 }
 
 struct CachedWorld {
@@ -92,13 +93,30 @@ struct CachedWorld {
     unique_context_id: String,
 }
 
+enum CacheUpdate {
+    Set(String),
+    Clear,
+    DisableUniqueContext,
+}
+
+fn weak_matches_client(weak: &Weak<CdpClient>, client: &Arc<CdpClient>) -> bool {
+    weak.strong_count() > 0 && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(client))
+}
+
 impl ScrollSettleCache {
+    fn supports_unique_context(&self, client: &Arc<CdpClient>) -> bool {
+        !self
+            .unique_context_unsupported
+            .as_ref()
+            .is_some_and(|weak| weak_matches_client(weak, client))
+    }
+
     fn get(&self, client: &Arc<CdpClient>, session_id: &str) -> Option<String> {
+        if !self.supports_unique_context(client) {
+            return None;
+        }
         let entry = self.top_world.as_ref()?;
-        if entry.client.strong_count() > 0
-            && std::ptr::eq(entry.client.as_ptr(), Arc::as_ptr(client))
-            && entry.session_id == session_id
-        {
+        if weak_matches_client(&entry.client, client) && entry.session_id == session_id {
             Some(entry.unique_context_id.clone())
         } else {
             None
@@ -106,11 +124,19 @@ impl ScrollSettleCache {
     }
 
     fn set(&mut self, client: &Arc<CdpClient>, session_id: String, unique_context_id: String) {
+        if !self.supports_unique_context(client) {
+            return;
+        }
         self.top_world = Some(CachedWorld {
             client: Arc::downgrade(client),
             session_id,
             unique_context_id,
         });
+    }
+
+    fn mark_unique_context_unsupported(&mut self, client: &Arc<CdpClient>) {
+        self.top_world = None;
+        self.unique_context_unsupported = Some(Arc::downgrade(client));
     }
 
     fn clear(&mut self) {
@@ -127,6 +153,7 @@ struct SettleTarget {
     top_observe: ObserveFloor,
     child_observe: ObserveFloor,
     cached_top: Option<String>,
+    allow_unique_context: bool,
 }
 
 fn observe_floors(
@@ -164,16 +191,21 @@ pub(crate) async fn after_input(
                 let client = Arc::clone(&target.client);
                 let top_session = target.top_session.clone();
                 match tokio::time::timeout(DEADLINE, settle_chrome(&target)).await {
-                    Ok((settle, next_cache)) => {
-                        match next_cache {
-                            Some(unique_context_id) => {
+                    Ok((settle, cache_update)) => {
+                        match cache_update {
+                            CacheUpdate::Set(unique_context_id) => {
                                 state.scroll_settle_cache.set(
                                     &client,
                                     top_session,
                                     unique_context_id,
                                 );
                             }
-                            None => state.scroll_settle_cache.clear(),
+                            CacheUpdate::Clear => state.scroll_settle_cache.clear(),
+                            CacheUpdate::DisableUniqueContext => {
+                                state
+                                    .scroll_settle_cache
+                                    .mark_unique_context_unsupported(&client);
+                            }
                         }
                         Some(Ok(settle))
                     }
@@ -241,6 +273,9 @@ fn settle_target(state: &DaemonState) -> Option<SettleTarget> {
     let top_session = manager.active_session_id().ok()?.to_string();
     let top_settled_frame = state.last_input_settled_frame.load(Ordering::Relaxed);
     let (top_observe, child_observe) = observe_floors(manager, top_settled_frame);
+    let allow_unique_context = state
+        .scroll_settle_cache
+        .supports_unique_context(&manager.client);
     let cached_top = state.scroll_settle_cache.get(&manager.client, &top_session);
     Some(SettleTarget {
         client: Arc::clone(&manager.client),
@@ -249,6 +284,7 @@ fn settle_target(state: &DaemonState) -> Option<SettleTarget> {
         top_observe,
         child_observe,
         cached_top,
+        allow_unique_context,
     })
 }
 
@@ -376,12 +412,13 @@ where
 
 /// Waits on every frame of the active tab, returning early if a dialog opens
 /// because a modal stops the page from reaching a quiet state.
-async fn settle_chrome(target: &SettleTarget) -> (Settle, Option<String>) {
+async fn settle_chrome(target: &SettleTarget) -> (Settle, CacheUpdate) {
     let client = target.client.as_ref();
     let mut dialog_rx = client.subscribe_methods(&["Page.javascriptDialogOpening"]);
 
-    let mut allow_cache = true;
-    if target.iframe_sessions.is_empty() {
+    let mut allow_cache = target.allow_unique_context;
+    let mut disabled_unique = false;
+    if allow_cache && target.iframe_sessions.is_empty() {
         if let Some(ref unique_id) = target.cached_top {
             let sessions = HashSet::from([target.top_session.clone()]);
             let call = call_settle_context(
@@ -392,20 +429,27 @@ async fn settle_chrome(target: &SettleTarget) -> (Settle, Option<String>) {
                 true,
             );
             match race_dialog(&mut dialog_rx, &sessions, call).await {
-                None => return (Settle::Done, Some(unique_id.clone())),
+                None => return (Settle::Done, CacheUpdate::Set(unique_id.clone())),
                 Some(ContextOutcome::Settled(settle)) => {
-                    return (settle, Some(unique_id.clone()));
+                    return (settle, CacheUpdate::Set(unique_id.clone()));
                 }
                 Some(ContextOutcome::HasFrames | ContextOutcome::StaleContext) => {}
                 Some(ContextOutcome::OtherError) => {
                     // Backend may not support `uniqueContextId`; retry through
-                    // numeric isolated-world settling and avoid re-caching.
+                    // numeric isolated-world settling and disable caching for
+                    // this client.
                     allow_cache = false;
+                    disabled_unique = true;
                 }
             }
         }
     }
 
+    let fallback_update = if disabled_unique {
+        CacheUpdate::DisableUniqueContext
+    } else {
+        CacheUpdate::Clear
+    };
     let frames = match super::a11y::active_frame_sessions(
         client,
         &target.top_session,
@@ -414,7 +458,7 @@ async fn settle_chrome(target: &SettleTarget) -> (Settle, Option<String>) {
     .await
     {
         Ok(frames) if !frames.is_empty() => frames,
-        _ => return (Settle::Done, None),
+        _ => return (Settle::Done, fallback_update),
     };
     let single_top_frame = frames.len() == 1
         && frames
@@ -438,15 +482,20 @@ async fn settle_chrome(target: &SettleTarget) -> (Settle, Option<String>) {
             }),
         );
     let Some(results) = race_dialog(&mut dialog_rx, &sessions, pending).await else {
-        return (Settle::Done, None);
+        return (Settle::Done, fallback_update);
     };
-    let next_cache = if capture_unique_id {
-        results.first().and_then(|(_, uid)| uid.clone())
+    let cache_update = if disabled_unique {
+        CacheUpdate::DisableUniqueContext
+    } else if capture_unique_id {
+        match results.first().and_then(|(_, uid)| uid.clone()) {
+            Some(uid) => CacheUpdate::Set(uid),
+            None => CacheUpdate::Clear,
+        }
     } else {
-        None
+        CacheUpdate::Clear
     };
     let overall = verdict(results.into_iter().map(|(settle, _)| settle).collect());
-    (overall, next_cache)
+    (overall, cache_update)
 }
 
 fn find_unique_context_id(
@@ -1119,17 +1168,20 @@ mod tests {
             ]
         );
 
-        // Next call goes straight to numeric world without retrying uniqueContextId.
-        mock.seen.lock().unwrap().clear();
-        after_input(&mut state, "click", &ok_result()).await;
-        assert_eq!(
-            *mock.seen.lock().unwrap(),
-            vec![
-                "Page.getFrameTree",
-                "Page.createIsolatedWorld",
-                "Runtime.callFunctionOn",
-            ]
-        );
+        // Calls 3 and 4 stay on numeric isolated worlds and never retry
+        // uniqueContextId on this client.
+        for _ in 0..2 {
+            mock.seen.lock().unwrap().clear();
+            after_input(&mut state, "click", &ok_result()).await;
+            assert_eq!(
+                *mock.seen.lock().unwrap(),
+                vec![
+                    "Page.getFrameTree",
+                    "Page.createIsolatedWorld",
+                    "Runtime.callFunctionOn",
+                ]
+            );
+        }
     }
 
     #[tokio::test]
