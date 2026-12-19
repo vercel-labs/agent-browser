@@ -40,6 +40,8 @@ agent-browser stream disable
 
 ## Dashboard features
 
+Connected Chrome stream viewers trigger best-effort focus emulation on the active CDP session, including when the dashboard is the viewer. This can trigger page focus/visibility handlers and background work; it does not guarantee a visible page. The request lasts while any stream viewer remains connected, with best-effort cleanup on the last viewer's disconnect, a move to another page, or stream shutdown, and it leaves a tab held by `tab keep live` alone. Other engines are unchanged. See [Chrome focus and visibility](/streaming#chrome-focus-and-visibility) for the shared CLI/MCP lifecycle.
+
 The dashboard is a single-page web app with three areas:
 
 <table>
