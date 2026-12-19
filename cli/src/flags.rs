@@ -342,6 +342,7 @@ pub struct Config {
     pub cdp_headers: Option<String>,
     pub capabilities: Option<String>,
     pub auto_connect: Option<bool>,
+    pub stealth_attach: Option<bool>,
     pub pin_tab: Option<bool>,
     pub headers: Option<String>,
     pub annotate: Option<bool>,
@@ -435,6 +436,7 @@ impl Config {
             cdp_headers: other.cdp_headers.or(self.cdp_headers),
             capabilities: other.capabilities.or(self.capabilities),
             auto_connect: other.auto_connect.or(self.auto_connect),
+            stealth_attach: other.stealth_attach.or(self.stealth_attach),
             pin_tab: other.pin_tab.or(self.pin_tab),
             headers: other.headers.or(self.headers),
             annotate: other.annotate.or(self.annotate),
@@ -738,6 +740,9 @@ pub struct Flags {
     pub no_xvfb_set: bool,
     pub device: Option<String>,
     pub auto_connect: bool,
+    /// Attach to an existing browser without enabling the CDP Runtime domain
+    /// and evaluate in an isolated world (`--stealth-attach`).
+    pub stealth_attach: bool,
     pub pin_tab: bool,
     pub session_name: Option<String>,
     pub annotate: bool,
@@ -787,6 +792,9 @@ pub struct Flags {
     pub cli_webgpu: bool,
     pub cli_smooth_scrolling: bool,
     pub cli_no_webmcp: bool,
+    /// True when `--stealth-attach` was passed on the command line, so an
+    /// explicit `--stealth-attach false` reaches the daemon.
+    pub cli_stealth_attach: bool,
     /// True when `--auto-connect` was passed on the command line.
     pub cli_auto_connect: bool,
     /// True when `--cdp`, `--cdp-headers` or `--provider` was passed on the command line.
@@ -1090,6 +1098,9 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         device: env::var("AGENT_BROWSER_IOS_DEVICE").ok().or(config.device),
         auto_connect: env_var_is_truthy("AGENT_BROWSER_AUTO_CONNECT")
             || config.auto_connect.unwrap_or(false),
+        stealth_attach: env_var_bool("AGENT_BROWSER_STEALTH_ATTACH")
+            .or(config.stealth_attach)
+            .unwrap_or(false),
         pin_tab: env_var_is_truthy("AGENT_BROWSER_PIN_TAB") || config.pin_tab.unwrap_or(false),
         session_name: env::var("AGENT_BROWSER_SESSION_NAME")
             .ok()
@@ -1176,6 +1187,7 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         cli_webgpu: false,
         cli_smooth_scrolling: false,
         cli_no_webmcp: false,
+        cli_stealth_attach: false,
         cli_auto_connect: false,
         cli_cdp: false,
         cli_cdp_headers: false,
@@ -1254,6 +1266,14 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
                 let (val, consumed) = parse_bool_arg(args, i);
                 flags.no_webmcp = val;
                 flags.cli_no_webmcp = true;
+                if consumed {
+                    i += 1;
+                }
+            }
+            "--stealth-attach" => {
+                let (val, consumed) = parse_bool_arg(args, i);
+                flags.stealth_attach = val;
+                flags.cli_stealth_attach = true;
                 if consumed {
                     i += 1;
                 }
@@ -1803,6 +1823,7 @@ pub(crate) const GLOBAL_BOOL_FLAGS: &[&str] = &[
     "--hide-scrollbars",
     "--auto-connect",
     "--no-auto-connect",
+    "--stealth-attach",
     "--pin-tab",
     "--no-pin-tab",
     "--no-ca-cert",
@@ -3204,6 +3225,55 @@ mod tests {
         let flags = parse_flags(&args("open example.com"));
         assert!(flags.webgpu);
         assert!(!flags.cli_webgpu);
+    }
+
+    #[test]
+    fn test_stealth_attach_default_false() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_STEALTH_ATTACH"]);
+        guard.remove("AGENT_BROWSER_STEALTH_ATTACH");
+        let flags = parse_flags(&args("--cdp 9222 open example.com"));
+        assert!(!flags.stealth_attach);
+        assert!(!flags.cli_stealth_attach);
+    }
+
+    #[test]
+    fn test_stealth_attach_flag() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_STEALTH_ATTACH"]);
+        guard.remove("AGENT_BROWSER_STEALTH_ATTACH");
+        let flags = parse_flags(&args("--cdp 9222 --stealth-attach open example.com"));
+        assert!(flags.stealth_attach);
+        assert!(flags.cli_stealth_attach);
+        assert_eq!(
+            clean_args(&args("--stealth-attach open example.com")),
+            args("open example.com")
+        );
+
+        let flags = parse_flags(&args("--stealth-attach false open example.com"));
+        assert!(!flags.stealth_attach);
+        assert!(flags.cli_stealth_attach);
+    }
+
+    #[test]
+    fn test_stealth_attach_env_and_config() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_STEALTH_ATTACH", "AGENT_BROWSER_CONFIG"]);
+        guard.remove("AGENT_BROWSER_CONFIG");
+        guard.set("AGENT_BROWSER_STEALTH_ATTACH", "1");
+        let flags = parse_flags(&args("open example.com"));
+        assert!(flags.stealth_attach);
+        assert!(!flags.cli_stealth_attach);
+
+        guard.remove("AGENT_BROWSER_STEALTH_ATTACH");
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        fs::write(&config, r#"{"stealthAttach": true}"#).unwrap();
+        let flags = parse_flags(&[
+            "--config".to_string(),
+            config.to_string_lossy().into_owned(),
+            "open".to_string(),
+            "example.com".to_string(),
+        ]);
+        assert!(flags.stealth_attach);
+        assert!(!flags.cli_stealth_attach);
     }
 
     #[test]

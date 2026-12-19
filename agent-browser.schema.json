@@ -156,6 +156,10 @@
       "type": "boolean",
       "description": "Pin the session to its bound tab and fail if that tab is gone."
     },
+    "stealthAttach": {
+      "type": "boolean",
+      "description": "When attaching over CDP (cdp or autoConnect), never enable the Runtime domain and evaluate in an isolated world instead of the page's main world. eval sees the DOM but not page-defined globals, and console and errors are not captured."
+    },
     "annotate": {
       "type": "boolean",
       "description": "Annotated screenshot with numbered element labels."

@@ -35,7 +35,7 @@
       },
       {
         "from": "--auto-connect           # Auto-discover and connect to running Chrome",
-        "to": "--auto-connect           # Auto-discover and connect to running Chrome\n--no-auto-connect        # Return an --auto-connect session to a local launch (overrides AGENT_BROWSER_AUTO_CONNECT)"
+        "to": "--auto-connect           # Auto-discover and connect to running Chrome\n--no-auto-connect        # Return an --auto-connect session to a local launch (overrides AGENT_BROWSER_AUTO_CONNECT)\n--stealth-attach         # Attach over CDP without Runtime.enable; eval runs in an isolated world (or AGENT_BROWSER_STEALTH_ATTACH env)"
       },
       {
         "from": "# Trust a CA for locally launched Chromium on Linux",
@@ -775,8 +775,8 @@
   },
   "resources": {
     "/schema.json": {
-      "size": 10264,
-      "sha256": "c980fc46e7a4f121e93ac7ce2ec08c5c3a91512e1fbf89b9212dab3b14ff6883"
+      "size": 10577,
+      "sha256": "d5e41dfd4892895d36cbd18e8bd122f849173f85f18ef073c0cef1d38704aea0"
     }
   }
 }
