@@ -1083,7 +1083,7 @@ fn tools() -> Vec<Value> {
         tool(
             TOOL_SCREENSHOT,
             "Take screenshot",
-            "Capture a screenshot and return the saved path. Small PNG/JPEG screenshots are also returned as image content.",
+            "Capture a screenshot and return the saved path. Small PNG/JPEG screenshots are also returned as image content. A relative path resolves against the working directory of the caller.",
             json!({
                 "path": { "type": "string", "description": "Optional output path." },
                 "selector": { "type": "string", "description": "Optional @ref or CSS selector to capture." },
@@ -1166,7 +1166,7 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_DOWNLOAD,
             "Download file",
-            "Click an element and save the download. Only works with a browser agent-browser launched; rejected over --cdp, --auto-connect, or a provider.",
+            "Click an element and save the download. Only works with a browser agent-browser launched; rejected over --cdp, --auto-connect, or a provider. A relative path resolves against the working directory of the caller.",
             json!({ "selector": selector_schema(), "path": { "type": "string" } }),
             &["selector", "path"],
         ),
@@ -1201,14 +1201,14 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_WAIT_FOR_DOWNLOAD,
             "Wait for download",
-            "Wait for a browser download. A path is rejected over --cdp, --auto-connect, or a provider.",
+            "Wait for a browser download. A path is rejected over --cdp, --auto-connect, or a provider. A relative path resolves against the working directory of the caller.",
             json!({ "path": { "type": "string", "description": "Optional output path." }, "waitTimeoutMs": wait_timeout_schema() }),
             &[],
         ),
         tool(
             TOOL_PDF,
             "Save PDF",
-            "Save the current page as PDF.",
+            "Save the current page as PDF. A relative path resolves against the working directory of the caller.",
             json!({ "path": { "type": "string" } }),
             &["path"],
         ),
@@ -1542,7 +1542,7 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_TRACE_STOP,
             "Trace stop",
-            "Stop Chrome trace capture.",
+            "Stop Chrome trace capture. A relative path resolves against the working directory of the caller.",
             json!({ "path": { "type": "string" } }),
             &[],
         ),
@@ -1556,14 +1556,14 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_PROFILER_STOP,
             "Profiler stop",
-            "Stop profiler capture.",
+            "Stop profiler capture. A relative path resolves against the working directory of the caller.",
             json!({ "path": { "type": "string" } }),
             &[],
         ),
         tool(
             TOOL_RECORD_START,
             "Record start",
-            "Start video recording of the current active page. Captures 30 fps by default; pass fps up to 60 for motion-heavy takes. Pass url to navigate the active tab there first. Use agent_browser_tab_new beforehand to record in a separate tab.",
+            "Start video recording of the current active page. Captures 30 fps by default; pass fps up to 60 for motion-heavy takes. Pass url to navigate the active tab there first. Use agent_browser_tab_new beforehand to record in a separate tab. A relative path resolves against the working directory of the caller.",
             json!({
                 "path": {
                     "type": "string",
@@ -1592,7 +1592,7 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_RECORD_RESTART,
             "Record restart",
-            "Restart video recording. Captures 30 fps by default; pass fps up to 60 for motion-heavy takes.",
+            "Restart video recording. Captures 30 fps by default; pass fps up to 60 for motion-heavy takes. A relative path resolves against the working directory of the caller.",
             json!({
                 "path": {
                     "type": "string",
@@ -1797,7 +1797,7 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_DIFF_SCREENSHOT,
             "Diff screenshot",
-            "Diff screenshot against a baseline image. fullPage is not supported over WebDriver Classic.",
+            "Diff screenshot against a baseline image. fullPage is not supported over WebDriver Classic. Relative baseline and output paths resolve against the working directory of the caller.",
             json!({ "baseline": { "type": "string" }, "output": { "type": "string" }, "threshold": number_schema(), "selector": { "type": "string" }, "fullPage": { "type": "boolean" } }),
             &[],
         ),
@@ -8280,7 +8280,10 @@ mod tests {
         let flags = crate::flags::parse_flags(&cli);
         let parsed =
             crate::commands::parse_command(&crate::flags::clean_args(&cli), &flags).unwrap();
-        assert_eq!(parsed["path"], "--full-page.png");
+        assert_eq!(
+            parsed["path"],
+            crate::commands::absolute_path_arg("--full-page.png")
+        );
         assert_eq!(parsed["fullPage"], true);
 
         let arguments = json!({ "selector": "--json", "ifChanged": true });
@@ -8318,7 +8321,10 @@ mod tests {
         let parsed =
             crate::commands::parse_command(&crate::flags::clean_args(&cli), &flags).unwrap();
         assert_eq!(parsed["selector"], "body");
-        assert_eq!(parsed["path"], "./shot.png");
+        assert_eq!(
+            parsed["path"],
+            crate::commands::absolute_path_arg("./shot.png")
+        );
         assert_eq!(parsed["fullPage"], true);
         assert_eq!(parsed["threshold"], json!(0.1));
     }
@@ -8349,7 +8355,11 @@ mod tests {
             let (args, _) = screenshot_command_args(&arguments).unwrap();
             assert_eq!(args, ["screenshot", expected]);
             let parsed = screenshot_path_round_trip(&arguments);
-            assert_eq!(parsed["path"], expected, "{path}");
+            assert_eq!(
+                parsed["path"],
+                crate::commands::absolute_path_arg(expected),
+                "{path}"
+            );
             assert!(parsed["selector"].is_null(), "{path}");
         }
     }
@@ -8366,7 +8376,10 @@ mod tests {
         let arguments = json!({ "selector": "@e1", "path": ".config/shot.png" });
         let parsed = screenshot_path_round_trip(&arguments);
         assert_eq!(parsed["selector"], "@e1");
-        assert_eq!(parsed["path"], ".config/shot.png");
+        assert_eq!(
+            parsed["path"],
+            crate::commands::absolute_path_arg(".config/shot.png")
+        );
     }
 
     #[test]
@@ -8400,7 +8413,11 @@ mod tests {
             let (args, _) = screenshot_command_args(&arguments).unwrap();
             assert_eq!(args, ["screenshot", expected]);
             let parsed = screenshot_path_round_trip(&arguments);
-            assert_eq!(parsed["path"], expected, "{path}");
+            assert_eq!(
+                parsed["path"],
+                crate::commands::absolute_path_arg(expected),
+                "{path}"
+            );
             assert!(parsed["selector"].is_null(), "{path}");
         }
 
@@ -8423,7 +8440,11 @@ mod tests {
             let (args, _) = screenshot_command_args(&arguments).unwrap();
             assert_eq!(args, ["screenshot", expected]);
             let parsed = screenshot_path_round_trip(&arguments);
-            assert_eq!(parsed["path"], expected, "{path}");
+            assert_eq!(
+                parsed["path"],
+                crate::commands::absolute_path_arg(expected),
+                "{path}"
+            );
             assert!(parsed["selector"].is_null(), "{path}");
         }
     }
@@ -8481,7 +8502,10 @@ mod tests {
         let parsed =
             crate::commands::parse_command(&crate::flags::clean_args(&cli), &flags).unwrap();
         assert_eq!(parsed["action"], "screenshot");
-        assert_eq!(parsed["path"], "--shot.png");
+        assert_eq!(
+            parsed["path"],
+            crate::commands::absolute_path_arg("--shot.png")
+        );
 
         let arguments = json!({ "screenshotDir": "--", "extraArgs": ["--engine", "chrome"] });
         let (args, literal_start) = screenshot_command_args(&arguments).unwrap();
@@ -8531,13 +8555,19 @@ mod tests {
         let arguments = json!({ "path": "--out.pdf" });
         let parsed = parse(&arguments, pdf_args(&arguments).unwrap());
         assert_eq!(parsed["action"], "pdf");
-        assert_eq!(parsed["path"], "--out.pdf");
+        assert_eq!(
+            parsed["path"],
+            crate::commands::absolute_path_arg("--out.pdf")
+        );
 
         let arguments = json!({ "selector": "--dl", "path": "--dl.txt" });
         let parsed = parse(&arguments, download_args(&arguments).unwrap());
         assert_eq!(parsed["action"], "download");
         assert_eq!(parsed["selector"], "--dl");
-        assert_eq!(parsed["path"], "--dl.txt");
+        assert_eq!(
+            parsed["path"],
+            crate::commands::absolute_path_arg("--dl.txt")
+        );
 
         for (sub, action) in [
             ("save", "state_save"),
@@ -8569,7 +8599,10 @@ mod tests {
         let parsed =
             crate::commands::parse_command(&crate::flags::clean_args(&cli), &flags).unwrap();
         assert_eq!(parsed["action"], "trace_stop");
-        assert_eq!(parsed["path"], "--trace.json");
+        assert_eq!(
+            parsed["path"],
+            crate::commands::absolute_path_arg("--trace.json")
+        );
 
         let arguments = json!({ "path": "--prof.json" });
         let parsed = parse(
@@ -8577,7 +8610,10 @@ mod tests {
             stop_path_args(&arguments, "profiler", "stop").unwrap(),
         );
         assert_eq!(parsed["action"], "profiler_stop");
-        assert_eq!(parsed["path"], "--prof.json");
+        assert_eq!(
+            parsed["path"],
+            crate::commands::absolute_path_arg("--prof.json")
+        );
     }
 
     #[test]
@@ -8623,7 +8659,10 @@ mod tests {
             record_command_args(&arguments, "start").unwrap(),
         );
         assert_eq!(parsed["action"], "recording_start");
-        assert_eq!(parsed["path"], "--take.webm");
+        assert_eq!(
+            parsed["path"],
+            crate::commands::absolute_path_arg("--take.webm")
+        );
         assert!(parsed["url"].as_str().unwrap().ends_with("--headed"));
         assert_eq!(parsed["cursor"], true);
 

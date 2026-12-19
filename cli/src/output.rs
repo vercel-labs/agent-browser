@@ -3713,6 +3713,8 @@ agent-browser download - Download a file by clicking an element
 Usage: agent-browser download <selector> <path>
 
 Clicks an element that triggers a download and saves the file to the specified path.
+A relative path resolves against the current directory and ~ expands to the
+home directory.
 Only works with a browser agent-browser launched; rejected over --cdp,
 --auto-connect, or a provider because the remote endpoint names the saved file.
 Unknown flags are rejected. To pass a path that starts with `-`, put flags
@@ -3917,7 +3919,8 @@ Modes:
   --load <state>       Wait for load state (load, domcontentloaded, networkidle)
   --fn <expression>    Wait for JavaScript expression to be truthy
   --text <text>        Wait for text to appear on page (substring match)
-  --download [path]    Wait for a download to complete (optionally save to path)
+  --download [path]    Wait for a download to complete (optionally save to path;
+                       a relative path resolves against the current directory)
 
 Selector Wait Options:
   --state <state>      visible, hidden, attached, or detached
@@ -3967,6 +3970,8 @@ Usage: agent-browser screenshot [selector] [path]
 
 Captures a screenshot of the current page. If no path is provided,
 saves to a temporary directory with a generated filename.
+A relative path resolves against the current directory and ~ expands to the
+home directory.
 Headless Chromium screenshots hide native scrollbars for consistent image output.
 Pass --hide-scrollbars false when launching to keep native scrollbars visible.
 
@@ -4016,6 +4021,8 @@ agent-browser pdf - Save page as PDF
 Usage: agent-browser pdf <path>
 
 Saves the current page as a PDF file.
+A relative path resolves against the current directory and ~ expands to the
+home directory.
 Unknown flags are rejected. To pass a path that starts with `-`, put flags
 before `--`; values after `--` are positional.
 
@@ -4744,6 +4751,8 @@ Usage: agent-browser trace start
        agent-browser trace stop [path]
 
 Record a Chrome DevTools trace for debugging.
+A relative path resolves against the current directory and ~ expands to the
+home directory.
 Unknown flags are rejected. To pass a path that starts with `-`, put flags
 before `--`; values after `--` are positional.
 
@@ -4772,6 +4781,8 @@ Usage: agent-browser profiler <operation> [options]
 Record a performance profile using Chrome DevTools Protocol (CDP) Tracing.
 The output JSON file can be loaded into Chrome DevTools Performance panel,
 Perfetto UI (https://ui.perfetto.dev/), or other trace analysis tools.
+A relative path resolves against the current directory and ~ expands to the
+home directory.
 Unknown flags are rejected. To pass a path that starts with `-`, put flags
 before `--`; values after `--` are positional.
 
@@ -4816,6 +4827,8 @@ Usage: agent-browser record start <path.webm|path.mp4> [url] [--fps <n>] [--curs
 Record the browser to a video file. Supported formats are .webm (VP8 via
 libvpx) and .mp4 (H.264 via libx264); any other extension is handed to
 ffmpeg as-is with H.264 video. A path with no extension is rejected.
+A relative path resolves against the current directory and ~ expands to the
+home directory.
 Records the current active page as-is: no new context, no new tab, and no
 navigation unless you pass a URL. Capture starts on the page you already
 have open, so hydration and initial animations are not re-run cold.
@@ -5424,6 +5437,8 @@ Screenshot Diff:
     -t, --threshold <0-1>    Color distance threshold (default: 0.1)
     -s, --selector <sel>     Scope screenshot to element
         --full               Full page screenshot (not supported over WebDriver Classic)
+
+  Relative --baseline and --output paths resolve against the current directory.
 
 URL Diff:
 
