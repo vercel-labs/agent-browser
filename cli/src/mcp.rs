@@ -2158,6 +2158,7 @@ const SHARED_ARGUMENTS: &[&str] = &[
     "useSystemCa",
     "clearCaCert",
     "idleTimeout",
+    "connectTimeout",
     "relaunch",
     "observe",
     "extraArgs",
@@ -2238,6 +2239,9 @@ fn advertised_shared_arguments(name: &str) -> Vec<&'static str> {
     if WAITING_TOOLS.contains(&name) {
         keys.push("timeoutMs");
     }
+    if name == TOOL_CONNECT {
+        keys.push("connectTimeout");
+    }
     if OBSERVABLE_TOOLS.contains(&name) {
         keys.push("observe");
     }
@@ -2280,6 +2284,11 @@ fn shared_property(key: &str) -> Value {
             "default": DEFAULT_TIMEOUT_MS,
             "description": "Maximum time to wait for this tool call."
         }),
+        "connectTimeout" => json!({
+            "type": "integer",
+            "minimum": 1,
+            "description": "Maximum milliseconds to wait for CDP discovery, remote-debugging approval, or WebSocket handshake (--connect-timeout)."
+        }),
         "observe" => json!({
             "type": "boolean",
             "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set."
@@ -2288,7 +2297,7 @@ fn shared_property(key: &str) -> Value {
     }
 }
 
-const SHARED_ARGUMENTS_INSTRUCTIONS: &str = "Every tool accepts these optional arguments even when its schema does not list them: session (isolated browser session name), restore (true or a key; restores and auto-saves browser state when the call launches the browser; Firefox auto-save includes active iframe origins and preserves saved origins it cannot read), allowedDomains (domain patterns that restrict browser and read traffic when the call launches the browser; also disables RTCPeerConnection in Chromium sessions, and is rejected when the server environment or config already sets allowed domains), capture (set to flow to record the session so flow steps and flow save can turn it into a reusable flow; on a running CDP session it starts capture in place without relaunching the browser, and flow capture requires a Chrome DevTools Protocol session, so Firefox, Safari, Ladybird, iOS, and WebDriver sessions are not supported), extraArgs (extra CLI arguments such as --engine; global flags that change network, file, policy, or host access, such as --allowed-domains, --executable-path, --args, and --config, are rejected, so set those in the MCP server environment or config), timeoutMs (positive integer, maximum milliseconds to wait for the tool call), namespace (isolates daemon sockets and restore-state directories; refused when the server enforces a session cap, because a namespace keeps its own sessions), restoreSave (auto, always, or never), restoreCheckUrl, restoreCheckText, and restoreCheckFn (conditions restored state must satisfy), caCert (path to a CA certificate or PEM bundle for the CLI's HTTPS requests and locally launched Chromium on Linux), useSystemCa (boolean, use the OS trust store for the CLI's HTTPS requests), clearCaCert (boolean, clear CA trust retained by the session; cannot be combined with caCert), idleTimeout (such as 30s, 5m, 1h, or milliseconds; defaults to 1h, 0 disables idle shutdown), relaunch (boolean, relaunch the session's browser even when no setting changed), and observe (boolean, attach a post-action delta snapshot via --observe; set false to suppress when AGENT_BROWSER_OBSERVE=1 is set). Owned Firefox launches work on macOS, Linux, and Windows.";
+const SHARED_ARGUMENTS_INSTRUCTIONS: &str = "Every tool accepts these optional arguments even when its schema does not list them: session (isolated browser session name), restore (true or a key; restores and auto-saves browser state when the call launches the browser; Firefox auto-save includes active iframe origins and preserves saved origins it cannot read), allowedDomains (domain patterns that restrict browser and read traffic when the call launches the browser; also disables RTCPeerConnection in Chromium sessions, and is rejected when the server environment or config already sets allowed domains), capture (set to flow to record the session so flow steps and flow save can turn it into a reusable flow; on a running CDP session it starts capture in place without relaunching the browser, and flow capture requires a Chrome DevTools Protocol session, so Firefox, Safari, Ladybird, iOS, and WebDriver sessions are not supported), extraArgs (extra CLI arguments such as --engine; global flags that change network, file, policy, or host access, such as --allowed-domains, --executable-path, --args, and --config, are rejected, so set those in the MCP server environment or config), timeoutMs (positive integer, maximum milliseconds to wait for the tool call), namespace (isolates daemon sockets and restore-state directories; refused when the server enforces a session cap, because a namespace keeps its own sessions), restoreSave (auto, always, or never), restoreCheckUrl, restoreCheckText, and restoreCheckFn (conditions restored state must satisfy), caCert (path to a CA certificate or PEM bundle for the CLI's HTTPS requests and locally launched Chromium on Linux), useSystemCa (boolean, use the OS trust store for the CLI's HTTPS requests), clearCaCert (boolean, clear CA trust retained by the session; cannot be combined with caCert), idleTimeout (such as 30s, 5m, 1h, or milliseconds; defaults to 1h, 0 disables idle shutdown), connectTimeout (positive integer milliseconds to wait for --cdp discovery/probe or --auto-connect approval; forwarded as --connect-timeout), relaunch (boolean, relaunch the session's browser even when no setting changed), and observe (boolean, attach a post-action delta snapshot via --observe; set false to suppress when AGENT_BROWSER_OBSERVE=1 is set). Owned Firefox launches work on macOS, Linux, and Windows.";
 
 /// Levenshtein distance, for suggesting a close argument name.
 fn edit_distance(a: &str, b: &str) -> usize {
@@ -2834,7 +2843,7 @@ fn call_cli_tool_at(
         pinned_session,
         optional_string(arguments, "session")?.as_deref(),
     );
-    let timeout_ms = optional_timeout(arguments)?;
+    let mut timeout_ms = optional_timeout(arguments)?;
     let uses_session = !matches!(
         command_args.first().map(String::as_str),
         Some(
@@ -2886,6 +2895,17 @@ fn call_cli_tool_at(
             return Err(ProtocolError::invalid_params(
                 crate::validation::session_name_error(&flags.session),
             ));
+        }
+        if arguments.get("timeoutMs").is_none() {
+            let connect_timeout = flags.connect_timeout.or_else(|| {
+                crate::connection::running_daemon_connect_timeout_for_namespace(
+                    &flags.session,
+                    flags.namespace.as_deref(),
+                )
+            });
+            if let Some(connect_timeout) = connect_timeout {
+                timeout_ms = timeout_ms.max(connect_timeout.saturating_add(30_000));
+            }
         }
     }
 
@@ -3036,6 +3056,7 @@ const MCP_EXTRA_ARGS_GLOBALS: &[&str] = &[
     "--session",
     "--namespace",
     "--idle-timeout",
+    "--connect-timeout",
     "--restore",
     "--restore-save",
     "--restore-check-url",
@@ -5071,6 +5092,15 @@ fn parse_string_array(value: &Value, key: &str) -> Result<Vec<String>, ProtocolE
         .collect()
 }
 
+fn optional_positive_u64(arguments: &Value, key: &str) -> Result<Option<u64>, ProtocolError> {
+    match arguments.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_u64().filter(|ms| *ms > 0).map(Some).ok_or_else(|| {
+            ProtocolError::invalid_params(format!("{key} must be a positive integer"))
+        }),
+    }
+}
+
 fn optional_timeout(arguments: &Value) -> Result<u64, ProtocolError> {
     match arguments.get("timeoutMs") {
         Some(v) => v
@@ -5102,6 +5132,11 @@ fn append_common_global_args(
     if let Some(idle_timeout) = optional_string(arguments, "idleTimeout")? {
         args.push("--idle-timeout".to_string());
         args.push(idle_timeout);
+    }
+
+    if let Some(connect_timeout) = optional_positive_u64(arguments, "connectTimeout")? {
+        args.push("--connect-timeout".to_string());
+        args.push(connect_timeout.to_string());
     }
 
     if optional_bool(arguments, "relaunch")?.unwrap_or(false) {
@@ -5291,6 +5326,9 @@ thread_local! {
     /// When set, `run_cli` records argv here instead of spawning a child.
     static RECORDED_ARGV: std::cell::RefCell<Option<Vec<Vec<String>>>> =
         const { std::cell::RefCell::new(None) };
+    /// When set alongside `RECORDED_ARGV`, `run_cli` records each call's timeout_ms.
+    static RECORDED_TIMEOUTS: std::cell::RefCell<Option<Vec<u64>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Run tools through the CLI, including its trust restrictions on automatically discovered project config.
@@ -5299,7 +5337,12 @@ fn run_cli(args: &[String], stdin_body: Option<String>, timeout_ms: u64) -> Resu
     if let Some(recorded) =
         RECORDED_ARGV.with(|r| r.borrow_mut().as_mut().map(|runs| runs.push(args.to_vec())))
     {
-        let _ = (recorded, &stdin_body, timeout_ms);
+        RECORDED_TIMEOUTS.with(|r| {
+            if let Some(timeouts) = r.borrow_mut().as_mut() {
+                timeouts.push(timeout_ms);
+            }
+        });
+        let _ = (recorded, &stdin_body);
         return Ok(CliRun {
             exit_code: Some(0),
             stdout: "{\"success\":true,\"data\":{}}".to_string(),
@@ -9225,6 +9268,123 @@ mod tests {
         let mut none = Vec::new();
         append_common_global_args(&mut none, &json!({ "relaunch": false }), None).unwrap();
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn common_global_args_and_connect_tool_forward_connect_timeout() {
+        let mut args = Vec::new();
+        append_common_global_args(&mut args, &json!({ "connectTimeout": 45000 }), None).unwrap();
+        assert_eq!(args, vec!["--connect-timeout", "45000"]);
+        assert_eq!(
+            crate::flags::try_parse_flags(&args)
+                .unwrap()
+                .connect_timeout,
+            Some(45_000)
+        );
+
+        for bad in [json!(0), json!(-1), json!("45000"), json!(true)] {
+            let err =
+                append_common_global_args(&mut Vec::new(), &json!({ "connectTimeout": bad }), None)
+                    .unwrap_err();
+            assert!(
+                err.message.contains("connectTimeout"),
+                "bad={bad}: {}",
+                err.message
+            );
+        }
+
+        let connect_tool = find_tool(TOOL_CONNECT).unwrap();
+        assert!(
+            connect_tool["inputSchema"]["properties"]
+                .as_object()
+                .unwrap()
+                .contains_key("connectTimeout"),
+            "agent_browser_connect schema should advertise connectTimeout"
+        );
+
+        let cli_args = cli_tool_args(
+            &json!({ "target": "9222", "connectTimeout": 60000 }),
+            connect_args(&json!({ "target": "9222" })).unwrap(),
+            None,
+        )
+        .unwrap();
+        let flags = crate::flags::try_parse_flags(&cli_args).unwrap();
+        assert_eq!(flags.connect_timeout, Some(60_000));
+
+        let extra_args = cli_tool_args(
+            &json!({ "extraArgs": ["--connect-timeout", "75000"] }),
+            vec!["snapshot".to_string()],
+            None,
+        )
+        .unwrap();
+        let extra_flags = crate::flags::try_parse_flags(&extra_args).unwrap();
+        assert_eq!(extra_flags.connect_timeout, Some(75_000));
+    }
+
+    #[test]
+    fn mcp_call_omitting_connect_timeout_honors_session_retained_connect_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+            "AGENT_BROWSER_SESSION",
+            "AGENT_BROWSER_CONNECT_TIMEOUT",
+            "AGENT_BROWSER_CONFIG",
+        ]);
+        _guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        _guard.remove("XDG_RUNTIME_DIR");
+        _guard.remove("AGENT_BROWSER_NAMESPACE");
+        _guard.remove("AGENT_BROWSER_SESSION");
+        _guard.remove("AGENT_BROWSER_CONNECT_TIMEOUT");
+        _guard.remove("AGENT_BROWSER_CONFIG");
+
+        let record_timeout = |arguments: Value| -> u64 {
+            RECORDED_ARGV.with(|r| *r.borrow_mut() = Some(Vec::new()));
+            RECORDED_TIMEOUTS.with(|r| *r.borrow_mut() = Some(Vec::new()));
+            let result = call_cli_tool(&arguments, vec!["snapshot".to_string()], None);
+            let _ = RECORDED_ARGV.with(|r| r.borrow_mut().take());
+            let timeouts = RECORDED_TIMEOUTS.with(|r| r.borrow_mut().take().unwrap_or_default());
+            result.expect("recorded call should succeed");
+            assert_eq!(timeouts.len(), 1);
+            timeouts[0]
+        };
+
+        // Session retains a 180s connect timeout in its stored daemon config.
+        let session = "mcp-retained-connect";
+        let config_path = crate::session_files::SessionFile::Config.path_in(dir.path(), session);
+        std::fs::write(&config_path, r#"{"debug":false,"connect_timeout":180000}"#).unwrap();
+
+        // Omitting connectTimeout and timeoutMs must extend the subprocess deadline above 120s.
+        assert_eq!(record_timeout(json!({ "session": session })), 210_000);
+
+        // Explicit timeoutMs still caps the call.
+        assert_eq!(
+            record_timeout(json!({ "session": session, "timeoutMs": 45_000 })),
+            45_000
+        );
+
+        // Explicit shorter connectTimeout overrides the retained session value.
+        assert_eq!(
+            record_timeout(json!({ "session": session, "connectTimeout": 60_000 })),
+            DEFAULT_TIMEOUT_MS
+        );
+
+        // Retained connect_timeout in an explicit per-call namespace is also honored.
+        let ns_dir = crate::connection::get_socket_dir_for_namespace(Some("worktree-a"));
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let ns_config = crate::session_files::SessionFile::Config.path_in(&ns_dir, "ns-session");
+        std::fs::write(&ns_config, r#"{"debug":false,"connect_timeout":150000}"#).unwrap();
+        assert_eq!(
+            record_timeout(json!({ "session": "ns-session", "namespace": "worktree-a" })),
+            180_000
+        );
+
+        // A session without a retained connect_timeout stays at the 120s default.
+        assert_eq!(
+            record_timeout(json!({ "session": "fresh-session" })),
+            DEFAULT_TIMEOUT_MS
+        );
     }
 
     #[test]

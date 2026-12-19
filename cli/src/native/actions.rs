@@ -4146,7 +4146,7 @@ async fn attach_probed_provider(
     })?;
     let requested_engine = state.settings.engine();
     let engine = requested_engine.as_deref().unwrap_or("webdriver");
-    let probe = connect::probe(&endpoint).await?;
+    let probe = connect::probe_with_timeout(&endpoint, state.settings.connect_timeout()).await?;
     if !matches!(&probe, Probe::Cdp(_)) && state.domain_filter.read().await.is_some() {
         return Err(format!(
             "--allowed-domains is not supported with browser provider '{}' because its endpoint is not CDP and containment cannot be enforced",
@@ -7688,6 +7688,7 @@ async fn launch_browser_from_settings(
                         .or_else(|| cdp_headers_from_settings(&state.settings)),
                     state.trust.clone(),
                     engine.as_deref() == Some("firefox"),
+                    state.settings.connect_timeout(),
                 )
                 .await?,
             );
@@ -7867,7 +7868,9 @@ async fn launch_browser_from_settings(
             storage_state,
         })?;
         state.reset_input_state();
-        state.browser = Some(BrowserManager::connect_auto().await?);
+        state.browser = Some(
+            BrowserManager::connect_auto_with_timeout(state.settings.connect_timeout()).await?,
+        );
         if !apply_tab_binding_on_attach_or_rollback(state).await? {
             if let Err(e) = open_fresh_tab_for_auto_connect(state).await {
                 let _ = rollback_failed_launch(state).await;
@@ -8913,18 +8916,21 @@ async fn probe_endpoint(
     headers: Option<Vec<(String, String)>>,
     trust: crate::tls::TrustOptions,
     require_bidi: bool,
+    connect_timeout: Option<std::time::Duration>,
 ) -> Result<Probe, String> {
     let endpoint = connect::Endpoint::parse(target, headers.unwrap_or_default(), trust)?;
-    let probe = connect::probe(&endpoint).await.map_err(|reason| {
-        if require_bidi {
-            format!(
-                "No WebDriver BiDi endpoint at {}; {reason}",
-                endpoint.label()
-            )
-        } else {
-            reason
-        }
-    })?;
+    let probe = connect::probe_with_timeout(&endpoint, connect_timeout)
+        .await
+        .map_err(|reason| {
+            if require_bidi {
+                format!(
+                    "No WebDriver BiDi endpoint at {}; {reason}",
+                    endpoint.label()
+                )
+            } else {
+                reason
+            }
+        })?;
     if require_bidi && matches!(&probe, Probe::Cdp(_)) {
         probe.close().await;
         return Err(format!(
@@ -8997,6 +9003,7 @@ async fn prepare_transition(
                 cdp_headers_from_settings(&provisional.next),
                 state.trust.clone(),
                 require_bidi,
+                provisional.next.connect_timeout(),
             )
             .await?,
         ),
@@ -10458,6 +10465,14 @@ async fn apply_settings_patch_with_engine(
         crate::connection::record_daemon_default_timeout(
             &state.session_id,
             next.get(Key::DefaultTimeout).and_then(Value::as_u64),
+        );
+    }
+    if was(Key::ConnectTimeout) {
+        // Keep the stored config in step so later commands that omit
+        // `--connect-timeout` still size their client read deadline above it.
+        crate::connection::record_daemon_connect_timeout(
+            &state.session_id,
+            next.connect_timeout_ms(),
         );
     }
     if was(Key::IdleTimeout) {

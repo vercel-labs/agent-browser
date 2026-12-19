@@ -6147,6 +6147,8 @@ Options:
                              tunnels, so a SOCKS setting is rejected, and NO_PROXY skips it
   --cdp-headers <json>       Headers for --cdp discovery, BiDi handshake, and WebDriver requests
                              (or AGENT_BROWSER_CDP_HEADERS env)
+  --connect-timeout <ms>     Max wait in ms for --cdp discovery/probe and --auto-connect approval
+                             (positive integer; or AGENT_BROWSER_CONNECT_TIMEOUT env)
   --capabilities <json>      W3C WebDriver capabilities for a WebDriver server, such as
                              Selenium Grid or Appium (or AGENT_BROWSER_CAPABILITIES env)
                              The env value applies only to the default --cdp or --provider
@@ -6303,6 +6305,7 @@ Environment:
   AGENT_BROWSER_COLOR_SCHEME     Color scheme preference (dark, light, no-preference)
   AGENT_BROWSER_DOWNLOAD_PATH    Default download directory for browser downloads
   AGENT_BROWSER_DEFAULT_TIMEOUT  Default action timeout in ms (default: 25000)
+  AGENT_BROWSER_CONNECT_TIMEOUT  Max wait in ms for --cdp discovery/probe and --auto-connect approval (positive integer)
   AGENT_BROWSER_SESSION_NAME     Legacy auto-save/load state persistence name
   AGENT_BROWSER_STATE_EXPIRE_DAYS Auto-delete saved states older than N days (default: 30)
   AGENT_BROWSER_ENCRYPTION_KEY   64-char hex key for AES-256-GCM session encryption
