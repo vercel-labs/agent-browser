@@ -1280,9 +1280,10 @@ pub(crate) const OVERLAY_REACHES_JS: &str = r#"
 /// One conservative comparator for two `<a>` elements: both must sit in the
 /// same document, navigate to a real page other than the one they sit in, carry
 /// no inline handler, and agree exactly on the destination and on the
-/// navigation's effect on the opener and the referrer. The flags are the
-/// browser's effective ones, not the spelled attributes. A page also embeds
-/// this unchanged in `BLOCKER_BODY`, so both paths agree.
+/// navigation's effect on the opener and on the referrer it sends. The flags
+/// and the referrer policy are the browser's effective ones, not the spelled
+/// attributes. A page also embeds this unchanged in `BLOCKER_BODY`, so both
+/// paths agree.
 pub(crate) const SAME_DESTINATION_JS: &str = r#"
     // Only the reserved keywords fold case: a named target is compared as the
     // author spelled it, since `_self` and `_Self` are the same place but
@@ -1324,6 +1325,28 @@ pub(crate) const SAME_DESTINATION_JS: &str = r#"
             || (effectiveTarget(a) === '_blank' && !tokens.includes('opener'));
         return { noopener: noopener, noreferrer: noreferrer };
     };
+    // The referrer each link actually sends, per "get an element's referrer
+    // policy": the link's own policy when the attribute names one, otherwise the
+    // document's policy, otherwise the browser default. The attribute matches
+    // ASCII case and is otherwise taken as authored, so a padded, unknown or
+    // empty value is not a policy and leaves the document in charge. Two presses
+    // that send different referrers are different navigations, so the overlay
+    // may stand in for the covered link only when both policies agree.
+    const REFERRER_POLICIES = ['no-referrer', 'no-referrer-when-downgrade', 'same-origin', 'origin',
+        'strict-origin', 'origin-when-cross-origin', 'strict-origin-when-cross-origin', 'unsafe-url'];
+    const referrerPolicy = (a) => {
+        // `noreferrer` sends no referrer at all, so it overrides every policy
+        // the link or its document declares.
+        if (relPolicy(a).noreferrer) return 'no-referrer';
+        const declared = String(a.getAttribute('referrerpolicy') || '').toLowerCase();
+        if (REFERRER_POLICIES.includes(declared)) return declared;
+        const doc = a.ownerDocument;
+        const documentPolicy = doc && typeof doc.referrerPolicy === 'string'
+            ? doc.referrerPolicy.toLowerCase()
+            : '';
+        if (REFERRER_POLICIES.includes(documentPolicy)) return documentPolicy;
+        return 'strict-origin-when-cross-origin';
+    };
     // A fragment link to the page it sits in opens nothing new: the press only
     // runs page script, which two different links would run differently.
     const sameDocument = (a) => {
@@ -1356,6 +1379,7 @@ pub(crate) const SAME_DESTINATION_JS: &str = r#"
         const linkRel = relPolicy(link);
         if (overlayRel.noopener !== linkRel.noopener) return false;
         if (overlayRel.noreferrer !== linkRel.noreferrer) return false;
+        if (referrerPolicy(overlay) !== referrerPolicy(link)) return false;
         return true;
     };
 "#;
@@ -1760,6 +1784,19 @@ mod tests {
         ));
         assert!(js.contains("if (overlayRel.noopener !== linkRel.noopener) return false;"));
         assert!(js.contains("if (overlayRel.noreferrer !== linkRel.noreferrer) return false;"));
+        // The referrer the two presses send must match too: the link's own
+        // policy, else the document's, else the browser default, with
+        // `noreferrer` overriding all of them.
+        assert!(js.contains("if (referrerPolicy(overlay) !== referrerPolicy(link)) return false;"));
+        assert!(js.contains("if (relPolicy(a).noreferrer) return 'no-referrer';"));
+        assert!(js.contains("const REFERRER_POLICIES = ['no-referrer',"));
+        assert!(js.contains("'strict-origin-when-cross-origin', 'unsafe-url'];"));
+        assert!(js.contains("a.getAttribute('referrerpolicy') || ''"));
+        assert!(js.contains("typeof doc.referrerPolicy === 'string'"));
+        assert!(
+            js.contains("if (REFERRER_POLICIES.includes(documentPolicy)) return documentPolicy;")
+        );
+        assert!(js.contains("return 'strict-origin-when-cross-origin';"));
         // An explicit `noopener` or `noreferrer` wins over `opener`, and only a
         // `_blank` target gets `noopener` implicitly.
         assert!(js.contains("const noopener = tokens.includes('noopener') || noreferrer"));
@@ -1798,14 +1835,16 @@ mod tests {
         assert!(!js.contains("return 'overlay';"));
     }
 
-    /// The opener and referrer policy the comparator applies, run over the real
-    /// script against plain link objects: `cargo test` needs no browser for it.
+    /// The opener and referrer policies the comparator applies, run over the
+    /// real script against plain link objects: `cargo test` needs no browser for
+    /// it.
     #[test]
     fn campaign_click_opener_policy_follows_the_html_standard() {
         const HARNESS: &str = r#"
 __SAME_DESTINATION_JS__
-const documentFor = (baseTarget) => ({
+const documentFor = (baseTarget, referrerPolicy) => ({
     URL: 'https://example.test/current',
+    referrerPolicy: referrerPolicy || '',
     querySelector: () => (baseTarget ? { getAttribute: () => baseTarget } : null),
 });
 const link = (attrs, owner) => {
@@ -1860,13 +1899,37 @@ const cases = [
     // default target both open the page in two different places.
     { name: 'a framed link never covers a link in the outer document', overlay: { target: '_self' }, crossDocument: true, same: false },
     { name: 'a framed default-target link never covers an outer link', overlay: {}, crossDocument: true, same: false },
+    // The referrer each link sends is part of the press: an overlay that would
+    // send a weaker or a fuller referrer than the selected link is a different
+    // navigation, even to the same page.
+    { name: 'a weaker overlay policy does not cover a no-referrer link', overlay: { referrerpolicy: 'unsafe-url' }, ref: { referrerpolicy: 'no-referrer' }, same: false },
+    { name: 'a weaker overlay policy does not cover a same-origin link', overlay: { referrerpolicy: 'unsafe-url' }, ref: { referrerpolicy: 'same-origin' }, same: false },
+    { name: 'a fuller overlay policy does not cover a no-referrer link', overlay: { referrerpolicy: 'strict-origin-when-cross-origin' }, ref: { referrerpolicy: 'no-referrer' }, same: false },
+    { name: 'the same declared policy matches', overlay: { referrerpolicy: 'no-referrer' }, ref: { referrerpolicy: 'no-referrer' }, same: true },
+    // An absent policy is the browser default, so it matches that policy spelled
+    // out, and only that one.
+    { name: 'an absent policy is the browser default', overlay: {}, ref: { referrerpolicy: 'strict-origin-when-cross-origin' }, same: true },
+    { name: 'an absent policy is not no-referrer', overlay: {}, ref: { referrerpolicy: 'no-referrer' }, same: false },
+    // An unknown value is not a policy: the document, then the browser default,
+    // decide, so it never weakens the comparison.
+    { name: 'an unknown policy falls back to the default', overlay: { referrerpolicy: 'bogus' }, ref: {}, same: true },
+    { name: 'an empty policy falls back to the default', overlay: { referrerpolicy: '' }, ref: {}, same: true },
+    { name: 'a padded policy is not a policy', overlay: { referrerpolicy: ' no-referrer ' }, ref: { referrerpolicy: 'no-referrer' }, same: false },
+    // The attribute matches ASCII case.
+    { name: 'the policy folds ASCII case', overlay: { referrerpolicy: 'UNSAFE-URL' }, ref: { referrerpolicy: 'unsafe-url' }, same: true },
+    // `noreferrer` sends nothing whatever the attributes say, so it settles the
+    // policy on both links.
+    { name: 'noreferrer overrides the declared policy', overlay: { rel: 'noreferrer', referrerpolicy: 'unsafe-url' }, ref: { rel: 'noreferrer', referrerpolicy: 'no-referrer' }, same: true },
+    // A document policy covers a link that declares none.
+    { name: 'a document policy matches the same declared one', overlay: {}, overlayDocPolicy: 'same-origin', ref: { referrerpolicy: 'same-origin' }, same: true },
+    { name: 'a document policy is not another declared one', overlay: {}, overlayDocPolicy: 'unsafe-url', ref: { referrerpolicy: 'no-referrer' }, same: false },
 ];
 let failures = 0;
 for (const test of cases) {
-    const overlayDoc = documentFor(test.overlayBase);
+    const overlayDoc = documentFor(test.overlayBase, test.overlayDocPolicy);
     // The ref sits in its own document when the case puts the overlay in a
     // frame, so only the document check can keep the two apart.
-    const refDoc = test.crossDocument ? documentFor(test.refBase) : overlayDoc;
+    const refDoc = test.crossDocument ? documentFor(test.refBase, test.refDocPolicy) : overlayDoc;
     const actual = sameDestination(link(test.overlay, overlayDoc), link(test.ref, refDoc));
     if (actual !== test.same) {
         failures += 1;
@@ -1896,7 +1959,7 @@ if (failures > 0) process.exitCode = 1;
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(
-            String::from_utf8_lossy(&output.stdout).contains("checked 29 cases"),
+            String::from_utf8_lossy(&output.stdout).contains("checked 42 cases"),
             "{}",
             String::from_utf8_lossy(&output.stdout)
         );

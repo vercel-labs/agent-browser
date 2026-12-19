@@ -329,6 +329,23 @@ async fn e2e_campaign_click_link_under_same_destination_overlay() {
         "<h3 style='margin:4px'><a id='report' href='/story/5'>Report</a></h3>",
         "<a id='save' href='/story/5' download tabindex='-1' style='position:absolute;inset:0'></a>",
         "</article>",
+        // An overlay that would send a fuller referrer than the covered link is
+        // a different navigation, even to the same page.
+        "<article style='position:relative;width:260px;height:40px;margin:20px'>",
+        "<h3 style='margin:4px'><a id='policy' href='/story/7' referrerpolicy='same-origin'>Quarterly policy</a></h3>",
+        "<a id='policy-overlay' href='/story/7' referrerpolicy='unsafe-url' tabindex='-1' style='position:absolute;inset:0'></a>",
+        "</article>",
+        // The same policy on both links is the same press.
+        "<article style='position:relative;width:260px;height:40px;margin:20px'>",
+        "<h3 style='margin:4px'><a id='policy-same' href='/story/8' referrerpolicy='no-referrer'>Same policy story</a></h3>",
+        "<a id='policy-same-overlay' href='/story/8' referrerpolicy='no-referrer' tabindex='-1' style='position:absolute;inset:0'></a>",
+        "</article>",
+        // `noreferrer` sends nothing whatever the attribute says, so it settles
+        // the referrer on both links.
+        "<article style='position:relative;width:260px;height:40px;margin:20px'>",
+        "<h3 style='margin:4px'><a id='policy-noref' href='/story/9' rel='noreferrer' referrerpolicy='unsafe-url'>Settled referrer story</a></h3>",
+        "<a id='policy-noref-overlay' href='/story/9' rel='noreferrer' referrerpolicy='no-referrer' tabindex='-1' style='position:absolute;inset:0'></a>",
+        "</article>",
         // An overlay whose hit-tested child runs its own click handler is a
         // different press, even though the link itself is passive.
         "<article style='position:relative;width:260px;height:40px;margin:20px'>",
@@ -427,6 +444,71 @@ async fn e2e_campaign_click_link_under_same_destination_overlay() {
         })
         .map(|(reference, _)| reference.clone())
         .unwrap_or_else(|| panic!("no link ref named Scripted story: {snapshot}"));
+
+    // A covered link keeps the referrer its own policy sends: an overlay that
+    // would send a different one is a different press, on the ref path and the
+    // selector path alike.
+    let policy_ref = get_data(&snapshot)["refs"]
+        .as_object()
+        .expect("snapshot refs should be an object")
+        .iter()
+        .find(|(_, metadata)| {
+            metadata["role"].as_str() == Some("link")
+                && metadata["name"].as_str() == Some("Quarterly policy")
+        })
+        .map(|(reference, _)| reference.clone())
+        .unwrap_or_else(|| panic!("no link ref named Quarterly policy: {snapshot}"));
+    for (id, selector) in [
+        ("policy-ref", format!("@{policy_ref}")),
+        ("policy-selector", "#policy".to_string()),
+    ] {
+        let refused = execute_command(
+            &json!({"id": id, "action": "click", "selector": selector}),
+            &mut state,
+        )
+        .await;
+        assert_eq!(
+            refused["success"], false,
+            "expected {id} on a covered link with a mismatched overlay referrer policy: {refused}"
+        );
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("<a#policy-overlay>"),
+            "expected the overlay in the {id} refusal: {refused}"
+        );
+    }
+    assert_evaluate(&mut state, "policy-path", "location.pathname", json!("/")).await;
+
+    // The same policy on both links, and `noreferrer` settling the referrer on
+    // both of them, keep the press: it opens the page the covered link names.
+    for (id, selector, path) in [
+        ("policy-same", "#policy-same", "/story/8"),
+        ("policy-noref", "#policy-noref", "/story/9"),
+    ] {
+        assert_success(
+            &execute_command(
+                &json!({"id": id, "action": "click", "selector": selector}),
+                &mut state,
+            )
+            .await,
+        );
+        assert_evaluate(
+            &mut state,
+            &format!("{id}-path"),
+            "location.pathname",
+            json!(path),
+        )
+        .await;
+        assert_success(
+            &execute_command(
+                &json!({"id": format!("{id}-back"), "action": "navigate", "url": url}),
+                &mut state,
+            )
+            .await,
+        );
+    }
 
     // Only a plain left click may pass: a right click, a modified click and a
     // double click all press the overlay twice or with the wrong button, so
