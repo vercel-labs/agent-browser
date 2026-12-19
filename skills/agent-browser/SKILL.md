@@ -41,10 +41,18 @@ agent-browser skills get agentcore         # AWS Bedrock AgentCore cloud browser
 
 Run `agent-browser skills list` to see everything available on the installed version.
 
+## MCP
+
+`agent-browser mcp` starts an MCP server over stdio (see also the repo root `.mcp.json`). Prefer the CLI skill loop for shell-driven agents; use MCP when the host only speaks MCP tools. Profiles such as `core`, `network`, and `all` select which tools are exposed (`agent-browser mcp --tools <profiles>`).
+
+## Contributing to this repo
+
+If the task is changing agent-browser itself (CLI, docs, skill-data, MCP parity), load the `agent-browser-contribute` skill from this marketplace plugin, or read `AGENTS.md` in a source checkout.
+
 ## Why agent-browser
 
 - Fast native Rust CLI, not a Node.js wrapper
-- Works with any AI agent (Cursor, Claude Code, Codex, Continue, Windsurf, etc.)
+- Works with any AI agent (Claude Code, Codex, Cursor, Continue, Windsurf, and others)
 - Chrome/Chromium via CDP with no Playwright or Puppeteer dependency
 - Accessibility-tree snapshots with element refs for reliable interaction
 - Sessions, authentication vault, state persistence, video recording
