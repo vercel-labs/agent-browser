@@ -554,10 +554,9 @@ async fn select_control(control: &mut impl FormControl, verb: &str) -> Result<bo
             const doc = target.ownerDocument;
             const root = target.getRootNode && target.getRootNode();
             const inShadow = !!(root && root !== doc);
-            const docSelection = (doc.defaultView && doc.defaultView.getSelection && doc.defaultView.getSelection())
-                || (doc.getSelection && doc.getSelection());
             const selection = (inShadow && typeof root.getSelection === 'function' && root.getSelection())
-                || docSelection;
+                || (doc.defaultView && doc.defaultView.getSelection && doc.defaultView.getSelection())
+                || (doc.getSelection && doc.getSelection());
             if (selection) {
                 const range = doc.createRange();
                 range.selectNodeContents(target);
@@ -568,7 +567,7 @@ async fn select_control(control: &mut impl FormControl, verb: &str) -> Result<bo
                 || Array.from(target.childNodes).some((n) => n.nodeType === 1 && n.localName !== 'br');
             let collapsed = false;
             if (selection) {
-                if (inShadow && selection === docSelection) {
+                if (inShadow) {
                     try {
                         if (typeof selection.getComposedRanges === 'function') {
                             const ranges = selection.getComposedRanges({ shadowRoots: [root] });
@@ -644,27 +643,28 @@ async fn move_caret_to_end(control: &mut impl FormControl) -> Result<(), CallErr
             const targetDoc = target.ownerDocument || doc;
             const root = target.getRootNode && target.getRootNode();
             const inShadow = !!(root && root !== targetDoc);
-            const docSelection = (targetDoc.defaultView && targetDoc.defaultView.getSelection && targetDoc.defaultView.getSelection())
-                || (targetDoc.getSelection && targetDoc.getSelection());
             const selection = (inShadow && typeof root.getSelection === 'function' && root.getSelection())
-                || docSelection;
+                || (targetDoc.defaultView && targetDoc.defaultView.getSelection && targetDoc.defaultView.getSelection())
+                || (targetDoc.getSelection && targetDoc.getSelection());
             if (selection) {
                 let inside = false;
                 let collapsed = true;
-                if (inShadow && selection === docSelection) {
+                let checkedComposed = false;
+                if (inShadow && typeof selection.getComposedRanges === 'function') {
                     try {
-                        if (typeof selection.getComposedRanges === 'function') {
-                            const ranges = selection.getComposedRanges({ shadowRoots: [root] });
-                            if (ranges.length > 0) {
-                                inside = target.contains(ranges[0].startContainer)
-                                    && target.contains(ranges[0].endContainer);
-                                collapsed = ranges[0].collapsed;
-                            }
+                        const ranges = selection.getComposedRanges({ shadowRoots: [root] });
+                        if (ranges.length > 0) {
+                            inside = target.contains(ranges[0].startContainer)
+                                && target.contains(ranges[0].endContainer);
+                            collapsed = ranges[0].collapsed;
+                            checkedComposed = true;
                         }
                     } catch (e) {}
-                } else if (selection.rangeCount > 0) {
-                    inside = target.contains(selection.getRangeAt(0).commonAncestorContainer);
-                    collapsed = selection.isCollapsed;
+                }
+                if (!checkedComposed && selection.rangeCount > 0) {
+                    const range = selection.getRangeAt(0);
+                    inside = target.contains(range.commonAncestorContainer);
+                    collapsed = selection.isCollapsed && range.collapsed;
                 }
                 if (!inside || collapsed) {
                     const range = targetDoc.createRange();
@@ -2233,9 +2233,12 @@ mod tests {
         assert_eq!(fill_ctrl.deletes, 1);
         assert!(
             fill_ctrl.called_js.iter().any(|js| {
-                js.contains("root.getSelection") && js.contains("getComposedRanges")
+                js.contains("root.getSelection")
+                    && js.contains("if (inShadow)")
+                    && js.contains("getComposedRanges")
+                    && !js.contains("selection === docSelection")
             }),
-            "select_control must inspect shadow-root selections via root.getSelection/getComposedRanges"
+            "select_control must inspect shadow-root selections via getComposedRanges regardless of whether root.getSelection was used"
         );
 
         let mut email_sel = FakeControl::new(None);
@@ -2260,9 +2263,10 @@ mod tests {
         assert!(
             email_sel.called_js.iter().any(|js| {
                 js.contains("selection.type === 'Range' || selection.toString() !== ''")
-                    && js.contains("getComposedRanges")
+                    && js.contains("inShadow && typeof selection.getComposedRanges === 'function'")
+                    && !js.contains("selection === docSelection")
             }),
-            "move_caret_to_end must preserve active selection on non-selectable inputs and shadow editors"
+            "move_caret_to_end must preserve active selection on non-selectable inputs and inspect shadow editors via getComposedRanges"
         );
         assert!(
             PROBE_JS.contains("sel.toString().length"),
