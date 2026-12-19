@@ -1050,14 +1050,11 @@ fn typed_field(cmd: &Value) -> Option<&'static str> {
     cmd[field].as_str().map(|_| field)
 }
 
-/// Headers a command sends, such as `navigate --headers`, are classified like
-/// a request's: a credential or cookie value is never stored. The step is
-/// marked redacted, and the values count as secrets.
-fn redact_headers(cmd: &mut Value) -> Vec<String> {
-    let mut found = Vec::new();
-    let Some(headers) = cmd.get_mut("headers").and_then(|h| h.as_object_mut()) else {
-        return found;
-    };
+fn redact_header_map(
+    headers: &mut serde_json::Map<String, Value>,
+    found: &mut Vec<String>,
+) -> bool {
+    let mut redacted = false;
     for (name, value) in headers.iter_mut() {
         let lower = name.to_ascii_lowercase();
         let secret = classify_header(&lower) == HeaderClass::Credential
@@ -1067,9 +1064,29 @@ fn redact_headers(cmd: &mut Value) -> Vec<String> {
                 found.push(text.to_string());
             }
             *value = json!(REDACTED);
+            redacted = true;
         }
     }
-    if !found.is_empty() || headers.values().any(|v| v == REDACTED) {
+    redacted || headers.values().any(|v| v == REDACTED)
+}
+
+/// Headers a command sends or injects, such as `navigate --headers` or `route`,
+/// are classified like a request's: a credential or cookie value is never
+/// stored. The step is marked redacted, and the values count as secrets.
+fn redact_headers(cmd: &mut Value) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut any_redacted = false;
+    if let Some(headers) = cmd.get_mut("headers").and_then(|h| h.as_object_mut()) {
+        any_redacted |= redact_header_map(headers, &mut found);
+    }
+    if let Some(headers) = cmd
+        .get_mut("response")
+        .and_then(|r| r.get_mut("headers"))
+        .and_then(|h| h.as_object_mut())
+    {
+        any_redacted |= redact_header_map(headers, &mut found);
+    }
+    if !found.is_empty() || any_redacted {
         cmd["redacted"] = json!(true);
     }
     found

@@ -94,6 +94,13 @@ fn distill(input: &AutoInput<'_>) -> Option<Flow> {
     if !input.recorder.has_interactive_step() || input.entries.is_empty() {
         return None;
     }
+    if input.recorder.commands().iter().any(|(_, cmd)| {
+        cmd.get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|action| crate::native::actions::command_carries_script(action, cmd))
+    }) {
+        return None;
+    }
     let candidates = auto_candidate_starts(input.recorder);
     if candidates.is_empty() {
         return None;

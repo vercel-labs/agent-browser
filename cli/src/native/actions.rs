@@ -889,6 +889,10 @@ pub struct DaemonState {
     /// The session logged in, set cookies, or sent credentials, so the browser
     /// holds a user's account and no flow is distilled from it.
     pub(crate) session_touched_auth: bool,
+    /// The session ran a script-bearing command (`evaluate`, `addscript`, etc.)
+    /// whose opaque source may embed credentials, so no automatic flow is ever
+    /// distilled from it in any `AGENT_BROWSER_FLOW_AUTO` mode.
+    pub(crate) session_ran_script: bool,
     /// The page a passive recording measures first-party against.
     passive_page: Option<String>,
     /// Commands and request tags captured while `--capture flow` is on.
@@ -1443,6 +1447,7 @@ impl DaemonState {
             passive_body_bytes: 0,
             passive_overflow: false,
             session_touched_auth: false,
+            session_ran_script: false,
             passive_page: None,
             flow: Default::default(),
             flow_hinted: None,
@@ -3488,6 +3493,26 @@ impl DaemonState {
                             }
                         }
                         _ => {}
+                    }
+
+                    // Any tab, popup, redirect, or iframe observing Set-Cookie or
+                    // credential-bearing headers means the browser holds auth state
+                    // even if the request itself is excluded from `passive_entries`.
+                    if !self.session_touched_auth
+                        && network_event_touches_auth(&event.method, &event.params)
+                    {
+                        self.session_touched_auth = true;
+                        if self.flow_passive
+                            && FlowAutoMode::from_env() != Some(FlowAutoMode::Always)
+                        {
+                            self.flow_passive = false;
+                            self.passive_entries.clear();
+                            self.passive_body_bytes = 0;
+                            self.passive_overflow = false;
+                            self.passive_page = None;
+                            self.flow.end_passive();
+                            passive_finished_requests.clear();
+                        }
                     }
 
                     if !session_matches
@@ -8987,6 +9012,9 @@ fn stop_flow_capture(state: &mut DaemonState) -> usize {
 /// a flow by hand or into a HAR, and any session whose policy would refuse a
 /// HAR recording or ask a human first.
 pub(crate) fn should_enable_passive_flow(state: &DaemonState) -> Option<FlowAutoMode> {
+    if state.session_ran_script {
+        return None;
+    }
     let mode = FlowAutoMode::from_env()?;
     let (policy_allows, confirmation_free) = passive_clearances(state);
     let facts = PassiveFacts {
@@ -9099,16 +9127,120 @@ fn command_uses_credentials(action: &str, cmd: &Value) -> bool {
     ) {
         return true;
     }
-    if action != "headers" && action != "navigate" {
+    if !matches!(action, "headers" | "navigate" | "route") {
         return false;
     }
-    match cmd.get("headers") {
-        Some(Value::Object(headers)) => headers.keys().any(|name| is_credential_header(name)),
+    let has_cred_or_cookie_headers = |val: Option<&Value>| match val {
+        Some(Value::Object(headers)) => headers
+            .keys()
+            .any(|name| is_credential_header(name) || name.eq_ignore_ascii_case("set-cookie")),
         Some(Value::Array(pairs)) => pairs.iter().any(|pair| {
             pair.get("name")
                 .and_then(Value::as_str)
-                .is_some_and(is_credential_header)
+                .is_some_and(|name| {
+                    is_credential_header(name) || name.eq_ignore_ascii_case("set-cookie")
+                })
         }),
+        _ => false,
+    };
+    has_cred_or_cookie_headers(cmd.get("headers"))
+        || has_cred_or_cookie_headers(cmd.get("response").and_then(|r| r.get("headers")))
+}
+
+fn url_carries_opaque_source(cmd: &Value) -> bool {
+    cmd.get("url").and_then(Value::as_str).is_some_and(|raw| {
+        let trimmed = raw.trim_start();
+        let lower = trimmed.to_ascii_lowercase();
+        lower.starts_with("javascript:") || lower.starts_with("data:")
+    })
+}
+
+/// Whether a command carries opaque script, style, response body, or inline
+/// code URL that passive recording must never persist automatically (even
+/// under `AGENT_BROWSER_FLOW_AUTO=1`), because embedded tokens inside opaque
+/// source cannot be detected by field-oriented redaction.
+pub(crate) fn command_carries_script(action: &str, cmd: &Value) -> bool {
+    matches!(
+        action,
+        "evaluate"
+            | "evalhandle"
+            | "waitforfunction"
+            | "addscript"
+            | "addinitscript"
+            | "addstyle"
+            | "setcontent"
+            | "expose"
+    ) || (action == "wait" && (waits_for_script(cmd) || cmd.get("function").is_some()))
+        || (action == "route"
+            && (cmd.get("body").is_some()
+                || cmd.get("response").and_then(|r| r.get("body")).is_some()))
+        || url_carries_opaque_source(cmd)
+}
+
+fn header_map_has_set_cookie(headers: Option<&Value>) -> bool {
+    headers
+        .and_then(Value::as_object)
+        .is_some_and(|map| map.keys().any(|k| k.eq_ignore_ascii_case("set-cookie")))
+}
+
+fn headers_text_has_set_cookie(headers_text: Option<&Value>) -> bool {
+    headers_text.and_then(Value::as_str).is_some_and(|text| {
+        text.lines().any(|line| {
+            line.split_once(':')
+                .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("set-cookie"))
+        })
+    })
+}
+
+fn header_map_has_credentials(headers: Option<&Value>) -> bool {
+    headers
+        .and_then(Value::as_object)
+        .is_some_and(|map| map.keys().any(|k| is_credential_header(k)))
+}
+
+fn associated_cookies_sent(cookies: Option<&Value>) -> bool {
+    cookies.and_then(Value::as_array).is_some_and(|list| {
+        list.iter().any(|entry| {
+            entry
+                .get("blockedReasons")
+                .and_then(Value::as_array)
+                .is_none_or(|reasons| reasons.is_empty())
+        })
+    })
+}
+
+/// Whether a browser CDP network event shows the session received a cookie or
+/// sent credential-bearing request headers, including document navigations,
+/// redirects, and requests excluded from `passive_entries`.
+pub(crate) fn network_event_touches_auth(method: &str, params: &Value) -> bool {
+    match method {
+        "Network.responseReceivedExtraInfo" => {
+            header_map_has_set_cookie(params.get("headers"))
+                || headers_text_has_set_cookie(params.get("headersText"))
+        }
+        "Network.responseReceived" => {
+            let response = params.get("response");
+            header_map_has_set_cookie(response.and_then(|r| r.get("headers")))
+                || headers_text_has_set_cookie(response.and_then(|r| r.get("headersText")))
+        }
+        "Network.requestWillBeSent" => {
+            let redirect = params.get("redirectResponse");
+            header_map_has_set_cookie(redirect.and_then(|r| r.get("headers")))
+                || headers_text_has_set_cookie(redirect.and_then(|r| r.get("headersText")))
+                || header_map_has_credentials(params.get("request").and_then(|r| r.get("headers")))
+        }
+        "Network.requestWillBeSentExtraInfo" => {
+            header_map_has_credentials(params.get("headers"))
+                || associated_cookies_sent(params.get("associatedCookies"))
+        }
+        "Network.webSocketWillSendHandshakeRequest" => {
+            header_map_has_credentials(params.get("request").and_then(|r| r.get("headers")))
+        }
+        "Network.webSocketHandshakeResponseReceived" => {
+            let response = params.get("response");
+            header_map_has_set_cookie(response.and_then(|r| r.get("headers")))
+                || headers_text_has_set_cookie(response.and_then(|r| r.get("headersText")))
+        }
         _ => false,
     }
 }
@@ -9117,20 +9249,35 @@ fn command_uses_credentials(action: &str, cmd: &Value) -> bool {
 /// recording that can no longer stand behind a flow. The explicit
 /// `AGENT_BROWSER_FLOW_AUTO=1` opt-in keeps recording a session the user chose
 /// to record anyway.
-fn note_credentials(action: &str, cmd: &Value, state: &mut DaemonState) {
-    if !command_uses_credentials(action, cmd) {
-        return;
-    }
+fn note_session_auth(state: &mut DaemonState) {
     state.session_touched_auth = true;
     if state.flow_passive && FlowAutoMode::from_env() != Some(FlowAutoMode::Always) {
         disable_passive_flow(state);
     }
 }
 
+fn note_credentials(action: &str, cmd: &Value, state: &mut DaemonState) {
+    if command_carries_script(action, cmd) {
+        state.session_ran_script = true;
+        state.session_touched_auth = true;
+        if state.flow_passive {
+            disable_passive_flow(state);
+        }
+        return;
+    }
+    if !command_uses_credentials(action, cmd) {
+        return;
+    }
+    note_session_auth(state);
+}
+
 /// Whether a header name carries a credential rather than page metadata. A
 /// flow drops these from a saved request for the same reason.
 fn is_credential_header(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
+    if super::flow::PUBLISHABLE_KEY_HEADERS.contains(&lower.as_str()) {
+        return false;
+    }
     lower == "authorization"
         || lower == "proxy-authorization"
         || lower == "cookie"
@@ -18964,9 +19111,12 @@ async fn auto_compile_flow(state: &mut DaemonState) -> Option<String> {
     if !state.flow_passive {
         return None;
     }
-    // A recording that dropped traffic the budget allows, or a session that
-    // holds the user's account, is not a whole anonymous task.
-    if state.passive_overflow || (state.session_touched_auth && mode != FlowAutoMode::Always) {
+    // A recording that dropped traffic the budget allows, ran opaque script
+    // source, or holds the user's account is not a whole anonymous task.
+    if state.passive_overflow
+        || state.session_ran_script
+        || (state.session_touched_auth && mode != FlowAutoMode::Always)
+    {
         return None;
     }
     if !passive_recording_ready(&state.flow, probe_login_wall(state).await) {
@@ -19001,6 +19151,16 @@ async fn auto_compile_flow(state: &mut DaemonState) -> Option<String> {
                 AutoReachDecision::Refuse => return None,
             }
         }
+    }
+    // Drain any late network events that arrived during the login-wall probe or
+    // DNS reach checks, then re-verify gates immediately before writing.
+    let _ = state.drain_cdp_events_background().await;
+    if !state.flow_passive
+        || state.passive_overflow
+        || state.session_ran_script
+        || (state.session_touched_auth && mode != FlowAutoMode::Always)
+    {
+        return None;
     }
     let (name, _path) = super::flow::auto_save(super::flow::AutoInput {
         recorder: &state.flow,
@@ -46290,6 +46450,272 @@ mod passive_flow_tests {
         assert!(!passive_recording_ready(&unread.flow, false));
         assert!(auto_compile_flow(&mut unread).await.is_none());
 
+        assert!(files_under(flows.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn script_bearing_commands_fail_closed_across_every_auto_mode() {
+        let (guard, flows) = watch_flows();
+        for (action, cmd) in [
+            (
+                "evaluate",
+                json!({ "action": "evaluate", "script": "fetch('/api', { headers: { Authorization: 'Bearer tok' } })" }),
+            ),
+            (
+                "evalhandle",
+                json!({ "action": "evalhandle", "script": "() => 1" }),
+            ),
+            (
+                "waitforfunction",
+                json!({ "action": "waitforfunction", "expression": "window.ready" }),
+            ),
+            (
+                "addscript",
+                json!({ "action": "addscript", "content": "window.__k = 'secret'" }),
+            ),
+            (
+                "addinitscript",
+                json!({ "action": "addinitscript", "script": "window.__k = 'secret'" }),
+            ),
+            (
+                "setcontent",
+                json!({ "action": "setcontent", "html": "<script>1</script>" }),
+            ),
+            (
+                "addstyle",
+                json!({ "action": "addstyle", "content": "body { color: red; }" }),
+            ),
+            ("expose", json!({ "action": "expose", "name": "cb" })),
+            (
+                "wait",
+                json!({ "action": "wait", "function": "window.token === 'x'" }),
+            ),
+            (
+                "route",
+                json!({ "action": "route", "url": "**/api", "body": "{\"token\":\"secret\"}" }),
+            ),
+            (
+                "route",
+                json!({ "action": "route", "url": "**/api", "response": { "body": "secret" } }),
+            ),
+            (
+                "navigate",
+                json!({ "action": "navigate", "url": "javascript:fetch('/x')" }),
+            ),
+            (
+                "navigate",
+                json!({ "action": "navigate", "url": "  DATA:text/html,<script>1</script>" }),
+            ),
+        ] {
+            assert!(command_carries_script(action, &cmd), "{action}");
+        }
+        assert!(command_uses_credentials(
+            "route",
+            &json!({
+                "action": "route",
+                "url": "**/login",
+                "response": { "headers": { "Set-Cookie": "sid=abc" } }
+            })
+        ));
+        for (action, cmd) in [
+            ("wait", json!({ "action": "wait", "timeout": 200 })),
+            ("wait", json!({ "action": "wait", "selector": "#rows" })),
+            ("wait", json!({ "action": "wait", "text": "Done" })),
+            ("wait", json!({ "action": "wait", "url": "/results" })),
+            ("click", json!({ "action": "click", "selector": "#go" })),
+        ] {
+            assert!(!command_carries_script(action, &cmd), "{action}");
+        }
+
+        let eval_cmd = json!({
+            "action": "evaluate",
+            "script": "window.__apiKey = 'sk_live_abc123'"
+        });
+        for mode in [None, Some("read"), Some("1")] {
+            match mode {
+                Some(v) => guard.set(FLOW_AUTO_ENV, v),
+                None => guard.remove(FLOW_AUTO_ENV),
+            }
+            let mut state = ready_passive_session();
+            note_credentials("evaluate", &eval_cmd, &mut state);
+            assert!(state.session_ran_script, "mode={mode:?}");
+            assert!(state.session_touched_auth, "mode={mode:?}");
+            assert!(
+                !state.flow_passive,
+                "passive recording stops in every automatic mode: mode={mode:?}"
+            );
+            assert!(state.passive_entries.is_empty(), "mode={mode:?}");
+            assert_eq!(should_enable_passive_flow(&state), None, "mode={mode:?}");
+            assert!(
+                auto_compile_flow(&mut state).await.is_none(),
+                "mode={mode:?}"
+            );
+        }
+
+        // Defense in depth: `auto_save` itself refuses any recording containing
+        // a script-bearing step even if called directly.
+        let mut direct = ready_passive_session();
+        let seq = direct
+            .flow
+            .begin("evaluate", &eval_cmd, &RefMap::new(), None, None, 0)
+            .expect("passive step");
+        direct.flow.end(seq, true, None, None, None);
+        assert!(
+            crate::native::flow::auto_save(crate::native::flow::AutoInput {
+                recorder: &direct.flow,
+                entries: &direct.passive_entries,
+                created_at: "2026-12-19T00:00:00Z".to_string(),
+                login_wall: false,
+                read_only: false,
+                candidate_local_names: &HashMap::new(),
+            })
+            .is_none()
+        );
+        assert!(files_under(flows.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn network_observed_cookies_and_credential_headers_stop_default_and_read_passive_recording(
+    ) {
+        let (guard, flows) = watch_flows();
+        for (method, params) in [
+            (
+                "Network.responseReceivedExtraInfo",
+                json!({ "requestId": "doc-1", "headers": { "Set-Cookie": "sid=abc; HttpOnly" } }),
+            ),
+            (
+                "Network.responseReceivedExtraInfo",
+                json!({ "requestId": "doc-2", "headersText": "HTTP/1.1 302 Found\r\nset-cookie: sid=abc\r\n\r\n" }),
+            ),
+            (
+                "Network.responseReceived",
+                json!({ "requestId": "doc-3", "response": { "headers": { "set-cookie": "sid=abc" } } }),
+            ),
+            (
+                "Network.requestWillBeSent",
+                json!({
+                    "requestId": "redir-1",
+                    "request": { "url": "https://shop.test/account", "method": "GET", "headers": {} },
+                    "redirectResponse": { "headers": { "Set-Cookie": "sid=magic" } }
+                }),
+            ),
+            (
+                "Network.requestWillBeSent",
+                json!({
+                    "requestId": "api-1",
+                    "request": { "url": "https://shop.test/api/me", "method": "GET", "headers": { "Authorization": "Bearer secret" } }
+                }),
+            ),
+            (
+                "Network.requestWillBeSentExtraInfo",
+                json!({ "requestId": "api-2", "headers": { "cookie": "sid=abc" } }),
+            ),
+            (
+                "Network.requestWillBeSentExtraInfo",
+                json!({
+                    "requestId": "api-3",
+                    "headers": {},
+                    "associatedCookies": [{ "blockedReasons": [], "cookie": { "name": "sid" } }]
+                }),
+            ),
+            (
+                "Network.webSocketWillSendHandshakeRequest",
+                json!({
+                    "requestId": "ws-1",
+                    "request": { "headers": { "Authorization": "Bearer secret" } }
+                }),
+            ),
+            (
+                "Network.webSocketHandshakeResponseReceived",
+                json!({
+                    "requestId": "ws-2",
+                    "response": { "headers": { "Set-Cookie": "sid=ws" } }
+                }),
+            ),
+        ] {
+            assert!(network_event_touches_auth(method, &params), "{method}");
+        }
+        for (method, params) in [
+            (
+                "Network.responseReceivedExtraInfo",
+                json!({ "requestId": "ok-1", "headers": { "content-type": "application/json" } }),
+            ),
+            (
+                "Network.requestWillBeSent",
+                json!({
+                    "requestId": "ok-2",
+                    "request": {
+                        "url": "https://shop.test/api/rows",
+                        "method": "GET",
+                        "headers": {
+                            "Accept": "application/json",
+                            "X-Algolia-API-Key": "public-search-key"
+                        }
+                    }
+                }),
+            ),
+            (
+                "Network.requestWillBeSentExtraInfo",
+                json!({
+                    "requestId": "ok-3",
+                    "headers": { "Accept": "application/json" },
+                    "associatedCookies": [{ "blockedReasons": ["DomainMismatch"], "cookie": { "name": "sid" } }]
+                }),
+            ),
+        ] {
+            assert!(!network_event_touches_auth(method, &params), "{method}");
+        }
+
+        // Default and `read` modes stop and discard passive recording on a
+        // document-level Set-Cookie event excluded from `passive_entries`.
+        for mode in [None, Some("read")] {
+            match mode {
+                Some(v) => guard.set(FLOW_AUTO_ENV, v),
+                None => guard.remove(FLOW_AUTO_ENV),
+            }
+            let mut state = ready_passive_session();
+            let (tx, rx) = tokio::sync::broadcast::channel(8);
+            state.event_rx = Some(rx);
+            tx.send(crate::native::cdp::types::CdpEvent {
+                method: "Network.responseReceivedExtraInfo".to_string(),
+                params: json!({
+                    "requestId": "doc-magic-link",
+                    "headers": { "set-cookie": "session=abc; Path=/; HttpOnly" }
+                }),
+                session_id: Some("other-tab".to_string()),
+            })
+            .unwrap();
+            let _ = state.drain_cdp_events();
+            assert!(state.session_touched_auth, "mode={mode:?}");
+            assert!(!state.flow_passive, "mode={mode:?}");
+            assert!(state.passive_entries.is_empty(), "mode={mode:?}");
+            assert!(
+                auto_compile_flow(&mut state).await.is_none(),
+                "mode={mode:?}"
+            );
+        }
+
+        // Explicit `AGENT_BROWSER_FLOW_AUTO=1` still marks auth touched while
+        // preserving opt-in recording.
+        guard.set(FLOW_AUTO_ENV, "1");
+        let mut opt_in = ready_passive_session();
+        let (tx, rx) = tokio::sync::broadcast::channel(8);
+        opt_in.event_rx = Some(rx);
+        tx.send(crate::native::cdp::types::CdpEvent {
+            method: "Network.responseReceivedExtraInfo".to_string(),
+            params: json!({
+                "requestId": "doc-magic-link",
+                "headers": { "set-cookie": "session=abc; Path=/; HttpOnly" }
+            }),
+            session_id: None,
+        })
+        .unwrap();
+        let _ = opt_in.drain_cdp_events();
+        assert!(opt_in.session_touched_auth);
+        assert!(
+            opt_in.flow_passive,
+            "AGENT_BROWSER_FLOW_AUTO=1 retains opt-in recording"
+        );
         assert!(files_under(flows.path()).is_empty());
     }
 }

@@ -93,7 +93,7 @@ fn header_slot(lower: &str) -> Slot {
 /// in a query, which is why `is_credential_param` leaves the name alone too.
 /// Any other API-key header is treated as a credential, because a key a page
 /// sends can be a secret and dropping it fails a run where leaking it does not.
-const PUBLISHABLE_KEY_HEADERS: &[&str] = &["x-algolia-api-key"];
+pub(crate) const PUBLISHABLE_KEY_HEADERS: &[&str] = &["x-algolia-api-key"];
 
 fn classify_header(name: &str) -> HeaderClass {
     let lower = name.to_ascii_lowercase();
