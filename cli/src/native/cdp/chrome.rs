@@ -3134,7 +3134,13 @@ exec sleep 60
             .position(|arg| arg == "--")
             .expect("the user terminator must survive");
         assert_eq!(result.args[terminator - 1], "--no-sandbox");
-        assert_eq!(&result.args[terminator + 1..], ["--no-sandbox"]);
+        let mut positionals = result.args[terminator + 1..].to_vec();
+        // Hosts with a small /dev/shm append their switch after the user's
+        // arguments, so drop only that documented trailing flag.
+        if positionals.last().map(String::as_str) == Some("--disable-dev-shm-usage") {
+            positionals.pop();
+        }
+        assert_eq!(positionals, ["--no-sandbox"]);
         assert!(sandboxed_chrome(Path::new("/chrome"), &result.args).is_none());
     }
 
