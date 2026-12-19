@@ -113,6 +113,7 @@ agent-browser select @e1 "a" "b"  # Select multiple options
 # and a matched aria-disabled option errors instead of being clicked.
 agent-browser scroll down 500     # Scroll page (default: down 300px); reports the deltas that moved
 agent-browser scrollintoview @e1  # Scroll element into view (alias: scrollinto)
+agent-browser swipe up 400        # Touch swipe up/down/left/right (default: 300px); works in Chrome, not only -p ios
 agent-browser drag @e1 @e2        # Drag and drop
 agent-browser upload @e1 file.pdf # Upload files (relative to cwd; errors: file_not_found, not_file_input)
 ```
