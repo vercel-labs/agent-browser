@@ -9195,7 +9195,7 @@ fn headers_text_has_set_cookie(headers_text: Option<&Value>) -> bool {
 fn header_map_has_credentials(headers: Option<&Value>) -> bool {
     headers
         .and_then(Value::as_object)
-        .is_some_and(|map| map.keys().any(|k| is_credential_header(k)))
+        .is_some_and(|map| map.keys().any(|k| is_network_credential_header(k)))
 }
 
 fn associated_cookies_sent(cookies: Option<&Value>) -> bool {
@@ -9273,11 +9273,11 @@ fn note_credentials(action: &str, cmd: &Value, state: &mut DaemonState) {
 
 /// Whether a header name carries a credential rather than page metadata. A
 /// flow drops these from a saved request for the same reason.
+/// Whether a caller-supplied header name carries a credential rather than page
+/// metadata. Never exempts publishable search keys, since a caller may pass a
+/// private admin key via `--headers` or `headers`.
 fn is_credential_header(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    if super::flow::PUBLISHABLE_KEY_HEADERS.contains(&lower.as_str()) {
-        return false;
-    }
     lower == "authorization"
         || lower == "proxy-authorization"
         || lower == "cookie"
@@ -9285,6 +9285,17 @@ fn is_credential_header(name: &str) -> bool {
         || lower.contains("csrf")
         || lower.contains("api-key")
         || lower.contains("apikey")
+}
+
+/// Whether a browser-observed network request header carries a credential.
+/// Keeps the publishable-key exception (`x-algolia-api-key`) used by page-side
+/// public search requests while still treating caller-supplied keys as auth.
+fn is_network_credential_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if super::flow::PUBLISHABLE_KEY_HEADERS.contains(&lower.as_str()) {
+        return false;
+    }
+    is_credential_header(name)
 }
 
 /// Start recording passively, from an empty recording.
@@ -46515,6 +46526,16 @@ mod passive_flow_tests {
                 "action": "route",
                 "url": "**/login",
                 "response": { "headers": { "Set-Cookie": "sid=abc" } }
+            })
+        ));
+        // Caller-supplied API-key headers always taint the session, even for
+        // header names that pages commonly use with publishable keys.
+        assert!(command_uses_credentials(
+            "navigate",
+            &json!({
+                "action": "navigate",
+                "url": "https://shop.test/",
+                "headers": { "X-Algolia-API-Key": "private-admin-key" }
             })
         ));
         for (action, cmd) in [
