@@ -1597,79 +1597,42 @@ pub(crate) const HINT_FUNCTION: &str = r#"function() {
 /// How many resolved nodes one `Runtime.callFunctionOn` receives as arguments.
 const NODE_CALL_CHUNK: usize = 256;
 
-/// Calls `function` on each DOM node and returns the values it produced.
-///
-/// The nodes resolve to remote objects in parallel, then `Runtime.callFunctionOn`
-/// maps `function` over them in chunks, so a page with many hint targets pays one
-/// call round trip per chunk instead of one per node.
+/// Calls `function` on each DOM node in parallel and returns the values it produced.
 async fn call_on_nodes(
     client: &CdpClient,
     session_id: &str,
     nodes: &[(usize, i64)],
     function: &str,
 ) -> Vec<(usize, Value)> {
-    if nodes.is_empty() {
-        return Vec::new();
-    }
-    let object_ids: Vec<Option<String>> =
-        futures_util::future::join_all(nodes.iter().map(|&(_, bid)| async move {
-            let node = client
-                .send_command(
-                    "DOM.resolveNode",
-                    Some(serde_json::json!({ "backendNodeId": bid })),
-                    Some(session_id),
-                )
-                .await
-                .ok()?;
-            Some(node["object"]["objectId"].as_str()?.to_string())
-        }))
-        .await;
-
-    let targets: Vec<(usize, String)> = nodes
-        .iter()
-        .map(|&(idx, _)| idx)
-        .zip(object_ids)
-        .filter_map(|(idx, object_id)| object_id.map(|id| (idx, id)))
-        .collect();
-    let declaration = format!(
-        "function() {{\n    const fn = ({function});\n    const items = [this].concat(Array.prototype.slice.call(arguments));\n    return items.map(function (el) {{ try {{ return fn.call(el); }} catch (e) {{ return null; }} }});\n}}"
-    );
-    let mut values = Vec::new();
-    // Chunked so a page with thousands of ambiguous controls never builds one
-    // call with thousands of object arguments.
-    for chunk in targets.chunks(NODE_CALL_CHUNK) {
-        let (first_idx, first_id) = chunk[0].clone();
-        let arguments: Vec<Value> = chunk[1..]
-            .iter()
-            .map(|(_, id)| serde_json::json!({ "objectId": id }))
-            .collect();
-        let Ok(result) = client
+    let calls = nodes.iter().map(|&(idx, bid)| async move {
+        let node = client
+            .send_command(
+                "DOM.resolveNode",
+                Some(serde_json::json!({ "backendNodeId": bid })),
+                Some(session_id),
+            )
+            .await
+            .ok()?;
+        let result = client
             .send_command(
                 "Runtime.callFunctionOn",
                 Some(serde_json::json!({
-                    "objectId": first_id,
-                    "functionDeclaration": declaration,
-                    "arguments": arguments,
+                    "objectId": node["object"]["objectId"],
+                    "functionDeclaration": function,
                     "returnByValue": true,
                 })),
                 Some(session_id),
             )
             .await
-        else {
-            continue;
-        };
-        let chunk_values = result["result"]["value"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let indices = std::iter::once(first_idx).chain(chunk[1..].iter().map(|(idx, _)| *idx));
-        values.extend(
-            indices
-                .zip(chunk_values)
-                .filter(|(_, value)| !value.is_null() && value.as_str() != Some("")),
-        );
-    }
-    values
+            .ok()?;
+        let value = result.get("result")?.get("value")?.clone();
+        (!value.is_null() && value.as_str() != Some("")).then_some((idx, value))
+    });
+    futures_util::future::join_all(calls)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// Loader of the document currently shown in a frame of a `Page.getFrameTree` result.
