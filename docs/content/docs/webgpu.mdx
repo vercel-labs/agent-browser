@@ -38,7 +38,7 @@ macOS uses the hardware Metal backend and Windows uses D3D — nothing extra to 
   </thead>
   <tbody>
     <tr><td>macOS</td><td>works</td><td>works headless</td></tr>
-    <tr><td>Windows</td><td>works (hardware D3D)</td><td>works headless in a logged-in interactive desktop session; captures black in Session 0 (SSH, services, non-interactive runners) — use <code>--headed</code> there</td></tr>
+    <tr><td>Windows</td><td>works (hardware D3D)</td><td>works headless in a logged-in interactive desktop session; captures black in Session 0 (SSH, services, non-interactive runners) — launch on the interactive desktop there; <code>--headed</code> from Session 0 has no desktop to present to</td></tr>
     <tr><td>Linux</td><td>works (SwiftShader Vulkan)</td><td>headless capture not supported upstream — add <code>--headed</code> (virtual display starts automatically)</td></tr>
   </tbody>
 </table>
@@ -52,7 +52,7 @@ agent-browser --webgpu --headed open https://my-webgpu-app.example.com
 agent-browser screenshot app.png   # real WebGPU pixels, no display hardware
 ```
 
-On Windows, headless capture works in a logged-in interactive desktop session. From an ssh/service (Session 0) context it captures black, so schedule the launch on the interactive desktop with `schtasks /IT`, then drive the session from anywhere; `--headed` is only needed when you cannot get an interactive session.
+On Windows, headless capture works in a logged-in interactive desktop session. From an ssh/service (Session 0) context it captures black, so schedule the launch on the interactive desktop with `schtasks /IT`, then drive the session from anywhere. Adding `--headed` in Session 0 does not fix it: there is no interactive desktop for the window to present to.
 
 ## Verify with doctor
 
@@ -72,7 +72,7 @@ WebGPU probe
         fix: run WebGPU sessions with --headed on a logged-in desktop for screenshots
 ```
 
-On macOS both checks pass headless; on Windows/Linux the second check tells you when the platform needs `--headed` for capture. Run `agent-browser doctor --webgpu --headed` to validate that path itself — on displayless Linux the probe starts its own Xvfb, so both checks should pass.
+On macOS both checks pass headless; on Linux the second check tells you when the platform needs `--headed` for capture; on Windows it tells you whether the session can capture at all (Session 0 cannot, headed or not). Run `agent-browser doctor --webgpu --headed` to validate that path itself — on displayless Linux the probe starts its own Xvfb, so both checks should pass.
 
 ## Linux, containers, and CI
 

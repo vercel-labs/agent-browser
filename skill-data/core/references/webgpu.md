@@ -22,7 +22,7 @@ macOS uses the hardware Metal backend; Windows uses D3D. Nothing extra to instal
 | Platform | WebGPU rendering (headless) | Screenshots of WebGPU canvases |
 |---|---|---|
 | macOS | works | works headless |
-| Windows | works (hardware D3D) | works headless in a logged-in interactive desktop session; **captures black in Session 0** (SSH, services, non-interactive runners) — use `--headed` there |
+| Windows | works (hardware D3D) | works headless in a logged-in interactive desktop session; **captures black in Session 0** (SSH, services, non-interactive runners) — launch on the interactive desktop there; `--headed` from Session 0 has no desktop to present to |
 | Linux | works (SwiftShader Vulkan) | headless capture not supported upstream — add `--headed` (virtual display starts automatically) |
 
 On Linux, and on Windows in Session 0, the screenshot gap is an upstream headless-Chrome limitation: WebGPU canvas *presentation* never reaches the headless compositor, even though rendering itself works (verified by pixel readback). It is not an agent-browser or flag problem — no known flag combination fixes it. A logged-in interactive Windows desktop session does not have this gap: headless screenshots capture the canvas there. Rendering, `eval`-based pixel readbacks, and compute all work headless everywhere.
@@ -34,7 +34,7 @@ agent-browser --webgpu --headed open https://my-webgpu-app.example.com
 agent-browser screenshot app.png   # real WebGPU pixels, no display hardware
 ```
 
-On Windows, headless capture works in a logged-in interactive desktop session. From an ssh/Session-0 context it captures black, so schedule the launch on the interactive desktop (e.g. `schtasks /IT`), then drive it from anywhere; `--headed` is only needed when you cannot get an interactive session.
+On Windows, headless capture works in a logged-in interactive desktop session. From an ssh/Session-0 context it captures black, so schedule the launch on the interactive desktop (e.g. `schtasks /IT`), then drive it from anywhere. Adding `--headed` in Session 0 does not fix it: there is no interactive desktop for the window to present to.
 
 ## Verify the pipeline
 
@@ -45,7 +45,7 @@ agent-browser doctor --webgpu
 This launches a scratch session with the preset and pixel-checks two stages separately:
 
 1. **render** — requests an adapter (with retries; a cold Chrome returns null while the GPU process starts), clears an offscreen texture to red through a real render pass, and reads the buffer back. Proves WebGPU works at all, and reports the adapter (e.g. `nvidia ampere`, `apple metal-3`, `google swiftshader`).
-2. **screenshot** — decodes an actual screenshot of a presenting canvas. Proves the capture path. Expected to fail headless on Linux and in Windows Session 0 (see matrix); the failure message says so and points at `--headed`.
+2. **screenshot** — decodes an actual screenshot of a presenting canvas. Proves the capture path. Expected to fail headless on Linux and in Windows Session 0 (see matrix); on Windows, `--headed` only helps inside an interactive session, never from Session 0.
 
 Add `--headed` (`agent-browser doctor --webgpu --headed`) to validate the capture path itself — on displayless Linux the probe starts its own Xvfb, so both checks should pass.
 

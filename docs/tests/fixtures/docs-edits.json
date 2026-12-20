@@ -623,11 +623,11 @@
       },
       {
         "from": "    <tr><td>Windows</td><td>works (hardware D3D)</td><td>headless captures black — use <code>--headed</code> on a logged-in desktop</td></tr>",
-        "to": "    <tr><td>Windows</td><td>works (hardware D3D)</td><td>works headless in a logged-in interactive desktop session; captures black in Session 0 (SSH, services, non-interactive runners) — use <code>--headed</code> there</td></tr>"
+        "to": "    <tr><td>Windows</td><td>works (hardware D3D)</td><td>works headless in a logged-in interactive desktop session; captures black in Session 0 (SSH, services, non-interactive runners) — launch on the interactive desktop there; <code>--headed</code> from Session 0 has no desktop to present to</td></tr>"
       },
       {
         "from": "headless captures black — use --headed on a logged-in desktop",
-        "to": "works headless in a logged-in interactive desktop session; captures black in Session 0 (SSH, services, non-interactive runners) — use --headed there"
+        "to": "works headless in a logged-in interactive desktop session; captures black in Session 0 (SSH, services, non-interactive runners) — launch on the interactive desktop there; --headed from Session 0 has no desktop to present to"
       },
       {
         "from": "The Windows/Linux screenshot gap is an upstream headless-Chrome limitation: WebGPU canvas *presentation* never reaches the headless compositor even though rendering works (verifiable by pixel readback). No flag combination is known to fix it.",
@@ -639,11 +639,11 @@
       },
       {
         "from": "On Windows, the headed session must run in a logged-in desktop session — launching from an ssh/service context is not enough (schedule the launch on the interactive desktop with `schtasks /IT`, then drive the session from anywhere).",
-        "to": "On Windows, headless capture works in a logged-in interactive desktop session. From an ssh/service (Session 0) context it captures black, so schedule the launch on the interactive desktop with `schtasks /IT`, then drive the session from anywhere; `--headed` is only needed when you cannot get an interactive session."
+        "to": "On Windows, headless capture works in a logged-in interactive desktop session. From an ssh/service (Session 0) context it captures black, so schedule the launch on the interactive desktop with `schtasks /IT`, then drive the session from anywhere. Adding `--headed` in Session 0 does not fix it: there is no interactive desktop for the window to present to."
       },
       {
         "from": "On Windows, the headed session must run in a logged-in desktop session — launching from an ssh/service context is not enough (schedule the launch on the interactive desktop with schtasks /IT, then drive the session from anywhere).",
-        "to": "On Windows, headless capture works in a logged-in interactive desktop session. From an ssh/service (Session 0) context it captures black, so schedule the launch on the interactive desktop with schtasks /IT, then drive the session from anywhere; --headed is only needed when you cannot get an interactive session."
+        "to": "On Windows, headless capture works in a logged-in interactive desktop session. From an ssh/service (Session 0) context it captures black, so schedule the launch on the interactive desktop with schtasks /IT, then drive the session from anywhere. Adding --headed in Session 0 does not fix it: there is no interactive desktop for the window to present to."
       }
     ],
     "/engines/lightpanda": [
