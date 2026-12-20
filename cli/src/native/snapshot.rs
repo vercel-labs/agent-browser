@@ -489,6 +489,7 @@ pub struct SnapshotOptions {
     pub selector: Option<String>,
     pub interactive: bool,
     pub compact: bool,
+    pub lean: bool,
     pub depth: Option<usize>,
     pub urls: bool,
 }
@@ -1046,15 +1047,28 @@ async fn take_snapshot_inner(
             .send_command_no_params("Accessibility.enable", Some(effective_session_id))
             .await;
     }
+    // The cursor scan only reads the document, so it runs while the accessibility
+    // capture is in flight instead of after it.
+    let cursor_scan = async {
+        if frame_id.is_none() {
+            find_cursor_interactive_elements(client, session_id)
+                .await
+                .unwrap_or_default()
+        } else {
+            HashMap::new()
+        }
+    };
     // The full tree of a large page runs to megabytes, so the response is
     // parsed once, straight from its text, instead of through a Value.
-    let ax_tree: GetFullAXTreeResult = client
-        .send_command_typed_raw(
+    let (ax_tree, mut cursor_elements) = tokio::join!(
+        client.send_command_typed_raw::<_, GetFullAXTreeResult>(
             "Accessibility.getFullAXTree",
             &ax_params,
             Some(effective_session_id),
-        )
-        .await?;
+        ),
+        cursor_scan
+    );
+    let ax_tree = ax_tree?;
 
     // A navigation that committed while the tree was fetched leaves a tree
     // whose document is unknown, so none of its refs may be handed out.
@@ -1169,15 +1183,6 @@ async fn take_snapshot_inner(
         root_indices
     };
 
-    // Pre-collect cursor-interactive elements for the top document only;
-    // child frames don't share the top document's DOM or backendNodeIds.
-    let mut cursor_elements: HashMap<i64, CursorElementInfo> = if frame_id.is_none() {
-        find_cursor_interactive_elements(client, session_id)
-            .await
-            .unwrap_or_default()
-    } else {
-        HashMap::new()
-    };
     drop_natively_interactive(&mut cursor_elements, &tree_nodes);
 
     promote_hidden_inputs(&mut tree_nodes, &cursor_elements);
@@ -1590,41 +1595,73 @@ pub(crate) const HINT_FUNCTION: &str = r#"function() {
     };
 }"#;
 
-/// Calls `function` on each DOM node in parallel and returns the values it produced.
+/// Calls `function` on each DOM node and returns the values it produced.
+///
+/// The nodes resolve to remote objects in parallel, then a single
+/// `Runtime.callFunctionOn` maps `function` over all of them, so a page with
+/// many hint targets costs one call round trip instead of one per node.
 async fn call_on_nodes(
     client: &CdpClient,
     session_id: &str,
     nodes: &[(usize, i64)],
     function: &str,
 ) -> Vec<(usize, Value)> {
-    let calls = nodes.iter().map(|&(idx, bid)| async move {
-        let node = client
-            .send_command(
-                "DOM.resolveNode",
-                Some(serde_json::json!({ "backendNodeId": bid })),
-                Some(session_id),
-            )
-            .await
-            .ok()?;
-        let result = client
-            .send_command(
-                "Runtime.callFunctionOn",
-                Some(serde_json::json!({
-                    "objectId": node["object"]["objectId"],
-                    "functionDeclaration": function,
-                    "returnByValue": true,
-                })),
-                Some(session_id),
-            )
-            .await
-            .ok()?;
-        let value = result.get("result")?.get("value")?.clone();
-        (!value.is_null() && value.as_str() != Some("")).then_some((idx, value))
-    });
-    futures_util::future::join_all(calls)
+    if nodes.is_empty() {
+        return Vec::new();
+    }
+    let object_ids: Vec<Option<String>> =
+        futures_util::future::join_all(nodes.iter().map(|&(_, bid)| async move {
+            let node = client
+                .send_command(
+                    "DOM.resolveNode",
+                    Some(serde_json::json!({ "backendNodeId": bid })),
+                    Some(session_id),
+                )
+                .await
+                .ok()?;
+            Some(node["object"]["objectId"].as_str()?.to_string())
+        }))
+        .await;
+
+    let targets: Vec<(usize, String)> = nodes
+        .iter()
+        .map(|&(idx, _)| idx)
+        .zip(object_ids)
+        .filter_map(|(idx, object_id)| object_id.map(|id| (idx, id)))
+        .collect();
+    let Some((first_idx, first_id)) = targets.first().cloned() else {
+        return Vec::new();
+    };
+    let arguments: Vec<Value> = targets[1..]
+        .iter()
+        .map(|(_, id)| serde_json::json!({ "objectId": id }))
+        .collect();
+    let declaration = format!(
+        "function() {{\n    const fn = ({function});\n    const items = [this].concat(Array.prototype.slice.call(arguments));\n    return items.map(function (el) {{ try {{ return fn.call(el); }} catch (e) {{ return null; }} }});\n}}"
+    );
+    let Ok(result) = client
+        .send_command(
+            "Runtime.callFunctionOn",
+            Some(serde_json::json!({
+                "objectId": first_id,
+                "functionDeclaration": declaration,
+                "arguments": arguments,
+                "returnByValue": true,
+            })),
+            Some(session_id),
+        )
         .await
-        .into_iter()
-        .flatten()
+    else {
+        return Vec::new();
+    };
+    let values = result["result"]["value"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let indices = std::iter::once(first_idx).chain(targets[1..].iter().map(|(idx, _)| *idx));
+    indices
+        .zip(values)
+        .filter(|(_, value)| !value.is_null() && value.as_str() != Some(""))
         .collect()
 }
 
@@ -2734,10 +2771,90 @@ fn visible_ref_ids(lines: &[RenderedLine]) -> Vec<String> {
         .collect()
 }
 
+/// Drops container lines that carry no name, ref, text, or state of their own and
+/// moves their children up, leaving only lines an agent can act on or read.
+fn lean_lines(lines: Vec<RenderedLine>) -> Vec<RenderedLine> {
+    let mut out = Vec::with_capacity(lines.len());
+    // (indent of the source line, indent its children take, name of the last kept line here)
+    let mut open: Vec<(usize, usize, Option<String>)> = Vec::new();
+    for mut line in lines {
+        let indent = line.indent;
+        while let Some(&(ancestor_indent, _, _)) = open.last() {
+            if ancestor_indent < indent {
+                break;
+            }
+            open.pop();
+        }
+        let child_indent = open.last().map_or(0, |&(_, children, _)| children);
+        let ancestor_name = open.last().and_then(|(_, _, name)| name.clone());
+        if !line.keeps_its_place() || line.repeats_name(ancestor_name.as_deref()) {
+            open.push((indent, child_indent, ancestor_name));
+            continue;
+        }
+        line.indent = child_indent;
+        let name = line.quoted_name();
+        out.push(line);
+        open.push((indent, child_indent + 1, name));
+    }
+    out
+}
+
+impl RenderedLine {
+    /// Whether the line names something, points at a ref, shows text, or carries state.
+    fn keeps_its_place(&self) -> bool {
+        let text = self.text.as_str();
+        !text.starts_with("- ListMarker")
+            && (text.contains("ref=")
+                || text.contains('"')
+                || text.contains(": ")
+                || text.contains("hint=")
+                || text.contains("checked=")
+                || text.contains("expanded=")
+                || text.contains("selected")
+                || text.contains("disabled")
+                || text.contains("required"))
+    }
+
+    /// The accessible name printed on the line, when it prints one.
+    fn quoted_name(&self) -> Option<String> {
+        let rest = self.text.strip_prefix("- ")?;
+        let after = rest.split_once(' ').map_or("", |(_, after)| after);
+        let mut chars = after.chars();
+        if chars.next()? != '"' {
+            return None;
+        }
+        let mut name = String::new();
+        let mut escaped = false;
+        for ch in chars {
+            if escaped {
+                name.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                return Some(name);
+            } else {
+                name.push(ch);
+            }
+        }
+        None
+    }
+
+    /// A text line repeating the name its nearest kept ancestor already prints.
+    fn repeats_name(&self, ancestor_name: Option<&str>) -> bool {
+        self.text.starts_with("- StaticText") && self.quoted_name().as_deref() == ancestor_name
+    }
+}
+
 /// Compacts the rendered lines when asked and substitutes the empty-page messages.
 fn finish_snapshot(lines: Vec<RenderedLine>, options: &SnapshotOptions) -> SnapshotOutput {
     let lines = if options.compact {
         compact_lines(lines, options.interactive)
+    } else {
+        lines
+    };
+    let lines = if options.lean {
+        lean_lines(lines)
     } else {
         lines
     };
@@ -3079,6 +3196,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn lean_line(indent: usize, text: &str) -> RenderedLine {
+        RenderedLine {
+            indent,
+            text: text.to_string(),
+            ref_id: None,
+            iframe_ref: None,
+            iframe_parent: None,
+        }
+    }
+
+    #[test]
+    fn lean_snapshot_drops_container_lines_and_repeated_text() {
+        // list > listitem > link "Docs" > StaticText "Docs", then paragraph > StaticText "Hello".
+        let lines = vec![
+            lean_line(0, "- list"),
+            lean_line(1, "- listitem [level=1]"),
+            lean_line(2, "- link \"Docs\" [ref=e1]"),
+            lean_line(3, "- StaticText \"Docs\""),
+            lean_line(2, "- paragraph"),
+            lean_line(3, "- StaticText \"Hello\""),
+            lean_line(0, "- ListMarker \"\u{2022} \""),
+        ];
+
+        let lean: Vec<String> = lean_lines(lines)
+            .into_iter()
+            .map(|line| format!("{}{}", "  ".repeat(line.indent), line.text))
+            .collect();
+
+        assert_eq!(
+            lean,
+            vec!["- link \"Docs\" [ref=e1]", "- StaticText \"Hello\""]
+        );
+    }
+
+    #[test]
+    fn lean_snapshot_keeps_state_and_hint_lines() {
+        let lines = vec![
+            lean_line(0, "- listitem [level=1]"),
+            lean_line(1, "- checkbox [checked=false, ref=e2]"),
+            lean_line(1, "- button [expanded=false, ref=e3] hint=\"id:menu\""),
+            lean_line(1, "- textbox [ref=e4]: filled"),
+        ];
+
+        let lean: Vec<String> = lean_lines(lines).into_iter().map(|l| l.text).collect();
+
+        assert_eq!(
+            lean,
+            vec![
+                "- checkbox [checked=false, ref=e2]",
+                "- button [expanded=false, ref=e3] hint=\"id:menu\"",
+                "- textbox [ref=e4]: filled",
+            ]
+        );
     }
 
     #[test]

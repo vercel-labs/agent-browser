@@ -979,6 +979,7 @@ fn tools() -> Vec<Value> {
             json!({
                 "interactive": { "type": "boolean", "default": true, "description": "Only include interactive elements." },
                 "compact": { "type": "boolean", "default": false, "description": "Remove empty structural elements, retaining only matching content and its direct ancestors. With interactive:false, retain visible text." },
+                "lean": { "type": "boolean", "default": false, "description": "Drop container lines with no name, ref, text, or state and move their children up." },
                 "depth": { "type": "integer", "minimum": 0, "description": "Limit tree depth." },
                 "selector": { "type": "string", "description": "Scope the snapshot to every element matching a CSS selector. BiDi also accepts text= and xpath= scope selectors." },
                 "includeUrls": { "type": "boolean", "default": false, "description": "Include href URLs on links." },
@@ -3638,6 +3639,9 @@ fn snapshot_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError
     }
     if optional_bool(arguments, "compact")?.unwrap_or(false) {
         args.push("-c".to_string());
+    }
+    if optional_bool(arguments, "lean")?.unwrap_or(false) {
+        args.push("--lean".to_string());
     }
     if optional_bool(arguments, "includeUrls")?.unwrap_or(false) {
         args.push("-u".to_string());

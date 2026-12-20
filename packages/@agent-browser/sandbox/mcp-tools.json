@@ -3915,6 +3915,11 @@
             "description": "Only include interactive elements.",
             "type": "boolean"
           },
+          "lean": {
+            "default": false,
+            "description": "Drop container lines with no name, ref, text, or state and move their children up.",
+            "type": "boolean"
+          },
           "selector": {
             "description": "Scope the snapshot to every element matching a CSS selector. BiDi also accepts text= and xpath= scope selectors.",
             "type": "string"

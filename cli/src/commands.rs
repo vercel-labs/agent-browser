@@ -1593,6 +1593,11 @@ fn parse_command_inner(
                     takes_value: false,
                 },
                 FlagSpec {
+                    name: "--lean",
+                    aliases: &[],
+                    takes_value: false,
+                },
+                FlagSpec {
                     name: "--cursor",
                     aliases: &["-C"],
                     takes_value: false,
@@ -1640,6 +1645,9 @@ fn parse_command_inner(
                     }
                     ScannedArg::BoolFlag("--compact") => {
                         obj.insert("compact".to_string(), json!(true));
+                    }
+                    ScannedArg::BoolFlag("--lean") => {
+                        obj.insert("lean".to_string(), json!(true));
                     }
                     ScannedArg::BoolFlag("--cursor") => {
                         obj.insert("cursor".to_string(), json!(true));
@@ -3915,6 +3923,9 @@ fn parse_diff(rest: &[&str], id: &str) -> Result<Value, ParseError> {
                     "-c" | "--compact" => {
                         obj.insert("compact".to_string(), json!(true));
                     }
+                    "--lean" => {
+                        obj.insert("lean".to_string(), json!(true));
+                    }
                     "-i" | "--interactive" => {
                         obj.insert("interactive".to_string(), json!(true));
                     }
@@ -3948,13 +3959,13 @@ fn parse_diff(rest: &[&str], id: &str) -> Result<Value, ParseError> {
                     other if other.starts_with('-') => {
                         return Err(ParseError::InvalidValue {
                             message: format!("Unknown flag: {}", other),
-                            usage: "diff snapshot [--baseline <file>] [--selector <sel>] [--interactive] [--compact] [--depth <n>] [--urls]",
+                            usage: "diff snapshot [--baseline <file>] [--selector <sel>] [--interactive] [--compact] [--lean] [--depth <n>] [--urls]",
                         });
                     }
                     other => {
                         return Err(ParseError::InvalidValue {
                             message: format!("Unexpected argument: {}", other),
-                            usage: "diff snapshot [--baseline <file>] [--selector <sel>] [--interactive] [--compact] [--depth <n>] [--urls]",
+                            usage: "diff snapshot [--baseline <file>] [--selector <sel>] [--interactive] [--compact] [--lean] [--depth <n>] [--urls]",
                         });
                     }
                 }

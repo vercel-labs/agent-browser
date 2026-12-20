@@ -2241,6 +2241,7 @@ mod tests {
             selector: None,
             interactive: false,
             compact: false,
+            lean: false,
             depth: None,
             urls: false,
         };

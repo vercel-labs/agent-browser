@@ -4056,6 +4056,7 @@ Options:
   -i, --interactive    Only include interactive elements
   -u, --urls           Include href URLs for link elements
   -c, --compact        Remove empty structural elements
+      --lean           Drop container lines with no name, ref, text, or state
   -d, --depth <n>      Limit tree depth
   -s, --selector <sel> Scope snapshot to a CSS selector (BiDi also accepts text= and xpath=)
       --delta          Return full state once, then unchanged or structural deltas
@@ -4083,6 +4084,7 @@ Examples:
   agent-browser snapshot -i
   agent-browser snapshot -i --urls
   agent-browser snapshot --compact --depth 5
+  agent-browser snapshot --lean
   agent-browser snapshot -s "#main-content"
   agent-browser snapshot --delta
   agent-browser snapshot --delta --full
@@ -5405,6 +5407,7 @@ Snapshot Diff:
     -s, --selector <sel>     Scope snapshot to a CSS selector or @ref
     -i, --interactive        Interactive elements only
     -c, --compact            Use compact snapshot format
+        --lean               Drop container lines with no name, ref, text, or state
     -d, --depth <n>          Limit snapshot tree depth
     -u, --urls               Include link URLs
 
@@ -6065,6 +6068,7 @@ Setup:
 Snapshot Options:
   -i, --interactive          Only interactive elements
   -c, --compact              Remove empty structural elements
+      --lean                 Drop container lines with no name, ref, text, or state
   -d, --depth <n>            Limit tree depth
   -s, --selector <sel>       Scope to CSS selector
 
