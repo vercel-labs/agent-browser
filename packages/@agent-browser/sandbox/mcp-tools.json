@@ -3887,7 +3887,7 @@
         "properties": {
           "compact": {
             "default": false,
-            "description": "Remove empty structural elements, retaining only matching content and its direct ancestors. With interactive:false, retain visible text.",
+            "description": "Drop container lines with no name, ref, text, or state and move their children up, and remove a text line that repeats its parent's name.",
             "type": "boolean"
           },
           "delta": {
@@ -3913,11 +3913,6 @@
           "interactive": {
             "default": true,
             "description": "Only include interactive elements.",
-            "type": "boolean"
-          },
-          "lean": {
-            "default": false,
-            "description": "Drop container lines with no name, ref, text, or state and move their children up.",
             "type": "boolean"
           },
           "selector": {

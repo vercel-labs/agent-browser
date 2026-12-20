@@ -36,7 +36,7 @@ agent-browser snapshot
 agent-browser snapshot -i
 ```
 
-Compact snapshots (`-c`) keep visible text, status text, and their direct ancestors. Empty sibling branches are removed. Interactive snapshots (`-i`) filter out noninteractive content. MCP snapshots default to interactive; set `interactive: false` to retain visible text and status text. Add `--lean` to drop the container lines that carry no name, ref, text, or state (including list bullets) and to remove a `StaticText` that repeats its parent's name, then move their children up. It keeps every ref, name, text, and state line, and is off by default.
+Compact snapshots (`-c`) drop container lines that carry no name, ref, text, or state (list, listitem, paragraph, generic, list bullets) and a `StaticText` that repeats its parent's name, then move the children of a dropped line up one level. Every line with a ref, name, text, hint, or state is kept. Interactive snapshots (`-i`) filter out noninteractive content. MCP snapshots default to interactive; set `interactive: false` to retain visible text and status text.
 
 While a visible modal dialog (`aria-modal="true"` on a `dialog` or `alertdialog`) is open, a snapshot without a selector shows only the content inside the topmost one, the way a screen reader ignores the page behind it. The topmost dialog is the one the browser paints last, so nesting depth, DOM order, and `z-index` do not decide it on their own. A dialog that is closed, hidden, transparent, off-canvas, clipped, or has no size does not hide the page, and `-s "<selector>"` keeps an explicit scope.
 

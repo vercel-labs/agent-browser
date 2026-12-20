@@ -489,7 +489,6 @@ pub struct SnapshotOptions {
     pub selector: Option<String>,
     pub interactive: bool,
     pub compact: bool,
-    pub lean: bool,
     pub depth: Option<usize>,
     pub urls: bool,
 }
@@ -1595,11 +1594,14 @@ pub(crate) const HINT_FUNCTION: &str = r#"function() {
     };
 }"#;
 
+/// How many resolved nodes one `Runtime.callFunctionOn` receives as arguments.
+const NODE_CALL_CHUNK: usize = 256;
+
 /// Calls `function` on each DOM node and returns the values it produced.
 ///
-/// The nodes resolve to remote objects in parallel, then a single
-/// `Runtime.callFunctionOn` maps `function` over all of them, so a page with
-/// many hint targets costs one call round trip instead of one per node.
+/// The nodes resolve to remote objects in parallel, then `Runtime.callFunctionOn`
+/// maps `function` over them in chunks, so a page with many hint targets pays one
+/// call round trip per chunk instead of one per node.
 async fn call_on_nodes(
     client: &CdpClient,
     session_id: &str,
@@ -1629,40 +1631,45 @@ async fn call_on_nodes(
         .zip(object_ids)
         .filter_map(|(idx, object_id)| object_id.map(|id| (idx, id)))
         .collect();
-    let Some((first_idx, first_id)) = targets.first().cloned() else {
-        return Vec::new();
-    };
-    let arguments: Vec<Value> = targets[1..]
-        .iter()
-        .map(|(_, id)| serde_json::json!({ "objectId": id }))
-        .collect();
     let declaration = format!(
         "function() {{\n    const fn = ({function});\n    const items = [this].concat(Array.prototype.slice.call(arguments));\n    return items.map(function (el) {{ try {{ return fn.call(el); }} catch (e) {{ return null; }} }});\n}}"
     );
-    let Ok(result) = client
-        .send_command(
-            "Runtime.callFunctionOn",
-            Some(serde_json::json!({
-                "objectId": first_id,
-                "functionDeclaration": declaration,
-                "arguments": arguments,
-                "returnByValue": true,
-            })),
-            Some(session_id),
-        )
-        .await
-    else {
-        return Vec::new();
-    };
-    let values = result["result"]["value"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let indices = std::iter::once(first_idx).chain(targets[1..].iter().map(|(idx, _)| *idx));
-    indices
-        .zip(values)
-        .filter(|(_, value)| !value.is_null() && value.as_str() != Some(""))
-        .collect()
+    let mut values = Vec::new();
+    // Chunked so a page with thousands of ambiguous controls never builds one
+    // call with thousands of object arguments.
+    for chunk in targets.chunks(NODE_CALL_CHUNK) {
+        let (first_idx, first_id) = chunk[0].clone();
+        let arguments: Vec<Value> = chunk[1..]
+            .iter()
+            .map(|(_, id)| serde_json::json!({ "objectId": id }))
+            .collect();
+        let Ok(result) = client
+            .send_command(
+                "Runtime.callFunctionOn",
+                Some(serde_json::json!({
+                    "objectId": first_id,
+                    "functionDeclaration": declaration,
+                    "arguments": arguments,
+                    "returnByValue": true,
+                })),
+                Some(session_id),
+            )
+            .await
+        else {
+            continue;
+        };
+        let chunk_values = result["result"]["value"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let indices = std::iter::once(first_idx).chain(chunk[1..].iter().map(|(idx, _)| *idx));
+        values.extend(
+            indices
+                .zip(chunk_values)
+                .filter(|(_, value)| !value.is_null() && value.as_str() != Some("")),
+        );
+    }
+    values
 }
 
 /// Loader of the document currently shown in a frame of a `Page.getFrameTree` result.
@@ -2468,6 +2475,12 @@ struct RenderedLine {
     iframe_ref: Option<String>,
     /// Ref of the iframe whose inlined snapshot contains this line.
     iframe_parent: Option<String>,
+    /// Role printed on the line.
+    role: String,
+    /// Name printed on the line, unescaped, when it prints one.
+    name: Option<String>,
+    /// Whether the line names something, points at a ref, shows text, or carries state.
+    meaningful: bool,
 }
 
 fn lines_to_text(lines: &[RenderedLine]) -> String {
@@ -2617,12 +2630,34 @@ fn render_tree(
             }
         }
 
+        let name = (!unescaped_display_name.is_empty())
+            .then(|| normalize_snapshot_name(unescaped_display_name));
+        let shows_value = node
+            .value_text
+            .as_deref()
+            .is_some_and(|val| !val.is_empty() && val != node.name.as_str());
+        let meaningful = role != "ListMarker"
+            && (node.ref_id.is_some()
+                || name.is_some()
+                || shows_value
+                || node.checked.is_some()
+                || node.expanded.is_some()
+                || node.selected == Some(true)
+                || node.disabled == Some(true)
+                || node.required == Some(true)
+                || node.url.is_some()
+                || node.hint.is_some()
+                || node.cursor_info.is_some());
+
         lines.push(RenderedLine {
             indent,
             text: line,
             ref_id: node.ref_id.clone(),
             iframe_ref: (role == "Iframe").then(|| node.ref_id.clone()).flatten(),
             iframe_parent: None,
+            role: role.clone(),
+            name,
+            meaningful,
         });
 
         for &child in node.children.iter().rev() {
@@ -2631,76 +2666,35 @@ fn render_tree(
     }
 }
 
-/// Retain matching content and its direct ancestor chain, including visible text in noninteractive snapshots.
-fn compact_lines(lines: Vec<RenderedLine>, interactive: bool) -> Vec<RenderedLine> {
-    if lines.is_empty() {
-        return lines;
-    }
-
-    let mut keep = vec![false; lines.len()];
-    // Index and indent of the open ancestors, outermost first. Keeping them in
-    // a stack lets a kept line mark its ancestors once instead of walking back
-    // over every earlier line, which made compact mode quadratic on big tables.
-    let mut ancestors: Vec<(usize, usize)> = Vec::new();
-
-    for (i, line) in lines.iter().enumerate() {
+/// Drops container lines that carry no name, ref, text, or state of their own and moves
+/// their children up, and drops a `StaticText` that repeats the name its nearest kept
+/// ancestor already prints.
+fn compact_lines(lines: Vec<RenderedLine>) -> Vec<RenderedLine> {
+    let mut out = Vec::with_capacity(lines.len());
+    // (indent of the source line, indent its children take, name of the last kept line here)
+    let mut open: Vec<(usize, usize, Option<String>)> = Vec::new();
+    for mut line in lines {
         let indent = line.indent;
-        while let Some(&(_, ancestor_indent)) = ancestors.last() {
+        while let Some(&(ancestor_indent, _, _)) = open.last() {
             if ancestor_indent < indent {
                 break;
             }
-            ancestors.pop();
+            open.pop();
         }
-
-        if line.text.contains("ref=")
-            || line.text.contains(": ")
-            || (!interactive && line.text.contains(" \""))
-        {
-            keep[i] = true;
-            for &(ancestor, _) in &ancestors {
-                keep[ancestor] = true;
-            }
+        let child_indent = open.last().map_or(0, |&(_, children, _)| children);
+        let ancestor_name = open.last().and_then(|(_, _, name)| name.clone());
+        let repeats_name =
+            line.role == "StaticText" && line.name.is_some() && line.name == ancestor_name;
+        if !line.meaningful || repeats_name {
+            open.push((indent, child_indent, ancestor_name));
+            continue;
         }
-
-        ancestors.push((i, indent));
+        line.indent = child_indent;
+        let name = line.name.clone();
+        out.push(line);
+        open.push((indent, child_indent + 1, name));
     }
-
-    lines
-        .into_iter()
-        .enumerate()
-        .filter(|(i, _)| keep[*i])
-        .map(|(_, line)| line)
-        .collect()
-}
-
-#[cfg(test)]
-fn compact_tree(tree: &str, interactive: bool) -> String {
-    if tree.lines().next().is_none() {
-        return String::new();
-    }
-    let lines: Vec<RenderedLine> = tree
-        .lines()
-        .map(|line| RenderedLine {
-            indent: count_indent(line),
-            text: line.trim_start().to_string(),
-            ref_id: None,
-            iframe_ref: None,
-            iframe_parent: None,
-        })
-        .collect();
-    let output = lines_to_text(&compact_lines(lines, interactive))
-        .trim_end_matches('\n')
-        .to_string();
-    if output.trim().is_empty() && interactive {
-        return "(no interactive elements)".to_string();
-    }
-    output
-}
-
-#[cfg(test)]
-fn count_indent(line: &str) -> usize {
-    let trimmed = line.trim_start();
-    (line.len() - trimmed.len()) / 2
+    out
 }
 
 /// Adds already rendered children after the Iframe lines the renderer recorded for them.
@@ -2771,90 +2765,10 @@ fn visible_ref_ids(lines: &[RenderedLine]) -> Vec<String> {
         .collect()
 }
 
-/// Drops container lines that carry no name, ref, text, or state of their own and
-/// moves their children up, leaving only lines an agent can act on or read.
-fn lean_lines(lines: Vec<RenderedLine>) -> Vec<RenderedLine> {
-    let mut out = Vec::with_capacity(lines.len());
-    // (indent of the source line, indent its children take, name of the last kept line here)
-    let mut open: Vec<(usize, usize, Option<String>)> = Vec::new();
-    for mut line in lines {
-        let indent = line.indent;
-        while let Some(&(ancestor_indent, _, _)) = open.last() {
-            if ancestor_indent < indent {
-                break;
-            }
-            open.pop();
-        }
-        let child_indent = open.last().map_or(0, |&(_, children, _)| children);
-        let ancestor_name = open.last().and_then(|(_, _, name)| name.clone());
-        if !line.keeps_its_place() || line.repeats_name(ancestor_name.as_deref()) {
-            open.push((indent, child_indent, ancestor_name));
-            continue;
-        }
-        line.indent = child_indent;
-        let name = line.quoted_name();
-        out.push(line);
-        open.push((indent, child_indent + 1, name));
-    }
-    out
-}
-
-impl RenderedLine {
-    /// Whether the line names something, points at a ref, shows text, or carries state.
-    fn keeps_its_place(&self) -> bool {
-        let text = self.text.as_str();
-        !text.starts_with("- ListMarker")
-            && (text.contains("ref=")
-                || text.contains('"')
-                || text.contains(": ")
-                || text.contains("hint=")
-                || text.contains("checked=")
-                || text.contains("expanded=")
-                || text.contains("selected")
-                || text.contains("disabled")
-                || text.contains("required"))
-    }
-
-    /// The accessible name printed on the line, when it prints one.
-    fn quoted_name(&self) -> Option<String> {
-        let rest = self.text.strip_prefix("- ")?;
-        let after = rest.split_once(' ').map_or("", |(_, after)| after);
-        let mut chars = after.chars();
-        if chars.next()? != '"' {
-            return None;
-        }
-        let mut name = String::new();
-        let mut escaped = false;
-        for ch in chars {
-            if escaped {
-                name.push(ch);
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                return Some(name);
-            } else {
-                name.push(ch);
-            }
-        }
-        None
-    }
-
-    /// A text line repeating the name its nearest kept ancestor already prints.
-    fn repeats_name(&self, ancestor_name: Option<&str>) -> bool {
-        self.text.starts_with("- StaticText") && self.quoted_name().as_deref() == ancestor_name
-    }
-}
-
 /// Compacts the rendered lines when asked and substitutes the empty-page messages.
 fn finish_snapshot(lines: Vec<RenderedLine>, options: &SnapshotOptions) -> SnapshotOutput {
     let lines = if options.compact {
-        compact_lines(lines, options.interactive)
-    } else {
-        lines
-    };
-    let lines = if options.lean {
-        lean_lines(lines)
+        compact_lines(lines)
     } else {
         lines
     };
@@ -3065,199 +2979,104 @@ mod tests {
         assert!(!CONTENT_ROLES.contains(&"button"));
     }
 
-    #[test]
-    fn test_compact_tree_basic() {
-        let tree = "- navigation\n  - link \"Home\" [ref=e1]\n  - link \"About\" [ref=e2]\n- main\n  - heading \"Title\"\n  - paragraph\n    - text: Hello\n- status\n  - StaticText \"Saved successfully\"\n- empty\n  - paragraph\n";
-        let result = compact_tree(tree, false);
-        assert!(result.contains("[ref=e1]"));
-        assert!(result.contains("[ref=e2]"));
-        assert!(result.contains("Hello"));
-        assert!(result.contains("- status\n  - StaticText \"Saved successfully\""));
-        assert!(!result.contains("- empty"));
-
-        let interactive = compact_tree(tree, true);
-        assert!(!interactive.contains("Saved successfully"));
-        assert!(interactive.contains("[ref=e1]"));
-        assert!(interactive.contains("Hello"));
+    fn compact_snapshot(nodes: &[TreeNode], roots: &[usize]) -> String {
+        let options = SnapshotOptions {
+            compact: true,
+            ..SnapshotOptions::default()
+        };
+        let mut lines = Vec::new();
+        render_roots(nodes, roots, &mut lines, &options);
+        finish_snapshot(lines, &options).tree
     }
 
     #[test]
-    fn test_compact_tree_keeps_only_direct_ancestors() {
-        for (interactive, content) in [
-            (false, "StaticText \"Saved successfully\""),
-            (true, "button \"Save\" [ref=e1]"),
-        ] {
-            let tree = format!(
-                "- main\n  - empty-section\n    - empty-paragraph\n  - section\n    - empty-paragraph\n    - paragraph\n      - {content}\n  - trailing-section\n- empty-root\n"
-            );
-            assert_eq!(
-                compact_tree(&tree, interactive),
-                format!("- main\n  - section\n    - paragraph\n      - {content}")
-            );
-        }
-    }
-
-    #[test]
-    fn test_compact_tree_radio_checkbox() {
-        // Radio/checkbox lines have attributes before ref (e.g. [checked=false, ref=e1])
-        // so "ref=" appears without a leading "[" — compact_tree must still keep them.
-        let tree = "- form\n  - radio \"Single unit\" [checked=false, ref=e1]\n  - checkbox \"I agree\" [checked=false, ref=e2]\n  - button \"Submit\" [ref=e3]\n";
-        let result = compact_tree(tree, true);
-        assert!(
-            result.contains("radio \"Single unit\""),
-            "radio should be kept"
-        );
-        assert!(
-            result.contains("checkbox \"I agree\""),
-            "checkbox should be kept"
-        );
-        assert!(
-            result.contains("button \"Submit\""),
-            "button should be kept"
-        );
-    }
-
-    #[test]
-    fn test_compact_tree_empty_interactive() {
-        let result = compact_tree("- generic\n", true);
-        assert_eq!(result, "(no interactive elements)");
-    }
-
-    /// The original ancestor walk, kept as the reference the stack in
-    /// `compact_tree` has to reproduce exactly.
-    fn compact_tree_reference(tree: &str, interactive: bool) -> String {
-        let lines: Vec<&str> = tree.lines().collect();
-        let mut keep = vec![false; lines.len()];
-        for (i, line) in lines.iter().enumerate() {
-            if line.contains("ref=")
-                || line.contains(": ")
-                || (!interactive && line.contains(" \""))
-            {
-                keep[i] = true;
-                let mut my_indent = count_indent(line);
-                for j in (0..i).rev() {
-                    let ancestor_indent = count_indent(lines[j]);
-                    if ancestor_indent < my_indent {
-                        keep[j] = true;
-                        my_indent = ancestor_indent;
-                        if ancestor_indent == 0 {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        let output = lines
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| keep[*i])
-            .map(|(_, line)| *line)
-            .collect::<Vec<_>>()
-            .join("\n");
-        if output.trim().is_empty() && interactive {
-            return "(no interactive elements)".to_string();
-        }
-        output
-    }
-
-    #[test]
-    fn test_compact_tree_matches_reference_on_generated_trees() {
-        // Successive rounds shuffle indents, empty branches and kept lines so
-        // the stack path is compared against the ancestor walk on many shapes.
-        let lines = [
-            "- root",
-            "  - empty-section",
-            "    - empty-paragraph",
-            "  - section",
-            "    - paragraph",
-            "      - StaticText \"Saved\"",
-            "      - text: Hello",
-            "        - deeper",
-            "  - button \"Save\" [ref=e1]",
-            "    - StaticText \"Save\"",
-            "- other-root",
-            "",
-            "      - jump",
-            "        - jump-deeper",
-            "          - checkbox [checked=false, ref=e2]",
-            "- trailing",
+    fn compact_drops_container_lines_and_repeated_text() {
+        // RootWebArea > [list > listitem [level=1] > link "Docs" > StaticText "Docs",
+        //                paragraph > StaticText "Hello", ListMarker "• "]
+        let mut root = tree_node("RootWebArea", 0);
+        root.children = vec![1, 6, 8];
+        let mut list = make_node("list", "", Some(1));
+        list.children = vec![2];
+        let mut listitem = make_node("listitem", "", Some(2));
+        listitem.level = Some(1);
+        listitem.children = vec![3];
+        let mut link = campaign_ref_node("link", "Docs", "e1");
+        link.children = vec![4];
+        let mut paragraph = make_node("paragraph", "", Some(6));
+        paragraph.children = vec![7];
+        let nodes = vec![
+            root,
+            list,
+            listitem,
+            link,
+            make_node("StaticText", "Docs", Some(5)),
+            make_node("StaticText", "Hello", Some(7)),
+            paragraph,
+            make_node("StaticText", "Hello", Some(8)),
+            make_node("ListMarker", "\u{2022} ", Some(9)),
         ];
-        for len in 0..=lines.len() {
-            for rotation in 0..4 {
-                let mut rotated: Vec<&str> = lines[..len].to_vec();
-                rotated.rotate_left(rotation % len.max(1));
-                let tree = format!("{}\n", rotated.join("\n"));
-                for interactive in [false, true] {
-                    assert_eq!(
-                        compact_tree(&tree, interactive),
-                        compact_tree_reference(&tree, interactive),
-                        "tree: {tree:?}, interactive: {interactive}"
-                    );
-                }
-            }
-        }
-    }
-
-    fn lean_line(indent: usize, text: &str) -> RenderedLine {
-        RenderedLine {
-            indent,
-            text: text.to_string(),
-            ref_id: None,
-            iframe_ref: None,
-            iframe_parent: None,
-        }
-    }
-
-    #[test]
-    fn lean_snapshot_drops_container_lines_and_repeated_text() {
-        // list > listitem > link "Docs" > StaticText "Docs", then paragraph > StaticText "Hello".
-        let lines = vec![
-            lean_line(0, "- list"),
-            lean_line(1, "- listitem [level=1]"),
-            lean_line(2, "- link \"Docs\" [ref=e1]"),
-            lean_line(3, "- StaticText \"Docs\""),
-            lean_line(2, "- paragraph"),
-            lean_line(3, "- StaticText \"Hello\""),
-            lean_line(0, "- ListMarker \"\u{2022} \""),
-        ];
-
-        let lean: Vec<String> = lean_lines(lines)
-            .into_iter()
-            .map(|line| format!("{}{}", "  ".repeat(line.indent), line.text))
-            .collect();
 
         assert_eq!(
-            lean,
-            vec!["- link \"Docs\" [ref=e1]", "- StaticText \"Hello\""]
+            compact_snapshot(&nodes, &[0]),
+            "- link \"Docs\" [ref=e1]\n- StaticText \"Hello\""
         );
     }
 
     #[test]
-    fn lean_snapshot_keeps_state_and_hint_lines() {
-        let lines = vec![
-            lean_line(0, "- listitem [level=1]"),
-            lean_line(1, "- checkbox [checked=false, ref=e2]"),
-            lean_line(1, "- button [expanded=false, ref=e3] hint=\"id:menu\""),
-            lean_line(1, "- textbox [ref=e4]: filled"),
-        ];
-
-        let lean: Vec<String> = lean_lines(lines).into_iter().map(|l| l.text).collect();
+    fn compact_keeps_state_hint_and_value_lines() {
+        let mut root = tree_node("RootWebArea", 0);
+        root.children = vec![1];
+        let mut form = make_node("form", "", Some(1));
+        form.children = vec![2, 3, 4];
+        let mut checkbox = campaign_ref_node("checkbox", "", "e2");
+        checkbox.checked = Some("false".to_string());
+        let mut button = campaign_ref_node("button", "", "e3");
+        button.expanded = Some(false);
+        button.hint = Some("id:menu".to_string());
+        let mut textbox = campaign_ref_node("textbox", "", "e4");
+        textbox.value_text = Some("filled".to_string());
+        let nodes = vec![root, form, checkbox, button, textbox];
 
         assert_eq!(
-            lean,
-            vec![
-                "- checkbox [checked=false, ref=e2]",
-                "- button [expanded=false, ref=e3] hint=\"id:menu\"",
-                "- textbox [ref=e4]: filled",
-            ]
+            compact_snapshot(&nodes, &[0]),
+            "- checkbox [checked=false, ref=e2]\n- button [expanded=false, ref=e3] hint=\"id:menu\"\n- textbox [ref=e4]: filled"
         );
     }
 
     #[test]
-    fn test_count_indent() {
-        assert_eq!(count_indent("- heading"), 0);
-        assert_eq!(count_indent("  - link"), 1);
-        assert_eq!(count_indent("    - text"), 2);
+    fn compact_reports_an_empty_page_when_nothing_is_left() {
+        let mut root = tree_node("RootWebArea", 0);
+        root.children = vec![1];
+        let nodes = vec![root, make_node("generic", "", Some(1))];
+
+        assert_eq!(compact_snapshot(&nodes, &[0]), "(empty page)");
+
+        let options = SnapshotOptions {
+            compact: true,
+            interactive: true,
+            ..SnapshotOptions::default()
+        };
+        let mut lines = Vec::new();
+        render_roots(&nodes, &[0], &mut lines, &options);
+        assert_eq!(
+            finish_snapshot(lines, &options).tree,
+            "(no interactive elements)"
+        );
+    }
+
+    #[test]
+    fn compact_keeps_the_page_behind_a_named_container() {
+        // A named container is information, so compact keeps it and indents its children.
+        let mut root = tree_node("RootWebArea", 0);
+        root.children = vec![1];
+        let mut nav = make_node("navigation", "Docs", Some(1));
+        nav.children = vec![2];
+        let nodes = vec![root, nav, campaign_ref_node("link", "Intro", "e1")];
+
+        assert_eq!(
+            compact_snapshot(&nodes, &[0]),
+            "- navigation \"Docs\"\n  - link \"Intro\" [ref=e1]"
+        );
     }
 
     #[test]
@@ -3748,6 +3567,9 @@ mod tests {
             ref_id: Some(ref_id.to_string()),
             iframe_ref: None,
             iframe_parent: None,
+            role: "button".to_string(),
+            name: Some("Inner".to_string()),
+            meaningful: true,
         }
     }
 

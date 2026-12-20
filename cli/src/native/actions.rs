@@ -11329,7 +11329,6 @@ pub(crate) fn snapshot_options(cmd: &Value) -> SnapshotOptions {
             .get("compact")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
-        lean: cmd.get("lean").and_then(|v| v.as_bool()).unwrap_or(false),
         depth: cmd
             .get("maxDepth")
             .and_then(|v| v.as_u64())
@@ -13356,7 +13355,6 @@ pub(crate) struct SnapshotScope {
     selector: Option<String>,
     interactive: bool,
     compact: bool,
-    lean: bool,
     depth: Option<usize>,
     urls: bool,
 }
@@ -13367,7 +13365,6 @@ impl SnapshotScope {
             selector: options.selector.clone(),
             interactive: options.interactive,
             compact: options.compact,
-            lean: options.lean,
             depth: options.depth,
             urls: options.urls,
         }
@@ -13378,7 +13375,6 @@ impl SnapshotScope {
             selector: self.selector.clone(),
             interactive: self.interactive,
             compact: self.compact,
-            lean: self.lean,
             depth: self.depth,
             urls: self.urls,
         }
@@ -13431,7 +13427,6 @@ fn implicit_baseline_scope(cmd: &Value, stored: &SnapshotScope) -> Result<Snapsh
             &mut scope.interactive,
         ),
         ("compact", "--compact", stored.compact, &mut scope.compact),
-        ("lean", "--lean", stored.lean, &mut scope.lean),
         ("urls", "--urls", stored.urls, &mut scope.urls),
     ] {
         if flag(key).is_some() {
@@ -13466,7 +13461,6 @@ pub(crate) fn diff_snapshot_scope(
                 .map(String::from),
             interactive: cmd.get("interactive").and_then(Value::as_bool) == Some(true),
             compact: cmd.get("compact").and_then(Value::as_bool) == Some(true),
-            lean: cmd.get("lean").and_then(Value::as_bool) == Some(true),
             depth: cmd
                 .get("maxDepth")
                 .and_then(|v| v.as_u64())
@@ -13605,7 +13599,6 @@ async fn handle_diff_url(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
             .get("compact")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
-        lean: cmd.get("lean").and_then(|v| v.as_bool()).unwrap_or(false),
         depth: cmd
             .get("maxDepth")
             .and_then(|v| v.as_u64())
