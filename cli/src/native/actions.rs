@@ -43,7 +43,7 @@ use super::error_code;
 use super::forms;
 use super::inspect_server::InspectServer;
 use super::interaction;
-use super::network::{self, DomainFilter, EventTracker};
+use super::network::{self, DomainFilter, EventTracker, NetworkConditions, NetworkEvent};
 use super::pointer::{ClickPlan, ClickSpec, MouseButton};
 use super::policy::{ActionPolicy, ConfirmActions, PolicyResult};
 use super::providers;
@@ -632,7 +632,6 @@ pub struct SessionSetup {
     /// (`Network.setExtraHTTPHeaders`). Origin-scoped `--headers` live in
     /// `DaemonState::origin_headers`.
     pub extra_headers: Option<HashMap<String, String>>,
-    pub offline: Option<bool>,
     /// Viewport size, scale factor and mobile (touch) emulation.
     pub viewport: Option<ViewportSetup>,
     launch_seed: LaunchSeed,
@@ -715,7 +714,6 @@ impl SessionSetup {
             && self.locale.is_none()
             && self.geolocation.is_none()
             && self.extra_headers.as_ref().is_none_or(HashMap::is_empty)
-            && !self.offline.unwrap_or(false)
             && self.viewport.is_none()
             && self.init_scripts.is_empty()
     }
@@ -883,11 +881,11 @@ pub struct DaemonState {
     /// Proxy authentication credentials (username, password) for handling
     /// Fetch.authRequired events from authenticated proxies.
     pub proxy_credentials: Arc<RwLock<Option<(String, String)>>>,
-    /// `set offline on`, read by the fetch handler so a browser-process
-    /// download, which `Network.emulateNetworkConditions` does not cover, is
-    /// failed instead of sent (#2882). Set before Fetch interception starts
-    /// and cleared only once it no longer has to fail those downloads.
-    offline: Arc<AtomicBool>,
+    /// The session's network state (`set offline`): read by the fetch handler
+    /// so a browser-process download, which `Network.emulateNetworkConditions`
+    /// does not cover, is failed instead of sent (#2882), and replayed onto
+    /// each new tab.
+    pub(super) network_conditions: Arc<RwLock<NetworkConditions>>,
     /// Background task that processes Fetch.requestPaused events in real-time,
     /// handling domain filtering, route interception, and origin-scoped headers
     /// without deadlocking navigation/evaluate.
@@ -1028,6 +1026,17 @@ pub(crate) fn engine_has_chrome_extensions(engine: &str) -> bool {
 }
 
 impl DaemonState {
+    /// Moves the session's network state by one command event and returns the
+    /// resulting conditions.
+    pub(crate) async fn advance_network_conditions(
+        &mut self,
+        event: NetworkEvent,
+    ) -> NetworkConditions {
+        let mut conditions = self.network_conditions.write().await;
+        *conditions = conditions.apply(event);
+        *conditions
+    }
+
     pub fn protocol(&self) -> Option<Protocol> {
         if self.bidi.is_some() {
             Some(Protocol::Bidi)
@@ -1403,7 +1412,7 @@ impl DaemonState {
             poppy_proxies: Vec::new(),
             poppy_proxy_auth: Arc::new(RwLock::new(HashMap::new())),
             proxy_credentials: Arc::new(RwLock::new(None)),
-            offline: Arc::new(AtomicBool::new(false)),
+            network_conditions: Arc::new(RwLock::new(NetworkConditions::default())),
             fetch_handler_task: None,
             dialog_handler_task: None,
             mouse_state: MouseState::default(),
@@ -1662,7 +1671,7 @@ impl DaemonState {
         let proxy_credentials = self.proxy_credentials.clone();
         let poppy_proxy_auth = self.poppy_proxy_auth.clone();
         let capture_session = self.recording_state.capture_session.clone();
-        let offline = self.offline.clone();
+        let network_conditions = self.network_conditions.clone();
 
         self.fetch_handler_task = Some(tokio::spawn(async move {
             loop {
@@ -1787,7 +1796,7 @@ impl DaemonState {
                             df.as_ref(),
                             has_proxy_creds,
                             joining_guard.as_ref(),
-                            offline.load(Ordering::SeqCst),
+                            *network_conditions.read().await,
                         )
                         .await;
                     }
@@ -1897,7 +1906,7 @@ impl DaemonState {
                         // through network emulation (#2882). It is decided here
                         // and failed only at the end of the pause, after a
                         // custom route or the `poppy join` guard had its say.
-                        let offline_download = offline.load(Ordering::SeqCst)
+                        let offline_download = network_conditions.read().await.is_offline()
                             && network::offline_download_pause(
                                 &paused.resource_type,
                                 paused.network_id.as_deref(),
@@ -2658,7 +2667,8 @@ impl DaemonState {
             // process loads its downloads without consulting the page's network
             // condition, so this tab needs its own emulation and the
             // interception that fails those downloads (#2882).
-            let offline = self.offline.load(Ordering::SeqCst);
+            let conditions = *self.network_conditions.read().await;
+            let offline = conditions.is_offline();
             let offline_patterns = if offline {
                 build_fetch_patterns(self).await
             } else {
@@ -2680,7 +2690,8 @@ impl DaemonState {
                         .await?;
                     }
                     if offline && !target_is_worker_like(target_info) {
-                        network::set_offline(&mgr.client, page_sid, true).await?;
+                        network::apply_network_conditions(&mgr.client, page_sid, conditions)
+                            .await?;
                         if !controls_active {
                             mgr.client
                                 .send_command(
@@ -2858,7 +2869,8 @@ impl DaemonState {
             let filter = self.domain_filter.read().await.clone();
             let has_proxy_creds = self.proxy_credentials.read().await.is_some();
             let controls_active = filter.is_some() || has_proxy_creds;
-            let offline = self.offline.load(Ordering::SeqCst);
+            let conditions = *self.network_conditions.read().await;
+            let offline = conditions.is_offline();
             let offline_patterns = if offline {
                 build_fetch_patterns(self).await
             } else {
@@ -2892,7 +2904,12 @@ impl DaemonState {
                         .await?;
                     }
                     if offline && !target_is_worker_like(&te.target_info) {
-                        network::set_offline(&mgr.client, &attach.session_id, true).await?;
+                        network::apply_network_conditions(
+                            &mgr.client,
+                            &attach.session_id,
+                            conditions,
+                        )
+                        .await?;
                         if !controls_active {
                             mgr.client
                                 .send_command(
@@ -4257,7 +4274,7 @@ pub(super) async fn reset_browser_scoped_state(state: &mut DaemonState) {
     state.launch_identity = None;
     state.webmcp_enabled = false;
     state.network_auto_attach_installed = false;
-    state.offline.store(false, Ordering::SeqCst);
+    *state.network_conditions.write().await = NetworkConditions::Online;
     state.active_frame_id = None;
     state.iframe_sessions.clear();
     state.active_iframe_sessions.clear();
@@ -6645,7 +6662,7 @@ pub(super) async fn setup_auto_attached_session(
         domain_filter,
         has_proxy_creds,
         poppy_guard,
-        false,
+        NetworkConditions::Online,
     )
     .await
 }
@@ -6655,7 +6672,7 @@ pub(super) async fn setup_auto_attached_session(
 /// answers `Fetch.requestPaused` for the page, so a dead child session must
 /// not stall it.
 ///
-/// `offline` replays this session's offline state on the new target: a tab
+/// `conditions` replays this session's network state on the new target: a tab
 /// opened while offline must not resume with working downloads (#2882).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn setup_auto_attached_session_with_offline(
@@ -6666,7 +6683,7 @@ pub(super) async fn setup_auto_attached_session_with_offline(
     domain_filter: Option<&DomainFilter>,
     has_proxy_creds: bool,
     poppy_guard: Option<&super::poppy::JoinGuard>,
-    offline: bool,
+    conditions: NetworkConditions,
 ) -> AutoAttachedSetup {
     // The join tab is attached explicitly, and that session already carries
     // every control. A second auto-attach session for the same target must not
@@ -6686,6 +6703,7 @@ pub(super) async fn setup_auto_attached_session_with_offline(
         return AutoAttachedSetup::Skipped;
     }
     let target_needs_controls = target_info.is_some_and(target_supports_network_controls);
+    let offline = conditions.is_offline();
     // A join runs behind its own loopback proxy, so every session the guard
     // covers has to answer proxy auth challenges too.
     let has_proxy_creds = has_proxy_creds || poppy_guard.is_some();
@@ -6809,7 +6827,7 @@ pub(super) async fn setup_auto_attached_session_with_offline(
                 // emulation and the interception that fails them before it is
                 // resumed (#2882).
                 if offline && !target_is_worker_like(target) {
-                    network::set_offline(client, sid, true).await?;
+                    network::apply_network_conditions(client, sid, conditions).await?;
                     if domain_filter.is_none() && !has_proxy_creds {
                         client
                             .send_command(
@@ -7231,6 +7249,7 @@ async fn session_setup_pending(state: &DaemonState) -> bool {
     !state.session_setup.is_empty()
         || !state.routes.read().await.is_empty()
         || !state.origin_headers.read().await.is_empty()
+        || !state.network_conditions.read().await.is_online()
 }
 
 /// Replay the session-scoped setup the user configured on the active page
@@ -7369,11 +7388,9 @@ async fn apply_session_setup_reporting(
         network::set_extra_headers(&client, session_id, headers).await?;
     }
 
-    if let Some(offline) = setup.offline {
-        // The fetch handler reads this before it answers a pause, so set it
-        // before this tab's Fetch.enable can produce the first one.
-        state.offline.store(offline, Ordering::SeqCst);
-        network::set_offline(&client, session_id, offline).await?;
+    let conditions = *state.network_conditions.read().await;
+    if !conditions.is_online() {
+        network::apply_network_conditions(&client, session_id, conditions).await?;
     }
 
     for (index, script) in setup.init_scripts.iter().enumerate() {
@@ -7404,7 +7421,7 @@ async fn apply_session_setup_reporting(
     // their own Fetch.enable; this covers the case where neither is active.
     let has_routes = !state.routes.read().await.is_empty();
     let has_origin_headers = !state.origin_headers.read().await.is_empty();
-    let offline = state.session_setup.offline.unwrap_or(false);
+    let offline = state.network_conditions.read().await.is_offline();
     if has_routes || has_origin_headers || offline {
         let patterns = build_fetch_patterns(state).await;
         let params = build_fetch_enable_params(state, patterns).await;
@@ -9251,6 +9268,8 @@ async fn launch_bidi_session(
         setup.extra_headers.clone().unwrap_or_default(),
     );
     let require_firefox = state.settings.engine().as_deref() == Some("firefox");
+    let emulation =
+        bidi::emulation::settings_from_session(&setup, *state.network_conditions.read().await);
     let mut session = match attach {
         Some(BidiAttach { link }) => {
             match open_attached_bidi(link, &options, net, state.auto_dialog, require_firefox)
@@ -9267,7 +9286,7 @@ async fn launch_bidi_session(
                 }
             }
         }
-        None => BidiSession::launch(&options, net, state.auto_dialog, (&setup).into()).await?,
+        None => BidiSession::launch(&options, net, state.auto_dialog, emulation).await?,
     };
     if contained
         || state.proxy_credentials.read().await.is_some()
@@ -13187,56 +13206,80 @@ async fn handle_headers(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
     Ok(json!({ "set": true }))
 }
 
-async fn handle_offline(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let offline = cmd.get("offline").and_then(|v| v.as_bool()).unwrap_or(true);
-    let (client, page_sessions) = {
-        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-        let session_id = mgr.active_session_id()?.to_string();
-        let mut page_sessions: Vec<String> = mgr
-            .controlled_pages()
-            .into_iter()
-            .map(|page| page.session_id)
-            .collect();
-        if !page_sessions.iter().any(|id| id == &session_id) {
-            page_sessions.push(session_id.clone());
-        }
-        (mgr.client.clone(), page_sessions)
-    };
+/// The CDP targets a session's network state applies to: every controlled tab
+/// plus the cross-origin iframe sessions those tabs attached.
+struct NetworkTargets {
+    client: Arc<CdpClient>,
+    pages: Vec<String>,
+    iframes: Vec<String>,
+}
+
+/// Resolves the targets [`apply_network_event`] pushes to.
+fn network_targets(state: &DaemonState) -> Result<NetworkTargets, String> {
+    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+    let session_id = mgr.active_session_id()?.to_string();
+    // Every tab this session controls changes state together: the browser
+    // process loads a download without consulting the page's network condition,
+    // so emulating the active tab alone leaves the other tabs' downloads working
+    // and their `fetch` calls succeeding. The active tab is always in this list.
+    let mut pages: Vec<String> = mgr
+        .controlled_pages()
+        .into_iter()
+        .map(|page| page.session_id)
+        .collect();
+    if !pages.iter().any(|id| id == &session_id) {
+        pages.push(session_id);
+    }
     // A cross-origin iframe runs in its own CDP session, so it keeps its own
-    // copy of both controls and a page that went offline with its iframes has
-    // to come back online with them. Frame ids are retained across tab changes
+    // copy of the state and a page that went offline with its iframes has to
+    // come back online with them. Frame ids are retained across tab changes
     // and can map to the same session, so each session is applied once and a
     // session a tab already covers is skipped.
-    let mut iframe_sessions: Vec<String> = Vec::new();
-    let mut covered: HashSet<String> = page_sessions.iter().cloned().collect();
+    let mut iframes: Vec<String> = Vec::new();
+    let mut covered: HashSet<String> = pages.iter().cloned().collect();
     for iframe_session in state.iframe_sessions.values() {
         if covered.insert(iframe_session.clone()) {
-            iframe_sessions.push(iframe_session.clone());
+            iframes.push(iframe_session.clone());
         }
     }
-    // Online is the default for a fresh target and needs no replay.
-    state.session_setup.offline = offline.then_some(true);
-    // The fetch handler reads this before it answers a pause, so set it before
-    // the interception below can produce the first one.
-    state.offline.store(offline, Ordering::SeqCst);
-    // Every tab this session controls goes offline and comes back online
-    // together: the browser process loads a download without consulting the
-    // page's network condition, so emulating the active tab alone leaves the
-    // other tabs' downloads working and their `fetch` calls succeeding. The
-    // active tab is always in this list.
-    for page_session in &page_sessions {
-        network::set_offline(&client, page_session, offline).await?;
-    }
-    // Interception is what fails a download in any of those tabs.
-    for page_session in &page_sessions {
-        sync_fetch_interception(state, page_session).await?;
+    Ok(NetworkTargets {
+        client: mgr.client.clone(),
+        pages,
+        iframes,
+    })
+}
+
+/// Applies one network event to the session's state and pushes the resulting
+/// conditions to every target it controls.
+async fn apply_network_event(
+    state: &mut DaemonState,
+    event: NetworkEvent,
+) -> Result<NetworkTargets, String> {
+    let targets = network_targets(state)?;
+    // The fetch handler reads this before it answers a pause, so store it
+    // before the conditions below can produce the first one.
+    let next = state.advance_network_conditions(event).await;
+    for page in &targets.pages {
+        network::apply_network_conditions(&targets.client, page, next).await?;
     }
     // The iframes are reached through the tab that attached them, so one that
     // detached since its attach event cannot be updated; its entry is dropped
     // with the detach event, and it must not keep the rest of the page from
-    // going offline or coming back online.
-    for iframe_session in &iframe_sessions {
-        let _ = network::set_offline(&client, iframe_session, offline).await;
+    // changing state.
+    for iframe in &targets.iframes {
+        let _ = network::apply_network_conditions(&targets.client, iframe, next).await;
+    }
+    Ok(targets)
+}
+
+async fn handle_offline(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let offline = cmd.get("offline").and_then(|v| v.as_bool()).unwrap_or(true);
+    let targets = apply_network_event(state, NetworkEvent::Offline(offline)).await?;
+    // Interception is what fails a download in any of those tabs.
+    for page_session in &targets.pages {
+        sync_fetch_interception(state, page_session).await?;
+    }
+    for iframe_session in &targets.iframes {
         let _ = sync_fetch_interception(state, iframe_session).await;
     }
     Ok(json!({ "offline": offline }))
@@ -19806,7 +19849,7 @@ async fn build_fetch_patterns(state: &DaemonState) -> Vec<Value> {
     let has_origin_headers = !state.origin_headers.read().await.is_empty();
     let has_proxy_creds = state.proxy_credentials.read().await.is_some();
     let has_poppy_guard = state.poppy_guard.read().await.is_some();
-    let offline = state.session_setup.offline.unwrap_or(false);
+    let offline = state.network_conditions.read().await.is_offline();
     if (has_domain_filter || has_origin_headers || has_proxy_creds || has_poppy_guard || offline)
         && !patterns.iter().any(|p| p["urlPattern"] == "*")
     {
@@ -29203,7 +29246,6 @@ pub(crate) mod tests {
         let mut previous = setup_with("launch-ua", None);
         previous.user_agent = Some("device-ua".to_string());
         previous.timezone = Some("Asia/Tokyo".to_string());
-        previous.offline = Some(true);
         previous.viewport = Some(viewport(390, 844, true));
         previous.register_init_script(
             "runtime()".to_string(),
@@ -29217,7 +29259,6 @@ pub(crate) mod tests {
 
         assert_eq!(next.user_agent.as_deref(), Some("device-ua"));
         assert_eq!(next.timezone.as_deref(), Some("Asia/Tokyo"));
-        assert_eq!(next.offline, Some(true));
         assert_eq!(next.viewport, Some(viewport(390, 844, true)));
         assert_eq!(next.init_scripts.len(), 1);
         assert_eq!(next.init_scripts[0].source, "runtime()");
@@ -29571,15 +29612,13 @@ pub(crate) mod tests {
             vec!["S-A".to_string(), "S-B".to_string()],
             "every controlled tab goes offline, not just the active one"
         );
-        assert!(state.offline.load(Ordering::SeqCst));
-        assert_eq!(state.session_setup.offline, Some(true));
+        assert!(state.network_conditions.read().await.is_offline());
 
         handle_offline(&json!({ "offline": false }), &mut state)
             .await
             .unwrap();
 
-        assert!(!state.offline.load(Ordering::SeqCst));
-        assert_eq!(state.session_setup.offline, None);
+        assert!(state.network_conditions.read().await.is_online());
         let mut restored: Vec<String> = sent(&seen, "Network.emulateNetworkConditions")
             .into_iter()
             .filter(|(_, params)| params["offline"] == false)
@@ -29810,7 +29849,7 @@ pub(crate) mod tests {
         assert!(sent(&seen, "Fetch.enable").iter().any(|(session, params)| {
             session == "S-NEW" && params["patterns"] == json!([{ "urlPattern": "*" }])
         }));
-        assert!(state.offline.load(Ordering::SeqCst));
+        assert!(state.network_conditions.read().await.is_offline());
     }
 
     /// A tab the browser reports while offline is emulated offline and
@@ -34837,15 +34876,10 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
     fn test_session_setup_treats_cleared_values_as_empty() {
         let mut setup = SessionSetup {
             extra_headers: Some(HashMap::new()),
-            offline: Some(false),
             ..SessionSetup::default()
         };
         assert!(setup.is_empty());
 
-        setup.offline = Some(true);
-        assert!(!setup.is_empty());
-
-        setup.offline = None;
         setup
             .extra_headers
             .as_mut()
