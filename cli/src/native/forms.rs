@@ -2106,6 +2106,12 @@ mod tests {
         through_label: bool,
         dom_clicks: usize,
         label_presses: usize,
+        trace: Vec<&'static str>,
+        inserted: Vec<String>,
+        deletions: usize,
+        prepare_reply: Option<Value>,
+        probe_override: Option<Value>,
+        fail_probe_after_clear: Option<CallError>,
     }
 
     impl FakeControl {
@@ -2118,6 +2124,12 @@ mod tests {
                 through_label: false,
                 dom_clicks: 0,
                 label_presses: 0,
+                trace: Vec::new(),
+                inserted: Vec::new(),
+                deletions: 0,
+                prepare_reply: None,
+                probe_override: None,
+                fail_probe_after_clear: None,
             }
         }
     }
@@ -2129,10 +2141,27 @@ mod tests {
 
         async fn call(&mut self, js: &str, _args: Vec<Value>) -> Result<Value, CallError> {
             if js.contains("boxOf(el)") {
+                self.trace.push("probe");
+                let error = self
+                    .trace
+                    .contains(&"delete")
+                    .then(|| self.fail_probe_after_clear.take())
+                    .flatten();
+                if let Some(error) = error {
+                    return Err(error);
+                }
                 return Ok(self
                     .probes
                     .pop_front()
+                    .or_else(|| self.probe_override.clone())
                     .unwrap_or_else(|| probe_json(false, self.clickable)));
+            }
+            if js.contains("selectEditorContents") {
+                self.trace.push("prepare");
+                return Ok(self
+                    .prepare_reply
+                    .clone()
+                    .unwrap_or_else(|| json!({"kind": "editor", "selected": true})));
             }
             if js == DOM_CLICK_JS {
                 self.dom_clicks += 1;
@@ -2148,11 +2177,15 @@ mod tests {
             Ok(())
         }
 
-        async fn insert_text(&mut self, _text: &str) -> Result<(), CallError> {
+        async fn insert_text(&mut self, text: &str) -> Result<(), CallError> {
+            self.trace.push("insert");
+            self.inserted.push(text.to_string());
             Ok(())
         }
 
         async fn delete_selection(&mut self) -> Result<(), CallError> {
+            self.trace.push("delete");
+            self.deletions += 1;
             Ok(())
         }
 
@@ -2161,6 +2194,7 @@ mod tests {
             _text: &str,
             _delay_ms: Option<u64>,
         ) -> Result<(), CallError> {
+            self.trace.push("type");
             Ok(())
         }
 
@@ -2219,5 +2253,145 @@ mod tests {
         let outcome = set_checked(&mut control, true).await.unwrap();
         assert_eq!(control.dom_clicks, 1);
         assert!(outcome.warning.is_none());
+    }
+
+    use AfterRead::{Gone, Unreadable, Value as Read};
+    use TextEntryPhase::{Apply, DeleteSelection};
+    fn probe_of(value: Value) -> FormProbe {
+        serde_json::from_value(value).unwrap()
+    }
+    fn editor_json(content: bool, focused: bool, empty: Option<bool>) -> Value {
+        json!({"tag": "div", "contentEditable": content, "focused": focused, "editorEmpty": empty, "maxLength": -1})
+    }
+    fn box_probe(checked: bool, native: bool) -> FormProbe {
+        probe_of(json!({"checkable": true, "checked": checked, "native": native}))
+    }
+    fn effect_warning(outcome: &ToggleOutcome) -> bool {
+        matches!(&outcome.warning, Some(w) if w.starts_with("effect_not_observed"))
+    }
+    fn finished(step: ToggleStep) -> ToggleOutcome {
+        step.break_value().unwrap().unwrap()
+    }
+    fn deletes(phase: Result<TextEntryPhase, CallError>, then_type: bool) -> bool {
+        matches!(phase, Ok(DeleteSelection { then_type: t, .. }) if t == then_type)
+    }
+    fn applies(phase: Result<TextEntryPhase, CallError>) -> bool {
+        matches!(phase, Ok(Apply(_)))
+    }
+    fn refuses(phase: Result<TextEntryPhase, CallError>) -> bool {
+        matches!(phase, Err(CallError::Failed(e)) if e.starts_with("not_editable"))
+    }
+    fn delete_check(read: AfterRead<FormProbe>) -> ControlFlow<FormOutcome, TextEntryPhase> {
+        TextEntryPhase::after_delete_check(probe_of(editor_json(true, false, None)), read)
+    }
+    fn delete_warns(read: AfterRead<FormProbe>) -> bool {
+        matches!(delete_check(read), Break(outcome) if outcome.warning.is_some())
+    }
+    #[test]
+    fn test_text_entry_phase_transitions() {
+        use PreparedTarget::{ControlCleared, EditorSelected, EditorUnselected, Unprepared};
+        use TextEntryMode::{Fill, Type};
+        let editor = || probe_of(editor_json(true, false, None));
+        let stale = || probe_of(editor_json(false, false, None));
+        let clr = Type {
+            clear: true,
+            delay_ms: None,
+        };
+        let prep = |mode, text, before, prepared| {
+            TextEntryPhase::after_prepare(mode, text, "#e", before, prepared)
+        };
+        let editor_read = |focused, empty| Read(probe_of(editor_json(true, focused, empty)));
+        assert!(deletes(prep(Fill, "", editor(), EditorSelected), false));
+        assert!(deletes(prep(clr, "\t", editor(), EditorSelected), true));
+        assert!(deletes(prep(Fill, "", stale(), EditorSelected), false));
+        assert!(applies(prep(Fill, "", editor(), ControlCleared)));
+        assert!(refuses(prep(Fill, "x", editor(), EditorUnselected)));
+        assert!(refuses(prep(Fill, "x", editor(), Unprepared)));
+        assert!(applies(prep(Fill, "x", stale(), Unprepared)));
+        assert!(matches!(
+            delete_check(editor_read(true, Some(true))),
+            Continue(Apply(_))
+        ));
+        for read in [
+            editor_read(true, Some(false)),
+            editor_read(false, Some(true)),
+            Read(probe_of(editor_json(false, true, Some(true)))),
+            Gone,
+            Unreadable,
+        ] {
+            assert!(delete_warns(read));
+        }
+    }
+    #[tokio::test]
+    async fn test_text_entry_contenteditable_and_dialog_through_fake_control() {
+        let mut control = FakeControl::new(None);
+        control.probe_override = Some(editor_json(true, false, None));
+        let outcome = fill(&mut control, "Hello").await.unwrap();
+        assert_eq!(control.trace, ["probe", "prepare", "insert", "probe"]);
+        assert_eq!(control.inserted, ["Hello".to_string()]);
+        assert_eq!(control.deletions, 0);
+        assert!(outcome.warning.is_none());
+        let mut control = FakeControl::new(None);
+        control.probe_override = Some(editor_json(true, false, Some(true)));
+        let outcome = fill(&mut control, "").await.unwrap();
+        assert_eq!(control.trace, ["probe", "prepare", "delete", "probe"]);
+        assert!(control.inserted.is_empty());
+        assert_eq!(control.deletions, 1);
+        assert!(outcome.warning.is_none());
+        for after in [
+            editor_json(true, true, Some(false)),
+            editor_json(false, false, None),
+        ] {
+            let mut control = FakeControl::new(None);
+            control.probes.push_back(editor_json(true, false, None));
+            control.probes.push_back(after);
+            let outcome = fill(&mut control, "").await.unwrap();
+            assert!(outcome.warning.is_some());
+        }
+        let mut control = FakeControl::new(None);
+        control.prepare_reply =
+            Some(json!({"refuse": "read_only", "tag": "input", "type": "text"}));
+        let error = fill(&mut control, "").await.unwrap_err();
+        assert!(error.starts_with("read_only:"), "{error}");
+        assert!(control.inserted.is_empty() && control.deletions == 0);
+        let mut control = FakeControl::new(None);
+        control.fail_probe_after_clear = Some(CallError::Dialog);
+        let outcome = type_text(&mut control, "\thi", true, None).await.unwrap();
+        assert!(outcome.dialog_opened);
+        assert_eq!(control.trace, ["probe", "prepare", "delete", "probe"]);
+    }
+    #[test]
+    fn test_toggle_phase_transitions() {
+        use TogglePhase::{ReadUnprobed, RetryDomClick, RetryLabelClick};
+        let ap = TogglePhase::after_probe;
+        let error = |step: ToggleStep| match step {
+            Break(Err(CallError::Failed(e))) => e,
+            _ => panic!("expected a failed step"),
+        };
+        let radio = probe_of(json!({"checkable": true, "checked": true, "radio": true}));
+        assert!(error(ap(false, Some(radio))).starts_with("not_checkable"));
+        assert!(matches!(ap(true, None), Continue(ReadUnprobed)));
+        assert!(error(TogglePhase::after_bind_box("#cb", false, false)).contains("not visible"));
+        let v = |retried: bool, read, pressed: fn() -> bool| {
+            TogglePhase::after_verify(true, retried, pressed, read, &mut ToggleOutcome::default())
+        };
+        let custom = finished(v(false, Read(box_probe(false, false)), || panic!()));
+        assert!(effect_warning(&custom));
+        let retry = v(false, Read(box_probe(false, true)), || false);
+        assert!(matches!(retry, Continue(RetryDomClick)));
+        let retried = finished(v(true, Read(box_probe(false, true)), || panic!()));
+        assert!(effect_warning(&retried));
+        let gone = finished(v(false, Gone, || panic!()));
+        assert!(!gone.verified);
+        let unreadable = finished(v(false, Unreadable, || panic!()));
+        assert!(unreadable.warning.is_some());
+        let u = |retried: bool, read| {
+            TogglePhase::after_verify_unprobed(true, retried, read, &mut ToggleOutcome::default())
+        };
+        assert!(matches!(u(false, Read(false)), Continue(RetryLabelClick)));
+        let retried = finished(u(true, Read(false)));
+        assert!(effect_warning(&retried));
+        let gone = finished(u(false, Gone));
+        assert!(!gone.verified);
     }
 }
