@@ -4,7 +4,7 @@
 //! element a check toggles, and what the page says afterwards. An engine only
 //! supplies the primitives in [`FormControl`].
 
-use std::ops::ControlFlow;
+use std::ops::ControlFlow::{self, Break, Continue};
 
 use serde_json::{json, Value};
 
@@ -1525,19 +1525,15 @@ pub(crate) async fn set_checked(
     control: &mut impl FormControl,
     want: bool,
 ) -> Result<ToggleOutcome, String> {
-    match toggle(control, want).await {
+    match run_toggle(control, want).await {
         Err(CallError::Dialog) => Ok(ToggleOutcome::default()),
         result => result.map_err(String::from),
     }
 }
 
-async fn toggle(control: &mut impl FormControl, want: bool) -> Result<ToggleOutcome, CallError> {
+/// Checks probed preconditions before clicking a checkable control.
+fn probe_check(probe_now: &FormProbe, want: bool) -> Result<Option<(bool, bool)>, CallError> {
     let verb = if want { "checked" } else { "unchecked" };
-    let probe_now = match probe(control).await {
-        Ok(probe_now) => probe_now,
-        Err(CallError::Dialog) => return Err(CallError::Dialog),
-        Err(_) => return toggle_unprobed(control, want).await,
-    };
     if !probe_now.checkable {
         return Err(CallError::Failed(form_error(
             "not_checkable",
@@ -1548,7 +1544,7 @@ async fn toggle(control: &mut impl FormControl, want: bool) -> Result<ToggleOutc
         )));
     }
     if probe_now.checked.unwrap_or(false) == want {
-        return Ok(ToggleOutcome::default());
+        return Ok(None);
     }
     if probe_now.disabled || probe_now.box_disabled {
         return Err(CallError::Failed(form_error(
@@ -1565,72 +1561,219 @@ async fn toggle(control: &mut impl FormControl, want: bool) -> Result<ToggleOutc
             "A checked radio cannot be unchecked by clicking; select another radio in its group instead",
         )));
     }
+    Ok(Some((probe_now.clickable, probe_now.native)))
+}
 
+async fn bind_box(control: &mut impl FormControl) -> Result<(), CallError> {
     control
         .bind(&format!(
             "function() {{ {RETARGET_JS} {CHECK_BOX_JS} return boxOf(el); }}"
         ))
-        .await?;
-    let mut outcome = ToggleOutcome::default();
-    if probe_now.clickable {
-        outcome.position = Some(control.click().await?);
-    } else if probe_now.native {
-        // A zero-area native input takes no pointer press at its own box. Its
-        // associated label does, so try that before the DOM click; a refusal
-        // from the pointer path is final.
-        match control.click_hidden_label().await? {
-            Some(position) => outcome.position = Some(position),
-            None => {
-                control.call(DOM_CLICK_JS, Vec::new()).await?;
-            }
+        .await
+}
+
+fn probed_mismatch_warning(after: &FormProbe, want: bool) -> Option<String> {
+    (after.checked.unwrap_or(false) != want).then(|| {
+        format!(
+            "effect_not_observed: {} is still {} after clicking; the page may apply the change later",
+            after.describe(),
+            if want { "unchecked" } else { "checked" }
+        )
+    })
+}
+
+const UNPROBED_MISMATCH_WARNING: &str =
+    "effect_not_observed: the state did not change after clicking; the page may apply the change later";
+
+fn finish_toggle_read<T>(
+    outcome: &mut ToggleOutcome,
+    read: AfterRead<T>,
+    check: impl FnOnce(&T) -> Option<String>,
+) -> ToggleOutcome {
+    match &read {
+        AfterRead::Value(value) => outcome.warning = check(value),
+        AfterRead::Gone => outcome.verified = false,
+        AfterRead::Unreadable => outcome.warning = unverified_warning(&read),
+    }
+    std::mem::take(outcome)
+}
+
+type ToggleStep = ControlFlow<Result<ToggleOutcome, CallError>, TogglePhase>;
+
+/// Explicit phase of a checkbox or radio toggle operation.
+enum TogglePhase {
+    Probe,
+    BindBox { clickable: bool, native: bool },
+    Click,
+    ClickHiddenLabel,
+    DomClick,
+    Verify { retried: bool },
+    RetryDomClick,
+    ReadUnprobed,
+    ClickUnprobed,
+    VerifyUnprobed { retried: bool },
+    RetryLabelClick,
+}
+
+impl TogglePhase {
+    fn after_probe(want: bool, probed: Option<FormProbe>) -> ToggleStep {
+        let Some(probe_now) = probed else {
+            return Continue(Self::ReadUnprobed);
+        };
+        match probe_check(&probe_now, want) {
+            Err(error) => Break(Err(error)),
+            Ok(None) => Break(Ok(ToggleOutcome::default())),
+            Ok(Some((clickable, native))) => Continue(Self::BindBox { clickable, native }),
         }
-    } else {
-        return Err(CallError::Failed(not_actionable_error(
-            control.target(),
-            "not visible",
-        )));
     }
 
-    // A native input whose pointer press missed (an overlay) is retried with a
-    // DOM click. A custom control is not: a second click would undo a first
-    // one the page applies late. The click has already happened, so a read
-    // that fails afterwards ends the verification without failing the action.
-    let mut after = read_after(probe_target(control)).await?;
-    if let AfterRead::Value(probe_now) = &after {
-        if probe_now.checked.unwrap_or(false) != want
-            && probe_now.native
-            && !control.pressed_through_label()
-        {
-            let retried = read_after(async {
-                control
-                    .bind(&format!(
-                        "function() {{ {RETARGET_JS} {CHECK_BOX_JS} return boxOf(el); }}"
-                    ))
-                    .await?;
-                control.call(DOM_CLICK_JS, Vec::new()).await
-            })
-            .await?;
-            after = match retried {
-                AfterRead::Value(_) => read_after(probe_target(control)).await?,
-                AfterRead::Gone => AfterRead::Gone,
-                AfterRead::Unreadable => AfterRead::Unreadable,
-            };
+    fn after_bind_box(target: &str, clickable: bool, native: bool) -> ToggleStep {
+        match (clickable, native) {
+            (true, _) => Continue(Self::Click),
+            (false, true) => Continue(Self::ClickHiddenLabel),
+            (false, false) => Break(Err(CallError::Failed(not_actionable_error(
+                target,
+                "not visible",
+            )))),
         }
     }
-    match after {
-        AfterRead::Value(probe_now) => {
-            if probe_now.checked.unwrap_or(false) != want {
-                outcome.warning = Some(format!(
-                    "effect_not_observed: {} is still {} after clicking; the page may apply the change later",
-                    probe_now.describe(),
-                    if want { "unchecked" } else { "checked" }
-                ));
+
+    fn after_verify(
+        want: bool,
+        retried: bool,
+        pressed_label: impl FnOnce() -> bool,
+        read: AfterRead<FormProbe>,
+        outcome: &mut ToggleOutcome,
+    ) -> ToggleStep {
+        if let AfterRead::Value(after) = &read {
+            if after.checked.unwrap_or(false) == want {
+                return Break(Ok(std::mem::take(outcome)));
+            }
+            if !retried && after.native && !pressed_label() {
+                return Continue(Self::RetryDomClick);
             }
         }
-        AfterRead::Gone => outcome.verified = false,
-        AfterRead::Unreadable => outcome.warning = unverified_warning(&AfterRead::<()>::Unreadable),
+        let check = |after: &FormProbe| probed_mismatch_warning(after, want);
+        Break(Ok(finish_toggle_read(outcome, read, check)))
     }
-    Ok(outcome)
+
+    fn after_read_unprobed(want: bool, checked: bool) -> ToggleStep {
+        if checked == want {
+            Break(Ok(ToggleOutcome::default()))
+        } else {
+            Continue(Self::ClickUnprobed)
+        }
+    }
+
+    fn after_verify_unprobed(
+        want: bool,
+        retried: bool,
+        read: AfterRead<bool>,
+        outcome: &mut ToggleOutcome,
+    ) -> ToggleStep {
+        match &read {
+            AfterRead::Value(now) if *now == want => return Break(Ok(std::mem::take(outcome))),
+            AfterRead::Value(_) if !retried => return Continue(Self::RetryLabelClick),
+            _ => {}
+        }
+        Break(Ok(finish_toggle_read(outcome, read, |_| {
+            Some(UNPROBED_MISMATCH_WARNING.to_string())
+        })))
+    }
+
+    fn after_retry_read(
+        next: Self,
+        read: AfterRead<()>,
+        outcome: &mut ToggleOutcome,
+    ) -> ToggleStep {
+        match read {
+            AfterRead::Value(()) => Continue(next),
+            other => Break(Ok(finish_toggle_read(outcome, other, |_| None))),
+        }
+    }
+}
+
+/// Drives a checkbox or radio toggle until its phase produces an outcome.
+async fn run_toggle(
+    control: &mut impl FormControl,
+    want: bool,
+) -> Result<ToggleOutcome, CallError> {
+    let mut outcome = ToggleOutcome::default();
+    let mut phase = TogglePhase::Probe;
+    loop {
+        let step = match phase {
+            TogglePhase::Probe => {
+                let probed = match probe(control).await {
+                    Err(CallError::Dialog) => return Err(CallError::Dialog),
+                    result => result.ok(),
+                };
+                TogglePhase::after_probe(want, probed)
+            }
+            TogglePhase::BindBox { clickable, native } => {
+                bind_box(control).await?;
+                TogglePhase::after_bind_box(control.target(), clickable, native)
+            }
+            TogglePhase::Click => {
+                outcome.position = Some(control.click().await?);
+                Continue(TogglePhase::Verify { retried: false })
+            }
+            TogglePhase::ClickHiddenLabel => match control.click_hidden_label().await? {
+                Some(position) => {
+                    outcome.position = Some(position);
+                    Continue(TogglePhase::Verify { retried: false })
+                }
+                None => Continue(TogglePhase::DomClick),
+            },
+            TogglePhase::DomClick => {
+                control.call(DOM_CLICK_JS, Vec::new()).await?;
+                Continue(TogglePhase::Verify { retried: false })
+            }
+            TogglePhase::Verify { retried } => {
+                let read = read_after(probe_target(control)).await?;
+                TogglePhase::after_verify(
+                    want,
+                    retried,
+                    || control.pressed_through_label(),
+                    read,
+                    &mut outcome,
+                )
+            }
+            TogglePhase::RetryDomClick => {
+                let retry = async {
+                    bind_box(control).await?;
+                    control.call(DOM_CLICK_JS, Vec::new()).await.map(|_| ())
+                };
+                TogglePhase::after_retry_read(
+                    TogglePhase::Verify { retried: true },
+                    read_after(retry).await?,
+                    &mut outcome,
+                )
+            }
+            TogglePhase::ReadUnprobed => {
+                TogglePhase::after_read_unprobed(want, checked_state(control).await?)
+            }
+            TogglePhase::ClickUnprobed => {
+                outcome.position = Some(control.click().await?);
+                Continue(TogglePhase::VerifyUnprobed { retried: false })
+            }
+            TogglePhase::VerifyUnprobed { retried } => {
+                let read = read_after(checked_state(control)).await?;
+                TogglePhase::after_verify_unprobed(want, retried, read, &mut outcome)
+            }
+            TogglePhase::RetryLabelClick => {
+                let retry = async { control.call(LABEL_CLICK_JS, Vec::new()).await.map(|_| ()) };
+                TogglePhase::after_retry_read(
+                    TogglePhase::VerifyUnprobed { retried: true },
+                    read_after(retry).await?,
+                    &mut outcome,
+                )
+            }
+        };
+        match step {
+            Continue(next) => phase = next,
+            Break(result) => return result,
+        }
+    }
 }
 
 /// Probes the element the target names now, which a click may have replaced.
@@ -1662,41 +1805,6 @@ const LABEL_CLICK_JS: &str = r#"function() {
             // 4. ARIA role control — click the element itself
             el.click();
         }"#;
-
-/// Toggles without the preconditions when the element cannot be inspected:
-/// click when the state differs, retry once with a DOM click.
-async fn toggle_unprobed(
-    control: &mut impl FormControl,
-    want: bool,
-) -> Result<ToggleOutcome, CallError> {
-    if checked_state(control).await? == want {
-        return Ok(ToggleOutcome::default());
-    }
-    let mut outcome = ToggleOutcome {
-        position: Some(control.click().await?),
-        ..ToggleOutcome::default()
-    };
-    let mut now = read_after(checked_state(control)).await?;
-    if matches!(now, AfterRead::Value(current) if current != want) {
-        let retried = read_after(control.call(LABEL_CLICK_JS, Vec::new())).await?;
-        now = match retried {
-            AfterRead::Value(_) => read_after(checked_state(control)).await?,
-            AfterRead::Gone => AfterRead::Gone,
-            AfterRead::Unreadable => AfterRead::Unreadable,
-        };
-    }
-    match now {
-        AfterRead::Value(current) if current == want => {}
-        AfterRead::Value(_) => {
-            outcome.warning = Some("effect_not_observed: the state did not change after clicking; the page may apply the change later".to_string())
-        }
-        AfterRead::Gone => outcome.verified = false,
-        AfterRead::Unreadable => {
-            outcome.warning = unverified_warning(&AfterRead::<()>::Unreadable)
-        }
-    }
-    Ok(outcome)
-}
 
 async fn checked_state(control: &mut impl FormControl) -> Result<bool, CallError> {
     control.rebind().await?;
