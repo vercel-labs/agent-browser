@@ -31,7 +31,7 @@ fn prepare_js(reject_interactive_descendant: bool) -> String {
     } else {
         "false"
     };
-    let blocker = blocker_at_js();
+    let blocker_at = blocker_at_js();
     let actionability = actionability_js();
     format!(
         r#"async function() {{
@@ -87,7 +87,7 @@ fn prepare_js(reject_interactive_descendant: bool) -> String {
             if (!point.visible) {{
                 return {{ x: 0, y: 0, reason: 'not visible', blocker: null, viewport: viewport }};
             }}
-            const blockerAt = {blocker};
+            const blockerAt = {blocker_at};
             const notActionable = {actionability};
             const blocker = blockerAt(document, el, point.x, point.y, {strict});
             const reachable = point.x >= 0 && point.y >= 0 && point.x < window.innerWidth && point.y < window.innerHeight;

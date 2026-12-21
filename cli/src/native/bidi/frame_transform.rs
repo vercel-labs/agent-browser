@@ -202,7 +202,6 @@ pub(super) const VIEWPORT_JS: &str =
 /// waiting for the page to settle first. It runs in the parent's sandbox with `this` bound to the
 /// browser's frame handle.
 pub(super) fn hop_js(point: (f64, f64), viewport: (f64, f64)) -> String {
-    let blocker = blocker_at_js();
     format!(
         r#"async function() {{
     {TRANSFORM_JS}
@@ -242,13 +241,14 @@ pub(super) fn hop_js(point: (f64, f64), viewport: (f64, f64)) -> String {
         y: mapped.y,
         scrolled: scrolled,
         viewport: mapped.viewport,
-        blocker: ({blocker})(document, this, mapped.x, mapped.y),
+        blocker: ({blocker_at})(document, this, mapped.x, mapped.y),
     }};
 }}"#,
         point_x = point.0,
         point_y = point.1,
         viewport_x = viewport.0,
         viewport_y = viewport.1,
+        blocker_at = blocker_at_js(),
     )
 }
 
