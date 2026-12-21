@@ -38,6 +38,22 @@ enum PinState {
     Gone { context: String, last_url: String },
 }
 
+/// A pin taken from one registry, so the registry that replaces it after a reconnect keeps the
+/// session on the same tab. Keep the two cases apart: a pin that held a live tab may follow that
+/// context id into the rebuilt tree, while a pin that had already reported its tab gone stays
+/// gone even if the id shows up again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinSnapshot {
+    /// The pin held this tab, which the earlier registry saw open.
+    Bound {
+        context: String,
+        /// Last URL of that tab, sanitized, reported by `tab_gone` if the reattach lost it.
+        last_url: String,
+    },
+    /// The pin had already reported this tab gone.
+    Gone { context: String, last_url: String },
+}
+
 /// Contexts that left the tree.
 #[derive(Debug, Default)]
 pub struct Removed {
@@ -139,7 +155,6 @@ impl Contexts {
 
     /// The context the pin holds the session to, which `pinned()` alone does not prove: it is
     /// also true for a pin that found no tab to bind. `None` once that tab is gone.
-    #[cfg(test)]
     pub fn pinned_context(&self) -> Option<&str> {
         match &self.pin {
             PinState::Bound(tab) => Some(tab.as_str()),
@@ -153,6 +168,50 @@ impl Contexts {
             PinState::Gone { context, last_url } => Some((context.as_str(), last_url.as_str())),
             PinState::Off | PinState::Unbound | PinState::Bound(_) => None,
         }
+    }
+
+    /// The pin this registry holds, for the registry that replaces it after a reconnect. `None`
+    /// when no tab is bound: a pin that found nothing to bind is applied afresh.
+    pub fn pin_snapshot(&self) -> Option<PinSnapshot> {
+        match &self.pin {
+            PinState::Bound(tab) => Some(PinSnapshot::Bound {
+                context: tab.clone(),
+                last_url: tab_binding::sanitize_url(
+                    self.tab(tab)
+                        .map(|tab| tab.url.as_str())
+                        .unwrap_or_default(),
+                ),
+            }),
+            PinState::Gone { context, last_url } => Some(PinSnapshot::Gone {
+                context: context.clone(),
+                last_url: last_url.clone(),
+            }),
+            PinState::Off | PinState::Unbound => None,
+        }
+    }
+
+    /// Keeps a pin from the registry this one replaced on its own tab. A pin that held a live tab
+    /// follows that context id only while the rebuilt tree still reports it as a top-level tab:
+    /// an id the browser now uses for a frame, or no longer has, becomes `tab_gone` rather than a
+    /// pin on whatever tab is active now. A pin that was already gone stays gone, even if the
+    /// browser hands the id out again.
+    pub fn restore_pin(&mut self, snapshot: PinSnapshot) {
+        self.pin = match snapshot {
+            PinSnapshot::Gone { context, last_url } => {
+                self.active.clear();
+                PinState::Gone { context, last_url }
+            }
+            PinSnapshot::Bound { context, .. }
+                if matches!(self.nodes.get(&context), Some(Node::Tab(_))) =>
+            {
+                self.active = context.clone();
+                PinState::Bound(context)
+            }
+            PinSnapshot::Bound { context, last_url } => {
+                self.active.clear();
+                PinState::Gone { context, last_url }
+            }
+        };
     }
 
     /// Updates the last known URL for the tab `context` belongs to.
@@ -793,6 +852,81 @@ mod tests {
         contexts.activate("tab-b");
         assert_eq!(contexts.active(), "tab-b");
         assert!(contexts.pinned_gone().is_none());
+    }
+
+    #[test]
+    fn a_restored_bound_pin_follows_its_context_only_as_a_top_level_tab() {
+        let mut contexts = Contexts::from_tree(&tree()).unwrap();
+        contexts.set_pin(true);
+        contexts.set_url("tab-a", "https://u:p@app.test/a?secret=1");
+        let snapshot = contexts.pin_snapshot().unwrap();
+        assert_eq!(
+            snapshot,
+            PinSnapshot::Bound {
+                context: "tab-a".into(),
+                last_url: "https://app.test/a".into(),
+            }
+        );
+
+        // The rebuilt tree still reports the pinned tab, so commands act on it.
+        let mut reattached = Contexts::from_tree(&tree()).unwrap();
+        reattached.restore_pin(snapshot.clone());
+        assert_eq!(reattached.pinned_context(), Some("tab-a"));
+        assert_eq!(reattached.active(), "tab-a");
+
+        // The id now names a frame: binding it would send commands into a frame of whichever
+        // tab holds it, so the pin reports the tab gone instead.
+        let mut reused_as_frame = Contexts::from_tree(&json!({ "contexts": [
+            { "context": "tab-b", "userContext": "default", "children": [
+                { "context": "tab-a", "children": [] },
+            ] },
+        ] }))
+        .unwrap();
+        reused_as_frame.restore_pin(snapshot.clone());
+        assert_eq!(reused_as_frame.pinned_context(), None);
+        assert_eq!(
+            reused_as_frame.pinned_gone(),
+            Some(("tab-a", "https://app.test/a"))
+        );
+        assert_eq!(reused_as_frame.active(), "");
+
+        // The browser no longer has the tab at all.
+        let mut lost =
+            Contexts::from_tree(&json!({ "contexts": [{ "context": "tab-b" }] })).unwrap();
+        lost.restore_pin(snapshot);
+        assert_eq!(lost.pinned_gone(), Some(("tab-a", "https://app.test/a")));
+        assert_eq!(lost.active(), "");
+    }
+
+    #[test]
+    fn a_restored_gone_pin_stays_gone_even_when_the_id_comes_back() {
+        let mut contexts = Contexts::from_tree(&tree()).unwrap();
+        contexts.set_pin(true);
+        contexts.set_url("tab-a", "https://app.test/a?secret=1");
+        contexts.remove("tab-a");
+        let snapshot = contexts.pin_snapshot().unwrap();
+        assert_eq!(
+            snapshot,
+            PinSnapshot::Gone {
+                context: "tab-a".into(),
+                last_url: "https://app.test/a".into(),
+            }
+        );
+
+        // Firefox handed the same context id to a new tab, which is not the tab the session
+        // reported gone, so the session must not resume on it.
+        let mut reattached = Contexts::from_tree(&json!({ "contexts": [
+            { "context": "tab-b" },
+            { "context": "tab-a" },
+        ] }))
+        .unwrap();
+        reattached.restore_pin(snapshot);
+        assert_eq!(reattached.pinned_context(), None);
+        assert_eq!(
+            reattached.pinned_gone(),
+            Some(("tab-a", "https://app.test/a"))
+        );
+        assert_eq!(reattached.active(), "");
     }
 
     #[test]
