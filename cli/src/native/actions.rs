@@ -2432,6 +2432,17 @@ impl DaemonState {
         self.webmcp.clear_invocations();
     }
 
+    /// Commit a staged snapshot. Frame-scoped snapshots merge so refs issued
+    /// in the main document (or another frame) keep resolving after
+    /// `frame main` returns; page-wide snapshots replace as before.
+    fn commit_staged_refs(&mut self, staged: RefMap, page_session: &str, frame_scoped: bool) {
+        if frame_scoped {
+            self.ref_map.merge_snapshot(staged, page_session);
+        } else {
+            self.ref_map.commit_snapshot(staged, page_session);
+        }
+    }
+
     fn record_runtime_console_or_exception(&mut self, method: &str, params: &Value) {
         match method {
             "Runtime.consoleAPICalled" => {
@@ -11176,7 +11187,60 @@ async fn handle_evaluate(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         }
         None => {
             let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-            let result = mgr.evaluate_remote_object(script).await?;
+            let session_id = mgr.active_session_id()?.to_string();
+            // Race the evaluate against a dialog opening during it. While a
+            // confirm/prompt dialog is modal, Runtime.evaluate cannot run and
+            // would otherwise hang until the CDP read timeout; fail fast with
+            // the same blocking message every other command gets. The
+            // subscription predates the evaluate so the dialog event cannot
+            // be missed between the two.
+            let mut dialog_events =
+                mgr.client
+                    .subscribe_methods(&["Page.javascriptDialogOpening"]);
+            let eval_fut = mgr.evaluate_remote_object(script);
+            tokio::pin!(eval_fut);
+            let result = loop {
+                tokio::select! {
+                    res = &mut eval_fut => break res?,
+                    event = dialog_events.recv() => match event {
+                        Some(event)
+                            if interaction::owned_dialog_needs_agent(
+                                &event,
+                                &session_id,
+                                state.auto_dialog,
+                            ) =>
+                        {
+                            // Best-effort: stop the queued/running script so
+                            // it does not execute later behind the dialog.
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_millis(500),
+                                mgr.client.send_command(
+                                    "Runtime.terminateExecution",
+                                    None,
+                                    Some(&session_id),
+                                ),
+                            )
+                            .await;
+                            let dtype = event
+                                .params
+                                .get("type")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("javascript");
+                            let message = event
+                                .params
+                                .get("message")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            return Err(format!(
+                                "A JavaScript {} dialog is blocking the page: \"{}\". Resolve it with `dialog accept` or `dialog dismiss`, then retry `evaluate`.",
+                                dtype, message
+                            ));
+                        }
+                        Some(_) => continue,
+                        None => break (&mut eval_fut).await?,
+                    },
+                }
+            };
             let url = mgr.get_url().await.unwrap_or_default();
             (result, Some(url))
         }
@@ -11353,8 +11417,9 @@ pub(crate) async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Res
         &state.iframe_sessions,
     )
     .await?;
-    state.ref_map.commit_snapshot(refs, &session_id);
+    let frame_scoped = state.active_frame_id.is_some();
     let url = mgr.get_url().await.unwrap_or_default();
+    state.commit_staged_refs(refs, &session_id, frame_scoped);
     snapshot_response(cmd, state, session_id, &options, previous_refs, output, url)
 }
 
@@ -11737,7 +11802,8 @@ async fn handle_screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
             .map_err(|e| format!("Failed to serialize annotations: {}", e))?;
     }
     if let Some(refs) = staged_refs {
-        state.ref_map.commit_snapshot(refs, &session_id);
+        let frame_scoped = state.active_frame_id.is_some();
+        state.commit_staged_refs(refs, &session_id, frame_scoped);
     }
     if let Some(warning) = format_warning {
         state.push_action_warning(&warning);
@@ -13539,7 +13605,8 @@ pub(crate) fn diff_snapshot_response(
         &diff::snapshot_comparison_text(&baseline_text),
         &diff::snapshot_comparison_text(&current),
     );
-    state.ref_map.commit_snapshot(current_ref_map, &session_id);
+    let frame_scoped = state.active_frame_id.is_some();
+    state.commit_staged_refs(current_ref_map, &session_id, frame_scoped);
     state.remember_snapshot(LastSnapshot {
         session_id,
         frame_id: state.active_frame_id.clone(),
@@ -13923,8 +13990,9 @@ async fn handle_keyboard(cmd: &Value, state: &DaemonState) -> Result<Value, Stri
 // Phase 5 handlers
 // ---------------------------------------------------------------------------
 
-async fn handle_tab_list(state: &DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+async fn handle_tab_list(state: &mut DaemonState) -> Result<Value, String> {
+    let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
+    mgr.refresh_page_titles().await;
     let tabs = mgr.tab_list();
     Ok(json!({ "tabs": tabs }))
 }
@@ -14915,13 +14983,25 @@ async fn handle_dialog(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
         .unwrap_or(true);
     let prompt_text = cmd.get("promptText").and_then(|v| v.as_str());
 
+    // No tracked dialog: say so plainly instead of surfacing Chrome's raw
+    // "No dialog is showing" CDP error.
+    if state.pending_dialog.is_none() {
+        return Err("No dialog is currently open".to_string());
+    }
+
     // Clear tracked state even if Chrome reports no dialog (e.g. it was
     // already resolved and the closed event was missed); otherwise a stale
     // pending_dialog would make every page command fail fast forever.
     let dialog_session = mgr.active_session_id()?.to_string();
     let result = mgr.handle_dialog(accept, prompt_text).await;
     state.pending_dialog = None;
-    result?;
+    result.map_err(|err| {
+        if err.contains("No dialog is showing") {
+            "No dialog is currently open".to_string()
+        } else {
+            err
+        }
+    })?;
 
     // If a click's mousedown opened this dialog, the button is still logically
     // down. Release it now that the page is unblocked so the next click does
@@ -19902,6 +19982,16 @@ async fn handle_route(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         .active_session_id()?
         .to_string();
     let url_pattern = add_route(cmd, state).await?;
+    // Patterns match against full request URLs. A pattern with no leading
+    // glob and no scheme (e.g. "example.com/*") can never match, and the
+    // route would silently do nothing — warn instead of succeeding quietly.
+    if !url_pattern.starts_with('*') && !url_pattern.contains("://") {
+        let base = url_pattern.trim_end_matches('*').trim_end_matches('/');
+        state.push_action_warning(&format!(
+            "Route pattern '{}' is matched against full request URLs and may never match. Use '*{}*' or a full URL glob such as 'https://{}/*'.",
+            url_pattern, base, base
+        ));
+    }
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let patterns = build_fetch_patterns(state).await;
     let params = build_fetch_enable_params(state, patterns).await;
