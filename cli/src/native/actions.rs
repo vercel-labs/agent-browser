@@ -27196,7 +27196,7 @@ pub(crate) mod tests {
                     triggers.pop_front();
                     if after {
                         let reply = json!({ "id": request["id"], "result": {} });
-                        if ws.send(Message::Text(reply.to_string())).await.is_err() {
+                        if ws.feed(Message::Text(reply.to_string())).await.is_err() {
                             return;
                         }
                     }
@@ -27373,7 +27373,7 @@ pub(crate) mod tests {
                 &client,
                 ("S-PAGE", Some("S-FRAME")),
                 "a\n",
-                Some(30),
+                Some(250),
                 Some("T-PAGE".to_string()),
                 interaction::PressOptions {
                     target_macos: false,
