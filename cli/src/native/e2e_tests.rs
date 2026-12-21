@@ -5567,6 +5567,305 @@ async fn e2e_fill_range_compares_with_the_value_the_browser_stored() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+async fn step_ok(state: &mut DaemonState, mut command: Value) -> Value {
+    command["id"] = json!("x");
+    let response = execute_command(&command, state).await;
+    assert_success(&response);
+    response
+}
+
+async fn edit_ok(state: &mut DaemonState, command: Value) -> Value {
+    let response = step_ok(state, command).await;
+    assert!(
+        response["warning"].is_null(),
+        "unexpected warning: {response}"
+    );
+    response
+}
+
+async fn launch_url(state: &mut DaemonState, url: &str) {
+    for command in [
+        json!({"action": "launch", "headless": true}),
+        json!({"action": "navigate", "url": url}),
+    ] {
+        step_ok(state, command).await;
+    }
+}
+
+async fn fill(state: &mut DaemonState, selector: &str, value: &str) -> Value {
+    let cmd = json!({"action": "fill", "selector": selector, "value": value});
+    edit_ok(state, cmd).await
+}
+
+async fn type_clear(state: &mut DaemonState, selector: &str, text: &str) -> Value {
+    let mut cmd = json!({"action": "type", "selector": selector, "text": text});
+    cmd["clear"] = json!(true);
+    edit_ok(state, cmd).await
+}
+
+async fn assert_text(state: &mut DaemonState, selector: &str, expected: &str) {
+    let script = format!("document.querySelector({selector:?}).textContent");
+    assert_evaluate(state, "e", &script, json!(expected)).await;
+}
+
+async fn assert_events(state: &mut DaemonState, key: &str, kind: &str, range: &str) {
+    let script = format!("__events('{key}')");
+    let expected = json!(format!("[[\"{kind}\",true,\"{range}\"]]"));
+    assert_evaluate(state, "e", &script, expected).await;
+}
+
+fn find_textbox_ref(resp: &Value, name: &str) -> String {
+    let refs = get_data(resp)["refs"].as_object().unwrap();
+    refs.iter()
+        .find(|(_, node)| node["role"] == "textbox" && node["name"] == name)
+        .map(|(id, _)| format!("@{id}"))
+        .expect("matching textbox ref")
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_fill_contenteditable_replaces_in_one_trusted_step() {
+    let html = r#"<!doctype html><style>[contenteditable]{white-space:pre-wrap}</style>
+<div id="slate" contenteditable>Old Slate text</div><div id="pm" contenteditable><p>Old</p></div>
+<div id="noctrla" contenteditable>Old CtrlA</div><div id="undo" contenteditable>Initial text</div>
+<div id="chips" contenteditable>Hi <span contenteditable="false">@alice</span> end</div>
+<div id="async" contenteditable>Old async</div><div id="bg" contenteditable>Old bg</div><div id="shadow-host"></div>
+<script>
+var __calls = [], __ev = {}, __ctrlA = 0;
+const __exec = document.execCommand;
+document.execCommand = function(...args) { __calls.push(String(args[0])); return __exec.apply(document, args); };
+const __target = (e) => (e.getTargetRanges && e.getTargetRanges()[0]) || getSelection().getRangeAt(0);
+const __rangeText = (r) => { const t = document.createRange(); t.setStart(r.startContainer, r.startOffset); t.setEnd(r.endContainer, r.endOffset); return t.toString(); };
+const __offset = (el, n, o) => { const r = document.createRange(); r.selectNodeContents(el); r.setEnd(n, o); return r.toString().length; };
+const __caret = (el, at) => { const sel = getSelection(), r = document.createRange(), t = el.firstChild; if (t && t.nodeType === 3) { r.setStart(t, Math.min(at, t.data.length)); r.collapse(true); } else { r.selectNodeContents(el); r.collapse(false); } sel.removeAllRanges(); sel.addRange(r); };
+window.__events = (key) => JSON.stringify(__ev[key].map(e => [e.type, e.trusted, e.range]));
+window.__typed = (key) => JSON.stringify(__ev[key].map(e => [e.type, e.trusted, e.range, e.data]));
+const __guard = (el, key, asyncMode) => {
+  __ev[key] = [];
+  let model = el.textContent || "";
+  el.addEventListener("beforeinput", (e) => {
+    e.preventDefault();
+    const r = __target(e), start = __offset(el, r.startContainer, r.startOffset), end = __offset(el, r.endContainer, r.endOffset);
+    __ev[key].push({ type: e.inputType, trusted: e.isTrusted, range: __rangeText(r), data: e.data || "", hidden: document.hidden });
+    const text = e.inputType === "insertParagraph" || e.inputType === "insertLineBreak" ? "\n" : (e.data || "");
+    const update = () => { model = e.inputType.startsWith("delete") ? model.slice(0, start) + model.slice(end) : model.slice(0, start) + text + model.slice(end); el.textContent = model; if (document.activeElement === el) __caret(el, e.inputType.startsWith("delete") ? start : start + text.length); };
+    if (asyncMode) window.__flushAsync = update; else update();
+  });
+};
+__guard(document.getElementById("slate"), "slate");
+__guard(document.getElementById("async"), "async", true);
+const __pm = document.getElementById("pm");
+let __pmModel = __pm.textContent;
+const __pmRender = () => { __pm.innerHTML = ""; for (const line of __pmModel.split("\n")) { const p = document.createElement("p"); if (line === "") p.appendChild(document.createElement("br")); else p.textContent = line; __pm.appendChild(p); } };
+window.__pmLines = () => JSON.stringify([...__pm.children].map(p => p.textContent));
+const __pmFlat = (n, o) => {
+  if (n === __pm) return o <= 0 ? 0 : __pmModel.length;
+  const ps = [...__pm.children], p = (n.nodeType === 1 ? n : n.parentElement).closest("p"), i = ps.indexOf(p);
+  if (i < 0) return __pmModel.length;
+  const r = document.createRange(); r.selectNodeContents(p); r.setEnd(n, o);
+  return ps.slice(0, i).reduce((a, x) => a + x.textContent.length + 1, 0) + r.toString().length;
+};
+__ev.pm = [];
+__pmRender();
+__pm.addEventListener("beforeinput", (e) => {
+  e.preventDefault();
+  const r = __target(e);
+  const s = __pmFlat(r.startContainer, r.startOffset), t = __pmFlat(r.endContainer, r.endOffset);
+  __ev.pm.push({ type: e.inputType, trusted: e.isTrusted, range: __pmModel.slice(s, t), data: e.data || "" });
+  const text = e.inputType === "insertParagraph" || e.inputType === "insertLineBreak" ? "\n" : (e.data || "");
+  __pmModel = e.inputType.startsWith("delete") ? __pmModel.slice(0, s) + __pmModel.slice(t) : __pmModel.slice(0, s) + text + __pmModel.slice(t);
+  __pmRender();
+});
+__ev.chips = [];
+document.getElementById("chips").addEventListener("beforeinput", (e) => __ev.chips.push({ type: e.inputType, trusted: e.isTrusted, range: __rangeText(__target(e)) }));
+document.getElementById("noctrla").addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") { __ctrlA++; e.preventDefault(); } });
+window.__chipsSpans = () => document.querySelectorAll('#chips span').length;
+window.__root = document.getElementById("shadow-host").attachShadow({ mode: "open" });
+__root.innerHTML = '<div contenteditable role="textbox" aria-label="Shadow editor" style="white-space:pre-wrap">Old shadow</div>';
+window.__sh = () => __root.firstChild.textContent;
+__guard(__root.firstChild, "shadow");
+</script>"#;
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let mut state = DaemonState::new();
+    launch_url(&mut state, &url).await;
+
+    fill(&mut state, "#slate", "Hello Slate").await;
+    assert_text(&mut state, "#slate", "Hello Slate").await;
+    assert_events(&mut state, "slate", "insertText", "Old Slate text").await;
+    evaluate_value(&mut state, "__ev.slate.length = 0").await;
+    fill(&mut state, "#slate", "").await;
+    assert_text(&mut state, "#slate", "").await;
+    assert_events(&mut state, "slate", "deleteContentBackward", "Hello Slate").await;
+    fill(&mut state, "#slate", "Old type").await;
+    evaluate_value(&mut state, "__ev.slate.length = 0").await;
+    type_clear(&mut state, "#slate", "Hi").await;
+    assert_text(&mut state, "#slate", "Hi").await;
+    let typed = json!(r#"[["insertText",true,"Old type","H"],["insertText",true,"","i"]]"#);
+    assert_evaluate(&mut state, "e", "__typed('slate')", typed).await;
+
+    fill(&mut state, "#pm", "").await;
+    assert_evaluate(&mut state, "e", "__pm.innerHTML", json!("<p><br></p>")).await;
+    assert_events(&mut state, "pm", "deleteContentBackward", "Old").await;
+    evaluate_value(&mut state, "__ev.pm.length = 0").await;
+    fill(&mut state, "#pm", "Line 1\nLine 2").await;
+    assert_events(&mut state, "pm", "insertText", "").await;
+    assert_evaluate(
+        &mut state,
+        "e",
+        "__pmLines()",
+        json!(r#"["Line 1","Line 2"]"#),
+    )
+    .await;
+    evaluate_value(&mut state, "__ev.pm.length = 0").await;
+    fill(&mut state, "#pm", "Single").await;
+    assert_events(&mut state, "pm", "insertText", r"Line 1\nLine 2").await;
+    assert_evaluate(&mut state, "e", "__pm.innerHTML", json!("<p>Single</p>")).await;
+
+    fill(&mut state, "#noctrla", "Replaced").await;
+    assert_text(&mut state, "#noctrla", "Replaced").await;
+    assert_evaluate(&mut state, "e", "__ctrlA", json!(0)).await;
+    fill(&mut state, "#chips", "Clean").await;
+    assert_text(&mut state, "#chips", "Clean").await;
+    assert_evaluate(&mut state, "e", "__chipsSpans()", json!(0)).await;
+    assert_events(&mut state, "chips", "insertText", "Hi @alice end").await;
+
+    let cmd = json!({"action": "fill", "selector": "#async", "value": "Async text"});
+    let resp = step_ok(&mut state, cmd).await;
+    assert_text(&mut state, "#async", "Old async").await;
+    let warning = resp["warning"].as_str().unwrap_or("");
+    assert!(warning.contains("was changed by the page"), "{resp}");
+    assert_events(&mut state, "async", "insertText", "Old async").await;
+    evaluate_value(&mut state, "window.__flushAsync()").await;
+    assert_text(&mut state, "#async", "Async text").await;
+
+    fill(&mut state, "#undo", "Changed text").await;
+    assert_text(&mut state, "#undo", "Changed text").await;
+    assert_evaluate(&mut state, "e", "document.execCommand('undo')", json!(true)).await;
+    assert_text(&mut state, "#undo", "Initial text").await;
+
+    let snap_cmd = json!({"action": "snapshot", "interactive": true});
+    let snap = step_ok(&mut state, snap_cmd).await;
+    let shadow = find_textbox_ref(&snap, "Shadow editor");
+    fill(&mut state, &shadow, "New shadow").await;
+    assert_evaluate(&mut state, "e", "__sh()", json!("New shadow")).await;
+    assert_events(&mut state, "shadow", "insertText", "Old shadow").await;
+    evaluate_value(&mut state, "__ev.shadow.length = 0").await;
+    fill(&mut state, &shadow, "").await;
+    assert_evaluate(&mut state, "e", "__sh()", json!("")).await;
+    assert_events(&mut state, "shadow", "deleteContentBackward", "New shadow").await;
+
+    let client = state.browser.as_ref().unwrap().client.clone();
+    let created = client
+        .send_command(
+            "Target.createTarget",
+            Some(json!({"url": "about:blank"})),
+            None,
+        )
+        .await
+        .unwrap();
+    let second = created["targetId"].as_str().unwrap().to_string();
+    client
+        .send_command(
+            "Target.activateTarget",
+            Some(json!({"targetId": second})),
+            None,
+        )
+        .await
+        .unwrap();
+    let wait_hidden = "new Promise(r => document.hidden ? r(true) : (document.addEventListener('visibilitychange', () => document.hidden && r(true), { once: true }), setTimeout(() => r(document.hidden), 2000)))";
+    assert_evaluate(&mut state, "e", wait_hidden, json!(true)).await;
+    evaluate_value(&mut state, "__ev.slate.length = 0").await;
+    fill(&mut state, "#slate", "Background text").await;
+    assert_text(&mut state, "#slate", "Background text").await;
+    assert_evaluate(&mut state, "e", "__ev.slate[0].hidden", json!(true)).await;
+    assert_events(&mut state, "slate", "insertText", "Hi").await;
+    assert_evaluate(&mut state, "e", "__calls.join(',')", json!("undo")).await;
+    step_ok(&mut state, json!({"action": "close"})).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_fill_contenteditable_cross_origin_iframe() {
+    let child = r#"<!doctype html><style>[contenteditable]{white-space:pre-wrap}</style>
+<div id="e" contenteditable role="textbox" aria-label="Frame Slate">Old frame</div>
+<script>
+var __ev = [], __model = "";
+var e = document.getElementById("e");
+__model = e.textContent;
+var __off = (n, o) => { const r = document.createRange(); r.selectNodeContents(e); r.setEnd(n, o); return r.toString().length; };
+e.addEventListener("beforeinput", (ev) => {
+  ev.preventDefault();
+  const r = (ev.getTargetRanges && ev.getTargetRanges()[0]) || getSelection().getRangeAt(0);
+  const s = __off(r.startContainer, r.startOffset), t = __off(r.endContainer, r.endOffset);
+  __ev.push({ type: ev.inputType, trusted: ev.isTrusted });
+  __model = ev.inputType.startsWith("delete") ? __model.slice(0, s) + __model.slice(t) : __model.slice(0, s) + (ev.data || "") + __model.slice(t);
+  e.textContent = __model;
+});
+</script>"#;
+    use tokio::io::AsyncBufReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let url = format!("http://127.0.0.1:{port}/");
+    let parent =
+        format!("<!doctype html><iframe id='f' src='http://localhost:{port}/child'></iframe>");
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let parent_body = parent.clone();
+            tokio::spawn(async move {
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = tokio::io::BufReader::new(read_half.take(4097));
+                let mut line = String::new();
+                let wait = std::time::Duration::from_secs(2);
+                let ok_line = tokio::time::timeout(wait, reader.read_line(&mut line))
+                    .await
+                    .is_ok_and(|res| res.is_ok_and(|n| n > 0 && line.ends_with('\n')));
+                if !ok_line {
+                    return;
+                }
+                let response = match line.split_whitespace().nth(1) {
+                    Some(p @ ("/" | "/child")) => {
+                        let b = if p == "/" {
+                            parent_body.as_str()
+                        } else {
+                            child
+                        };
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
+                    }
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .into(),
+                };
+                let _ = write_half.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let mut state = DaemonState::new();
+    launch_url(&mut state, &url).await;
+    let snap_cmd = json!({"action": "snapshot", "interactive": true});
+    let snap = step_ok(&mut state, snap_cmd).await;
+    let editor = find_textbox_ref(&snap, "Frame Slate");
+    fill(&mut state, &editor, "Hello frame").await;
+    step_ok(&mut state, json!({"action": "frame", "selector": "#f"})).await;
+    assert_evaluate(&mut state, "e", "e.textContent", json!("Hello frame")).await;
+    assert_evaluate(&mut state, "e", "__ev[0].type", json!("insertText")).await;
+    assert_evaluate(&mut state, "e", "__ev[0].trusted", json!(true)).await;
+    step_ok(&mut state, json!({"action": "mainframe"})).await;
+    fill(&mut state, &editor, "").await;
+    step_ok(&mut state, json!({"action": "frame", "selector": "#f"})).await;
+    assert_evaluate(&mut state, "e", "e.textContent", json!("")).await;
+    assert_evaluate(&mut state, "e", "__ev.length", json!(2)).await;
+    assert_evaluate(
+        &mut state,
+        "e",
+        "__ev[1].type",
+        json!("deleteContentBackward"),
+    )
+    .await;
+    assert_evaluate(&mut state, "e", "__ev[1].trusted", json!(true)).await;
+    step_ok(&mut state, json!({"action": "mainframe"})).await;
+    step_ok(&mut state, json!({"action": "close"})).await;
+    server.abort();
+}
+
 #[tokio::test]
 #[ignore]
 async fn e2e_select_option_label_override_names() {
