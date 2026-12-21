@@ -2689,18 +2689,18 @@ impl DaemonState {
                         )
                         .await?;
                     }
-                    if offline && !target_is_worker_like(target_info) {
+                    if !conditions.is_online() && !target_is_worker_like(target_info) {
                         network::apply_network_conditions(&mgr.client, page_sid, conditions)
                             .await?;
-                        if !controls_active {
-                            mgr.client
-                                .send_command(
-                                    "Fetch.enable",
-                                    Some(json!({ "patterns": offline_patterns })),
-                                    Some(page_sid),
-                                )
-                                .await?;
-                        }
+                    }
+                    if offline && !target_is_worker_like(target_info) && !controls_active {
+                        mgr.client
+                            .send_command(
+                                "Fetch.enable",
+                                Some(json!({ "patterns": offline_patterns })),
+                                Some(page_sid),
+                            )
+                            .await?;
                     }
 
                     let mut page_url = target_info.url.clone();
@@ -2903,22 +2903,22 @@ impl DaemonState {
                         )
                         .await?;
                     }
-                    if offline && !target_is_worker_like(&te.target_info) {
+                    if !conditions.is_online() && !target_is_worker_like(&te.target_info) {
                         network::apply_network_conditions(
                             &mgr.client,
                             &attach.session_id,
                             conditions,
                         )
                         .await?;
-                        if !controls_active {
-                            mgr.client
-                                .send_command(
-                                    "Fetch.enable",
-                                    Some(json!({ "patterns": offline_patterns })),
-                                    Some(&attach.session_id),
-                                )
-                                .await?;
-                        }
+                    }
+                    if offline && !target_is_worker_like(&te.target_info) && !controls_active {
+                        mgr.client
+                            .send_command(
+                                "Fetch.enable",
+                                Some(json!({ "patterns": offline_patterns })),
+                                Some(&attach.session_id),
+                            )
+                            .await?;
                     }
 
                     let mut page_url = te.target_info.url.clone();
@@ -4610,6 +4610,7 @@ fn dispatch_cdp_action<'a>(
             "setcontent" => handle_setcontent(cmd, state).await,
             "headers" => handle_headers(cmd, state).await,
             "offline" => handle_offline(cmd, state).await,
+            "network_conditions" => handle_network_conditions(cmd, state).await,
             "console" => handle_console(cmd, state).await,
             "errors" => handle_errors(cmd, state).await,
             "session_info" => handle_session_info(state).await,
@@ -6826,17 +6827,21 @@ pub(super) async fn setup_auto_attached_session_with_offline(
                 // still loads its downloads itself, so replay both the
                 // emulation and the interception that fails them before it is
                 // resumed (#2882).
-                if offline && !target_is_worker_like(target) {
+                if !conditions.is_online() && !target_is_worker_like(target) {
                     network::apply_network_conditions(client, sid, conditions).await?;
-                    if domain_filter.is_none() && !has_proxy_creds {
-                        client
-                            .send_command(
-                                "Fetch.enable",
-                                Some(json!({ "patterns": [{ "urlPattern": "*" }] })),
-                                Some(sid),
-                            )
-                            .await?;
-                    }
+                }
+                if offline
+                    && !target_is_worker_like(target)
+                    && domain_filter.is_none()
+                    && !has_proxy_creds
+                {
+                    client
+                        .send_command(
+                            "Fetch.enable",
+                            Some(json!({ "patterns": [{ "urlPattern": "*" }] })),
+                            Some(sid),
+                        )
+                        .await?;
                 }
                 if let Some(guard) = poppy_guard.filter(|_| join_controls) {
                     guard
@@ -13283,6 +13288,46 @@ async fn handle_offline(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
         let _ = sync_fetch_interception(state, iframe_session).await;
     }
     Ok(json!({ "offline": offline }))
+}
+
+/// `set network`: throttles the session's connection so an agent can watch
+/// loading states, skeletons, and layout shifts, or clears the throttle.
+async fn handle_network_conditions(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let shape = match (
+        cmd.get("latency").and_then(Value::as_f64),
+        cmd.get("downloadThroughput").and_then(Value::as_f64),
+        cmd.get("uploadThroughput").and_then(Value::as_f64),
+    ) {
+        (Some(latency), Some(download), Some(upload)) => {
+            let valid = |value: f64| value.is_finite() && value >= 0.0;
+            if !valid(latency) || !valid(download) || !valid(upload) {
+                return Err(
+                    "Latency and throughput must be finite, non-negative numbers".to_string(),
+                );
+            }
+            Some(network::NetworkShape {
+                latency_ms: latency,
+                download_bytes_per_second: download,
+                upload_bytes_per_second: upload,
+            })
+        }
+        (None, None, None) => None,
+        _ => {
+            return Err(
+                "set network needs latency, downloadThroughput, and uploadThroughput together"
+                    .to_string(),
+            )
+        }
+    };
+    apply_network_event(state, NetworkEvent::Throttle(shape)).await?;
+    match shape {
+        Some(shape) => Ok(json!({
+            "latency": shape.latency_ms,
+            "downloadThroughput": shape.download_bytes_per_second,
+            "uploadThroughput": shape.upload_bytes_per_second,
+        })),
+        None => Ok(json!({ "cleared": true })),
+    }
 }
 
 pub(crate) async fn handle_console(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
