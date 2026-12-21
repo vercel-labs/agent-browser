@@ -26139,7 +26139,7 @@ async fn e2e_network_conditions_throttle_requests() {
         .await,
     );
     assert!(
-        fetch_ms(&mut state, "cleared").await < 500.0,
+        fetch_ms(&mut state, "cleared").await < 100.0,
         "set network off restores the fast path"
     );
 
