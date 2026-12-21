@@ -6862,6 +6862,19 @@ pub(super) async fn setup_auto_attached_session_with_offline(
             })
             .await
         }
+        // A target that needs no controls still needs the session's network
+        // conditions: a popup or iframe opened while `set network` is on would
+        // otherwise load at full speed.
+        Some(target)
+            if target_supports_network_controls(target)
+                && !target_is_worker_like(target)
+                && !conditions.is_online() =>
+        {
+            bounded_auto_attached_setup("session", sid, async {
+                network::apply_network_conditions(client, sid, conditions).await
+            })
+            .await
+        }
         _ => Ok(()),
     };
 
@@ -7612,17 +7625,25 @@ async fn auto_launch_inner(
 ) -> Result<Value, String> {
     // Only a browser agent-browser launches itself keeps its session setup
     // across a relaunch; an attached or provider browser starts without one,
-    // and a failed attach leaves the previous setup in place.
-    let saved = (!matches!(state.settings.connection(), Connection::Local)).then(|| {
-        (
+    // and a failed attach leaves the previous setup in place. The session's
+    // network state is part of that setup.
+    let attached = !matches!(state.settings.connection(), Connection::Local);
+    let saved = if attached {
+        let conditions = *state.network_conditions.read().await;
+        *state.network_conditions.write().await = NetworkConditions::Online;
+        Some((
             std::mem::take(&mut state.session_setup),
             std::mem::take(&mut state.touch_sessions),
-        )
-    });
+            conditions,
+        ))
+    } else {
+        None
+    };
     let result = launch_browser_from_settings(state, plugins, cmd, strict_state, prepared).await;
-    if let (Err(_), Some((setup, touch))) = (&result, saved) {
+    if let (Err(_), Some((setup, touch, conditions))) = (&result, saved) {
         state.session_setup = setup;
         state.touch_sessions = touch;
+        *state.network_conditions.write().await = conditions;
     }
     result
 }
@@ -9263,6 +9284,9 @@ async fn launch_bidi_session(
     state.ref_map.invalidate_all_documents();
     state.reset_input_state();
     let setup = if attach.is_some() {
+        // An attached browser starts without the session's network state,
+        // like the rest of its setup.
+        *state.network_conditions.write().await = NetworkConditions::Online;
         SessionSetup::default()
     } else {
         state.session_setup.for_owned_firefox_launch(&options)
@@ -28300,6 +28324,41 @@ pub(crate) mod tests {
         assert!(
             seen.is_empty(),
             "a held target is left paused with nothing sent to it: {seen:?}"
+        );
+    }
+
+    /// An auto-attached target with no network controls installed still gets
+    /// the session's throttle before it resumes, so a popup or iframe opened
+    /// while `set network` is on does not load at full speed.
+    #[tokio::test]
+    async fn an_auto_attached_target_gets_the_throttle_without_controls() {
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let target = setup_test_target("T-POPUP", "page");
+        let shape = network::NetworkShape {
+            latency_ms: 300.0,
+            download_bytes_per_second: 62_500.0,
+            upload_bytes_per_second: 31_250.0,
+        };
+
+        let outcome = setup_auto_attached_session_with_offline(
+            &client,
+            "S-POPUP",
+            Some(&target),
+            false,
+            None,
+            false,
+            None,
+            NetworkConditions::Throttled(shape),
+        )
+        .await;
+
+        assert_eq!(outcome, AutoAttachedSetup::Resumed);
+        assert!(
+            sent(&seen, "Network.emulateNetworkConditions")
+                .iter()
+                .any(|(session, params)| session == "S-POPUP" && params["latency"] == 300.0),
+            "the attached popup gets the conditions before it resumes"
         );
     }
 
