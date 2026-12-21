@@ -81,6 +81,7 @@ const TOOL_SET_VIEWPORT: &str = "agent_browser_set_viewport";
 const TOOL_SET_DEVICE: &str = "agent_browser_set_device";
 const TOOL_SET_GEO: &str = "agent_browser_set_geo";
 const TOOL_SET_OFFLINE: &str = "agent_browser_set_offline";
+const TOOL_SET_NETWORK: &str = "agent_browser_set_network";
 const TOOL_SET_HEADERS: &str = "agent_browser_set_headers";
 const TOOL_SET_CREDENTIALS: &str = "agent_browser_set_credentials";
 const TOOL_SET_MEDIA: &str = "agent_browser_set_media";
@@ -394,6 +395,7 @@ const NETWORK_PROFILE_TOOLS: &[&str] = &[
     TOOL_SET_HEADERS,
     TOOL_SET_CREDENTIALS,
     TOOL_SET_OFFLINE,
+    TOOL_SET_NETWORK,
     TOOL_NETWORK_ROUTE,
     TOOL_NETWORK_UNROUTE,
     TOOL_NETWORK_REQUESTS,
@@ -1338,6 +1340,18 @@ fn parity_tools() -> Vec<Value> {
             "Toggle offline mode.",
             json!({ "enabled": { "type": "boolean" } }),
             &["enabled"],
+        ),
+        tool(
+            TOOL_SET_NETWORK,
+            "Set network throttling",
+            "Throttle the connection so loading states can be watched, or clear it. Use preset slow-3g, slow-4g, fast-4g, or off, or give latency in milliseconds with downloadKbps and uploadKbps. Kept across navigations and new tabs.",
+            json!({
+                "preset": { "type": "string", "enum": ["slow-3g", "slow-4g", "fast-4g", "off"] },
+                "latency": number_schema(),
+                "downloadKbps": number_schema(),
+                "uploadKbps": number_schema()
+            }),
+            &[],
         ),
         tool(
             TOOL_SET_HEADERS,
@@ -2650,6 +2664,7 @@ fn call_tool(params: Option<&Value>, config: &McpConfig) -> Result<Value, Protoc
         TOOL_SET_DEVICE => call_one_string(arguments, "set device", "device"),
         TOOL_SET_GEO => call_set_geo(arguments),
         TOOL_SET_OFFLINE => call_set_bool(arguments, "offline", "enabled"),
+        TOOL_SET_NETWORK => call_set_network(arguments),
         TOOL_SET_HEADERS => call_set_headers(arguments),
         TOOL_SET_CREDENTIALS => call_set_credentials(arguments),
         TOOL_SET_MEDIA => call_set_media(arguments),
@@ -4176,6 +4191,42 @@ fn call_set_bool(arguments: &Value, setting: &str, key: &str) -> Result<Value, P
         ],
         None,
     )
+}
+
+fn call_set_network(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, set_network_args(arguments)?, None)
+}
+
+fn set_network_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
+    if let Some(preset) = optional_string(arguments, "preset")? {
+        match preset.as_str() {
+            "slow-3g" | "slow-4g" | "fast-4g" | "off" => {}
+            _ => {
+                return Err(ProtocolError::invalid_params(
+                    "preset must be slow-3g, slow-4g, fast-4g, or off",
+                ));
+            }
+        }
+        return Ok(vec!["set".to_string(), "network".to_string(), preset]);
+    }
+    let present = |key: &str| arguments.get(key).is_some_and(|value| !value.is_null());
+    if !present("latency") && !present("downloadKbps") && !present("uploadKbps") {
+        return Ok(vec![
+            "set".to_string(),
+            "network".to_string(),
+            "off".to_string(),
+        ]);
+    }
+    let latency = required_number_string(arguments, "latency")?;
+    let download = required_number_string(arguments, "downloadKbps")?;
+    let upload = required_number_string(arguments, "uploadKbps")?;
+    Ok(vec![
+        "set".to_string(),
+        "network".to_string(),
+        latency,
+        download,
+        upload,
+    ])
 }
 
 fn call_set_headers(arguments: &Value) -> Result<Value, ProtocolError> {

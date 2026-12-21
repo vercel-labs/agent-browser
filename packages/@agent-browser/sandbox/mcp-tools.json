@@ -3733,6 +3733,45 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
+      "description": "Throttle the connection so loading states can be watched, or clear it. Use preset slow-3g, slow-4g, fast-4g, or off, or give latency in milliseconds with downloadKbps and uploadKbps. Kept across navigations and new tabs.",
+      "inputSchema": {
+        "properties": {
+          "downloadKbps": {
+            "type": "number"
+          },
+          "latency": {
+            "type": "number"
+          },
+          "preset": {
+            "enum": [
+              "slow-3g",
+              "slow-4g",
+              "fast-4g",
+              "off"
+            ],
+            "type": "string"
+          },
+          "session": {
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "type": "string"
+          },
+          "uploadKbps": {
+            "type": "number"
+          }
+        },
+        "type": "object"
+      },
+      "name": "agent_browser_set_network",
+      "profiles": [
+        "network"
+      ],
+      "title": "Set network throttling"
+    },
+    {
+      "annotations": {
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
       "description": "Toggle offline mode.",
       "inputSchema": {
         "properties": {
