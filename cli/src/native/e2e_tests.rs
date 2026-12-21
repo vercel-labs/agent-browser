@@ -10062,6 +10062,69 @@ navigator.serviceWorker.register('/sw.js').then(async reg => {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_reinstalling_the_domain_filter_preserves_same_origin_workers() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0; 4096];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let (content_type, body) = if buf[..n].starts_with(b"GET /worker.js ") {
+                ("application/javascript", "postMessage('started')")
+            } else {
+                ("text/html", "<!doctype html><title>Worker test</title>")
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n\
+                 Content-Security-Policy: script-src 'self'; worker-src blob:\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+
+    let mut state = DaemonState::new();
+    let filter = super::network::DomainFilter::new("127.0.0.1");
+    *state.domain_filter.write().await = Some(filter.clone());
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    let browser = state.browser.as_ref().unwrap();
+    let session_id = browser.active_session_id().unwrap();
+    super::network::install_domain_filter_script(
+        &browser.client,
+        session_id,
+        &filter.allowed_domains,
+        false,
+    )
+    .await
+    .unwrap();
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": format!("http://127.0.0.1:{port}/") }),
+            &mut state,
+        )
+        .await,
+    );
+    let result = execute_command(
+        &json!({ "id": "3", "action": "evaluate", "script": "new Promise(resolve => { const worker = new Worker('/worker.js'); worker.onmessage = event => resolve(event.data); worker.onerror = event => resolve(event.message || 'worker error'); })" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&execute_command(&json!({ "id": "4", "action": "close" }), &mut state).await);
+    server.abort();
+    assert_success(&result);
+    assert_eq!(get_data(&result)["result"], "started");
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_domain_filter_blocks_worker_websocket_requests() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
