@@ -333,6 +333,23 @@ impl FormControl for CdpControl<'_> {
         self.record_press(outcome)
     }
 
+    async fn delete_selection(&mut self) -> Result<(), CallError> {
+        let opt = PressOptions {
+            target_macos: false,
+            auto_dialog: self.auto_dialog,
+        };
+        let sess = (self.page_session, Some(self.session.as_str()));
+        let tgt = self.target_id.clone();
+        let outcome = press_key_in_sessions(self.client, sess, "Backspace", 0, 0, tgt, opt)
+            .await
+            .map_err(cdp_error)?;
+        if outcome.dialog_opened {
+            self.pending_releases = outcome.pending_releases;
+            return Err(CallError::Dialog);
+        }
+        Ok(())
+    }
+
     async fn type_text(&mut self, text: &str, delay_ms: Option<u64>) -> Result<(), CallError> {
         let sessions = (self.page_session, Some(self.session.as_str()));
         let opt = PressOptions {
