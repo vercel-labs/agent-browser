@@ -6862,6 +6862,19 @@ pub(super) async fn setup_auto_attached_session_with_offline(
             })
             .await
         }
+        // A target that needs no controls still needs the session's network
+        // conditions: a popup or iframe opened while `set network` is on would
+        // otherwise load at full speed.
+        Some(target)
+            if target_supports_network_controls(target)
+                && !target_is_worker_like(target)
+                && !conditions.is_online() =>
+        {
+            bounded_auto_attached_setup("session", sid, async {
+                network::apply_network_conditions(client, sid, conditions).await
+            })
+            .await
+        }
         _ => Ok(()),
     };
 
