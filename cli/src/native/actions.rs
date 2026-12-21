@@ -27169,18 +27169,37 @@ pub(crate) mod tests {
             while let Some(Ok(Message::Text(text))) = ws.next().await {
                 let request: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
                 recorded.lock().unwrap().push(request.clone());
-                let trigger = format!(
-                    "{}:{}",
-                    request["params"]["type"].as_str().unwrap_or(""),
-                    request["params"]["key"].as_str().unwrap_or(""),
-                );
+                let trigger = if request["method"] == "Input.insertText" {
+                    format!(
+                        "insertText:{}",
+                        request["params"]["text"].as_str().unwrap_or("")
+                    )
+                } else {
+                    format!(
+                        "{}:{}",
+                        request["params"]["type"].as_str().unwrap_or(""),
+                        request["params"]["key"].as_str().unwrap_or(""),
+                    )
+                };
                 let matched = triggers.front().and_then(|next| {
                     let (sess, key) = next.split_once('@').unwrap_or(("S-PAGE", next));
-                    (request["method"] == "Input.dispatchKeyEvent" && key == trigger)
-                        .then_some(sess)
+                    let (after, key) = key
+                        .strip_prefix("after:")
+                        .map_or((false, key), |k| (true, k));
+                    let valid = matches!(
+                        request["method"].as_str(),
+                        Some("Input.dispatchKeyEvent" | "Input.insertText")
+                    );
+                    (valid && key == trigger).then_some((sess, after))
                 });
-                if let Some(dialog_session) = matched {
+                if let Some((dialog_session, after)) = matched {
                     triggers.pop_front();
+                    if after {
+                        let reply = json!({ "id": request["id"], "result": {} });
+                        if ws.send(Message::Text(reply.to_string())).await.is_err() {
+                            return;
+                        }
+                    }
                     let event = json!({
                         "method": "Page.javascriptDialogOpening",
                         "params": { "type": "confirm", "message": "sure?", "url": "" },
@@ -27189,7 +27208,6 @@ pub(crate) mod tests {
                     if ws.send(Message::Text(event.to_string())).await.is_err() {
                         return;
                     }
-                    // The blocked event never gets an ack.
                     continue;
                 }
                 let reply = json!({ "id": request["id"], "result": {} });
@@ -27346,6 +27364,29 @@ pub(crate) mod tests {
             interaction::KeyRecovery::Interrupted(Some("S-FRAME".to_string()))
         );
         assert!(pending.releases.is_empty());
+
+        let (url, seen) = press_server(vec!["S-FRAME@after:insertText:a"]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            interaction::type_text_in_sessions(
+                &client,
+                ("S-PAGE", Some("S-FRAME")),
+                "a\n",
+                Some(30),
+                Some("T-PAGE".to_string()),
+                interaction::PressOptions {
+                    target_macos: false,
+                    auto_dialog: true,
+                },
+            ),
+        )
+        .await
+        .expect("dialog during delay must be seen before Enter")
+        .unwrap();
+        assert!(outcome.dialog_opened);
+        assert!(outcome.pending_releases.is_none());
+        assert_eq!(sent_methods(&seen), ["Input.insertText"]);
     }
 
     #[tokio::test]

@@ -488,7 +488,16 @@ pub(crate) async fn type_text_in_sessions(
     for ch in text.chars() {
         let outcome = if matches!(ch, '\n' | '\r' | '\t') {
             let (key, _, _) = char_to_key_info(ch);
-            press_key_in_sessions(client, sessions, &key, 0, 0, target_id.clone(), options).await?
+            let steps = press_steps(&key, 0, 0, options);
+            press_steps_with_events(
+                client,
+                &mut events,
+                sessions,
+                &steps,
+                target_id.clone(),
+                options,
+            )
+            .await?
         } else {
             let ch_str = ch.to_string();
             insert_text_or_dialog(client, &mut events, sessions, &ch_str, options.auto_dialog)
@@ -739,20 +748,26 @@ pub(crate) async fn press_key_in_sessions(
     let steps = press_steps(key, chord_modifiers, held_modifiers, options);
     // One subscription for the whole press so no phase can miss a dialog.
     let mut events = client.subscribe();
+    press_steps_with_events(client, &mut events, sessions, &steps, target_id, options).await
+}
+
+async fn press_steps_with_events(
+    client: &CdpClient,
+    events: &mut broadcast::Receiver<CdpEvent>,
+    sessions: (&str, Option<&str>),
+    steps: &[PressStep],
+    target_id: Option<String>,
+    options: PressOptions,
+) -> Result<PressOutcome, String> {
     // Releases this press still owes, newest first. Only keys whose keyDown was
     // actually sent land here, and an acknowledged keyUp leaves at once, so a
     // dialog never queues a release for a key that never went down.
     let mut owed: Vec<DispatchKeyEventParams> = Vec::new();
 
-    for step in &steps {
-        let dispatched = dispatch_key_or_dialog(
-            client,
-            &mut events,
-            sessions,
-            &step.params,
-            options.auto_dialog,
-        )
-        .await;
+    for step in steps {
+        let dispatched =
+            dispatch_key_or_dialog(client, events, sessions, &step.params, options.auto_dialog)
+                .await;
         match dispatched {
             KeyDispatch::Acked => track_release(&mut owed, step, true),
             KeyDispatch::Interrupted(dialog) => {
