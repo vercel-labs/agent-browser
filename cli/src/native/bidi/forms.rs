@@ -23,7 +23,8 @@ use crate::native::forms::{self, CallError, FormControl};
 use crate::native::pointer::MouseButton;
 
 /// Inserts or replaces literal text in the target or active editable element inside the BiDi sandbox.
-pub(super) const LITERAL_EDIT_JS: &str = r#"function(text, replace, useActive) {
+pub(super) const LITERAL_EDIT_JS: &str = concat!(
+    r#"function(text, replace, useActive) {
     let el = useActive ? ((this && this.ownerDocument) || document).activeElement : this;
     while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
     if (!el || !el.isConnected || el.matches(':disabled') || el.readOnly) return 'unsupported';
@@ -47,14 +48,9 @@ pub(super) const LITERAL_EDIT_JS: &str = r#"function(text, replace, useActive) {
         return canceled ? 'canceled' : inserted ? 'ok' : null;
     };
     if (!replace && text === '') return 'ok';
-    if (editable) {
-        if (replace) {
-            const range = doc.createRange();
-            range.selectNodeContents(el);
-            const selection = doc.getSelection();
-            selection.removeAllRanges();
-            selection.addRange(range);
-        }
+    if (editable) {"#,
+    forms::select_editor_contents_js!(),
+    r#"        if (replace && !selectEditorContents(el)) return 'unsupported';
         return nativeEdit() || 'unsupported';
     }
     let start;
@@ -79,7 +75,8 @@ pub(super) const LITERAL_EDIT_JS: &str = r#"function(text, replace, useActive) {
     }
     el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType, data: text }));
     return 'ok';
-}"#;
+}"#
+);
 
 const SAME_DOCUMENT_JS: &str = "function() { return this.ownerDocument === document; }";
 
@@ -354,6 +351,22 @@ impl FormControl for FirefoxControl<'_> {
         let target = self.target.clone();
         let ff = self.session()?;
         if literal_edit_in_context(ff, &target.context, Some(&target), text, true)
+            .await
+            .map_err(resolve_error)?
+        {
+            return Err(CallError::Dialog);
+        }
+        Ok(())
+    }
+
+    fn owns_editor_replace(&self) -> bool {
+        true
+    }
+
+    async fn delete_selection(&mut self) -> Result<(), CallError> {
+        let target = self.target.clone();
+        let ff = self.session()?;
+        if perform_actions(ff, &target.context, key_chord_actions("Backspace"))
             .await
             .map_err(resolve_error)?
         {

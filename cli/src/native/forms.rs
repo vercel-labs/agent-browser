@@ -50,12 +50,54 @@ macro_rules! editor_js {
     };
 }
 
-const EDITOR_JS: &str = editor_js!();
+/// Checks whether focus sits on `el` or an editable light-DOM descendant.
+macro_rules! owns_focus_js {
+    () => {
+        r#"
+        const ownsFocus = (el) => {
+            const doc = el.ownerDocument, root = el.getRootNode && el.getRootNode();
+            let active = root && 'activeElement' in root ? root.activeElement : doc.activeElement;
+            while (active && active.shadowRoot && active.shadowRoot.activeElement) active = active.shadowRoot.activeElement;
+            if (!active || (root && active.getRootNode && active.getRootNode() !== root)) return false;
+            return active === el || (el.contains(active) && active.isContentEditable && !/^(input|textarea|select|option|optgroup|button)$/.test(active.localName || ''));
+        };
+"#
+    };
+}
+
+pub(crate) use owns_focus_js;
+
+/// Selects all contents of an editor when focused, preferring its shadow root's selection.
+macro_rules! select_editor_contents_js {
+    () => {
+        concat!(
+            $crate::native::forms::owns_focus_js!(),
+            r#"
+        const selectEditorContents = (el) => {
+            const doc = el.ownerDocument, root = el.getRootNode && el.getRootNode();
+            const sel = (root && typeof root.getSelection === 'function' && root.getSelection())
+                || (doc.defaultView && doc.defaultView.getSelection()) || doc.getSelection();
+            if (!ownsFocus(el) || !sel) return false;
+            const range = doc.createRange();
+            range.selectNodeContents(el);
+            sel.removeAllRanges();
+            sel.addRange(range);
+            const r = ownsFocus(el) && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+            const inEl = (n) => n === el || el.contains(n);
+            return !!r && inEl(r.startContainer) && inEl(r.endContainer);
+        };
+"#
+        )
+    };
+}
+
+pub(crate) use select_editor_contents_js;
 
 /// A label stands for its control, and a part of a date or time input (what a
 /// snapshot ref points at) stands for the input.
 const RETARGET_JS: &str = concat!(
     editor_js!(),
+    owns_focus_js!(),
     r#"
         const host = this.getRootNode && this.getRootNode().host;
         const el = this.localName === 'label' && this.control && !isEditor(this) ? this.control
@@ -166,6 +208,11 @@ const PROBE_JS: &str = r#"function() {
             password: type === 'password',
             maxLength: (tag === 'textarea' || (tag === 'input' && ['text', 'search', 'url', 'tel', 'email', 'password'].includes(type))) && typeof el.maxLength === 'number' ? el.maxLength : -1,
             contentEditable: isEditor(el),
+            focused: ownsFocus(el),
+            editorEmpty: isEditor(el)
+                ? (el.textContent || '').replace(/\uFEFF/g, '') === ''
+                    && !el.querySelector('img, video, audio, canvas, svg, iframe, hr, table, input, textarea, select, button, [contenteditable="false"]')
+                : null,
             value,
             selected,
             disabled: el.matches(':disabled'),
@@ -234,6 +281,8 @@ struct FormProbe {
     password: bool,
     max_length: i64,
     content_editable: bool,
+    focused: bool,
+    editor_empty: Option<bool>,
     value: Option<String>,
     /// Characters of the value that the next insert replaces.
     selected: i64,
@@ -322,6 +371,13 @@ pub(crate) trait FormControl {
     /// Inserts `text` into the focused element that was just emptied, as one
     /// edit.
     async fn insert_text(&mut self, text: &str) -> Result<(), CallError>;
+    /// Whether `insert_text` selects and replaces editor contents atomically on its own.
+    fn owns_editor_replace(&self) -> bool {
+        false
+    }
+    /// Deletes the active selection with a Backspace key press so editors
+    /// receive a trusted `deleteContentBackward` input event.
+    async fn delete_selection(&mut self) -> Result<(), CallError>;
     /// Types `text` key by key at the focused element.
     async fn type_text(&mut self, text: &str, delay_ms: Option<u64>) -> Result<(), CallError>;
     /// Presses the bound element with the pointer and returns where, refusing
@@ -511,35 +567,55 @@ async fn focus_target(
     Ok(())
 }
 
-/// Empties the control so the next insert replaces its content: an input is
-/// cleared, an editable region has its content selected and deleted. A field
-/// that turned readonly on focus is refused with its value kept.
-async fn clear_control(control: &mut impl FormControl, verb: &str) -> Result<(), CallError> {
-    let js = r#"function() {
-        /*EDITOR*/
+/// Result of preparing a focused target before text is applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreparedTarget {
+    EditorSelected,
+    EditorUnselected,
+    ControlCleared,
+    Unprepared,
+}
+
+/// Prepares the control for replacement: an input is cleared, an editable
+/// region has its content selected, and a field that turned readonly on focus
+/// is refused with its value kept.
+async fn prepare_control(
+    control: &mut impl FormControl,
+    verb: &str,
+    select_editor: bool,
+) -> Result<PreparedTarget, CallError> {
+    let js = concat!(
+        "function(selectEditor) {",
+        editor_js!(),
+        select_editor_contents_js!(),
+        r#"
         if (!isEditor(this) && this.readOnly) {
             return { refuse: 'read_only', tag: this.localName, type: this.localName === 'input' ? this.type : '' };
         }
         if (isEditor(this)) {
-            const doc = this.ownerDocument;
-            const range = doc.createRange();
-            range.selectNodeContents(this);
-            const selection = doc.defaultView.getSelection();
-            selection.removeAllRanges();
-            selection.addRange(range);
-            doc.execCommand('delete');
-            return;
+            return { kind: 'editor', selected: selectEditor ? selectEditorContents(this) : ownsFocus(this) };
         }
         this.select && this.select();
         this.value = '';
         this.dispatchEvent(new Event('input', { bubbles: true }));
+        return { kind: 'control' };
     }"#
-    .replace("/*EDITOR*/", EDITOR_JS);
-    let Some(value) = inspect(control, &js, Vec::new()).await? else {
-        return Ok(());
+    );
+    let Some(value) = inspect(control, js, vec![json!(select_editor)]).await? else {
+        return Ok(PreparedTarget::Unprepared);
     };
     if value.get("refuse").and_then(Value::as_str) != Some("read_only") {
-        return Ok(());
+        return Ok(
+            match (
+                value.get("kind").and_then(Value::as_str),
+                value.get("selected").and_then(Value::as_bool),
+            ) {
+                (Some("editor"), Some(true)) => PreparedTarget::EditorSelected,
+                (Some("editor"), _) => PreparedTarget::EditorUnselected,
+                (Some("control"), _) => PreparedTarget::ControlCleared,
+                _ => PreparedTarget::Unprepared,
+            },
+        );
     }
     let field = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or("");
     let (code, reason) = refusal("read_only", verb);
@@ -753,8 +829,9 @@ async fn bind_control(control: &mut impl FormControl) -> Result<(), CallError> {
 }
 
 /// Replaces the control's value with `value`: a date, time, color or range
-/// input is set directly, anything else is focused, emptied and given the
-/// text as one insert.
+/// input is set directly, an editable region is selected and replaced in one
+/// insert (or Backspace when empty), anything else is focused, emptied and
+/// given the text as one insert.
 pub(crate) async fn fill(
     control: &mut impl FormControl,
     value: &str,
@@ -811,7 +888,8 @@ enum TextEntryPhase {
     ProbeBefore,
     SetValueInput,
     Focus(FormProbe),
-    Clear(FormProbe),
+    Prepare(FormProbe),
+    DeleteSelection { before: FormProbe, then_type: bool },
     ReadSelection(FormProbe),
     Apply(FormProbe),
     VerifyValueInput(String),
@@ -854,17 +932,56 @@ impl TextEntryPhase {
 
     fn after_focus(mode: TextEntryMode, before: FormProbe) -> Self {
         if mode.clears_existing() {
-            Self::Clear(before)
+            Self::Prepare(before)
         } else {
             Self::ReadSelection(before)
         }
     }
 
-    fn after_clear(mode: TextEntryMode, before: FormProbe) -> Self {
-        match mode {
+    fn after_prepare(
+        mode: TextEntryMode,
+        text: &str,
+        target: &str,
+        before: FormProbe,
+        prepared: PreparedTarget,
+    ) -> Result<Self, CallError> {
+        let failed = prepared == PreparedTarget::EditorUnselected
+            || (prepared == PreparedTarget::Unprepared && before.content_editable);
+        if failed {
+            let msg = format!("Element {target} could not be prepared for replacement");
+            return Err(CallError::Failed(form_error("not_editable", msg)));
+        }
+        let leading_key =
+            matches!(mode, TextEntryMode::Type { .. }) && text.starts_with(['\t', '\n', '\r']);
+        if prepared == PreparedTarget::EditorSelected && (text.is_empty() || leading_key) {
+            return Ok(Self::DeleteSelection {
+                before,
+                then_type: !text.is_empty(),
+            });
+        }
+        Ok(match mode {
             TextEntryMode::Fill => Self::Apply(before),
             TextEntryMode::Type { .. } => Self::ReadSelection(before),
+        })
+    }
+
+    fn after_delete_check(
+        before: FormProbe,
+        read: AfterRead<FormProbe>,
+    ) -> ControlFlow<FormOutcome, Self> {
+        let AfterRead::Value(after) = read else {
+            return ControlFlow::Break(FormOutcome::warn(unverified_warning(&read)));
+        };
+        if !after.content_editable || !after.focused || after.editor_empty != Some(true) {
+            let warning = fill_warning(&after, "").unwrap_or_else(|| {
+                "could not verify the editor was cleared and focused; typing stopped".into()
+            });
+            return ControlFlow::Break(FormOutcome::warn(Some(warning)));
         }
+        ControlFlow::Continue(Self::Apply(FormProbe {
+            selected: after.selected,
+            ..before
+        }))
     }
 }
 
@@ -912,9 +1029,26 @@ async fn run_text_entry(
                 focus_target(control, verb, check.is_some()).await?;
                 TextEntryPhase::after_focus(mode, before)
             }
-            TextEntryPhase::Clear(before) => {
-                clear_control(control, verb).await?;
-                TextEntryPhase::after_clear(mode, before)
+            TextEntryPhase::Prepare(before) => {
+                let select_editor = !(matches!(mode, TextEntryMode::Fill)
+                    && !text.is_empty()
+                    && control.owns_editor_replace());
+                let prepared = prepare_control(control, verb, select_editor).await?;
+                TextEntryPhase::after_prepare(mode, text, control.target(), before, prepared)?
+            }
+            TextEntryPhase::DeleteSelection { before, then_type } => {
+                control.delete_selection().await?;
+                if !then_type {
+                    TextEntryPhase::Verify(before)
+                } else {
+                    match TextEntryPhase::after_delete_check(
+                        before,
+                        read_after(probe(control)).await?,
+                    ) {
+                        ControlFlow::Continue(next) => next,
+                        ControlFlow::Break(outcome) => return Ok(outcome),
+                    }
+                }
             }
             TextEntryPhase::ReadSelection(before) => {
                 let selected = probe_before(control).await?.selected;
@@ -935,17 +1069,27 @@ async fn run_text_entry(
                 }));
             }
             TextEntryPhase::Verify(before) => {
-                return Ok(verify_outcome(
-                    read_after(probe(control)).await?,
-                    |after| match mode {
+                return Ok(verify_outcome(read_after(probe(control)).await?, |after| {
+                    if before.content_editable
+                        && text.is_empty()
+                        && (!after.content_editable || after.editor_empty == Some(false))
+                    {
+                        return fill_warning(after, "").or_else(|| {
+                            Some(format!(
+                                "{} still holds content after clearing",
+                                after.describe()
+                            ))
+                        });
+                    }
+                    match mode {
                         TextEntryMode::Fill => {
                             truncation_warning(&before, text).or_else(|| fill_warning(after, text))
                         }
                         TextEntryMode::Type { clear, .. } => {
                             type_read_warning(&before, after, text, clear)
                         }
-                    },
-                ));
+                    }
+                }));
             }
         };
     }
@@ -959,6 +1103,9 @@ fn type_read_warning(
     text: &str,
     clear: bool,
 ) -> Option<String> {
+    if clear && text.is_empty() {
+        return fill_warning(after, "");
+    }
     let plain = !text.is_empty() && !text.contains(['\n', '\r', '\t']);
     if !plain || after.password {
         return None;
@@ -1894,6 +2041,10 @@ mod tests {
         }
 
         async fn insert_text(&mut self, _text: &str) -> Result<(), CallError> {
+            Ok(())
+        }
+
+        async fn delete_selection(&mut self) -> Result<(), CallError> {
             Ok(())
         }
 
