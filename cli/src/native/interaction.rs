@@ -398,8 +398,11 @@ impl FormControl for CdpControl<'_> {
 /// JS that reports whether the focused element takes text typed into it.
 /// `Input.insertText` only writes into a text control or editable host, so a
 /// `<canvas>`, a button, or the body has to be typed at with key events.
+/// `document.activeElement` reports the host of a focused shadow tree, so the
+/// walk follows each open shadow root down to the element that holds the focus.
 const FOCUS_TAKES_TEXT_JS: &str = "(function () { \
     var el = document.activeElement; \
+    while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement; \
     if (!el) return false; \
     if (el.isContentEditable) return true; \
     var tag = el.tagName; \
@@ -440,7 +443,9 @@ async fn focus_takes_text(client: &CdpClient, session_id: &str) -> bool {
 /// `keypress` and the text it would have received from a keyboard.
 fn typed_char_key_events(ch: char) -> (DispatchKeyEventParams, DispatchKeyEventParams) {
     let (key, code, key_code) = char_to_key_info(ch);
-    let text = key_text(&key);
+    // `key_text` only recognizes a one-byte key name, so a character outside
+    // ASCII has to carry itself as the text.
+    let text = key_text(&key).or_else(|| (!ch.is_control()).then(|| ch.to_string()));
     let down = DispatchKeyEventParams {
         event_type: "keyDown".to_string(),
         key: Some(key.clone()),
@@ -1861,6 +1866,10 @@ mod tests {
             ('7', "7", "Digit7", 55),
             (' ', " ", "Space", 32),
             ('.', ".", "Period", 190),
+            // Outside ASCII the key name is multi-byte, so the character has to
+            // carry itself as the text.
+            ('é', "é", "", 0),
+            ('中', "中", "", 0),
         ] {
             let (down, up) = typed_char_key_events(ch);
             assert_eq!(down.event_type, "keyDown");
@@ -1876,6 +1885,15 @@ mod tests {
             assert_eq!(up.unmodified_text, None);
             assert_eq!(up.windows_virtual_key_code, Some(vk));
         }
+    }
+
+    /// A focus inside an open shadow root reports its host on
+    /// `document.activeElement`, so the probe has to walk down to the element
+    /// that holds the focus; otherwise a text input there looks non-editable
+    /// and typing sends it key events instead of text.
+    #[test]
+    fn focus_probe_walks_into_shadow_roots() {
+        assert!(FOCUS_TAKES_TEXT_JS.contains("el.shadowRoot.activeElement"));
     }
 
     /// Verify that `char_to_key_info` returns the correct (key, code,
