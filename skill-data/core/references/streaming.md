@@ -13,6 +13,8 @@ Stream a session's viewport over WebSocket and drive it with remote input. This 
 - [Frame rate and staleness](#frame-rate-and-staleness)
 - [Limitations](#limitations)
 
+In the dashboard on a touch screen, drag the live viewport to scroll. To type, tap a remote field, enter text below the canvas, and tap **Send**.
+
 ## Enabling the stream
 
 Streaming is always available; the server binds an OS-assigned localhost port unless told otherwise.

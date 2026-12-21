@@ -11,7 +11,9 @@ import {
   mapCanvasPointToViewport,
   recordRightMouseEvent,
   shouldSynthesizeContextMenuRightClick,
+  touchMouseEvents,
   type DrawnFrame,
+  type TouchGesture,
 } from "@/lib/viewport-pointer";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
@@ -138,6 +140,7 @@ export function Viewport() {
   const activeTabId = tabs.find((t) => t.active)?.tabId ?? "";
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const touchRef = useRef<TouchGesture | null>(null);
   const rightClickGuardRef = useRef(createRightClickGuardState());
   const drawnFrameRef = useRef<DrawnFrame | null>(null);
   const decodeSeqRef = useRef(0);
@@ -355,6 +358,7 @@ export function Viewport() {
   }
   useEffect(() => {
     inputQueueRef.current?.reset();
+    touchRef.current = null;
   }, [sessionName, streamPort, activeTabId, ws]);
   const enqueueInput = useCallback((msg: Record<string, unknown>) => {
     inputQueueRef.current?.enqueue(msg);
@@ -394,6 +398,36 @@ export function Viewport() {
     },
     [toViewport, enqueueInput],
   );
+
+  const handleTouchPointer = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.pointerType !== "touch" || !e.isPrimary) return;
+    if (e.type === "pointercancel" || e.type === "lostpointercapture") {
+      if (touchRef.current?.pointerId === e.pointerId) touchRef.current = null;
+      return;
+    }
+
+    const pos = toViewport(e);
+    if (!pos) return;
+    const client = { x: e.clientX, y: e.clientY };
+    if (e.type === "pointerdown") {
+      // Suppress compatibility mouse events: a tap is forwarded once on release.
+      e.preventDefault();
+      e.currentTarget.setPointerCapture(e.pointerId);
+      touchRef.current = { pointerId: e.pointerId, start: client, previous: pos, scrolling: false };
+      return;
+    }
+
+    const touch = touchRef.current;
+    if (!touch || touch.pointerId !== e.pointerId) return;
+    const released = e.type === "pointerup";
+    for (const mouse of touchMouseEvents(touch, client, pos, released)) {
+      enqueueInput({ type: "input_mouse", ...mouse, modifiers: cdpModifiers(e) });
+    }
+    if (released) {
+      if (!touch.scrolling) e.currentTarget.focus();
+      touchRef.current = null;
+    }
+  };
 
   const handleContextMenu = useCallback(
     (e: React.MouseEvent) => {
@@ -648,7 +682,12 @@ export function Viewport() {
           <canvas
             ref={canvasRef}
             tabIndex={0}
-            className="max-h-full max-w-full object-contain outline-none"
+            className="max-h-full max-w-full touch-none object-contain outline-none"
+            onPointerDown={handleTouchPointer}
+            onPointerMove={handleTouchPointer}
+            onPointerUp={handleTouchPointer}
+            onPointerCancel={handleTouchPointer}
+            onLostPointerCapture={handleTouchPointer}
             onMouseMove={(e) => handleMouseEvent(e, "mouseMoved")}
             onMouseDown={(e) => {
               canvasRef.current?.focus();
@@ -669,8 +708,31 @@ export function Viewport() {
         )}
       </div>
 
+      {frame && (
+        <form
+          key={JSON.stringify([sessionName, streamPort, activeTabId])}
+          className="hidden shrink-0 gap-2 px-2 py-1 pointer-coarse:flex"
+          onSubmit={(e) => {
+            e.preventDefault();
+            const form = e.currentTarget;
+            const text = new FormData(form).get("text");
+            if (typeof text !== "string" || !text) return;
+            enqueueInput({ type: "input_insert_text", text });
+            form.reset();
+          }}
+        >
+          <input
+            name="text"
+            aria-label="Text for the focused remote field"
+            placeholder="Type into focused field"
+            autoComplete="off"
+            className="min-w-0 flex-1 rounded border border-input bg-transparent px-2 text-base"
+          />
+          <Button type="submit" variant="outline" size="sm">Send</Button>
+        </form>
+      )}
       <Separator />
-      <div className="flex shrink-0 items-center gap-2 px-3 py-2">
+      <div className="flex shrink-0 flex-wrap items-center gap-2 px-3 py-2">
         <div
           className={cn(
             "size-2 rounded-full",
@@ -685,11 +747,11 @@ export function Viewport() {
             : "Disconnected"}
         </span>
         {browserConnected && (
-          <span className="text-xs text-muted-foreground/60 font-mono">
+          <span className="min-w-0 truncate font-mono text-xs text-muted-foreground/60" title={getSessionStreamUrl(streamPort)}>
             {getSessionStreamUrl(streamPort)}
           </span>
         )}
-        <div className="ml-auto flex items-center gap-2">
+        <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2">
           {browserConnected && (
             <>
               <DropdownMenu>
