@@ -11925,6 +11925,7 @@ async fn handle_fill(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
 
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
+    let target_id = mgr.active_target_id().ok().map(str::to_string);
 
     let mut control = interaction::CdpControl::resolve(
         &mgr.client,
@@ -11934,7 +11935,9 @@ async fn handle_fill(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         &state.iframe_sessions,
     )
     .await?;
+    control = control.with_dialog_context(target_id, state.auto_dialog);
     let outcome = Box::pin(forms::fill(&mut control, value)).await?;
+    state.owe_key_releases(control.take_pending_releases());
     Ok(form_response(state, json!({ "filled": selector }), outcome))
 }
 
@@ -11967,6 +11970,7 @@ async fn handle_type(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         .ok_or("Missing 'text' parameter")?;
     let clear = cmd.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
     let delay = cmd.get("delay").and_then(|v| v.as_u64());
+    let target_id = mgr.active_target_id().ok().map(str::to_string);
 
     let mut control = interaction::CdpControl::resolve(
         &mgr.client,
@@ -11976,8 +11980,19 @@ async fn handle_type(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         &state.iframe_sessions,
     )
     .await?;
+    control = control.with_dialog_context(target_id, state.auto_dialog);
     let outcome = Box::pin(forms::type_text(&mut control, text, clear, delay)).await?;
+    state.owe_key_releases(control.take_pending_releases());
     Ok(form_response(state, json!({ "typed": text }), outcome))
+}
+
+/// Returns the dedicated CDP session for the currently selected OOPIF, if any.
+fn active_frame_session(state: &DaemonState) -> Option<String> {
+    state
+        .active_frame_id
+        .as_deref()
+        .and_then(|fid| state.iframe_sessions.get(fid))
+        .cloned()
 }
 
 async fn handle_press(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -12008,9 +12023,10 @@ async fn handle_press(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
     // the settle barrier then ends the barrier at once instead of stalling it.
     let mut events = client.subscribe();
 
-    let outcome = interaction::press_key_with_chord_and_held(
+    let extra_session = active_frame_session(state);
+    let outcome = interaction::press_key_in_sessions(
         &client,
-        &session_id,
+        (&session_id, extra_session.as_deref()),
         &actual_key,
         modifiers.unwrap_or(0),
         held_modifiers,
@@ -13853,55 +13869,73 @@ async fn handle_mouse(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
     Ok(json!({ "dispatched": event_type }))
 }
 
-async fn handle_keyboard(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
+async fn handle_keyboard(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    if cmd.get("subaction").and_then(|v| v.as_str()) == Some("type") {
+        let text = cmd
+            .get("text")
+            .and_then(|v| v.as_str())
+            .ok_or("Missing 'text' parameter")?;
+        let (client, session_id, target_id) = {
+            let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+            (
+                Arc::clone(&mgr.client),
+                mgr.active_session_id()?.to_string(),
+                mgr.active_target_id().ok().map(str::to_string),
+            )
+        };
+        let (auto_dialog, extra) = (state.auto_dialog, active_frame_session(state));
+        let mut events = client.subscribe();
+        let options = interaction::PressOptions {
+            target_macos: false,
+            auto_dialog,
+        };
+        let outcome = interaction::type_text_in_sessions(
+            &client,
+            (&session_id, extra.as_deref()),
+            text,
+            None,
+            target_id,
+            options,
+        )
+        .await?;
+        if outcome.dialog_opened {
+            state.owe_key_releases(outcome.pending_releases);
+            return Ok(json!({ "typed": text, "dialogOpened": true }));
+        }
+        if !state.has_pending_dialog_for_session(&session_id)
+            && settle_after_input(&client, &session_id, auto_dialog, &mut events).await
+        {
+            state
+                .last_input_settled_frame
+                .store(true, Ordering::Relaxed);
+        }
+        return Ok(json!({ "typed": text }));
+    }
+
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
 
-    match cmd.get("subaction").and_then(|v| v.as_str()) {
-        Some("type") => {
-            let text = cmd
-                .get("text")
-                .and_then(|v| v.as_str())
-                .ok_or("Missing 'text' parameter")?;
-            // Subscribed before the input so a dialog that opens right after
-            // the ack ends the settle barrier instead of stalling it.
-            let mut events = mgr.client.subscribe();
-            interaction::type_text_into_active_context(&mgr.client, &session_id, text, None)
-                .await?;
-            if !state.has_pending_dialog_for_session(&session_id)
-                && settle_after_input(&mgr.client, &session_id, state.auto_dialog, &mut events)
-                    .await
-            {
-                state
-                    .last_input_settled_frame
-                    .store(true, Ordering::Relaxed);
-            }
-            return Ok(json!({ "typed": text }));
+    if cmd.get("subaction").and_then(|v| v.as_str()) == Some("insertText") {
+        let text = cmd
+            .get("text")
+            .and_then(|v| v.as_str())
+            .ok_or("Missing 'text' parameter")?;
+        let mut events = mgr.client.subscribe();
+        mgr.client
+            .send_command(
+                "Input.insertText",
+                Some(json!({ "text": text })),
+                Some(&session_id),
+            )
+            .await?;
+        if !state.has_pending_dialog_for_session(&session_id)
+            && settle_after_input(&mgr.client, &session_id, state.auto_dialog, &mut events).await
+        {
+            state
+                .last_input_settled_frame
+                .store(true, Ordering::Relaxed);
         }
-        Some("insertText") => {
-            let text = cmd
-                .get("text")
-                .and_then(|v| v.as_str())
-                .ok_or("Missing 'text' parameter")?;
-            let mut events = mgr.client.subscribe();
-            mgr.client
-                .send_command(
-                    "Input.insertText",
-                    Some(json!({ "text": text })),
-                    Some(&session_id),
-                )
-                .await?;
-            if !state.has_pending_dialog_for_session(&session_id)
-                && settle_after_input(&mgr.client, &session_id, state.auto_dialog, &mut events)
-                    .await
-            {
-                state
-                    .last_input_settled_frame
-                    .store(true, Ordering::Relaxed);
-            }
-            return Ok(json!({ "inserted": true }));
-        }
-        _ => {}
+        return Ok(json!({ "inserted": true }));
     }
 
     let event_type = cmd
@@ -16636,6 +16670,7 @@ async fn execute_subaction(
                 .get("value")
                 .and_then(|v| v.as_str())
                 .ok_or("Missing 'value' for fill subaction")?;
+            let target_id = mgr.active_target_id().ok().map(str::to_string);
             let mut control = interaction::CdpControl::resolve(
                 &mgr.client,
                 &session_id,
@@ -16644,7 +16679,9 @@ async fn execute_subaction(
                 &state.iframe_sessions,
             )
             .await?;
+            control = control.with_dialog_context(target_id, state.auto_dialog);
             let outcome = Box::pin(forms::fill(&mut control, value)).await?;
+            state.owe_key_releases(control.take_pending_releases());
             Ok(form_response(state, json!({ "filled": selector }), outcome))
         }
         "check" => {
@@ -27132,26 +27169,45 @@ pub(crate) mod tests {
             while let Some(Ok(Message::Text(text))) = ws.next().await {
                 let request: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
                 recorded.lock().unwrap().push(request.clone());
-                let trigger = format!(
-                    "{}:{}",
-                    request["params"]["type"].as_str().unwrap_or(""),
-                    request["params"]["key"].as_str().unwrap_or(""),
-                );
-                let opens_dialog = request["method"] == "Input.dispatchKeyEvent"
-                    && triggers
-                        .front()
-                        .is_some_and(|next| *next == trigger.as_str());
-                if opens_dialog {
+                let trigger = if request["method"] == "Input.insertText" {
+                    format!(
+                        "insertText:{}",
+                        request["params"]["text"].as_str().unwrap_or("")
+                    )
+                } else {
+                    format!(
+                        "{}:{}",
+                        request["params"]["type"].as_str().unwrap_or(""),
+                        request["params"]["key"].as_str().unwrap_or(""),
+                    )
+                };
+                let matched = triggers.front().and_then(|next| {
+                    let (sess, key) = next.split_once('@').unwrap_or(("S-PAGE", next));
+                    let (after, key) = key
+                        .strip_prefix("after:")
+                        .map_or((false, key), |k| (true, k));
+                    let valid = matches!(
+                        request["method"].as_str(),
+                        Some("Input.dispatchKeyEvent" | "Input.insertText")
+                    );
+                    (valid && key == trigger).then_some((sess, after))
+                });
+                if let Some((dialog_session, after)) = matched {
                     triggers.pop_front();
+                    if after {
+                        let reply = json!({ "id": request["id"], "result": {} });
+                        if ws.feed(Message::Text(reply.to_string())).await.is_err() {
+                            return;
+                        }
+                    }
                     let event = json!({
                         "method": "Page.javascriptDialogOpening",
                         "params": { "type": "confirm", "message": "sure?", "url": "" },
-                        "sessionId": "S-PAGE",
+                        "sessionId": dialog_session,
                     });
                     if ws.send(Message::Text(event.to_string())).await.is_err() {
                         return;
                     }
-                    // The blocked event never gets an ack.
                     continue;
                 }
                 let reply = json!({ "id": request["id"], "result": {} });
@@ -27206,6 +27262,7 @@ pub(crate) mod tests {
     ) -> interaction::PendingKeyReleases {
         interaction::PendingKeyReleases {
             session_id: session.to_string(),
+            extra_session: None,
             target_id: Some(target.to_string()),
             dialog_session: dialog.map(str::to_string),
             releases: vec![key_up_params("a")],
@@ -27271,6 +27328,65 @@ pub(crate) mod tests {
                 ("keyUp".to_string(), "Meta".to_string()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn oopif_type_text_dialog_stops_and_flushes_on_frame_session() {
+        let (url, seen) = press_server(vec!["S-FRAME@keyDown:Enter", "S-FRAME@keyUp:Enter"]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            interaction::type_text_in_sessions(
+                &client,
+                ("S-PAGE", Some("S-FRAME")),
+                "a\nb",
+                None,
+                Some("T-PAGE".to_string()),
+                interaction::PressOptions {
+                    target_macos: false,
+                    auto_dialog: true,
+                },
+            ),
+        )
+        .await
+        .expect("OOPIF dialog must not stall Enter")
+        .unwrap();
+        assert!(outcome.dialog_opened);
+        let mut pending = outcome.pending_releases.expect("Enter keyUp is owed");
+        assert_eq!(pending.extra_session.as_deref(), Some("S-FRAME"));
+        assert_eq!(pending.dialog_session.as_deref(), Some("S-FRAME"));
+        assert_eq!(
+            sent_methods(&seen),
+            ["Input.insertText", "Input.dispatchKeyEvent"]
+        );
+        assert_eq!(
+            pending.flush(&client, true).await,
+            interaction::KeyRecovery::Interrupted(Some("S-FRAME".to_string()))
+        );
+        assert!(pending.releases.is_empty());
+
+        let (url, seen) = press_server(vec!["S-FRAME@after:insertText:a"]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            interaction::type_text_in_sessions(
+                &client,
+                ("S-PAGE", Some("S-FRAME")),
+                "a\n",
+                Some(250),
+                Some("T-PAGE".to_string()),
+                interaction::PressOptions {
+                    target_macos: false,
+                    auto_dialog: true,
+                },
+            ),
+        )
+        .await
+        .expect("dialog during delay must be seen before Enter")
+        .unwrap();
+        assert!(outcome.dialog_opened);
+        assert!(outcome.pending_releases.is_none());
+        assert_eq!(sent_methods(&seen), ["Input.insertText"]);
     }
 
     #[tokio::test]
@@ -27437,6 +27553,7 @@ pub(crate) mod tests {
             .pending_key_releases
             .push(interaction::PendingKeyReleases {
                 session_id: "S-OWNER".to_string(),
+                extra_session: None,
                 target_id: Some("T-OWNER".to_string()),
                 dialog_session: Some("S-OWNER".to_string()),
                 releases: vec![key_up_params("a"), key_up_params("Meta")],
@@ -27556,6 +27673,7 @@ pub(crate) mod tests {
             .pending_key_releases
             .push(interaction::PendingKeyReleases {
                 session_id: "S-PAGE".to_string(),
+                extra_session: None,
                 target_id: Some("T-PAGE".to_string()),
                 dialog_session: Some("S-PAGE".to_string()),
                 releases: vec![key_up_params("a"), key_up_params("Meta")],
@@ -27724,6 +27842,7 @@ pub(crate) mod tests {
             .pending_key_releases
             .push(interaction::PendingKeyReleases {
                 session_id: String::new(),
+                extra_session: None,
                 target_id: None,
                 dialog_session: None,
                 releases: vec![key_up_params("a")],
