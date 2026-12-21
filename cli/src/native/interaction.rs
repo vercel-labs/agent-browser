@@ -179,6 +179,9 @@ pub(crate) struct CdpControl<'a> {
     session: String,
     object_id: String,
     through_label: bool,
+    target_id: Option<String>,
+    auto_dialog: bool,
+    pending_releases: Option<PendingKeyReleases>,
 }
 
 impl<'a> CdpControl<'a> {
@@ -204,7 +207,25 @@ impl<'a> CdpControl<'a> {
             session,
             object_id,
             through_label: false,
+            target_id: None,
+            auto_dialog: true,
+            pending_releases: None,
         })
+    }
+
+    /// Attaches tab target and dialog policy for dialog-aware key presses.
+    pub(crate) fn with_dialog_context(
+        mut self,
+        target_id: Option<String>,
+        auto_dialog: bool,
+    ) -> Self {
+        (self.target_id, self.auto_dialog) = (target_id, auto_dialog);
+        self
+    }
+
+    /// Takes any key releases owed when a key press opened a dialog.
+    pub(crate) fn take_pending_releases(&mut self) -> Option<PendingKeyReleases> {
+        self.pending_releases.take()
     }
 
     async fn call_function(
@@ -486,6 +507,8 @@ pub struct PressOutcome {
 pub struct PendingKeyReleases {
     /// Page session the press was sent to.
     pub session_id: String,
+    /// Target frame session watched alongside the page session for OOPIF dialogs.
+    pub extra_session: Option<String>,
     /// Target the session belonged to, when the caller knows it.
     pub target_id: Option<String>,
     /// Session of the dialog that stopped the press.
@@ -514,7 +537,7 @@ impl PendingKeyReleases {
     /// Builds the debt from a press's still-owed releases, which arrive newest
     /// first. No releases means there is nothing to owe.
     fn new(
-        session_id: &str,
+        (session_id, extra_session): (&str, Option<&str>),
         target_id: Option<String>,
         dialog_session: Option<String>,
         mut owed: Vec<DispatchKeyEventParams>,
@@ -522,6 +545,9 @@ impl PendingKeyReleases {
         owed.reverse();
         (!owed.is_empty()).then(|| Self {
             session_id: session_id.to_string(),
+            extra_session: extra_session
+                .filter(|s| *s != session_id)
+                .map(str::to_string),
             target_id,
             dialog_session,
             releases: owed,
@@ -536,10 +562,11 @@ impl PendingKeyReleases {
     pub async fn flush(&mut self, client: &CdpClient, auto_dialog: bool) -> KeyRecovery {
         let mut events = client.subscribe();
         let mut timed_out = false;
+        let sessions = (self.session_id.as_str(), self.extra_session.as_deref());
         while let Some(params) = self.releases.first().cloned() {
             let raced = tokio::time::timeout(
                 KEY_RECOVERY_DEADLINE,
-                dispatch_key_or_dialog(client, &mut events, &self.session_id, &params, auto_dialog),
+                dispatch_key_or_dialog(client, &mut events, sessions, &params, auto_dialog),
             )
             .await;
             match raced {
@@ -675,6 +702,20 @@ pub async fn press_key_with_chord_and_held(
     target_id: Option<String>,
     options: PressOptions,
 ) -> Result<PressOutcome, String> {
+    let sessions = (session_id, None);
+    let (chord, held) = (chord_modifiers, held_modifiers);
+    press_key_in_sessions(client, sessions, key, chord, held, target_id, options).await
+}
+
+async fn press_key_in_sessions(
+    client: &CdpClient,
+    sessions: (&str, Option<&str>),
+    key: &str,
+    chord_modifiers: i32,
+    held_modifiers: i32,
+    target_id: Option<String>,
+    options: PressOptions,
+) -> Result<PressOutcome, String> {
     let steps = press_steps(key, chord_modifiers, held_modifiers, options);
     // One subscription for the whole press so no phase can miss a dialog.
     let mut events = client.subscribe();
@@ -687,7 +728,7 @@ pub async fn press_key_with_chord_and_held(
         let dispatched = dispatch_key_or_dialog(
             client,
             &mut events,
-            session_id,
+            sessions,
             &step.params,
             options.auto_dialog,
         )
@@ -698,36 +739,27 @@ pub async fn press_key_with_chord_and_held(
                 // The event that opened the dialog reached the page, so a
                 // keyUp among them is already sent and the rest stays owed.
                 track_release(&mut owed, step, true);
+                let pending = PendingKeyReleases::new(sessions, target_id, dialog.session, owed);
                 return Ok(PressOutcome {
                     dialog_opened: true,
-                    pending_releases: PendingKeyReleases::new(
-                        session_id,
-                        target_id,
-                        dialog.session,
-                        owed,
-                    ),
+                    pending_releases: pending,
                 });
             }
             KeyDispatch::Skipped(dialog) => {
                 // The page was already blocked, so nothing went out: a keyDown
                 // owes no release, and a keyUp that never left stays owed.
                 track_release(&mut owed, step, false);
+                let pending = PendingKeyReleases::new(sessions, target_id, dialog.session, owed);
                 return Ok(PressOutcome {
                     dialog_opened: true,
-                    pending_releases: PendingKeyReleases::new(
-                        session_id,
-                        target_id,
-                        dialog.session,
-                        owed,
-                    ),
+                    pending_releases: pending,
                 });
             }
             KeyDispatch::Failed(error) => {
                 // The send started, so the key may be down; the bounded flush
                 // releases it and never retries a keyUp that already went out.
                 track_release(&mut owed, step, true);
-                if let Some(mut pending) =
-                    PendingKeyReleases::new(session_id, target_id, None, owed)
+                if let Some(mut pending) = PendingKeyReleases::new(sessions, target_id, None, owed)
                 {
                     pending.flush(client, options.auto_dialog).await;
                 }
@@ -844,6 +876,12 @@ pub(crate) fn owned_dialog_needs_agent(
         )
 }
 
+/// Whether a dialog event belongs to the input session or the extra frame session.
+fn dialog_needs_agent_in(e: &CdpEvent, (sess, extra): (&str, Option<&str>), auto: bool) -> bool {
+    owned_dialog_needs_agent(e, sess, auto)
+        || extra.is_some_and(|s| s != sess && owned_dialog_needs_agent(e, s, auto))
+}
+
 /// What happened to one key event on its way to the page.
 enum KeyDispatch {
     /// The browser acknowledged the event.
@@ -860,7 +898,7 @@ enum KeyDispatch {
 /// until the agent resolves it.
 fn queued_owned_dialog(
     events: &mut broadcast::Receiver<CdpEvent>,
-    session_id: &str,
+    sessions: (&str, Option<&str>),
     auto_dialog: bool,
 ) -> Option<DialogHit> {
     use tokio::sync::broadcast::error::TryRecvError;
@@ -869,7 +907,7 @@ fn queued_owned_dialog(
         match events.try_recv() {
             Ok(event)
                 if event.method == "Page.javascriptDialogOpening"
-                    && owned_dialog_needs_agent(&event, session_id, auto_dialog) =>
+                    && dialog_needs_agent_in(&event, sessions, auto_dialog) =>
             {
                 return Some(DialogHit {
                     session: event.session_id,
@@ -890,18 +928,18 @@ fn queued_owned_dialog(
 async fn dispatch_key_or_dialog(
     client: &CdpClient,
     events: &mut broadcast::Receiver<CdpEvent>,
-    session_id: &str,
+    sessions: (&str, Option<&str>),
     params: &DispatchKeyEventParams,
     auto_dialog: bool,
 ) -> KeyDispatch {
     use tokio::sync::broadcast::error::RecvError;
 
-    if let Some(dialog) = queued_owned_dialog(events, session_id, auto_dialog) {
+    if let Some(dialog) = queued_owned_dialog(events, sessions, auto_dialog) {
         return KeyDispatch::Skipped(dialog);
     }
 
     let send =
-        client.send_command_typed::<_, Value>("Input.dispatchKeyEvent", params, Some(session_id));
+        client.send_command_typed::<_, Value>("Input.dispatchKeyEvent", params, Some(sessions.0));
     tokio::pin!(send);
     loop {
         tokio::select! {
@@ -917,7 +955,7 @@ async fn dispatch_key_or_dialog(
                         // `session_matches` is the daemon's direct-page rule: a
                         // session-less event only belongs to a direct-page
                         // session, never to a background tab.
-                        if owned_dialog_needs_agent(&e, session_id, auto_dialog) {
+                        if dialog_needs_agent_in(&e, sessions, auto_dialog) {
                             return KeyDispatch::Interrupted(DialogHit { session: e.session_id });
                         }
                     }
@@ -2263,20 +2301,20 @@ mod tests {
         // Another tab's dialog is not ours, and an auto-handled alert does not
         // block the page for the agent.
         tx.send(dialog(Some("S-OTHER"), "confirm")).unwrap();
-        assert!(queued_owned_dialog(&mut events, "S-PAGE", true).is_none());
+        assert!(queued_owned_dialog(&mut events, ("S-PAGE", None), true).is_none());
         tx.send(dialog(Some("S-PAGE"), "alert")).unwrap();
-        assert!(queued_owned_dialog(&mut events, "S-PAGE", true).is_none());
+        assert!(queued_owned_dialog(&mut events, ("S-PAGE", None), true).is_none());
 
         // Our own confirm is found before any event goes out on the wire.
         tx.send(dialog(Some("S-PAGE"), "confirm")).unwrap();
-        let hit = queued_owned_dialog(&mut events, "S-PAGE", true).expect("own dialog");
+        let hit = queued_owned_dialog(&mut events, ("S-PAGE", None), true).expect("own dialog");
         assert_eq!(hit.session.as_deref(), Some("S-PAGE"));
 
         // A direct-page session owns session-less events.
         tx.send(dialog(None, "confirm")).unwrap();
-        assert!(queued_owned_dialog(&mut events, "", true).is_some());
+        assert!(queued_owned_dialog(&mut events, ("", None), true).is_some());
         // With nothing queued the send proceeds.
-        assert!(queued_owned_dialog(&mut events, "S-PAGE", true).is_none());
+        assert!(queued_owned_dialog(&mut events, ("S-PAGE", None), true).is_none());
     }
 
     #[test]

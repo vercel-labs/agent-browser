@@ -11925,6 +11925,7 @@ async fn handle_fill(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
 
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
+    let target_id = mgr.active_target_id().ok().map(str::to_string);
 
     let mut control = interaction::CdpControl::resolve(
         &mgr.client,
@@ -11934,7 +11935,9 @@ async fn handle_fill(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         &state.iframe_sessions,
     )
     .await?;
+    control = control.with_dialog_context(target_id, state.auto_dialog);
     let outcome = Box::pin(forms::fill(&mut control, value)).await?;
+    state.owe_key_releases(control.take_pending_releases());
     Ok(form_response(state, json!({ "filled": selector }), outcome))
 }
 
@@ -11967,6 +11970,7 @@ async fn handle_type(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         .ok_or("Missing 'text' parameter")?;
     let clear = cmd.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
     let delay = cmd.get("delay").and_then(|v| v.as_u64());
+    let target_id = mgr.active_target_id().ok().map(str::to_string);
 
     let mut control = interaction::CdpControl::resolve(
         &mgr.client,
@@ -11976,7 +11980,9 @@ async fn handle_type(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         &state.iframe_sessions,
     )
     .await?;
+    control = control.with_dialog_context(target_id, state.auto_dialog);
     let outcome = Box::pin(forms::type_text(&mut control, text, clear, delay)).await?;
+    state.owe_key_releases(control.take_pending_releases());
     Ok(form_response(state, json!({ "typed": text }), outcome))
 }
 
@@ -16636,6 +16642,7 @@ async fn execute_subaction(
                 .get("value")
                 .and_then(|v| v.as_str())
                 .ok_or("Missing 'value' for fill subaction")?;
+            let target_id = mgr.active_target_id().ok().map(str::to_string);
             let mut control = interaction::CdpControl::resolve(
                 &mgr.client,
                 &session_id,
@@ -16644,7 +16651,9 @@ async fn execute_subaction(
                 &state.iframe_sessions,
             )
             .await?;
+            control = control.with_dialog_context(target_id, state.auto_dialog);
             let outcome = Box::pin(forms::fill(&mut control, value)).await?;
+            state.owe_key_releases(control.take_pending_releases());
             Ok(form_response(state, json!({ "filled": selector }), outcome))
         }
         "check" => {
@@ -27206,6 +27215,7 @@ pub(crate) mod tests {
     ) -> interaction::PendingKeyReleases {
         interaction::PendingKeyReleases {
             session_id: session.to_string(),
+            extra_session: None,
             target_id: Some(target.to_string()),
             dialog_session: dialog.map(str::to_string),
             releases: vec![key_up_params("a")],
@@ -27437,6 +27447,7 @@ pub(crate) mod tests {
             .pending_key_releases
             .push(interaction::PendingKeyReleases {
                 session_id: "S-OWNER".to_string(),
+                extra_session: None,
                 target_id: Some("T-OWNER".to_string()),
                 dialog_session: Some("S-OWNER".to_string()),
                 releases: vec![key_up_params("a"), key_up_params("Meta")],
@@ -27556,6 +27567,7 @@ pub(crate) mod tests {
             .pending_key_releases
             .push(interaction::PendingKeyReleases {
                 session_id: "S-PAGE".to_string(),
+                extra_session: None,
                 target_id: Some("T-PAGE".to_string()),
                 dialog_session: Some("S-PAGE".to_string()),
                 releases: vec![key_up_params("a"), key_up_params("Meta")],
@@ -27724,6 +27736,7 @@ pub(crate) mod tests {
             .pending_key_releases
             .push(interaction::PendingKeyReleases {
                 session_id: String::new(),
+                extra_session: None,
                 target_id: None,
                 dialog_session: None,
                 releases: vec![key_up_params("a")],
