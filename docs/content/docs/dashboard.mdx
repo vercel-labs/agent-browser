@@ -78,7 +78,7 @@ agent-browser pip        # starts the dashboard if needed, then opens the window
 agent-browser pip stop   # closes the window; the dashboard keeps running
 ```
 
-The window follows the session whose agent acted most recently. While the agent works it shows the last action and its target, such as `click link "Sign up"`, and marks where the click landed. Command arguments such as typed text or filled values are never shown.
+The window follows the session whose agent acted most recently. It stays on the session you took over until you hand control back, so the rest of your clicks and keys cannot land in another browser. While the agent works it shows the last action and its target, such as `click link "Sign up"`, and marks where the click landed. Command arguments such as typed text or filled values are never shown.
 
 <table>
   <thead>

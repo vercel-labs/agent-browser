@@ -52,7 +52,7 @@ import {
   type StreamFrame,
 } from "@/store/stream";
 import { activeSessionNameAtom, activePortAtom } from "@/store/sessions";
-import { cdpButton, cdpModifiers } from "@/lib/input";
+import { buildMouseInputMessage, cdpModifiers } from "@/lib/input";
 import {
   buildKeyboardInputMessage,
   createInputQueue,
@@ -353,27 +353,9 @@ export function Viewport() {
         e.button,
         Date.now(),
       );
-      const buttons = e.buttons;
-      const button =
-        eventType === "mouseMoved"
-          ? buttons & 1
-            ? "left"
-            : buttons & 2
-              ? "right"
-              : buttons & 4
-                ? "middle"
-                : "none"
-          : cdpButton(e.button);
-      enqueueInput({
-        type: "input_mouse",
-        eventType,
-        x: pos.x,
-        y: pos.y,
-        button,
-        buttons,
-        clickCount: eventType === "mousePressed" ? 1 : 0,
-        modifiers: cdpModifiers(e),
-      });
+      // `buttons` carries the held-button mask, so a drag keeps moving with the
+      // button down instead of arriving as a hover.
+      enqueueInput(buildMouseInputMessage(e, eventType, pos.x, pos.y));
     },
     [toViewport, enqueueInput],
   );

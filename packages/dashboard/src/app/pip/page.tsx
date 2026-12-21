@@ -14,7 +14,9 @@ import {
   useStreamSync,
 } from "@/store/stream";
 import { getSessionStreamUrl, initializeDashboardAccessToken } from "@/lib/dashboard-routes";
-import { cdpButton, cdpModifiers, KEY_INFO, printableKeyCode } from "@/lib/input";
+import { buildMouseInputMessage, cdpModifiers } from "@/lib/input";
+import { buildKeyboardInputMessage } from "@/lib/viewport-keyboard";
+import { decideFollow, type FollowCandidate } from "@/lib/pip-follow";
 import type { ActivityEvent, CommandMessage } from "@/types";
 
 const CHROME_VISIBLE_MS = 2000;
@@ -95,13 +97,14 @@ function formatIdle(ms: number): string {
 }
 
 /**
- * Follows the session whose agent acted most recently.
+ * Follows the session whose agent acted most recently, and holds the followed
+ * session while `pinned` is set so a takeover cannot switch browsers mid-input.
  */
-function useFollowMostActiveSession() {
+function useFollowMostActiveSession(pinned: boolean) {
   const sessions = useAtomValue(sessionsAtom);
   const [activePort, setActivePort] = useAtom(activePortAtom);
   const lastCommandAt = useRef(new Map<number, number>());
-  const ahead = useRef<{ port: number; since: number } | null>(null);
+  const ahead = useRef<FollowCandidate | null>(null);
 
   const portsKey = sessions
     .map((s) => s.port)
@@ -132,26 +135,20 @@ function useFollowMostActiveSession() {
 
   useEffect(() => {
     const timer = setInterval(() => {
-      const times = lastCommandAt.current;
-      const activeAt = times.get(activePort) ?? 0;
-      let leader: number | null = null;
-      for (const port of ports) {
-        const at = times.get(port) ?? 0;
-        if (port !== activePort && at > activeAt && (leader === null || at > (times.get(leader) ?? 0))) {
-          leader = port;
-        }
-      }
-      if (leader === null) {
-        ahead.current = null;
-      } else if (ahead.current?.port !== leader) {
-        ahead.current = { port: leader, since: Date.now() };
-      } else if (Date.now() - ahead.current.since >= FOLLOW_HYSTERESIS_MS) {
-        ahead.current = null;
-        setActivePort(leader);
-      }
+      const decision = decideFollow({
+        ports,
+        lastCommandAt: lastCommandAt.current,
+        activePort,
+        ahead: ahead.current,
+        now: Date.now(),
+        pinned,
+        hysteresisMs: FOLLOW_HYSTERESIS_MS,
+      });
+      ahead.current = decision.ahead;
+      if (decision.switchTo !== null) setActivePort(decision.switchTo);
     }, 500);
     return () => clearInterval(timer);
-  }, [ports, activePort, setActivePort]);
+  }, [ports, activePort, setActivePort, pinned]);
 }
 
 export default function PipPage() {
@@ -159,7 +156,6 @@ export default function PipPage() {
   const port = useAtomValue(activePortAtom);
   useStreamSync(port);
   useSessionsSync(2000);
-  useFollowMostActiveSession();
 
   const frame = useAtomValue(currentFrameAtom);
   const streamConnected = useAtomValue(streamConnectedAtom);
@@ -191,6 +187,9 @@ export default function PipPage() {
   const lastCommandIdRef = useRef<string | null>(null);
   const drivingRef = useRef(false);
   drivingRef.current = driving;
+  // A takeover pins the followed session: leaving it mid-drag would send the
+  // rest of the human's input, which goes to the active stream, to another browser.
+  useFollowMostActiveSession(driving);
   const tooltipShown = useRef(false);
   const timers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
 
@@ -386,15 +385,7 @@ export default function PipPage() {
       const pos = toCss(e.clientX, e.clientY);
       if (!pos) return;
       noteHumanInput();
-      sendInput({
-        type: "input_mouse",
-        eventType,
-        x: pos.x,
-        y: pos.y,
-        button: eventType === "mouseMoved" ? "none" : cdpButton(e.button),
-        clickCount: eventType === "mousePressed" ? 1 : 0,
-        modifiers: cdpModifiers(e),
-      });
+      sendInput(buildMouseInputMessage(e, eventType, pos.x, pos.y));
     },
     [toCss, noteHumanInput, sendInput],
   );
@@ -410,23 +401,9 @@ export default function PipPage() {
       }
       noteHumanInput();
       const eventType = e.type === "keydown" ? "keyDown" : "keyUp";
-      const info = KEY_INFO[e.key];
-      const text =
-        eventType === "keyDown" ? (info?.text ?? (Array.from(e.key).length === 1 ? e.key : undefined)) : undefined;
-      let modifiers = 0;
-      if (e.altKey) modifiers |= 1;
-      if (e.ctrlKey) modifiers |= 2;
-      if (e.metaKey) modifiers |= 4;
-      if (e.shiftKey) modifiers |= 8;
-      sendInput({
-        type: "input_keyboard",
-        eventType,
-        key: e.key,
-        code: e.code,
-        text,
-        windowsVirtualKeyCode: info?.keyCode ?? printableKeyCode(e.key),
-        modifiers,
-      });
+      // Editing shortcuts reach the page as CDP commands, never as text: Cmd+A
+      // must select the field contents instead of typing "a".
+      sendInput(buildKeyboardInputMessage(e, eventType));
     };
     window.addEventListener("keydown", handler, true);
     window.addEventListener("keyup", handler, true);
