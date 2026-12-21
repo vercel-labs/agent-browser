@@ -228,6 +228,14 @@ impl<'a> CdpControl<'a> {
         self.pending_releases.take()
     }
 
+    fn record_press(&mut self, outcome: PressOutcome) -> Result<(), CallError> {
+        if outcome.dialog_opened {
+            self.pending_releases = outcome.pending_releases;
+            return Err(CallError::Dialog);
+        }
+        Ok(())
+    }
+
     async fn call_function(
         &self,
         js: &str,
@@ -316,24 +324,26 @@ impl FormControl for CdpControl<'_> {
     }
 
     async fn insert_text(&mut self, text: &str) -> Result<(), CallError> {
-        // Keyboard input is dispatched at page level.
-        self.client
-            .send_command_typed::<_, Value>(
-                "Input.insertText",
-                &InsertTextParams {
-                    text: text.to_string(),
-                },
-                Some(self.page_session),
-            )
-            .await
-            .map_err(cdp_error)?;
-        Ok(())
+        let mut events = self.client.subscribe();
+        let sessions = (self.page_session, Some(self.session.as_str()));
+        let outcome =
+            insert_text_or_dialog(self.client, &mut events, sessions, text, self.auto_dialog)
+                .await
+                .map_err(cdp_error)?;
+        self.record_press(outcome)
     }
 
     async fn type_text(&mut self, text: &str, delay_ms: Option<u64>) -> Result<(), CallError> {
-        type_text_into_active_context(self.client, self.page_session, text, delay_ms)
+        let sessions = (self.page_session, Some(self.session.as_str()));
+        let opt = PressOptions {
+            target_macos: false,
+            auto_dialog: self.auto_dialog,
+        };
+        let tgt = self.target_id.clone();
+        let out = type_text_in_sessions(self.client, sessions, text, delay_ms, tgt, opt)
             .await
-            .map_err(cdp_error)
+            .map_err(cdp_error)?;
+        self.record_press(out)
     }
 
     async fn click(&mut self) -> Result<(f64, f64), CallError> {
@@ -422,68 +432,76 @@ pub async fn type_text_into_active_context(
     text: &str,
     delay_ms: Option<u64>,
 ) -> Result<(), String> {
+    type_text_in_sessions(
+        client,
+        (session_id, None),
+        text,
+        delay_ms,
+        None,
+        PressOptions::default(),
+    )
+    .await
+    .map(|_| ())
+}
+
+async fn insert_text_or_dialog(
+    client: &CdpClient,
+    events: &mut broadcast::Receiver<CdpEvent>,
+    sessions: (&str, Option<&str>),
+    text: &str,
+    auto_dialog: bool,
+) -> Result<PressOutcome, String> {
+    let params = InsertTextParams {
+        text: text.to_string(),
+    };
+    match send_input_or_dialog(
+        client,
+        events,
+        sessions,
+        "Input.insertText",
+        &params,
+        auto_dialog,
+    )
+    .await
+    {
+        KeyDispatch::Acked => Ok(PressOutcome::default()),
+        KeyDispatch::Interrupted(_) | KeyDispatch::Skipped(_) => Ok(PressOutcome {
+            dialog_opened: true,
+            pending_releases: None,
+        }),
+        KeyDispatch::Failed(error) => Err(error),
+    }
+}
+
+/// Types `text` into the page session while racing control keys and text
+/// insertion against dialogs on both the page and target-frame sessions.
+pub(crate) async fn type_text_in_sessions(
+    client: &CdpClient,
+    sessions: (&str, Option<&str>),
+    text: &str,
+    delay_ms: Option<u64>,
+    target_id: Option<String>,
+    options: PressOptions,
+) -> Result<PressOutcome, String> {
     let delay = delay_ms.unwrap_or(0);
-
+    let mut events = client.subscribe();
     for ch in text.chars() {
-        if matches!(ch, '\n' | '\r' | '\t') {
-            let (key, code, key_code) = char_to_key_info(ch);
-            let text_str = key_text(&key);
-            client
-                .send_command_typed::<_, Value>(
-                    "Input.dispatchKeyEvent",
-                    &DispatchKeyEventParams {
-                        event_type: "keyDown".to_string(),
-                        key: Some(key.clone()),
-                        code: Some(code.clone()),
-                        text: text_str.clone(),
-                        unmodified_text: text_str,
-                        windows_virtual_key_code: Some(key_code),
-                        modifiers: None,
-                        location: None,
-                        commands: None,
-                    },
-                    Some(session_id),
-                )
-                .await?;
-
-            client
-                .send_command_typed::<_, Value>(
-                    "Input.dispatchKeyEvent",
-                    &DispatchKeyEventParams {
-                        event_type: "keyUp".to_string(),
-                        key: Some(key),
-                        code: Some(code),
-                        text: None,
-                        unmodified_text: None,
-                        windows_virtual_key_code: Some(key_code),
-                        modifiers: None,
-                        location: None,
-                        commands: None,
-                    },
-                    Some(session_id),
-                )
-                .await?;
+        let outcome = if matches!(ch, '\n' | '\r' | '\t') {
+            let (key, _, _) = char_to_key_info(ch);
+            press_key_in_sessions(client, sessions, &key, 0, 0, target_id.clone(), options).await?
         } else {
-            // VS Code/Electron webviews reject repeated dispatchKeyEvent calls
-            // carrying printable `text`. Insert printable characters directly
-            // and reserve key events for controls like Enter and Tab.
-            client
-                .send_command_typed::<_, Value>(
-                    "Input.insertText",
-                    &InsertTextParams {
-                        text: ch.to_string(),
-                    },
-                    Some(session_id),
-                )
-                .await?;
+            let ch_str = ch.to_string();
+            insert_text_or_dialog(client, &mut events, sessions, &ch_str, options.auto_dialog)
+                .await?
+        };
+        if outcome.dialog_opened {
+            return Ok(outcome);
         }
-
         if delay > 0 {
             tokio::time::sleep(tokio::time::Duration::from_millis(delay)).await;
         }
     }
-
-    Ok(())
+    Ok(PressOutcome::default())
 }
 
 /// What a press needs to know about the browser it drives.
@@ -707,7 +725,9 @@ pub async fn press_key_with_chord_and_held(
     press_key_in_sessions(client, sessions, key, chord, held, target_id, options).await
 }
 
-async fn press_key_in_sessions(
+/// Dispatches `key` on `sessions.0` while watching both `sessions.0` and an
+/// optional OOPIF frame session for dialogs that would block the renderer.
+pub(crate) async fn press_key_in_sessions(
     client: &CdpClient,
     sessions: (&str, Option<&str>),
     key: &str,
@@ -932,14 +952,34 @@ async fn dispatch_key_or_dialog(
     params: &DispatchKeyEventParams,
     auto_dialog: bool,
 ) -> KeyDispatch {
+    send_input_or_dialog(
+        client,
+        events,
+        sessions,
+        "Input.dispatchKeyEvent",
+        params,
+        auto_dialog,
+    )
+    .await
+}
+
+/// Sends one input CDP command on `sessions.0` and races its ack against
+/// dialogs opening on either `sessions.0` or the optional OOPIF frame session.
+async fn send_input_or_dialog<P: serde::Serialize>(
+    client: &CdpClient,
+    events: &mut broadcast::Receiver<CdpEvent>,
+    sessions: (&str, Option<&str>),
+    method: &str,
+    params: &P,
+    auto_dialog: bool,
+) -> KeyDispatch {
     use tokio::sync::broadcast::error::RecvError;
 
     if let Some(dialog) = queued_owned_dialog(events, sessions, auto_dialog) {
         return KeyDispatch::Skipped(dialog);
     }
 
-    let send =
-        client.send_command_typed::<_, Value>("Input.dispatchKeyEvent", params, Some(sessions.0));
+    let send = client.send_command_typed::<_, Value>(method, params, Some(sessions.0));
     tokio::pin!(send);
     loop {
         tokio::select! {
