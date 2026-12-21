@@ -26057,6 +26057,96 @@ async fn e2e_offline_applies_to_every_tab() {
     site.server.abort();
 }
 
+/// `set network` adds latency to the page's requests, reaches a tab opened
+/// after it was set, and `set network off` restores the fast path.
+#[tokio::test]
+#[ignore]
+async fn e2e_network_conditions_throttle_requests() {
+    let site = e2e_fixture_site().await;
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": format!("{}/", site.origin) }),
+            &mut state,
+        )
+        .await,
+    );
+
+    async fn fetch_ms(state: &mut DaemonState, id: &str) -> f64 {
+        let resp = execute_command(
+            &json!({
+                "id": id, "action": "evaluate",
+                "script": "(async () => { const t = performance.now(); await fetch('/ping', { cache: 'no-store' }); return performance.now() - t; })()"
+            }),
+            state,
+        )
+        .await;
+        assert_success(&resp);
+        get_data(&resp)["result"].as_f64().unwrap()
+    }
+
+    assert!(
+        fetch_ms(&mut state, "base").await < 500.0,
+        "the unthrottled fetch stays fast"
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "3", "action": "network_conditions",
+                "latency": 300.0, "downloadThroughput": 62500.0, "uploadThroughput": 31250.0
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert!(
+        fetch_ms(&mut state, "throttled").await > 200.0,
+        "the throttled fetch carries the added latency"
+    );
+
+    let opened = execute_command(
+        &json!({ "id": "4", "action": "tab_new", "url": format!("{}/", site.origin) }),
+        &mut state,
+    )
+    .await;
+    assert_success(&opened);
+    assert_eq!(get_data(&opened)["tabId"], json!("t2"));
+    assert_success(
+        &execute_command(
+            &json!({ "id": "5", "action": "tab_switch", "tabId": "t2" }),
+            &mut state,
+        )
+        .await,
+    );
+    assert!(
+        fetch_ms(&mut state, "new-tab").await > 200.0,
+        "a tab opened later inherits the shape"
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "6", "action": "network_conditions" }),
+            &mut state,
+        )
+        .await,
+    );
+    assert!(
+        fetch_ms(&mut state, "cleared").await < 500.0,
+        "set network off restores the fast path"
+    );
+
+    execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    site.server.abort();
+}
+
 /// A mocked route answers a download before offline mode can fail it, so the
 /// mocked file still saves with no server hit, while an unmocked download on
 /// the same page fails (#2882).
