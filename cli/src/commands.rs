@@ -4693,6 +4693,7 @@ fn parse_set(rest: &[&str], id: &str) -> Result<Value, ParseError> {
         "geo",
         "geolocation",
         "offline",
+        "network",
         "headers",
         "credentials",
         "auth",
@@ -4767,6 +4768,7 @@ fn parse_set(rest: &[&str], id: &str) -> Result<Value, ParseError> {
                 .unwrap_or(true);
             Ok(json!({ "id": id, "action": "offline", "offline": off }))
         }
+        Some("network") => parse_set_network(rest, id),
         Some("headers") => {
             let headers_json = rest.get(1).ok_or_else(|| ParseError::MissingArguments {
                 context: "set headers".to_string(),
@@ -4816,9 +4818,61 @@ fn parse_set(rest: &[&str], id: &str) -> Result<Value, ParseError> {
         }),
         None => Err(ParseError::MissingArguments {
             context: "set".to_string(),
-            usage: "set <viewport|device|geo|offline|headers|credentials|media> [args...]",
+            usage: "set <viewport|device|geo|network|offline|headers|credentials|media> [args...]",
         }),
     }
+}
+
+/// Parses `set network`: DevTools throttling presets, a custom latency and
+/// throughput in kbps, or `off` to clear. Throughput is converted to bytes per
+/// second because CDP takes bytes per second.
+fn parse_set_network(rest: &[&str], id: &str) -> Result<Value, ParseError> {
+    const USAGE: &str =
+        "set network <slow-3g|slow-4g|fast-4g|off|latency-ms download-kbps upload-kbps>";
+    let spec = rest.get(1).ok_or_else(|| ParseError::MissingArguments {
+        context: "set network".to_string(),
+        usage: USAGE,
+    })?;
+    let shape = match *spec {
+        "off" | "none" => None,
+        // DevTools presets, in bytes per second as CDP expects.
+        "slow-3g" => Some((2000.0, 50_000.0, 50_000.0)),
+        "slow-4g" => Some((562.5, 180_000.0, 84_375.0)),
+        "fast-4g" => Some((165.0, 1_012_500.0, 168_750.0)),
+        latency_raw => {
+            let latency = parse_finite_f64(latency_raw, "set network latency", USAGE)?;
+            let download_raw = rest.get(2).ok_or_else(|| ParseError::MissingArguments {
+                context: "set network".to_string(),
+                usage: USAGE,
+            })?;
+            let upload_raw = rest.get(3).ok_or_else(|| ParseError::MissingArguments {
+                context: "set network".to_string(),
+                usage: USAGE,
+            })?;
+            let download = parse_finite_f64(download_raw, "set network download kbps", USAGE)?;
+            let upload = parse_finite_f64(upload_raw, "set network upload kbps", USAGE)?;
+            for (name, value) in [
+                ("latency", latency),
+                ("download kbps", download),
+                ("upload kbps", upload),
+            ] {
+                if value < 0.0 {
+                    return Err(ParseError::InvalidValue {
+                        message: format!("set network {name} must not be negative"),
+                        usage: USAGE,
+                    });
+                }
+            }
+            Some((latency, download * 1000.0 / 8.0, upload * 1000.0 / 8.0))
+        }
+    };
+    let mut cmd = json!({ "id": id, "action": "network_conditions" });
+    if let Some((latency, download, upload)) = shape {
+        cmd["latency"] = json!(latency);
+        cmd["downloadThroughput"] = json!(download);
+        cmd["uploadThroughput"] = json!(upload);
+    }
+    Ok(cmd)
 }
 
 /// Parse network interception, request inspection, and HAR recording commands.
@@ -6328,6 +6382,41 @@ mod tests {
         ];
         let result = parse_command(&input, &default_flags());
         assert!(result.is_err());
+    }
+
+    // === Set Network Tests ===
+
+    #[test]
+    fn set_network_preset_maps_to_devtools_throttling_values() {
+        let cmd = parse_command(&args("set network slow-4g"), &default_flags()).unwrap();
+        assert_eq!(cmd["action"], "network_conditions");
+        assert_eq!(cmd["latency"], 562.5);
+        assert_eq!(cmd["downloadThroughput"], 180000.0);
+        assert_eq!(cmd["uploadThroughput"], 84375.0);
+    }
+
+    #[test]
+    fn set_network_custom_converts_kbps_to_bytes_per_second() {
+        let cmd = parse_command(&args("set network 300 500 250"), &default_flags()).unwrap();
+        assert_eq!(cmd["latency"], 300.0);
+        assert_eq!(cmd["downloadThroughput"], 62500.0);
+        assert_eq!(cmd["uploadThroughput"], 31250.0);
+    }
+
+    #[test]
+    fn set_network_off_sends_no_conditions() {
+        let cmd = parse_command(&args("set network off"), &default_flags()).unwrap();
+        assert_eq!(cmd["action"], "network_conditions");
+        assert!(cmd.get("latency").is_none());
+        assert!(cmd.get("downloadThroughput").is_none());
+    }
+
+    #[test]
+    fn set_network_rejects_negative_custom_values() {
+        let err = parse_command(&args("set network 300 -5 250"), &default_flags())
+            .unwrap_err()
+            .format();
+        assert!(err.contains("must not be negative"), "{err}");
     }
 
     #[test]
