@@ -1037,6 +1037,11 @@ const CHROME_STARTUP_RETRY_DELAY: Duration = Duration::from_millis(500);
 /// How often the readiness wait checks the endpoint file and the process.
 const CHROME_READINESS_POLL: Duration = Duration::from_millis(50);
 
+/// How long to keep polling for a DevTools endpoint after Chrome exits with
+/// status 0. On Windows, the launcher process can exit 0 after handing off to
+/// a relaunched browser process before DevToolsActivePort is written (#1710).
+const EXIT_ZERO_ENDPOINT_GRACE: Duration = Duration::from_secs(10);
+
 /// Prefix Chrome writes to stderr once the DevTools endpoint is listening.
 const DEVTOOLS_LISTENING_PREFIX: &str = "DevTools listening on ";
 
@@ -1380,24 +1385,80 @@ fn wait_for_devtools_endpoint(
     ws_rx: &mpsc::Receiver<String>,
     deadline: std::time::Instant,
 ) -> Result<String, String> {
+    wait_for_devtools_endpoint_with(
+        ws_rx,
+        deadline,
+        CHROME_READINESS_POLL,
+        EXIT_ZERO_ENDPOINT_GRACE,
+        || read_devtools_active_port(user_data_dir),
+        || child.try_wait(),
+    )
+}
+
+fn wait_for_devtools_endpoint_with(
+    ws_rx: &mpsc::Receiver<String>,
+    deadline: std::time::Instant,
+    poll_interval: Duration,
+    exit_zero_grace: Duration,
+    mut read_port: impl FnMut() -> Option<(u16, String)>,
+    mut try_wait: impl FnMut() -> std::io::Result<Option<std::process::ExitStatus>>,
+) -> Result<String, String> {
     let mut stderr_closed = false;
+    let mut exit_zero_deadline: Option<std::time::Instant> = None;
     loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let active_deadline = exit_zero_deadline.map_or(deadline, |grace| deadline.min(grace));
+        let remaining = active_deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
-            return Err("Timeout waiting for the Chrome DevTools endpoint".to_string());
+            if !stderr_closed {
+                if let Ok(url) = ws_rx.try_recv() {
+                    return Ok(url);
+                }
+            }
+            if let Some((port, ws_path)) = read_port() {
+                return Ok(format!("ws://127.0.0.1:{}{}", port, ws_path));
+            }
+            return if exit_zero_deadline.is_some() {
+                Err("Chrome exited early (exit code: 0) without a DevTools endpoint".to_string())
+            } else {
+                Err("Timeout waiting for the Chrome DevTools endpoint".to_string())
+            };
         }
 
-        match ws_rx.recv_timeout(remaining.min(CHROME_READINESS_POLL)) {
-            Ok(url) => return Ok(url),
-            Err(mpsc::RecvTimeoutError::Disconnected) => stderr_closed = true,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        if stderr_closed {
+            std::thread::sleep(remaining.min(poll_interval));
+        } else {
+            match ws_rx.recv_timeout(remaining.min(poll_interval)) {
+                Ok(url) => return Ok(url),
+                Err(mpsc::RecvTimeoutError::Disconnected) => stderr_closed = true,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
         }
 
-        if let Some((port, ws_path)) = read_devtools_active_port(user_data_dir) {
+        if let Some((port, ws_path)) = read_port() {
             return Ok(format!("ws://127.0.0.1:{}{}", port, ws_path));
         }
 
-        if let Ok(Some(status)) = child.try_wait() {
+        if exit_zero_deadline.is_some() {
+            continue;
+        }
+
+        if let Ok(Some(status)) = try_wait() {
+            // Drain any endpoint published before we observed the exit.
+            if !stderr_closed {
+                match ws_rx.try_recv() {
+                    Ok(url) => return Ok(url),
+                    Err(mpsc::TryRecvError::Disconnected) => stderr_closed = true,
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            if let Some((port, ws_path)) = read_port() {
+                return Ok(format!("ws://127.0.0.1:{}{}", port, ws_path));
+            }
+            if status.success() {
+                exit_zero_deadline =
+                    Some(deadline.min(std::time::Instant::now() + exit_zero_grace));
+                continue;
+            }
             let code = status
                 .code()
                 .map(|c| format!("{}", c))
@@ -1406,10 +1467,6 @@ fn wait_for_devtools_endpoint(
                 "Chrome exited early (exit code: {}) without a DevTools endpoint",
                 code
             ));
-        }
-
-        if stderr_closed {
-            std::thread::sleep(remaining.min(CHROME_READINESS_POLL));
         }
     }
 }
@@ -3052,6 +3109,186 @@ exec sleep 60
     fn test_read_devtools_active_port_missing() {
         let result = read_devtools_active_port(Path::new("/nonexistent"));
         assert!(result.is_none());
+    }
+
+    fn exit_status_for_test(code: i32) -> std::process::ExitStatus {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(code as u32)
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(code << 8)
+        }
+    }
+
+    #[test]
+    fn test_wait_for_devtools_endpoint_live_child_writes_active_port() {
+        let (_ws_tx, ws_rx) = mpsc::channel();
+        let mut polls = 0usize;
+        let result = wait_for_devtools_endpoint_with(
+            &ws_rx,
+            std::time::Instant::now() + Duration::from_secs(2),
+            Duration::from_millis(10),
+            Duration::from_millis(300),
+            || {
+                polls += 1;
+                (polls >= 3).then(|| (9222, "/devtools/browser/live".to_string()))
+            },
+            || Ok(None),
+        );
+        assert_eq!(result.unwrap(), "ws://127.0.0.1:9222/devtools/browser/live");
+    }
+
+    #[test]
+    fn test_wait_for_devtools_endpoint_exit_zero_with_existing_active_port() {
+        let (_ws_tx, ws_rx) = mpsc::channel();
+        let result = wait_for_devtools_endpoint_with(
+            &ws_rx,
+            std::time::Instant::now() + Duration::from_secs(2),
+            Duration::from_millis(10),
+            Duration::from_millis(300),
+            || Some((9223, "/devtools/browser/ready".to_string())),
+            || Ok(Some(exit_status_for_test(0))),
+        );
+        assert_eq!(
+            result.unwrap(),
+            "ws://127.0.0.1:9223/devtools/browser/ready"
+        );
+    }
+
+    #[test]
+    fn test_wait_for_devtools_endpoint_exit_zero_waits_for_delayed_active_port() {
+        let (_ws_tx, ws_rx) = mpsc::channel();
+        let started = std::time::Instant::now();
+        let mut try_wait_calls = 0usize;
+        let result = wait_for_devtools_endpoint_with(
+            &ws_rx,
+            started + Duration::from_secs(2),
+            Duration::from_millis(10),
+            Duration::from_millis(500),
+            || {
+                (started.elapsed() >= Duration::from_millis(80))
+                    .then(|| (9224, "/devtools/browser/relaunched".to_string()))
+            },
+            || {
+                try_wait_calls += 1;
+                Ok(Some(exit_status_for_test(0)))
+            },
+        );
+        assert_eq!(
+            result.unwrap(),
+            "ws://127.0.0.1:9224/devtools/browser/relaunched"
+        );
+        assert_eq!(try_wait_calls, 1);
+    }
+
+    #[test]
+    fn test_wait_for_devtools_endpoint_exit_zero_accepts_ws_url_during_grace() {
+        let (ws_tx, ws_rx) = mpsc::channel();
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            let _ = ws_tx.send("ws://127.0.0.1:9225/devtools/browser/stderr".to_string());
+        });
+        let result = wait_for_devtools_endpoint_with(
+            &ws_rx,
+            std::time::Instant::now() + Duration::from_secs(2),
+            Duration::from_millis(10),
+            Duration::from_millis(500),
+            || None,
+            || Ok(Some(exit_status_for_test(0))),
+        );
+        sender.join().unwrap();
+        assert_eq!(
+            result.unwrap(),
+            "ws://127.0.0.1:9225/devtools/browser/stderr"
+        );
+    }
+
+    #[test]
+    fn test_wait_for_devtools_endpoint_exit_zero_times_out_after_grace() {
+        let (_ws_tx, ws_rx) = mpsc::channel();
+        let started = std::time::Instant::now();
+        let result = wait_for_devtools_endpoint_with(
+            &ws_rx,
+            started + Duration::from_secs(2),
+            Duration::from_millis(10),
+            Duration::from_millis(100),
+            || None,
+            || Ok(Some(exit_status_for_test(0))),
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(
+            result.unwrap_err(),
+            "Chrome exited early (exit code: 0) without a DevTools endpoint"
+        );
+        assert!(elapsed >= Duration::from_millis(80));
+        assert!(elapsed < Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn test_wait_for_devtools_endpoint_nonzero_exit_fails_fast() {
+        let (_ws_tx, ws_rx) = mpsc::channel();
+        let started = std::time::Instant::now();
+        let result = wait_for_devtools_endpoint_with(
+            &ws_rx,
+            started + Duration::from_secs(10),
+            Duration::from_millis(10),
+            Duration::from_secs(10),
+            || None,
+            || Ok(Some(exit_status_for_test(21))),
+        );
+        assert_eq!(
+            result.unwrap_err(),
+            "Chrome exited early (exit code: 21) without a DevTools endpoint"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn test_wait_for_devtools_endpoint_exit_zero_respects_shorter_deadline() {
+        let (_ws_tx, ws_rx) = mpsc::channel();
+        let started = std::time::Instant::now();
+        let result = wait_for_devtools_endpoint_with(
+            &ws_rx,
+            started + Duration::from_millis(120),
+            Duration::from_millis(10),
+            Duration::from_secs(10),
+            || None,
+            || Ok(Some(exit_status_for_test(0))),
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(
+            result.unwrap_err(),
+            "Chrome exited early (exit code: 0) without a DevTools endpoint"
+        );
+        assert!(elapsed < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn test_wait_for_devtools_endpoint_exit_zero_does_not_spin_when_stderr_closed() {
+        let (ws_tx, ws_rx) = mpsc::channel();
+        drop(ws_tx);
+        let started = std::time::Instant::now();
+        let mut read_calls = 0usize;
+        let result = wait_for_devtools_endpoint_with(
+            &ws_rx,
+            started + Duration::from_secs(2),
+            Duration::from_millis(20),
+            Duration::from_millis(100),
+            || {
+                read_calls += 1;
+                None
+            },
+            || Ok(Some(exit_status_for_test(0))),
+        );
+        assert_eq!(
+            result.unwrap_err(),
+            "Chrome exited early (exit code: 0) without a DevTools endpoint"
+        );
+        assert!(read_calls < 20, "polled too aggressively: {read_calls}");
     }
 
     #[test]
