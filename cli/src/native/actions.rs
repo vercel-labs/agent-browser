@@ -4274,7 +4274,6 @@ pub(super) async fn reset_browser_scoped_state(state: &mut DaemonState) {
     state.launch_identity = None;
     state.webmcp_enabled = false;
     state.network_auto_attach_installed = false;
-    *state.network_conditions.write().await = NetworkConditions::Online;
     state.active_frame_id = None;
     state.iframe_sessions.clear();
     state.active_iframe_sessions.clear();
@@ -11263,6 +11262,7 @@ async fn close_session(state: &mut DaemonState, forget_settings: bool) -> Result
         map.clear();
     }
     state.session_setup = SessionSetup::default();
+    *state.network_conditions.write().await = NetworkConditions::Online;
     state.touch_sessions.clear();
 
     if let Some(server) = state.inspect_server.take() {
