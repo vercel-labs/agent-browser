@@ -156,6 +156,10 @@ pub(crate) fn geolocation(latitude: f64, longitude: f64, accuracy: Option<f64>) 
 }
 
 /// Maps offline mode to `emulation.setNetworkConditions`.
+///
+/// BiDi's `NetworkConditions` type only defines the offline condition, so
+/// connection throttling (`set network`) has no BiDi command and stays
+/// CDP-only.
 pub(crate) fn offline(enabled: bool) -> Command {
     (
         "emulation.setNetworkConditions",
