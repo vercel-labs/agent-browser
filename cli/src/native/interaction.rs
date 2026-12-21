@@ -395,6 +395,92 @@ impl FormControl for CdpControl<'_> {
     }
 }
 
+/// JS that reports whether the focused element takes text typed into it.
+/// `Input.insertText` only writes into a text control or editable host, so a
+/// `<canvas>`, a button, or the body has to be typed at with key events.
+const FOCUS_TAKES_TEXT_JS: &str = "(function () { \
+    var el = document.activeElement; \
+    if (!el) return false; \
+    if (el.isContentEditable) return true; \
+    var tag = el.tagName; \
+    if (tag === 'IFRAME' || tag === 'FRAME') return true; \
+    if (tag === 'TEXTAREA') return !el.readOnly && !el.disabled; \
+    if (tag !== 'INPUT') return false; \
+    if (el.readOnly || el.disabled) return false; \
+    var kind = (el.type || 'text').toLowerCase(); \
+    return ['button', 'checkbox', 'color', 'file', 'hidden', 'image', 'radio', 'range', 'reset', 'submit'].indexOf(kind) === -1; \
+})()";
+
+/// Whether inserted text would land in the page's focus. A page that cannot be
+/// asked keeps the insert path, which is what worked before the check.
+async fn focus_takes_text(client: &CdpClient, session_id: &str) -> bool {
+    let evaluated = client
+        .send_command(
+            "Runtime.evaluate",
+            Some(serde_json::json!({
+                "expression": FOCUS_TAKES_TEXT_JS,
+                "returnByValue": true,
+                "silent": true,
+            })),
+            Some(session_id),
+        )
+        .await;
+    match evaluated {
+        Ok(response) => response
+            .get("result")
+            .and_then(|result| result.get("value"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        Err(_) => true,
+    }
+}
+
+/// The keyDown and keyUp a typed character sends, for a focus that does not
+/// take inserted text: keyDown carries the character so the page sees
+/// `keypress` and the text it would have received from a keyboard.
+fn typed_char_key_events(ch: char) -> (DispatchKeyEventParams, DispatchKeyEventParams) {
+    let (key, code, key_code) = char_to_key_info(ch);
+    let text = key_text(&key);
+    let down = DispatchKeyEventParams {
+        event_type: "keyDown".to_string(),
+        key: Some(key.clone()),
+        code: Some(code.clone()),
+        text: text.clone(),
+        unmodified_text: text,
+        windows_virtual_key_code: Some(key_code),
+        modifiers: None,
+        location: None,
+        commands: None,
+    };
+    let up = DispatchKeyEventParams {
+        event_type: "keyUp".to_string(),
+        key: Some(key),
+        code: Some(code),
+        text: None,
+        unmodified_text: None,
+        windows_virtual_key_code: Some(key_code),
+        modifiers: None,
+        location: None,
+        commands: None,
+    };
+    (down, up)
+}
+
+async fn type_char_as_key_event(
+    client: &CdpClient,
+    session_id: &str,
+    ch: char,
+) -> Result<(), String> {
+    let (down, up) = typed_char_key_events(ch);
+    client
+        .send_command_typed::<_, Value>("Input.dispatchKeyEvent", &down, Some(session_id))
+        .await?;
+    client
+        .send_command_typed::<_, Value>("Input.dispatchKeyEvent", &up, Some(session_id))
+        .await?;
+    Ok(())
+}
+
 pub async fn type_text_into_active_context(
     client: &CdpClient,
     session_id: &str,
@@ -402,6 +488,14 @@ pub async fn type_text_into_active_context(
     delay_ms: Option<u64>,
 ) -> Result<(), String> {
     let delay = delay_ms.unwrap_or(0);
+    // Asked once per call, and only when a printable character is typed: a
+    // page that only listens for key events gets them, and a text control keeps
+    // the one insert that also feeds React inputs.
+    let takes_text = if text.chars().any(|ch| !matches!(ch, '\n' | '\r' | '\t')) {
+        focus_takes_text(client, session_id).await
+    } else {
+        true
+    };
 
     for ch in text.chars() {
         if matches!(ch, '\n' | '\r' | '\t') {
@@ -442,7 +536,7 @@ pub async fn type_text_into_active_context(
                     Some(session_id),
                 )
                 .await?;
-        } else {
+        } else if takes_text {
             // VS Code/Electron webviews reject repeated dispatchKeyEvent calls
             // carrying printable `text`. Insert printable characters directly
             // and reserve key events for controls like Enter and Tab.
@@ -455,6 +549,10 @@ pub async fn type_text_into_active_context(
                     Some(session_id),
                 )
                 .await?;
+        } else {
+            // Nothing here takes inserted text, so the page reads the
+            // character as a key press the way it would from a keyboard.
+            type_char_as_key_event(client, session_id, ch).await?;
         }
 
         if delay > 0 {
@@ -1752,6 +1850,33 @@ fn with_own_modifier_bit(key_name: &str, modifiers: Option<i32>) -> Option<i32> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A character typed where the focus takes no inserted text has to reach
+    /// the page as key events: the keyDown carries the character so the page
+    /// sees `keypress` and the text, and the keyUp carries no text.
+    #[test]
+    fn typed_char_key_events_carry_the_character_once() {
+        for (ch, key, code, vk) in [
+            ('a', "a", "KeyA", 65),
+            ('7', "7", "Digit7", 55),
+            (' ', " ", "Space", 32),
+            ('.', ".", "Period", 190),
+        ] {
+            let (down, up) = typed_char_key_events(ch);
+            assert_eq!(down.event_type, "keyDown");
+            assert_eq!(down.key.as_deref(), Some(key));
+            assert_eq!(down.code.as_deref(), Some(code));
+            assert_eq!(down.text.as_deref(), Some(key));
+            assert_eq!(down.unmodified_text.as_deref(), Some(key));
+            assert_eq!(down.windows_virtual_key_code, Some(vk));
+            assert_eq!(up.event_type, "keyUp");
+            assert_eq!(up.key.as_deref(), Some(key));
+            assert_eq!(up.code.as_deref(), Some(code));
+            assert_eq!(up.text, None);
+            assert_eq!(up.unmodified_text, None);
+            assert_eq!(up.windows_virtual_key_code, Some(vk));
+        }
+    }
 
     /// Verify that `char_to_key_info` returns the correct (key, code,
     /// windowsVirtualKeyCode) triple for every character in Playwright's

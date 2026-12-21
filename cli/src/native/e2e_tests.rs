@@ -7884,6 +7884,119 @@ async fn e2e_press_dispatches_single_keystroke() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_type_into_focused_canvas_dispatches_key_events() {
+    let mut state = DaemonState::new();
+
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    // A canvas app reads raw key events; `Input.insertText` writes nothing
+    // here, so `type` used to report success while the page saw no input.
+    let canvas = concat!(
+        "data:text/html,<html><body><canvas id=c tabindex=0 width=300 height=150></canvas><script>",
+        "window.__keys=[];",
+        "const c=document.getElementById('c');",
+        "for(const t of ['keydown','keypress','keyup'])",
+        "c.addEventListener(t,e=>__keys.push(t+':'+e.key));",
+        "c.focus();",
+        "</script></body></html>"
+    );
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": canvas }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    // `keyboard type` goes to the focused canvas.
+    let resp = execute_command(
+        &json!({ "id": "3", "action": "keyboard", "subaction": "type", "text": "ab" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_evaluate(
+        &mut state,
+        "4",
+        "__keys",
+        json!([
+            "keydown:a",
+            "keypress:a",
+            "keyup:a",
+            "keydown:b",
+            "keypress:b",
+            "keyup:b"
+        ]),
+    )
+    .await;
+
+    // `type <selector>` on the canvas dispatches the same key events.
+    let resp = execute_command(
+        &json!({ "id": "5", "action": "evaluate", "script": "window.__keys=[]" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let resp = execute_command(
+        &json!({ "id": "6", "action": "type", "selector": "#c", "text": "cd" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_evaluate(
+        &mut state,
+        "7",
+        "__keys",
+        json!([
+            "keydown:c",
+            "keypress:c",
+            "keyup:c",
+            "keydown:d",
+            "keypress:d",
+            "keyup:d"
+        ]),
+    )
+    .await;
+
+    // A text control keeps the insert path: the text lands, and no key events
+    // are sent for it.
+    let input = concat!(
+        "data:text/html,<html><body><input id=i><script>",
+        "window.__keys=[];",
+        "const i=document.getElementById('i');",
+        "for(const t of ['keydown','keyup']) i.addEventListener(t,e=>__keys.push(t));",
+        "</script></body></html>"
+    );
+    let resp = execute_command(
+        &json!({ "id": "8", "action": "navigate", "url": input }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let resp = execute_command(
+        &json!({ "id": "9", "action": "type", "selector": "#i", "text": "hi" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_evaluate(
+        &mut state,
+        "10",
+        "({ keys: __keys, value: document.getElementById('i').value })",
+        json!({ "keys": [], "value": "hi" }),
+    )
+    .await;
+
+    let resp = execute_command(&json!({ "id": "11", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_keydown_keyup_send_code_and_key_code() {
     let mut state = DaemonState::new();
 
