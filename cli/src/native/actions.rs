@@ -7568,6 +7568,7 @@ async fn auto_launch_with_settings(
     let credentials = state.proxy_credentials.read().await.clone();
     let scripts = state.plugin_init_scripts.clone();
     let setup = state.session_setup.clone();
+    let conditions = *state.network_conditions.read().await;
     let result = match tokio::time::timeout(
         BROWSER_USE_SETUP_DEADLINE,
         Box::pin(auto_launch_inner(
@@ -7587,6 +7588,7 @@ async fn auto_launch_with_settings(
         *state.proxy_credentials.write().await = credentials;
         state.plugin_init_scripts = scripts;
         state.session_setup = setup;
+        *state.network_conditions.write().await = conditions;
     }
     result
 }
