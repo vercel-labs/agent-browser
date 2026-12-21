@@ -574,8 +574,10 @@ pub async fn upload(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native::bidi::contexts::Contexts;
     use crate::native::bidi::session::tests::{fake_session, fake_session_with, Calls};
     use crate::native::browser::precondition_code;
+    use std::sync::{Arc, Mutex};
 
     fn state_with(ff: BidiSession) -> DaemonState {
         let mut state = DaemonState::new();
@@ -585,6 +587,10 @@ mod tests {
 
     fn script(remote: Value) -> Value {
         json!({ "type": "success", "result": remote })
+    }
+
+    fn remote(value: Value) -> Value {
+        serde_json::to_value(crate::native::bidi::types::LocalValue::from(&value)).unwrap()
     }
 
     fn file_input_shape(name: &str, input_type: Option<&str>) -> Value {
@@ -895,6 +901,118 @@ mod tests {
                 .unwrap(),
             json!({"typed": "ok"})
         );
+    }
+
+    #[tokio::test]
+    async fn fill_contenteditable_routes_to_child_frame_and_replaces_once() {
+        let editor = Arc::new(Mutex::new("old".to_string()));
+        let focused = Arc::new(Mutex::new(false));
+        let trace = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (text, focus, log) = (editor.clone(), focused.clone(), trace.clone());
+        let (mut ff, _tx, _calls) = fake_session_with(move |req| {
+            let method = req["method"].as_str().unwrap();
+            let ctx = match method {
+                "script.callFunction" => req["params"]["target"]["context"].as_str(),
+                "input.performActions" => req["params"]["context"].as_str(),
+                other => panic!("unexpected BiDi method: {other}"),
+            }
+            .unwrap_or("");
+            assert_eq!(ctx, "ctx-child", "{req}");
+            let put = |entry: String| log.lock().unwrap().push(entry);
+            if method == "input.performActions" {
+                assert_eq!(
+                    req["params"]["actions"],
+                    json!([{ "type": "key", "id": "key", "actions": [
+                        { "type": "keyDown", "value": "\u{E003}" },
+                        { "type": "keyUp", "value": "\u{E003}" }
+                    ] }])
+                );
+                put(format!("performActions({ctx}, \u{E003})"));
+                *text.lock().unwrap() = String::new();
+                return json!({});
+            }
+            let js = req["params"]["functionDeclaration"].as_str().unwrap_or("");
+            if js == crate::native::bidi::target::IN_DOCUMENT_JS {
+                return script(remote(json!(true)));
+            }
+            if js == "() => document" {
+                return script(json!({"type": "node", "sharedId": "doc-child"}));
+            }
+            if js == LITERAL_EDIT_JS {
+                let args = req["params"]["arguments"].as_array().unwrap();
+                assert_eq!(args.len(), 3, "unexpected LITERAL_EDIT_JS args: {args:?}");
+                let value = args[0]["value"].as_str().unwrap();
+                let replace = args[1]["value"].as_bool().unwrap();
+                let use_active = args[2]["value"].as_bool().unwrap();
+                let entry = format!("literalEdit({ctx}, [{value:?}, {replace}, {use_active}])");
+                put(entry);
+                let mut editor = text.lock().unwrap();
+                *editor = if replace {
+                    value.to_string()
+                } else {
+                    format!("{}{value}", *editor)
+                };
+                return script(remote(json!("ok")));
+            }
+            if js.contains("selectEditorContents(this)") {
+                let args = req["params"]["arguments"].as_array().unwrap();
+                assert_eq!(args.len(), 1, "unexpected prepare args: {args:?}");
+                let select = args[0]["value"].as_bool().unwrap();
+                put(format!("prepare({select})"));
+                let selected = *focus.lock().unwrap();
+                return script(remote(json!({"kind": "editor", "selected": selected})));
+            }
+            if js.contains("boxOf(el)") {
+                let value = text.lock().unwrap().clone();
+                let focused = *focus.lock().unwrap();
+                return script(remote(json!({
+                    "maxLength": -1,
+                    "contentEditable": true,
+                    "focused": focused,
+                    "editorEmpty": value.is_empty(),
+                    "value": value,
+                })));
+            }
+            if js.contains("const deep") {
+                *focus.lock().unwrap() = true;
+                return script(remote(json!({"landed": true})));
+            }
+            if js.contains("neverText") {
+                return script(remote(json!({})));
+            }
+            if js.contains("return el;") {
+                return script(json!({"type": "node", "sharedId": "node-1"}));
+            }
+            panic!("unexpected script: {js}");
+        })
+        .await;
+        ff.contexts = Contexts::from_tree(&json!({"contexts": [{
+            "context": "ctx-active",
+            "url": "https://example.com",
+            "children": [{"context": "ctx-child", "url": "https://example.com"}]
+        }]}))
+        .unwrap();
+        ff.refs
+            .insert(("ctx-child".into(), "node-1".into(), "doc-child".into()), 7);
+        let mut state = state_with(ff);
+        let refs = &mut state.ref_map;
+        refs.add_with_frame("e1".into(), Some(7), "textbox", "Editor", None, None);
+
+        let empty = fill(&json!({"selector": "@e1", "value": ""}), &mut state).await;
+        assert_eq!(empty.unwrap(), json!({"filled": "@e1"}));
+        assert_eq!(state.take_action_warning(), None);
+        let first = trace.lock().unwrap().clone();
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0], "prepare(true)");
+        assert_eq!(first[1], "performActions(ctx-child, \u{E003})");
+        let full = fill(&json!({"selector": "@e1", "value": "hello"}), &mut state).await;
+        assert_eq!(full.unwrap(), json!({"filled": "@e1"}));
+        assert_eq!(state.take_action_warning(), None);
+        let all = trace.lock().unwrap().clone();
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[2], "prepare(false)");
+        assert_eq!(all[3], "literalEdit(ctx-child, [\"hello\", true, false])");
+        assert_eq!(*editor.lock().unwrap(), "hello");
     }
 
     #[tokio::test]
