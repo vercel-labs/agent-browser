@@ -28327,6 +28327,41 @@ pub(crate) mod tests {
         );
     }
 
+    /// An auto-attached target with no network controls installed still gets
+    /// the session's throttle before it resumes, so a popup or iframe opened
+    /// while `set network` is on does not load at full speed.
+    #[tokio::test]
+    async fn an_auto_attached_target_gets_the_throttle_without_controls() {
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let target = setup_test_target("T-POPUP", "page");
+        let shape = network::NetworkShape {
+            latency_ms: 300.0,
+            download_bytes_per_second: 62_500.0,
+            upload_bytes_per_second: 31_250.0,
+        };
+
+        let outcome = setup_auto_attached_session_with_offline(
+            &client,
+            "S-POPUP",
+            Some(&target),
+            false,
+            None,
+            false,
+            None,
+            NetworkConditions::Throttled(shape),
+        )
+        .await;
+
+        assert_eq!(outcome, AutoAttachedSetup::Resumed);
+        assert!(
+            sent(&seen, "Network.emulateNetworkConditions")
+                .iter()
+                .any(|(session, params)| session == "S-POPUP" && params["latency"] == 300.0),
+            "the attached popup gets the conditions before it resumes"
+        );
+    }
+
     #[cfg(unix)]
     fn process_alive(pid: u32) -> bool {
         // Signal 0 only checks for the process; once it is killed and reaped the
