@@ -4048,6 +4048,7 @@ A snapshot taken while the document is being replaced
 fails with "The document changed while the snapshot was being captured"; run it
 again. After a BFCache restore, a replaced element fails as stale. Otherwise,
 a replaced element can be recovered by role and name when the match is unique.
+On Chrome CDP, a stale ref inside a row can only recover within the original row.
 Presentational iframes use the Iframe role for snapshots and stale-ref recovery.
 A snapshot that fails to capture, such as one scoped to a selector that matches
 nothing, leaves the previous refs in place while the document is unchanged.
