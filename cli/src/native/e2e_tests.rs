@@ -40704,6 +40704,130 @@ async fn e2e_overflow_container_smooth_scroll_settles() {
     let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
 }
 
+/// A button whose click animates an overflow container from its own animation
+/// frames, so the container is still scrolling one frame after the click.
+const RAF_OVERFLOW_SCROLL_CLICK_PAGE: &str = concat!(
+    "<!doctype html><html><head><style>",
+    "body{margin:0}#go{display:block;margin:8px}",
+    "#box{width:300px;height:200px;overflow:auto}#tall{height:2000px}",
+    "</style></head><body><button id='go'>Go</button>",
+    "<div id='box'><div id='tall'></div></div><script>",
+    "document.getElementById('go').addEventListener('click', () => {",
+    "const box = document.getElementById('box');",
+    "const step = () => { box.scrollTop += 40; if (box.scrollTop < 800) requestAnimationFrame(step); };",
+    "requestAnimationFrame(step);",
+    "});",
+    "</script></body></html>"
+);
+
+/// A page whose key press animates an overflow container from its own animation
+/// frames, so the scroll is still running after the command's frame settle.
+const RAF_OVERFLOW_SCROLL_KEY_PAGE: &str = concat!(
+    "<!doctype html><html><head><style>",
+    "body{margin:0}#box{width:300px;height:200px;overflow:auto}#tall{height:2000px}",
+    "</style></head><body>",
+    "<div id='box'><div id='tall'></div></div><script>",
+    "document.addEventListener('keydown', (e) => {",
+    "if (e.key !== 'PageDown') return;",
+    "const box = document.getElementById('box');",
+    "const step = () => { box.scrollTop += 40; if (box.scrollTop < 800) requestAnimationFrame(step); };",
+    "requestAnimationFrame(step);",
+    "});",
+    "</script></body></html>"
+);
+
+/// A click on default owned Chrome, where smooth scrolling is disabled, returns
+/// only once the overflow scroll its own animation frame started has finished.
+#[tokio::test]
+#[ignore]
+async fn e2e_default_chrome_waits_for_a_raf_overflow_scroll() {
+    let (_env, _dir) = scroll_test_environment();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "launch", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": scroll_page_url(RAF_OVERFLOW_SCROLL_CLICK_PAGE)
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let resp = execute_command(
+        &json!({ "id": "click", "action": "click", "selector": "#go" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_no_warning(&resp);
+    assert_eq!(
+        evaluate_value(
+            &mut state,
+            "Math.round(document.getElementById('box').scrollTop)"
+        )
+        .await,
+        json!(800),
+        "a click must wait for the overflow scroll it started in an animation frame: {resp}"
+    );
+
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
+/// A key press on default owned Chrome returns only once the overflow scroll its
+/// own animation frame started has finished.
+#[tokio::test]
+#[ignore]
+async fn e2e_default_chrome_waits_for_a_raf_overflow_scroll_after_a_key() {
+    let (_env, _dir) = scroll_test_environment();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "launch", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": scroll_page_url(RAF_OVERFLOW_SCROLL_KEY_PAGE)
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let resp = execute_command(
+        &json!({ "id": "press", "action": "press", "key": "PageDown" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_no_warning(&resp);
+    assert_eq!(
+        evaluate_value(
+            &mut state,
+            "Math.round(document.getElementById('box').scrollTop)"
+        )
+        .await,
+        json!(800),
+        "a key press must wait for the overflow scroll it started in an animation frame: {resp}"
+    );
+
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
 /// Filling an off-screen input on a smooth-scrolling page waits out the scroll
 /// its focus handler starts, so the offset is already final when `fill` returns.
 #[tokio::test]
