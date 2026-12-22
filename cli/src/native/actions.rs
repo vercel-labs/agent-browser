@@ -3624,14 +3624,11 @@ impl DaemonState {
                                     }
                                 }
                                 if self.request_tracking {
-                                    if let Some(redirect) = event.params.get("redirectResponse") {
-                                        tracked_fill_response(
-                                            &mut self.tracked_requests,
-                                            &request_id,
-                                            redirect,
-                                        );
-                                        self.tracked_requests.mark_finished(&request_id);
-                                    }
+                                    finish_redirect_hop(
+                                        &mut self.tracked_requests,
+                                        &request_id,
+                                        &event.params,
+                                    );
                                     let headers =
                                         network::clip_cdp_header_object(request.get("headers"));
                                     let resource_type = event
@@ -3652,6 +3649,12 @@ impl DaemonState {
                                         resource_type,
                                         request.get("postData").and_then(|v| v.as_str()),
                                     );
+                                    if let Some(mono_start) =
+                                        event.params.get("timestamp").and_then(|v| v.as_f64())
+                                    {
+                                        self.tracked_requests
+                                            .set_start_time(&request_id, mono_start);
+                                    }
                                 }
                             }
                         }
@@ -3729,13 +3732,12 @@ impl DaemonState {
                                 .get("requestId")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
+                            let timestamp = event.params.get("timestamp").and_then(|v| v.as_f64());
+                            let encoded_data_length = event
+                                .params
+                                .get("encodedDataLength")
+                                .and_then(|v| v.as_i64());
                             if self.har_recording {
-                                let timestamp =
-                                    event.params.get("timestamp").and_then(|v| v.as_f64());
-                                let encoded_data_length = event
-                                    .params
-                                    .get("encodedDataLength")
-                                    .and_then(|v| v.as_i64());
                                 if let Some(entry) = self
                                     .har_entries
                                     .iter_mut()
@@ -3757,7 +3759,11 @@ impl DaemonState {
                                 }
                             }
                             if self.request_tracking {
-                                self.tracked_requests.mark_finished(request_id);
+                                self.tracked_requests.finish_request(
+                                    request_id,
+                                    timestamp,
+                                    encoded_data_length,
+                                );
                             }
                         }
                         "Network.loadingFailed" if self.har_recording || self.request_tracking => {
@@ -9814,7 +9820,6 @@ fn launch_envelope_patch(cmd: &Value, engine: Option<&str>) -> Result<Patch, Str
             }
         }
     }
-    drop(set);
     // Obscura takes its proxy bypass from every launch, so an explicit null
     // clears it.
     if engine == Some("obscura") {
@@ -19157,6 +19162,15 @@ fn har_parse_request_cookies(cookie_header: &str) -> Vec<Value> {
         .collect()
 }
 
+// CDP reuses the request id. Finish the previous hop before recording the next one.
+fn finish_redirect_hop(tracker: &mut RequestTracker, request_id: &str, params: &Value) {
+    if let Some(response) = params.get("redirectResponse") {
+        tracked_fill_response(tracker, request_id, response);
+        let end = params.get("timestamp").and_then(Value::as_f64);
+        tracker.finish_request(request_id, end, None);
+    }
+}
+
 /// Copies a CDP `Response` (from `responseReceived` or a `redirectResponse`)
 /// onto its tracked request.
 fn tracked_fill_response(tracker: &mut RequestTracker, request_id: &str, response: &Value) {
@@ -19166,6 +19180,9 @@ fn tracked_fill_response(tracker: &mut RequestTracker, request_id: &str, respons
         .get("headers")
         .map(|h| network::clip_cdp_header_object(Some(h)));
     tracker.attach_response(request_id, status, mime_type, headers);
+    if let Some(len) = response.get("encodedDataLength").and_then(|v| v.as_i64()) {
+        tracker.set_encoded_data_length(request_id, len);
+    }
 }
 
 /// Copies a CDP `Response` (from `responseReceived` or a `redirectResponse`)
@@ -42581,8 +42598,17 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             "Fetch",
             None,
         );
-        tracked.attach_response("r1", Some(302), Some("text/html"), None);
-        tracked.mark_finished("r1");
+        tracked.set_start_time("r1", 10.0);
+        finish_redirect_hop(
+            &mut tracked,
+            "r1",
+            &json!({
+                "timestamp": 10.25,
+                "redirectResponse": {"status": 302, "mimeType": "text/html", "encodedDataLength": 96}
+            }),
+        );
+        assert_eq!(tracked.entries()[0].duration_ms, Some(250.0));
+        assert_eq!(tracked.entries()[0].encoded_data_length, Some(96));
         tracked.attach_failure("r1", "net::ERR_CONNECTION_REFUSED");
         assert!(tracked.entries()[0].error.is_none());
 
