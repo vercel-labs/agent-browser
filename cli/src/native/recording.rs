@@ -1372,9 +1372,17 @@ fn write_contact_sheet(path: &Path, frames: &[ContactSheetCell]) -> Result<(), S
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create contact sheet directory: {}", e))?;
     }
-    canvas
-        .save(path)
-        .map_err(|e| format!("Failed to save contact sheet: {}", e))
+    save_png(path, &canvas).map_err(|e| format!("Failed to save contact sheet: {}", e))
+}
+
+// Contact sheets are always PNG. Inferring the format from the path links every encoder.
+fn save_png(path: &Path, canvas: &image::RgbaImage) -> image::ImageResult<()> {
+    use std::io::{BufWriter, Write};
+
+    let mut writer = BufWriter::new(std::fs::File::create(path)?);
+    canvas.write_with_encoder(image::codecs::png::PngEncoder::new(&mut writer))?;
+    writer.flush()?;
+    Ok(())
 }
 
 /// Contact-sheet images are opaque and fully inside the canvas; no blending is needed.

@@ -1269,7 +1269,6 @@ fn compose_annotations_on_image(
     quality: Option<i32>,
 ) -> Result<String, String> {
     use base64::Engine;
-    use std::io::Cursor;
 
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(base64_data)
@@ -1292,8 +1291,7 @@ fn compose_annotations_on_image(
             .encode_image(&rgb)
             .map_err(|e| format!("Failed to encode annotated JPEG screenshot: {}", e))?;
     } else {
-        image::DynamicImage::ImageRgba8(img)
-            .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+        img.write_with_encoder(image::codecs::png::PngEncoder::new(&mut out))
             .map_err(|e| format!("Failed to encode annotated PNG screenshot: {}", e))?;
     }
 
