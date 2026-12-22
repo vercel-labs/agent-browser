@@ -2,6 +2,10 @@
   "pages": {
     "/commands": [
       {
+        "from": "--profile <path>         # Persistent browser profile directory\n--state <path>",
+        "to": "--profile <path>         # Persistent browser profile directory\n--profile-wait <ms>      # Wait up to this long for a busy profile directory\n--state <path>"
+      },
+      {
         "from": "--content-boundaries     # Wrap page output in boundary markers for LLM safety\n--max-output <chars>     # Truncate page output to N characters",
         "to": "--content-boundaries     # Wrap page output in boundary markers for LLM safety\n--observe                # Attach a delta snapshot after a bounded best-effort wait for the action's requests, plus network: and page error: lines (or AGENT_BROWSER_OBSERVE)\n--max-output <chars>     # Truncate page output to N characters"
       },
