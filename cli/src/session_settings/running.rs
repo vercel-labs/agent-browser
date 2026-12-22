@@ -192,6 +192,7 @@ impl Running {
             proxy_password: self.str(Key::ProxyPassword),
             profile: self.str(Key::Profile),
             session: String::new(),
+            profile_wait_until: None,
             allow_file_access: self.bool(Key::AllowFileAccess).unwrap_or(false),
             args: self.list(Key::Args).unwrap_or_default(),
             extensions: self.list(Key::Extensions),

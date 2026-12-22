@@ -779,6 +779,8 @@ pub struct DaemonState {
     snapshot_revisions: HashMap<String, SnapshotRevision>,
     /// Structured `data` for the failure of the command being run.
     error_data: Option<Value>,
+    /// Until when the command being run may wait for a busy profile.
+    profile_wait_until: Option<std::time::Instant>,
     /// The last snapshot of each open tab, keyed by page session id; the implicit
     /// baseline of `diff snapshot`.
     last_snapshots: HashMap<String, LastSnapshot>,
@@ -1321,6 +1323,7 @@ impl DaemonState {
             ref_map: RefMap::new(),
             snapshot_revisions: HashMap::new(),
             error_data: None,
+            profile_wait_until: None,
             last_snapshots: HashMap::new(),
             screenshot_observations: HashMap::new(),
             domain_filter: Arc::new(RwLock::new(
@@ -4476,11 +4479,13 @@ fn attach_flow_stop(resp: &mut Value, state: &mut DaemonState) {
 
 /// A command parked for confirmation keeps its work but not its observation: the
 /// reply that carries an observation is the one the client is waiting for, and a
-/// replay after `confirm` must not capture one nobody rendered.
+/// replay after `confirm` must not capture one nobody rendered. Its profile wait
+/// goes too, because the client running `confirm` does not allow time for it.
 fn parked_confirmation_cmd(cmd: &Value) -> Value {
     let mut parked = cmd.clone();
     if let Some(object) = parked.as_object_mut() {
         object.remove("observe");
+        object.remove("profileWaitMs");
     }
     parked
 }
@@ -5244,6 +5249,10 @@ async fn execute_command_inner(
     observe_tap: &mut Option<super::observe::ObserveNetworkTap>,
 ) -> Value {
     state.error_data = None;
+    state.profile_wait_until = cmd
+        .get("profileWaitMs")
+        .and_then(Value::as_u64)
+        .and_then(|ms| std::time::Instant::now().checked_add(std::time::Duration::from_millis(ms)));
     state.pending_action_warning = None;
     let action = cmd.get("action").and_then(|v| v.as_str()).unwrap_or("");
     let id = cmd
@@ -7584,6 +7593,7 @@ async fn launch_browser_from_settings(
 ) -> Result<Value, String> {
     let mut options = state.settings.launch_options();
     options.session = state.session_id.clone();
+    options.profile_wait_until = state.profile_wait_until;
     let effective_ca_cert = state.effective_ca_cert.clone();
     apply_effective_ca_cert(&mut options, &effective_ca_cert);
     if state.settings.engine().as_deref() == Some("firefox") {
@@ -9024,7 +9034,8 @@ async fn prepare_transition(
     }
     if matches!(&connection, Connection::Local) && has_active_browser_session(state) {
         if let Some(profile) = options.persistent_profile() {
-            ProfileLock::ensure_available(&profile, &state.session_id).await?;
+            ProfileLock::ensure_available(&profile, &state.session_id, state.profile_wait_until)
+                .await?;
         }
     }
     let bidi = matches!(engine, Some(Engine::Bidi))

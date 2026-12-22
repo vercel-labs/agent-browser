@@ -24,6 +24,8 @@ pub(crate) const PROJECT_CONFIG_ALLOWED_KEYS: &[&str] = &[
 
 const MISSING_ALLOWED_DOMAINS_VALUE: &str = "--allowed-domains needs a value";
 
+const INVALID_PROFILE_WAIT: &str =
+    "Invalid --profile-wait value: use a whole number of milliseconds";
 const INVALID_OBSERVE_VALUE: &str = "Invalid --observe value: use --observe or --observe=false";
 
 /// Config keys that carry containment. A file that sets one must load whole or
@@ -611,6 +613,7 @@ pub(crate) fn extract_config_path(args: &[String]) -> Option<Option<String>> {
         "--init-script",
         "--enable",
         "--profile",
+        "--profile-wait",
         "--state",
         "--proxy",
         "--proxy-bypass",
@@ -745,6 +748,8 @@ pub struct Flags {
     pub download_path: Option<String>,
     pub content_boundaries: bool,
     pub observe: bool,
+    /// Milliseconds this command may wait for a busy `--profile`.
+    pub profile_wait: Option<u32>,
     pub max_output: Option<usize>,
     /// Resolved ceiling for this invocation: flag over env over config.
     /// `Some(0)` means explicitly unlimited, `None` means unset.
@@ -1103,6 +1108,7 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
             .or(config.download_path),
         content_boundaries: env_var_is_truthy("AGENT_BROWSER_CONTENT_BOUNDARIES")
             || config.content_boundaries.unwrap_or(false),
+        profile_wait: None,
         observe: env_var_is_truthy("AGENT_BROWSER_OBSERVE") || config.observe.unwrap_or(false),
         max_output: env::var("AGENT_BROWSER_MAX_OUTPUT")
             .ok()
@@ -1415,6 +1421,11 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
                     flags.cli_profile = true;
                     i += 1;
                 }
+            }
+            "--profile-wait" => {
+                let value = args.get(i + 1).and_then(|s| s.parse().ok());
+                flags.profile_wait = Some(value.ok_or(INVALID_PROFILE_WAIT)?);
+                i += 1;
             }
             "--state" => {
                 if !wait_command_seen {
@@ -1840,6 +1851,7 @@ pub(crate) const GLOBAL_FLAGS_WITH_VALUE: &[&str] = &[
     "--init-script",
     "--enable",
     "--profile",
+    "--profile-wait",
     "--state",
     "--proxy",
     "--proxy-bypass",
@@ -2511,6 +2523,16 @@ mod tests {
     fn test_clean_args_removes_idle_timeout_before_command() {
         let cleaned = clean_args(&args("--idle-timeout 10s open example.com"));
         assert_eq!(cleaned, vec!["open", "example.com"]);
+    }
+
+    #[test]
+    fn profile_wait_takes_whole_milliseconds_and_never_reaches_the_command() {
+        let line = args("--profile-wait 5000 open example.com");
+        assert_eq!(parse_flags(&line).profile_wait, Some(5000));
+        assert_eq!(clean_args(&line), args("open example.com"));
+        for invalid in ["--profile-wait soon open", "open --profile-wait"] {
+            assert!(try_parse_flags(&args(invalid)).is_err(), "{invalid}");
+        }
     }
 
     #[test]

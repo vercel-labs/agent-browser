@@ -2272,7 +2272,7 @@ fn shared_property(key: &str) -> Value {
         "extraArgs" => json!({
             "type": "array",
             "items": { "type": "string" },
-            "description": "Extra CLI arguments for this command, such as --engine. Flags that change network, file, policy, or host access are rejected."
+            "description": "Extra CLI arguments for this command, such as --engine, or --profile-wait with milliseconds to wait for a busy profile. Flags that change network, file, policy, or host access are rejected."
         }),
         "timeoutMs" => json!({
             "type": "integer",
@@ -3036,6 +3036,7 @@ const MCP_EXTRA_ARGS_GLOBALS: &[&str] = &[
     "--session",
     "--namespace",
     "--idle-timeout",
+    "--profile-wait",
     "--restore",
     "--restore-save",
     "--restore-check-url",
