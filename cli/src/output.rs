@@ -3532,7 +3532,8 @@ page. To send text to a focused element use keyboard type, or
 press for a single key. An element that neither takes focus nor forwards it to a field (a plain div or
 custom element) is refused too (not_editable), since the text would go to whatever was
 focused before. Text made only of newline, carriage return and tab is
-sent as key events to any focused target. If the page does not show the text afterwards,
+sent as key events to any focused target, and so is any text when the focus does not
+take inserted text (a canvas app, or the page body). If the page does not show the text afterwards,
 the command still succeeds and prints a warning.
 Use --clear to clear existing content first. Use --delay to set the delay between keystrokes in milliseconds.
 Use -- before text that looks like a flag to pass it literally. Put options before --.
@@ -3816,6 +3817,8 @@ Lexical, ProseMirror, CodeMirror, and Monaco.
 Subcommands:
   type <text>          Type text character-by-character with real
                        key events (keydown, keypress, keyup per char)
+                       when the focus does not take inserted text; a
+                       text control receives the text in one insert
   inserttext <text>    Insert text without key events (like paste)
 
 Note: For key combos (Enter, Control+a), use the 'press' command
