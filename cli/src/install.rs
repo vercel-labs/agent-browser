@@ -66,7 +66,7 @@ pub fn find_installed_chrome() -> Option<PathBuf> {
         })
         .collect();
 
-    versions.sort_by_key(|b| std::cmp::Reverse(b.file_name()));
+    versions.sort_by_key(|b| std::cmp::Reverse(chrome_version_key(&b.file_name())));
 
     for entry in versions {
         let dir = entry.path();
@@ -96,6 +96,16 @@ pub fn find_installed_chrome() -> Option<PathBuf> {
         let _ = writeln!(io::stderr(), "[chrome-search] no installed Chrome found");
     }
     None
+}
+
+fn chrome_version_key(name: &std::ffi::OsStr) -> Option<Vec<u64>> {
+    let version = name.to_str()?.strip_prefix("chrome-")?;
+    Some(
+        version
+            .split('.')
+            .map(|part| part.parse::<u64>().unwrap_or(0))
+            .collect(),
+    )
 }
 
 fn chrome_binary_in_dir(dir: &Path) -> Option<PathBuf> {
@@ -948,6 +958,49 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn chrome_version_key_orders_numerically_not_lexically() {
+        let mut names: Vec<std::ffi::OsString> = ["chrome-158.0.8127.91", "chrome-158.0.8127.107"]
+            .iter()
+            .map(std::ffi::OsString::from)
+            .collect();
+        names.sort_by_key(|b| std::cmp::Reverse(chrome_version_key(b)));
+        assert_eq!(names[0], std::ffi::OsString::from("chrome-158.0.8127.107"));
+    }
+
+    #[test]
+    fn chrome_version_key_handles_real_world_ordering() {
+        let mut names: Vec<std::ffi::OsString> = [
+            "chrome-120.0.6099.109",
+            "chrome-158.0.8127.91",
+            "chrome-131.0.6778.204",
+        ]
+        .iter()
+        .map(std::ffi::OsString::from)
+        .collect();
+        names.sort_by_key(|b| std::cmp::Reverse(chrome_version_key(b)));
+        let ordered: Vec<String> = names
+            .iter()
+            .map(|n| n.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            ordered,
+            [
+                "chrome-158.0.8127.91",
+                "chrome-131.0.6778.204",
+                "chrome-120.0.6099.109"
+            ]
+        );
+    }
+
+    #[test]
+    fn chrome_version_key_rejects_non_chrome_names() {
+        assert_eq!(
+            chrome_version_key(std::ffi::OsStr::new("firefox-1.2.3")),
+            None
+        );
+    }
 
     fn failed_exit_status() -> ExitStatus {
         #[cfg(unix)]
