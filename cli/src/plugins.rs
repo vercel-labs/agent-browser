@@ -558,6 +558,16 @@ fn parse_plugin_source(reference: &str) -> Result<PluginSource, String> {
     })
 }
 
+/// Splits a `--capability` value, which may hold a comma-separated list.
+fn capability_values(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
 fn parse_plugin_add_args(args: &[String]) -> Result<PluginAddOptions, String> {
     let mut reference = None;
     let mut name = None;
@@ -579,14 +589,13 @@ fn parse_plugin_add_args(args: &[String]) -> Result<PluginAddOptions, String> {
                 let Some(value) = args.get(i + 1) else {
                     return Err(format!("plugin add {} requires a value", args[i]));
                 };
-                capabilities.extend(
-                    value
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(String::from),
-                );
+                capabilities.extend(capability_values(value));
                 i += 1;
+            }
+            flag if flag.starts_with("--capability=") || flag.starts_with("--capabilities=") => {
+                capabilities.extend(capability_values(
+                    flag.split_once('=').map(|(_, value)| value).unwrap_or(""),
+                ));
             }
             "--global" => {
                 scope = PluginConfigScope::Global;
@@ -1201,6 +1210,55 @@ mod tests {
             plugin.source.as_deref(),
             Some("npm:agent-browser-plugin-captcha")
         );
+    }
+
+    #[test]
+    fn plugin_add_accepts_capabilities_equals_form() {
+        let args = vec![
+            "plugin".to_string(),
+            "add".to_string(),
+            "agent-browser-plugin-captcha".to_string(),
+            "--capabilities=command.run, captcha.solve".to_string(),
+            "--no-manifest".to_string(),
+        ];
+        let options = parse_plugin_add_args(&args).unwrap();
+        assert_eq!(
+            options.capabilities,
+            vec!["command.run".to_string(), "captcha.solve".to_string()]
+        );
+    }
+
+    #[test]
+    fn plugin_run_payload_survives_global_capabilities_cleaning() {
+        for flag in [
+            vec!["--capabilities", r#"{"browserName":"firefox"}"#],
+            vec![r#"--capabilities={"browserName":"firefox"}"#],
+        ] {
+            let mut args = vec![
+                "plugin".to_string(),
+                "run".to_string(),
+                "example".to_string(),
+                "example.request".to_string(),
+            ];
+            args.extend(flag.iter().map(|arg| arg.to_string()));
+            args.extend(["--payload".to_string(), r#"{"value":1}"#.to_string()]);
+
+            let clean = crate::flags::clean_args(&args);
+            assert_eq!(
+                clean,
+                vec![
+                    "plugin",
+                    "run",
+                    "example",
+                    "example.request",
+                    "--payload",
+                    r#"{"value":1}"#,
+                ],
+                "{flag:?}"
+            );
+            let payload = parse_run_payload(&clean).unwrap();
+            assert_eq!(payload["value"], 1, "{flag:?}");
+        }
     }
 
     #[test]

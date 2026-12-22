@@ -177,7 +177,7 @@ Note: JSON uses more tokens than text output. The default text format is preferr
 
 ## Post-action observations
 
-Pass `--observe` to a command that changes the page and its reply carries `data.observation` with the same full, unchanged, or delta body, so one call both acts and reports the change. In `batch`, each row keeps it under `result.observation`.
+Pass `--observe` to a command that changes the page and its reply carries `data.observation` with the same full, unchanged, or delta body, so one call both acts and reports the change. In `batch`, each row keeps it under `result.observation`. On Chrome/CDP the observation waits a short, bounded time for the requests the command started and reports them under `data.observation.network`, so the same reply says whether the settle finished, what is still loading, what failed, and which page errors the action raised. Text output renders those signals as `network: waited ...`, `network: still loading ...`, `network: failed ...`, `network: settle incomplete` when `settled` is false with nothing pending (dropped events, a closed stream, or a request cap), and `page error: ...` lines.
 
 ```bash
 agent-browser --observe click @e3

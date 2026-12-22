@@ -7,6 +7,7 @@ use super::cdp::types::*;
 use super::click_point::{
     place_label_in_dispatch_viewport, place_with_relation, ClickPoint, Relation,
 };
+use super::dom_walk::DOM_ACCESS_JS;
 
 const BFCACHE_LRU_CAPACITY: usize = 6;
 
@@ -1050,13 +1051,16 @@ async fn node_click_point(
     target: &str,
     require_actionable: bool,
 ) -> Result<Option<ClickPoint>, String> {
+    let click_point = click_point_js();
+    let actionability = actionability_js();
     let function = format!(
         r#"async function() {{
-            if (!this.isConnected) return {{ connected: false }};
-            const doc = this.ownerDocument || document;
-            const clickPoint = {CLICK_POINT_JS};
+            {DOM_ACCESS_JS}
+            if (!get(this, 'isConnected')) return {{ connected: false }};
+            const doc = get(this, 'ownerDocument') || document;
+            const clickPoint = {click_point};
             const point = await clickPoint(this, doc);
-            const notActionable = {ACTIONABILITY_JS};
+            const notActionable = {actionability};
             return {{ connected: true, x: point.x, y: point.y, reason: notActionable(this, point.inView) }};
         }}"#,
     );
@@ -1684,13 +1688,14 @@ pub(crate) fn split_text_selector(selector: &str) -> Option<&str> {
 pub(crate) fn text_matcher_js(needle: &str) -> String {
     format!(
         r#"(root) => {{
+{DOM_ACCESS_JS}
             const needle = {needle};
             const nonContent = {{ script: true, style: true, noscript: true, template: true }};
             const found = [];
-            for (const el of root.querySelectorAll('*')) {{
-                if (el.children.length > 0) continue;
-                if (nonContent[(el.localName || '').toLowerCase()]) continue;
-                if ((el.textContent || '').includes(needle)) found.push(el);
+            for (const el of call(root, 'querySelectorAll', '*')) {{
+                if (get(el, 'children').length > 0) continue;
+                if (nonContent[(get(el, 'localName') || '').toLowerCase()]) continue;
+                if ((get(el, 'textContent') || '').includes(needle)) found.push(el);
             }}
             return found;
         }}"#,
@@ -1731,17 +1736,18 @@ fn build_find_element_js_in(root: &str, selector: &str) -> String {
     if let Some(lookup) = text_selector_lookup_js(root, selector) {
         return lookup;
     }
-    if let Some(xpath) = selector.strip_prefix("xpath=") {
+    let lookup = if let Some(xpath) = selector.strip_prefix("xpath=") {
         format!(
-            "{root}.evaluate({xpath}, {root}, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue",
+            "call({root}, 'evaluate', {xpath}, {root}, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue",
             xpath = serde_json::to_string(xpath).unwrap_or_default(),
         )
     } else {
         format!(
-            "{root}.querySelector({selector})",
+            "call({root}, 'querySelector', {selector})",
             selector = serde_json::to_string(selector).unwrap_or_default(),
         )
-    }
+    };
+    format!("(() => {{\n{DOM_ACCESS_JS}return {lookup}; }})()")
 }
 
 /// Build a JS expression that counts matching DOM elements by CSS selector,
@@ -1750,17 +1756,18 @@ pub(crate) fn build_count_elements_js(selector: &str) -> String {
     if let Some(count) = text_selector_count_js(selector) {
         return count;
     }
-    if let Some(xpath) = selector.strip_prefix("xpath=") {
+    let count = if let Some(xpath) = selector.strip_prefix("xpath=") {
         format!(
-            "document.evaluate({}, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null).snapshotLength",
+            "call(document, 'evaluate', {}, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null).snapshotLength",
             serde_json::to_string(xpath).unwrap_or_default()
         )
     } else {
         format!(
-            "document.querySelectorAll({}).length",
+            "call(document, 'querySelectorAll', {}).length",
             serde_json::to_string(selector).unwrap_or_default()
         )
-    }
+    };
+    format!("(() => {{\n{DOM_ACCESS_JS}return {count}; }})()")
 }
 
 /// JS function source for `blockerAt(doc, el, x, y)`: returns a short
@@ -1772,27 +1779,27 @@ pub(crate) fn build_count_elements_js(selector: &str) -> String {
 /// sibling inside the same label).
 /// Returns a CSS-like description of the element blocking `(x, y)` for `el`, or `null` if clear.
 /// When `rejectInteractiveDescendant` is true, an interactive control strictly inside `el` also blocks.
-pub(crate) const BLOCKER_AT_JS: &str = r#"(doc, el, x, y, rejectInteractiveDescendant) => {
+const BLOCKER_BODY: &str = r#"
     // Descend from the given document through same-origin iframes so a point
     // over a frame resolves to the element inside it, in that frame's space.
     let d = doc, lx = x, ly = y;
-    let hit = d.elementFromPoint(lx, ly);
-    while (hit && (hit.tagName === 'IFRAME' || hit.tagName === 'FRAME') && hit.contentDocument && hit !== el) {
-        const r = hit.getBoundingClientRect();
-        const ownerWin = hit.ownerDocument.defaultView;
+    let hit = call(d, 'elementFromPoint', lx, ly);
+    while (hit && (get(hit, 'tagName') === 'IFRAME' || get(hit, 'tagName') === 'FRAME') && get(hit, 'contentDocument') && hit !== el) {
+        const r = call(hit, 'getBoundingClientRect');
+        const ownerWin = get(get(hit, 'ownerDocument'), 'defaultView');
         const style = ownerWin ? ownerWin.getComputedStyle(hit) : null;
-        const scaleX = hit.offsetWidth > 0 ? r.width / hit.offsetWidth : 1;
-        const scaleY = hit.offsetHeight > 0 ? r.height / hit.offsetHeight : 1;
-        const borderLeft = style ? (parseFloat(style.borderLeftWidth) || 0) : hit.clientLeft;
-        const borderTop = style ? (parseFloat(style.borderTopWidth) || 0) : hit.clientTop;
+        const scaleX = get(hit, 'offsetWidth') > 0 ? r.width / get(hit, 'offsetWidth') : 1;
+        const scaleY = get(hit, 'offsetHeight') > 0 ? r.height / get(hit, 'offsetHeight') : 1;
+        const borderLeft = style ? (parseFloat(style.borderLeftWidth) || 0) : get(hit, 'clientLeft');
+        const borderTop = style ? (parseFloat(style.borderTopWidth) || 0) : get(hit, 'clientTop');
         const padLeft = style ? (parseFloat(style.paddingLeft) || 0) : 0;
         const padTop = style ? (parseFloat(style.paddingTop) || 0) : 0;
         const padRight = style ? (parseFloat(style.paddingRight) || 0) : 0;
         const padBottom = style ? (parseFloat(style.paddingBottom) || 0) : 0;
         const contentLeft = r.x + (borderLeft + padLeft) * scaleX;
         const contentTop = r.y + (borderTop + padTop) * scaleY;
-        const contentWidth = Math.max(0, hit.clientWidth - padLeft - padRight);
-        const contentHeight = Math.max(0, hit.clientHeight - padTop - padBottom);
+        const contentWidth = Math.max(0, get(hit, 'clientWidth') - padLeft - padRight);
+        const contentHeight = Math.max(0, get(hit, 'clientHeight') - padTop - padBottom);
         const renderedWidth = contentWidth * scaleX;
         const renderedHeight = contentHeight * scaleY;
         if (
@@ -1802,18 +1809,18 @@ pub(crate) const BLOCKER_AT_JS: &str = r#"(doc, el, x, y, rejectInteractiveDesce
         ) {
             break;
         }
-        const childWin = hit.contentDocument.defaultView;
+        const childWin = get(get(hit, 'contentDocument'), 'defaultView');
         const vw = (childWin && childWin.innerWidth) || contentWidth;
         const vh = (childWin && childWin.innerHeight) || contentHeight;
         lx = (lx - contentLeft) * (vw / renderedWidth);
         ly = (ly - contentTop) * (vh / renderedHeight);
-        d = hit.contentDocument;
-        hit = d.elementFromPoint(lx, ly);
+        d = get(hit, 'contentDocument');
+        hit = call(d, 'elementFromPoint', lx, ly);
     }
     if (!hit || hit === el) return null;
     const interactiveSel = 'button, a[href], area[href], input, select, textarea, summary, details, iframe, embed, object, [role], [onclick], [tabindex]:not([tabindex="-1"]), [contenteditable=""], [contenteditable="true"]';
-    const isInteractive = (n) => !!n && ((n.matches && n.matches(interactiveSel)) || typeof n.onclick === 'function');
-    const up = (n) => n.parentNode || n.host || (n.getRootNode && n.getRootNode().host) || null;
+    const isInteractive = (n) => !!n && (call(n, 'matches', interactiveSel) || typeof get(n, 'onclick') === 'function');
+    const up = (n) => get(n, 'parentNode') || get(n, 'host') || get(call(n, 'getRootNode'), 'host') || null;
     for (let n = hit; n; n = up(n)) {
         if (n === el) {
             if (rejectInteractiveDescendant) {
@@ -1833,7 +1840,7 @@ pub(crate) const BLOCKER_AT_JS: &str = r#"(doc, el, x, y, rejectInteractiveDesce
         }
     }
     for (let n = el; n; n = up(n)) { if (n === hit) return null; }
-    const hitLabel = hit.closest ? hit.closest('label') : null;
+    const hitLabel = call(hit, 'closest', 'label');
     let hitInteractiveInsideLabel = false;
     if (hitLabel) {
         for (let cur = hit; cur && cur !== hitLabel; cur = up(cur)) {
@@ -1843,29 +1850,38 @@ pub(crate) const BLOCKER_AT_JS: &str = r#"(doc, el, x, y, rejectInteractiveDesce
             }
         }
     }
-    if (!hitInteractiveInsideLabel && hitLabel && (hitLabel.control === el || hitLabel.contains(el))) return null;
-    const elLabel = el.closest ? el.closest('label') : null;
-    if (!hitInteractiveInsideLabel && elLabel && elLabel.contains(hit)) return null;
-    let desc = hit.tagName.toLowerCase();
-    if (hit.id) desc += '#' + hit.id;
-    else if (typeof hit.className === 'string' && hit.className.trim())
-        desc += '.' + hit.className.trim().split(/\s+/).slice(0, 2).join('.');
-    if (!hit.id && hit.closest) {
-        const anchored = hit.closest('[id]');
+    if (!hitInteractiveInsideLabel && hitLabel && (get(hitLabel, 'control') === el || call(hitLabel, 'contains', el))) return null;
+    const elLabel = call(el, 'closest', 'label');
+    if (!hitInteractiveInsideLabel && elLabel && call(elLabel, 'contains', hit)) return null;
+    const hitId = get(hit, 'id');
+    let desc = get(hit, 'tagName').toLowerCase();
+    if (hitId) desc += '#' + hitId;
+    else if (typeof get(hit, 'className') === 'string' && get(hit, 'className').trim())
+        desc += '.' + get(hit, 'className').trim().split(/\s+/).slice(0, 2).join('.');
+    if (!hitId) {
+        const anchored = call(hit, 'closest', '[id]');
         if (anchored && anchored !== hit)
-            desc += ' inside ' + anchored.tagName.toLowerCase() + '#' + anchored.id;
+            desc += ' inside ' + get(anchored, 'tagName').toLowerCase() + '#' + get(anchored, 'id');
     }
     return desc;
-}"#;
+"#;
 
-const CLICK_POINT_JS: &str = r#"(async (el, doc) => {
+/// Describes the element that covers the point for `el`, or null when the point is clear.
+pub(crate) fn blocker_at_js() -> String {
+    format!(
+        "(doc, el, x, y, rejectInteractiveDescendant) => {{\n{}{}\n}}",
+        DOM_ACCESS_JS, BLOCKER_BODY
+    )
+}
+
+const CLICK_POINT_BODY: &str = r#"
     const measure = () => {
-        const r = el.getBoundingClientRect();
+        const r = call(el, 'getBoundingClientRect');
         const lx = r.x + r.width / 2;
         const ly = r.y + r.height / 2;
         let x = lx;
         let y = ly;
-        const own = doc.defaultView || window;
+        const own = get(doc, 'defaultView') || window;
         let reachable = lx >= 0 && ly >= 0 && lx < own.innerWidth && ly < own.innerHeight;
         const frames = [];
         let win = own;
@@ -1921,13 +1937,13 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc) => {
     };
     const scrollInstant = (target, block) => {
         try {
-            target.scrollIntoView({ block: block, inline: block, behavior: 'instant' });
+            call(target, 'scrollIntoView', { block: block, inline: block, behavior: 'instant' });
         } catch (e) {
-            target.scrollIntoView({ block: block, inline: block });
+            call(target, 'scrollIntoView', { block: block, inline: block });
         }
     };
     let m = measure();
-    if (m.box && m.inView && el.scrollIntoView) {
+    if (m.box && m.inView && typeof get(el, 'scrollIntoView') === 'function') {
         scrollInstant(el, 'nearest');
         const next = measure();
         m = next.x !== m.x || next.y !== m.y ? await settle(next) : next;
@@ -1942,31 +1958,55 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc) => {
         m = await settle(m);
     }
     return { x: m.x, y: m.y, lx: m.lx, ly: m.ly, view: m.view, inView: m.inView };
-})"#;
+"#;
+
+fn click_point_js() -> String {
+    [
+        "(async (el, doc) => {\n",
+        DOM_ACCESS_JS,
+        CLICK_POINT_BODY,
+        "\n})",
+    ]
+    .concat()
+}
 
 /// Returns why a click at (x, y) cannot reach `el`, or null when it can.
 /// It fails open when the engine lacks an API it needs.
-pub(crate) const ACTIONABILITY_JS: &str = r#"(el, inView) => {
+const ACTIONABILITY_BODY: &str = r#"
     try {
-        const rect = el.getBoundingClientRect();
-        if ((rect.width <= 0 && rect.height <= 0) || ['hidden', 'collapse'].includes(el.ownerDocument.defaultView.getComputedStyle(el).visibility)) return 'not visible';
-        if (el.disabled || el.matches(':disabled')) return 'disabled';
+        const rect = call(el, 'getBoundingClientRect');
+        const view = get(get(el, 'ownerDocument'), 'defaultView');
+        if ((rect.width <= 0 && rect.height <= 0) || ['hidden', 'collapse'].includes(view.getComputedStyle(el).visibility)) return 'not visible';
+        if (get(el, 'disabled') || call(el, 'matches', ':disabled')) return 'disabled';
         if (!inView) return 'outside the viewport';
     } catch (e) {}
     return null;
-}"#;
+"#;
+
+pub(crate) fn actionability_js() -> String {
+    [
+        "(el, inView) => {\n",
+        DOM_ACCESS_JS,
+        ACTIONABILITY_BODY,
+        "\n}",
+    ]
+    .concat()
+}
 
 /// Measures a resolved node by handle: its click point, why it cannot be
 /// pressed, and what covers it. It never re-runs a selector, so the node
 /// measured is the node that was resolved.
 fn measure_click_point_js() -> String {
+    let blocker = blocker_at_js();
+    let click_point = click_point_js();
+    let actionability = actionability_js();
     format!(
         r#"async function() {{
             const el = this;
-            const clickPoint = {CLICK_POINT_JS};
+            const clickPoint = {click_point};
             const point = await clickPoint(el, document);
-            const blockerAt = {BLOCKER_AT_JS};
-            const notActionable = {ACTIONABILITY_JS};
+            const blockerAt = {blocker};
+            const notActionable = {actionability};
             const topDoc = (point.view && point.view.document) || document;
             return {{ x: point.x, y: point.y, reason: notActionable(el, point.inView), blocker: blockerAt(document, el, point.lx, point.ly) || blockerAt(topDoc, el, point.x, point.y) }};
         }}"#
@@ -2085,8 +2125,12 @@ pub(crate) fn not_actionable_error(target: &str, reason: &str) -> String {
     )
 }
 
-pub(crate) const ELEMENT_TEXT_JS: &str =
-    "function() { return this.innerText || this.textContent || ''; }";
+/// The JS function that reads the text a resolved element shows.
+pub(crate) fn element_text_js() -> String {
+    format!(
+        "function() {{\n{DOM_ACCESS_JS}return get(this, 'innerText') || get(this, 'textContent') || '';\n}}"
+    )
+}
 
 pub async fn get_element_text(
     client: &CdpClient,
@@ -2108,7 +2152,7 @@ pub async fn get_element_text(
         .send_command_typed(
             "Runtime.callFunctionOn",
             &CallFunctionOnParams {
-                function_declaration: ELEMENT_TEXT_JS.to_string(),
+                function_declaration: element_text_js(),
                 object_id: Some(object_id),
                 arguments: None,
                 return_by_value: Some(true),
@@ -2703,41 +2747,41 @@ mod tests {
     #[test]
     fn test_build_find_element_js_css() {
         let js = build_find_element_js("#submit-btn");
-        assert!(js.contains("document.querySelector(\"#submit-btn\")"));
-        assert!(!js.contains("document.evaluate"));
+        assert!(js.contains("call(document, 'querySelector', \"#submit-btn\")"));
+        assert!(!js.contains("evaluate"));
     }
 
     #[test]
     fn test_build_find_element_js_xpath() {
         let js = build_find_element_js("xpath=//button[@id='ok']");
-        assert!(js.contains("document.evaluate(\"//button[@id='ok']\", document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null)"));
-        assert!(!js.contains("document.querySelector"));
+        assert!(js.contains("call(document, 'evaluate', \"//button[@id='ok']\", document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null)"));
+        assert!(!js.contains("querySelector"));
     }
 
     #[test]
     fn test_build_find_element_js_xpath_empty() {
         let js = build_find_element_js("xpath=");
-        assert!(js.contains("document.evaluate"));
+        assert!(js.contains("call(document, 'evaluate'"));
     }
 
     #[test]
     fn test_build_find_element_js_not_xpath_prefix() {
         // "xpath" without "=" should be treated as CSS selector
         let js = build_find_element_js("xpath//div");
-        assert!(js.contains("document.querySelector"));
+        assert!(js.contains("call(document, 'querySelector'"));
     }
 
     #[test]
     fn test_build_count_elements_js_css() {
         let js = build_count_elements_js(".item");
-        assert!(js.contains("document.querySelectorAll(\".item\").length"));
-        assert!(!js.contains("document.evaluate"));
+        assert!(js.contains("call(document, 'querySelectorAll', \".item\").length"));
+        assert!(!js.contains("evaluate"));
     }
 
     #[test]
     fn test_build_count_elements_js_xpath() {
         let js = build_count_elements_js("xpath=//li");
-        assert!(js.contains("document.evaluate(\"//li\", document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null).snapshotLength"));
+        assert!(js.contains("call(document, 'evaluate', \"//li\", document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null).snapshotLength"));
         assert!(!js.contains("querySelectorAll"));
     }
 
@@ -2815,10 +2859,10 @@ mod tests {
         let matcher = text_matcher_js("Save");
         assert!(matcher.contains("script: true, style: true, noscript: true, template: true"));
         assert!(
-            matcher.contains("nonContent[(el.localName || '').toLowerCase()]"),
+            matcher.contains("nonContent[(get(el, 'localName') || '').toLowerCase()]"),
             "non-content filtering must use the lowercase local name so SVG matches too: {matcher}"
         );
-        assert!(matcher.contains("el.children.length > 0"));
+        assert!(matcher.contains("get(el, 'children').length > 0"));
         assert!(matcher.contains(".includes(needle)"));
 
         let find = build_find_element_js("text=Save");
@@ -2831,9 +2875,12 @@ mod tests {
 
     #[test]
     fn campaign_css_and_xpath_selectors_are_unchanged() {
-        assert!(build_find_element_js("#save").contains("document.querySelector(\"#save\")"));
-        assert!(build_find_element_js("xpath=//b").contains("document.evaluate"));
-        assert!(build_count_elements_js(".x").contains("document.querySelectorAll(\".x\").length"));
+        assert!(
+            build_find_element_js("#save").contains("call(document, 'querySelector', \"#save\")")
+        );
+        assert!(build_find_element_js("xpath=//b").contains("call(document, 'evaluate'"));
+        assert!(build_count_elements_js(".x")
+            .contains("call(document, 'querySelectorAll', \".x\").length"));
         assert!(build_count_elements_js("xpath=//li").contains("snapshotLength"));
     }
 
@@ -2902,7 +2949,7 @@ mod tests {
         assert!(!ELEMENT_ENABLED_JS.contains("parentElement"));
         assert!(!ELEMENT_ENABLED_JS.contains("closest"));
         assert!(
-            !ACTIONABILITY_JS.contains("aria-disabled"),
+            !actionability_js().contains("aria-disabled"),
             "click actionability must not change"
         );
     }

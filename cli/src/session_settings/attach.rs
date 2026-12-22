@@ -24,6 +24,10 @@ pub enum Where {
     BidiOnly,
     /// In place in an attached browser driven over BiDi; otherwise once the session attaches again.
     BidiOrAttach,
+    /// In place in the CDP browser the session already drives, local or
+    /// attached, once the command has passed the policy gates; otherwise it
+    /// takes effect through a launch or an attach.
+    CdpInPlace,
     /// The engine selector, which an attach that drives Firefox has to record.
     Engine,
 }
@@ -36,6 +40,7 @@ pub fn placement(key: Key) -> Where {
     match key {
         Key::UserAgent => Where::BidiOnly,
         Key::DownloadPath => Where::BidiOrAttach,
+        Key::Capture => Where::CdpInPlace,
         Key::Engine => Where::Engine,
         Key::SmoothScrolling => Where::AttachInPlace,
         Key::AllowFileAccess
@@ -65,7 +70,6 @@ pub fn placement(key: Key) -> Where {
         | Key::Enable
         | Key::Plugins
         | Key::ColorScheme
-        | Key::Capture
         | Key::AllowedDomains
         | Key::ActionPolicy
         | Key::ConfirmActions
@@ -123,6 +127,10 @@ pub fn reach(key: Key, engine: Engine, selects_bidi: bool) -> Reach {
             Engine::Bidi => Reach::InPlace,
             Engine::Other | Engine::Undetected => Reach::Launch,
         },
+        Where::CdpInPlace => match engine {
+            Engine::Other => Reach::InPlace,
+            Engine::Bidi | Engine::Undetected => Reach::Launch,
+        },
         Where::Engine if selects_bidi => Reach::Launch,
         Where::Engine => Reach::Ignored,
     }
@@ -161,6 +169,17 @@ impl Destination {
 
     /// What a session attached to the destination does with `key`.
     pub fn reach(&self, key: Key) -> Reach {
+        if placement(key) == Where::CdpInPlace {
+            return match (self.to == Connection::Local, self.transition) {
+                // A browser this daemon already drives takes it in place; a
+                // forced relaunch or a target change goes through the launch
+                // path, which refuses a non-CDP protocol before starting one.
+                (true, Transition::Reuse) => Reach::InPlace,
+                (true, Transition::Replace) => Reach::Launch,
+                (false, _) if self.engine == Engine::Other => Reach::InPlace,
+                (false, _) => Reach::Launch,
+            };
+        }
         if self.to == Connection::Local {
             return Reach::Launch;
         }

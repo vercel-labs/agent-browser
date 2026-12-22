@@ -291,22 +291,9 @@ async fn screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
         return Err("Full-page screenshots are not supported over WebDriver Classic".to_string());
     }
 
-    options.path.get_or_insert_with(|| {
-        let ext = if options.format == "jpeg" {
-            "jpg"
-        } else {
-            "png"
-        };
-        format!(
-            "/tmp/screenshot-{}.{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0),
-            ext
-        )
-    });
-
+    // Leave `path` unset when the caller named no file: `save_screenshot` then
+    // resolves `--screenshot-dir`/`AGENT_BROWSER_SCREENSHOT_DIR` or the shared
+    // default directory, instead of a POSIX-only temp path.
     let mut base64 = match options.selector.as_deref() {
         Some(selector) => {
             let wb = state
@@ -325,11 +312,13 @@ async fn screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
         base64,
         annotations: Vec::new(),
     };
-    let session_id = "webdriver-active".to_string();
     let mut response = if if_changed {
+        // Key the baseline per tab, like the other backends, so two tabs never
+        // share one delta state.
+        let session_id = snapshot_tab_key(session(state)?).await?;
         chrome::observe_screenshot(
             state,
-            session_id.clone(),
+            session_id,
             signature,
             &result.base64,
             threshold,
@@ -2116,11 +2105,9 @@ async fn diff_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
 async fn diff_url(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let url1 = arg(cmd, "url1")?;
     let url2 = arg(cmd, "url2")?;
-    if cmd.get("screenshot").and_then(Value::as_bool) == Some(true) {
-        return Err(
-            "`diff url --screenshot` is not supported over WebDriver Classic; compare snapshots"
-                .to_string(),
-        );
+    let screenshot = cmd.get("screenshot").and_then(Value::as_bool) == Some(true);
+    if screenshot && cmd.get("fullPage").and_then(Value::as_bool) == Some(true) {
+        return Err("Full-page screenshots are not supported over WebDriver Classic".to_string());
     }
     let load_state = cmd
         .get("waitUntil")
@@ -2136,53 +2123,78 @@ async fn diff_url(cmd: &Value, state: &mut DaemonState) -> Result<Value, String>
     }
 
     let options = chrome::snapshot_options(&snapshot_cmd);
+    let tab = snapshot_tab_key(session(state)?).await?;
 
     navigate(&json!({ "url": url1 }), state).await?;
     Page::of(state)?.wait_load(load_state, timeout_ms).await?;
-    let first = {
-        let mut staged = state.ref_map.for_snapshot();
-        let tree = {
-            let wb = state
-                .webdriver
-                .as_mut()
-                .ok_or_else(|| "Browser not launched".to_string())?;
-            wb.snapshot(&options, &mut staged).await?.0.tree
-        };
-        state.ref_map = staged;
-        tree
-    };
-    navigate(&json!({ "url": url2 }), state).await?;
-    Page::of(state)?.wait_load(load_state, timeout_ms).await?;
-    let second = {
-        let mut staged = state.ref_map.for_snapshot();
-        let tree = {
-            let wb = state
-                .webdriver
-                .as_mut()
-                .ok_or_else(|| "Browser not launched".to_string())?;
-            wb.snapshot(&options, &mut staged).await?.0.tree
-        };
-        state.ref_map = staged;
-        tree
+    ensure_same_tab(state, &tab).await?;
+    let first = take_staged_snapshot(state, &options).await?;
+    let shot1 = if screenshot {
+        let shot = capture_diff_screenshot(state, None).await?;
+        ensure_same_tab(state, &tab).await?;
+        Some(shot)
+    } else {
+        None
     };
 
-    let before = diff::snapshot_comparison_text(&first);
-    let after = diff::snapshot_comparison_text(&second);
-    let snapshot_diff = diff::diff_snapshots(&before, &after);
-    Ok(json!({
-        "diff": diff::diff_text(&before, &after),
-        "snapshot": {
-            "diff": snapshot_diff.diff,
-            "additions": snapshot_diff.additions,
-            "removals": snapshot_diff.removals,
-            "unchanged": snapshot_diff.unchanged,
-            "changed": snapshot_diff.changed,
-        },
-        "url1": url1,
-        "url2": url2,
-        "snapshot1": first,
-        "snapshot2": second,
-    }))
+    navigate(&json!({ "url": url2 }), state).await?;
+    Page::of(state)?.wait_load(load_state, timeout_ms).await?;
+    ensure_same_tab(state, &tab).await?;
+    let second = take_staged_snapshot(state, &options).await?;
+    let shot2 = if screenshot {
+        let shot = capture_diff_screenshot(state, None).await?;
+        ensure_same_tab(state, &tab).await?;
+        Some(shot)
+    } else {
+        None
+    };
+
+    chrome::diff_url_response(url1, url2, &first, &second, shot1, shot2)
+}
+
+/// Fails when the active window handle changed during a navigation.
+async fn ensure_same_tab(state: &DaemonState, expected: &str) -> Result<(), String> {
+    if snapshot_tab_key(session(state)?).await? != expected {
+        return Err("Active tab closed or changed during diff url".to_string());
+    }
+    Ok(())
+}
+
+/// Snapshots the current page into a fresh ref map, replacing the previous one.
+async fn take_staged_snapshot(
+    state: &mut DaemonState,
+    options: &crate::native::snapshot::SnapshotOptions,
+) -> Result<String, String> {
+    let mut staged = state.ref_map.for_snapshot();
+    let tree = {
+        let wb = state
+            .webdriver
+            .as_mut()
+            .ok_or_else(|| "Browser not launched".to_string())?;
+        wb.snapshot(options, &mut staged).await?.0.tree
+    };
+    state.ref_map = staged;
+    Ok(tree)
+}
+
+/// Captures the current page or `selector` element as PNG bytes.
+async fn capture_diff_screenshot(
+    state: &mut DaemonState,
+    selector: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let DaemonState {
+        webdriver, ref_map, ..
+    } = state;
+    let wb = webdriver
+        .as_mut()
+        .ok_or_else(|| "Browser not launched".to_string())?;
+    let data = match selector {
+        Some(selector) => wb.element_screenshot(ref_map, selector).await?,
+        None => wb.screenshot().await?,
+    };
+    base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|error| format!("Failed to decode screenshot: {error}"))
 }
 
 async fn diff_screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -2191,24 +2203,8 @@ async fn diff_screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     if cmd.get("fullPage").and_then(Value::as_bool) == Some(true) {
         return Err("Full-page screenshots are not supported over WebDriver Classic".to_string());
     }
-    let selector = cmd
-        .get("selector")
-        .and_then(Value::as_str)
-        .map(String::from);
-    let current = {
-        let ref_map = &state.ref_map;
-        let wb = state
-            .webdriver
-            .as_mut()
-            .ok_or_else(|| "Browser not launched".to_string())?;
-        match selector.as_deref() {
-            Some(selector) => wb.element_screenshot(ref_map, selector).await?,
-            None => wb.screenshot().await?,
-        }
-    };
-    let current_bytes = base64::engine::general_purpose::STANDARD
-        .decode(&current)
-        .map_err(|error| format!("Failed to decode screenshot: {error}"))?;
+    let selector = cmd.get("selector").and_then(Value::as_str);
+    let current_bytes = capture_diff_screenshot(state, selector).await?;
     let baseline_bytes = std::fs::read(baseline_path)
         .map_err(|error| format!("Failed to read baseline: {error}"))?;
     let result = diff::diff_screenshot(&baseline_bytes, &current_bytes, threshold)?;
@@ -2217,14 +2213,7 @@ async fn diff_screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         std::fs::write(path, image)
             .map_err(|error| format!("Failed to write diff image: {error}"))?;
     }
-    Ok(json!({
-        "match": result.matched,
-        "mismatchPercentage": result.mismatch_percentage,
-        "totalPixels": result.total_pixels,
-        "differentPixels": result.different_pixels,
-        "diffPath": output_path,
-        "dimensionMismatch": result.dimension_mismatch,
-    }))
+    Ok(chrome::screenshot_diff_json(&result, output_path))
 }
 
 fn cookie_from_w3c(value: &Value) -> Cookie {
@@ -2730,7 +2719,10 @@ mod tests {
     use crate::native::element::RefMap;
     use crate::native::test_wire::{spawn_http, HttpReply};
     use crate::native::webdriver::client::WebDriverClient;
+    use base64::Engine;
     use serde_json::{json, Value};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use url::Url;
 
     /// A Classic session whose driver answers from `port` and already has a session id.
@@ -3790,9 +3782,20 @@ mod tests {
 
         let url_now = std::sync::Arc::new(std::sync::Mutex::new("https://orig.test/".to_string()));
         let u = url_now.clone();
+        let screenshot = {
+            let image = image::RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255]));
+            let mut buffer = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(image)
+                .write_to(&mut buffer, image::ImageFormat::Png)
+                .unwrap();
+            base64::engine::general_purpose::STANDARD.encode(buffer.into_inner())
+        };
+        let shot = screenshot.clone();
         let server = spawn_http(move |req| {
             if req.method == "GET" && req.path.ends_with("/window") {
                 HttpReply::json(r#"{"value":"w1"}"#)
+            } else if req.method == "GET" && req.path.ends_with("/screenshot") {
+                HttpReply::json(json!({ "value": shot }).to_string())
             } else if req.method == "POST" && req.path.ends_with("/url") {
                 if let Some(next) = req.body.get("url").and_then(Value::as_str) {
                     *u.lock().unwrap() = next.to_string();
@@ -3841,11 +3844,16 @@ mod tests {
             .expect("initial baseline snapshot");
         let res = execute(
             "diff_url",
-            &json!({ "url1": "https://first.test/", "url2": "https://second.test/" }),
+            &json!({
+                "url1": "https://first.test/",
+                "url2": "https://second.test/",
+                "screenshot": true,
+            }),
             &mut state,
         )
         .await
         .expect("diff_url");
+        assert_eq!(res["screenshot"]["match"], true, "{res}");
         let s1 = res["snapshot1"].as_str().unwrap_or("");
         let s2 = res["snapshot2"].as_str().unwrap_or("");
         assert!(s1.contains("ref=e2"), "snapshot1 should advance refs: {s1}");
@@ -4692,5 +4700,109 @@ mod tests {
             "departure from hostile iframe must not cache spoofed or untrusted iframe origin: {:?}",
             after_saved.origins
         );
+    }
+
+    fn green_png_base64() -> String {
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([0, 255, 0, 255]),
+        ))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("the fixture encodes as PNG");
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png)
+    }
+
+    /// A capture with no `path` writes into the configured screenshot directory instead of a
+    /// hardcoded POSIX temp file.
+    #[tokio::test]
+    async fn classic_screenshot_without_a_path_uses_the_screenshot_dir() {
+        let png = green_png_base64();
+        let server = spawn_http(move |request| {
+            if request.path.ends_with("/screenshot") {
+                HttpReply::json(format!(r#"{{"value":"{png}"}}"#))
+            } else {
+                HttpReply::json(r#"{"value":null}"#)
+            }
+        })
+        .await;
+        let mut state = classic_state(server.port);
+        let dir = tempfile::tempdir().expect("a temp directory");
+
+        let response = execute(
+            "screenshot",
+            &json!({ "screenshotDir": dir.path().to_string_lossy() }),
+            &mut state,
+        )
+        .await
+        .expect("the mock driver answers");
+
+        let path = std::path::PathBuf::from(response["path"].as_str().expect("a saved path"));
+        assert_eq!(path.parent(), Some(dir.path()), "{}", response);
+        assert!(
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("screenshot-")),
+            "{}",
+            response
+        );
+        assert!(path.is_file(), "{}", response);
+    }
+
+    /// `--if-changed` keeps one baseline per tab, so identical pixels in another tab still count
+    /// as a change and the first tab keeps its own baseline.
+    #[tokio::test]
+    async fn classic_if_changed_keys_each_tab_separately() {
+        let png = green_png_base64();
+        let second_tab = Arc::new(AtomicBool::new(false));
+        let switch = Arc::clone(&second_tab);
+        let server = spawn_http(move |request| {
+            if request.path.ends_with("/window") {
+                let handle = if switch.load(Ordering::SeqCst) {
+                    "w2"
+                } else {
+                    "w1"
+                };
+                HttpReply::json(format!(r#"{{"value":"{handle}"}}"#))
+            } else if request.path.ends_with("/screenshot") {
+                HttpReply::json(format!(r#"{{"value":"{png}"}}"#))
+            } else {
+                HttpReply::json(r#"{"value":null}"#)
+            }
+        })
+        .await;
+        let mut state = classic_state(server.port);
+        let dir = tempfile::tempdir().expect("a temp directory");
+        let cmd = json!({
+            "ifChanged": true,
+            "screenshotDir": dir.path().to_string_lossy()
+        });
+
+        let first = execute("screenshot", &cmd, &mut state)
+            .await
+            .expect("the first capture");
+        assert_eq!(first["changed"], json!(true), "{first}");
+        let first_path = std::path::PathBuf::from(first["path"].as_str().expect("a saved path"));
+        assert_eq!(first_path.parent(), Some(dir.path()), "{first}");
+
+        let repeat = execute("screenshot", &cmd, &mut state)
+            .await
+            .expect("an unchanged recapture");
+        assert_eq!(repeat["changed"], json!(false), "{repeat}");
+        assert!(repeat["path"].is_null(), "{repeat}");
+
+        second_tab.store(true, Ordering::SeqCst);
+        let other = execute("screenshot", &cmd, &mut state)
+            .await
+            .expect("a capture on the other tab");
+        assert_eq!(other["changed"], json!(true), "{other}");
+        let other_path = std::path::PathBuf::from(other["path"].as_str().expect("a saved path"));
+        assert_eq!(other_path.parent(), Some(dir.path()), "{other}");
+
+        second_tab.store(false, Ordering::SeqCst);
+        let back = execute("screenshot", &cmd, &mut state)
+            .await
+            .expect("a capture back on the first tab");
+        assert_eq!(back["changed"], json!(false), "{back}");
     }
 }

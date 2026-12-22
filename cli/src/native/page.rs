@@ -289,9 +289,13 @@ impl<'a> Page<'a> {
             }
             (_, WaitUntil::None) => return Ok(()),
             (Self::Bidi(daemon), WaitUntil::NetworkIdle) => {
+                session(daemon)?.require_event_group(
+                    super::bidi::session::EventGroup::NetworkIdle,
+                    "networkidle waits cannot observe requests",
+                )?;
                 return network::wait_idle(daemon, timeout_ms)
                     .await
-                    .map_err(|()| timed_out)
+                    .map_err(|()| timed_out);
             }
             (Self::Classic { .. }, WaitUntil::NetworkIdle) => {
                 return Err(

@@ -6,6 +6,7 @@
 
 use serde_json::{json, Value};
 
+use super::dom_walk::DOM_ACCESS_JS;
 use super::element::{not_actionable_error, STATE_NOT_VERIFIED};
 
 /// Stable codes for refusals before acting. An error message that starts with
@@ -958,46 +959,53 @@ impl From<String> for SelectError {
 /// (Radix, Headless UI, ui-sdk) there is no `this.options`, so open the widget
 /// when it is not already expanded, wait for its role=option items, and click
 /// the ones whose accessible name or value matches.
-const SELECT_JS: &str = r#"async function(vals, by) {
+fn select_js() -> String {
+    format!(
+        "async function(vals, by) {{\n{}{}\n}}",
+        DOM_ACCESS_JS, SELECT_BODY
+    )
+}
+
+const SELECT_BODY: &str = r#"
             const normalize = (value) => String(value ?? '')
                 .replace(/[\u200B\u200C\u200D\u2060\uFEFF]/g, '')
                 .replace(/\s+/g, ' ')
                 .trim();
             if (!(this instanceof HTMLSelectElement)) {
-                const role = this.getAttribute('role');
+                const role = call(this, 'getAttribute', 'role');
                 if (role !== 'combobox' && role !== 'listbox') {
                     return { kind: 'not_select' };
                 }
                 const realClick = (el) => {
-                    const r = el.getBoundingClientRect();
+                    const r = call(el, 'getBoundingClientRect');
                     const o = { bubbles: true, cancelable: true, composed: true,
                                 clientX: r.left + r.width / 2, clientY: r.top + r.height / 2,
                                 button: 0, pointerId: 1, isPrimary: true };
-                    el.dispatchEvent(new PointerEvent('pointerdown', o));
-                    el.dispatchEvent(new MouseEvent('mousedown', o));
-                    el.dispatchEvent(new PointerEvent('pointerup', o));
-                    el.dispatchEvent(new MouseEvent('mouseup', o));
-                    el.dispatchEvent(new MouseEvent('click', o));
+                    call(el, 'dispatchEvent', new PointerEvent('pointerdown', o));
+                    call(el, 'dispatchEvent', new MouseEvent('mousedown', o));
+                    call(el, 'dispatchEvent', new PointerEvent('pointerup', o));
+                    call(el, 'dispatchEvent', new MouseEvent('mouseup', o));
+                    call(el, 'dispatchEvent', new MouseEvent('click', o));
                 };
                 // Clicking an open combobox toggles it shut, so only open when collapsed.
-                if (role === 'combobox' && this.getAttribute('aria-expanded') !== 'true') {
+                if (role === 'combobox' && call(this, 'getAttribute', 'aria-expanded') !== 'true') {
                     realClick(this);
                 }
                 const collect = () => {
                     let scope = role === 'listbox' ? this : null;
                     if (!scope) {
-                        const controls = this.getAttribute('aria-controls');
+                        const controls = call(this, 'getAttribute', 'aria-controls');
                         if (controls) {
                             // Radix sets aria-controls before the popup mounts, so a
                             // missing target means "not rendered yet": return nothing
                             // and let the wait loop retry, instead of collecting another
                             // listbox's options from the document.
-                            scope = document.getElementById(controls);
+                            scope = call(document, 'getElementById', controls);
                             if (!scope) return [];
                         }
                     }
-                    const nodes = Array.from((scope || document).querySelectorAll('[role=option]'));
-                    return nodes.filter((o) => o.getClientRects().length > 0);
+                    const nodes = Array.from(call(scope || document, 'querySelectorAll', '[role=option]'));
+                    return nodes.filter((o) => call(o, 'getClientRects').length > 0);
                 };
                 let options = collect();
                 for (let i = 0; i < 40 && options.length === 0; i++) {
@@ -1011,16 +1019,16 @@ const SELECT_JS: &str = r#"async function(vals, by) {
                 // content. Option rows often carry an indicator or a description
                 // next to the label, so textContent alone misses their name.
                 const nameOf = (o) => {
-                    const labels = (o.getAttribute('aria-labelledby') || '').trim();
+                    const labels = (call(o, 'getAttribute', 'aria-labelledby') || '').trim();
                     if (labels) {
                         const text = labels.split(/\s+/)
-                            .map((id) => { const el = document.getElementById(id); return el ? el.textContent : ''; })
+                            .map((id) => { const el = call(document, 'getElementById', id); return el ? get(el, 'textContent') : ''; })
                             .join(' ');
                         if (normalize(text)) return normalize(text);
                     }
-                    return normalize(o.getAttribute('aria-label')) || normalize(o.textContent);
+                    return normalize(call(o, 'getAttribute', 'aria-label')) || normalize(get(o, 'textContent'));
                 };
-                const valueOf = (o) => normalize(o.getAttribute('data-value')) || normalize(o.getAttribute('value'));
+                const valueOf = (o) => normalize(call(o, 'getAttribute', 'data-value')) || normalize(call(o, 'getAttribute', 'value'));
                 const wanted = new Set();
                 for (const value of vals) {
                     const want = normalize(value);
@@ -1033,7 +1041,7 @@ const SELECT_JS: &str = r#"async function(vals, by) {
                     }
                     // A disabled option swallows the click, so selecting it would
                     // report success with an unchanged widget.
-                    if (matches[0].getAttribute('aria-disabled') === 'true') {
+                    if (call(matches[0], 'getAttribute', 'aria-disabled') === 'true') {
                         return { kind: 'option_disabled' };
                     }
                     wanted.add(matches[0]);
@@ -1043,10 +1051,10 @@ const SELECT_JS: &str = r#"async function(vals, by) {
                 }
                 // A click toggles selection in a multi-select listbox, so an option
                 // that is already selected must be left alone.
-                const multi = role === 'listbox' && this.getAttribute('aria-multiselectable') === 'true';
+                const multi = role === 'listbox' && call(this, 'getAttribute', 'aria-multiselectable') === 'true';
                 for (const opt of wanted) {
-                    if (multi && opt.getAttribute('aria-selected') === 'true') continue;
-                    opt.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+                    if (multi && call(opt, 'getAttribute', 'aria-selected') === 'true') continue;
+                    call(opt, 'scrollIntoView', { block: 'nearest', behavior: 'instant' });
                     realClick(opt);
                 }
                 return { matched: wanted.size };
@@ -1095,7 +1103,7 @@ const SELECT_JS: &str = r#"async function(vals, by) {
             for (const opt of options) opt.selected = wanted.has(opt);
             this.dispatchEvent(new Event('change', { bubbles: true }));
             return { matched: wanted.size };
-        }"#;
+"#;
 
 /// Selects `values` in a native select or an ARIA combobox or listbox.
 pub(crate) async fn select(
@@ -1104,7 +1112,7 @@ pub(crate) async fn select(
     by: Option<&str>,
 ) -> Result<(), SelectError> {
     let page = match control
-        .call(SELECT_JS, vec![json!(values), json!(by)])
+        .call(&select_js(), vec![json!(values), json!(by)])
         .await
     {
         Ok(page) => page,

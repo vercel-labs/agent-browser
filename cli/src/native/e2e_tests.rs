@@ -1318,13 +1318,21 @@ async fn test_obscura_launch_uses_request_proxy_bypass() {
     );
     env.remove("XDG_RUNTIME_DIR");
     env.remove("AGENT_BROWSER_NAMESPACE");
-    for (options, expected) in [
-        (json!({"proxyBypass": "localhost"}), "--proxy-bypass"),
-        (json!({"proxyBypass": null}), "Failed to launch Obscura"),
-        (json!({"proxy": {"bypass": "localhost"}}), "--proxy-bypass"),
+    for (options, expected, code) in [
+        (json!({"proxyBypass": "localhost"}), "--proxy-bypass", None),
+        (
+            json!({"proxyBypass": null}),
+            "engine_not_installed",
+            Some("engine_not_installed"),
+        ),
+        (
+            json!({"proxy": {"bypass": "localhost"}}),
+            "--proxy-bypass",
+            None,
+        ),
         // A launch that names no bypass defers to the running one; the CLI
         // clears it with an explicit null.
-        (json!({}), "--proxy-bypass"),
+        (json!({}), "--proxy-bypass", None),
     ] {
         let mut state = DaemonState::new();
         let mut request = json!({
@@ -1343,6 +1351,9 @@ async fn test_obscura_launch_uses_request_proxy_bypass() {
                 .is_some_and(|error| error.contains(expected)),
             "{resp}"
         );
+        if let Some(code) = code {
+            assert_eq!(resp["code"], code, "{resp}");
+        }
     }
 }
 
@@ -1905,6 +1916,248 @@ async fn e2e_snapshot_and_click_ref() {
 
     let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
     assert_success(&resp);
+}
+
+const OBSERVE_FIXTURE_PAGE: &str = "<!doctype html><title>Observe fixture</title>\
+<button id=\"post\">Post</button><button id=\"fail\">Fail</button>\
+<ul id=\"comments\"></ul>\
+<script>\
+document.getElementById('post').addEventListener('click', () => {\
+  fetch('/api/comment', { method: 'POST' }).then(() => {\
+    const item = document.createElement('li');\
+    item.textContent = 'posted';\
+    document.getElementById('comments').appendChild(item);\
+  });\
+});\
+document.getElementById('fail').addEventListener('click', () => {\
+  fetch('/api/fail').catch(() => {});\
+  throw new Error('boom from the click handler');\
+});\
+</script>";
+
+/// A page whose own load starts the slow POST and then adds an interactive
+/// control, so the very first observed command on a freshly launched browser has
+/// work to settle and a DOM change the snapshot can prove.
+const OBSERVE_COLD_PAGE: &str = "<!doctype html><title>Observe cold</title>\
+<button id=\"post\">Post</button><div id=\"comments\"></div>\
+<script>\
+window.addEventListener('load', () => {\
+  fetch('/api/comment', { method: 'POST' }).then(() => {\
+    const loaded = document.createElement('button');\
+    loaded.id = 'loaded';\
+    loaded.textContent = 'Loaded Data';\
+    document.getElementById('comments').appendChild(loaded);\
+  });\
+});\
+</script>";
+
+struct ObserveFixture {
+    base_url: String,
+    posts: Arc<AtomicUsize>,
+    /// Aborts the accept loop and its connections when the test ends.
+    _server: LazyServer,
+}
+
+/// Serves the observe fixture, a slow POST that counts itself, and a failing GET.
+async fn start_observe_fixture_server() -> ObserveFixture {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/", listener.local_addr().unwrap());
+    let posts = Arc::new(AtomicUsize::new(0));
+    let counter = posts.clone();
+    let handle = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else {
+                        break;
+                    };
+                    connections.spawn(serve_observe_fixture(stream, counter.clone()));
+                }
+                _ = connections.join_next(), if !connections.is_empty() => {}
+            }
+        }
+    });
+    ObserveFixture {
+        base_url,
+        posts,
+        _server: LazyServer(handle),
+    }
+}
+
+async fn serve_observe_fixture(mut stream: tokio::net::TcpStream, posts: Arc<AtomicUsize>) {
+    let request = read_request_head(&mut stream).await;
+    let mut request_line = request
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_whitespace();
+    let method = request_line.next().unwrap_or_default();
+    let path = request_line.next().unwrap_or("/");
+    let (status, body) = match (method, path) {
+        ("POST", "/api/comment") => {
+            posts.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(tokio::time::Duration::from_millis(600)).await;
+            ("200 OK", "ok".to_string())
+        }
+        ("GET", "/api/fail") => ("500 Internal Server Error", "nope".to_string()),
+        ("GET", "/cold.html") => ("200 OK", OBSERVE_COLD_PAGE.to_string()),
+        ("GET", "/") => ("200 OK", OBSERVE_FIXTURE_PAGE.to_string()),
+        _ => ("404 Not Found", "not found".to_string()),
+    };
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len(),
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_observe_waits_for_async_fetch_before_snapshot() {
+    let fixture = start_observe_fixture_server().await;
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": fixture.base_url }),
+            &mut state,
+        )
+        .await,
+    );
+    // A first delta snapshot becomes the baseline the observation continues, and
+    // it keeps text-only nodes so the fetched row is part of the tree.
+    assert_success(
+        &execute_command(
+            &json!({ "id": "3", "action": "snapshot", "delta": true }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let resp = execute_command(
+        &json!({ "id": "4", "action": "click", "selector": "#post", "observe": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let observation = &get_data(&resp)["observation"];
+    assert_eq!(
+        fixture.posts.load(Ordering::SeqCst),
+        1,
+        "the server must have handled the POST the click started: {resp}"
+    );
+    assert_eq!(observation["network"]["settled"], true, "{resp}");
+    assert!(
+        observation["network"]["requests"].as_u64().unwrap_or(0) >= 1,
+        "the settle step must report the request it waited on: {resp}"
+    );
+    assert!(
+        observation.to_string().contains("posted"),
+        "the delta must include the row the fetch rendered: {resp}"
+    );
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_observe_reports_failed_fetch_and_page_error() {
+    let fixture = start_observe_fixture_server().await;
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": fixture.base_url }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let resp = execute_command(
+        &json!({ "id": "3", "action": "click", "selector": "#fail", "observe": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let network = &get_data(&resp)["observation"]["network"];
+    let failed = network["failed"].as_array().cloned().unwrap_or_default();
+    assert!(
+        failed.iter().any(|entry| entry["status"] == 500
+            && entry["url"]
+                .as_str()
+                .is_some_and(|url| url.contains("/api/fail"))),
+        "{resp}"
+    );
+    let errors = network["pageErrors"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.as_str().is_some_and(|text| text.contains("boom"))),
+        "{resp}"
+    );
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+}
+
+/// A cold `open` has no browser until the command itself launches one, so its
+/// observation tap has to open after that implicit launch, before the action.
+#[tokio::test]
+#[ignore]
+async fn e2e_observe_first_command_after_implicit_launch_settles() {
+    let fixture = start_observe_fixture_server().await;
+    let mut state = DaemonState::new();
+    assert!(state.browser.is_none());
+
+    let resp = execute_command(
+        &json!({
+            "id": "1",
+            "action": "navigate",
+            "url": format!("{}cold.html", fixture.base_url),
+            "headless": true,
+            "observe": true,
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(
+        fixture.posts.load(Ordering::SeqCst),
+        1,
+        "the page must have started its own POST: {resp}"
+    );
+    let network = &get_data(&resp)["observation"]["network"];
+    assert_eq!(network["settled"], true, "{resp}");
+    assert!(
+        network["requests"].as_u64().unwrap_or(0) >= 1,
+        "an implicit launch must not lose the observation tap: {resp}"
+    );
+    assert!(
+        network["waitedMs"].as_u64().unwrap_or(0) > 0,
+        "the observation must have waited for the page's own request: {resp}"
+    );
+    // The cold command's own snapshot, not a later read, holds the fetched DOM.
+    assert!(
+        observe_data(&resp)["snapshot"]
+            .to_string()
+            .contains("Loaded Data"),
+        "the observation snapshot must include the control the fetch added: {resp}"
+    );
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
 }
 
 #[tokio::test]
@@ -7631,6 +7884,119 @@ async fn e2e_press_dispatches_single_keystroke() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_type_into_focused_canvas_dispatches_key_events() {
+    let mut state = DaemonState::new();
+
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    // A canvas app reads raw key events; `Input.insertText` writes nothing
+    // here, so `type` used to report success while the page saw no input.
+    let canvas = concat!(
+        "data:text/html,<html><body><canvas id=c tabindex=0 width=300 height=150></canvas><script>",
+        "window.__keys=[];",
+        "const c=document.getElementById('c');",
+        "for(const t of ['keydown','keypress','keyup'])",
+        "c.addEventListener(t,e=>__keys.push(t+':'+e.key));",
+        "c.focus();",
+        "</script></body></html>"
+    );
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": canvas }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    // `keyboard type` goes to the focused canvas.
+    let resp = execute_command(
+        &json!({ "id": "3", "action": "keyboard", "subaction": "type", "text": "ab" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_evaluate(
+        &mut state,
+        "4",
+        "__keys",
+        json!([
+            "keydown:a",
+            "keypress:a",
+            "keyup:a",
+            "keydown:b",
+            "keypress:b",
+            "keyup:b"
+        ]),
+    )
+    .await;
+
+    // `type <selector>` on the canvas dispatches the same key events.
+    let resp = execute_command(
+        &json!({ "id": "5", "action": "evaluate", "script": "window.__keys=[]" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let resp = execute_command(
+        &json!({ "id": "6", "action": "type", "selector": "#c", "text": "cd" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_evaluate(
+        &mut state,
+        "7",
+        "__keys",
+        json!([
+            "keydown:c",
+            "keypress:c",
+            "keyup:c",
+            "keydown:d",
+            "keypress:d",
+            "keyup:d"
+        ]),
+    )
+    .await;
+
+    // A text control keeps the insert path: the text lands, and no key events
+    // are sent for it.
+    let input = concat!(
+        "data:text/html,<html><body><input id=i><script>",
+        "window.__keys=[];",
+        "const i=document.getElementById('i');",
+        "for(const t of ['keydown','keyup']) i.addEventListener(t,e=>__keys.push(t));",
+        "</script></body></html>"
+    );
+    let resp = execute_command(
+        &json!({ "id": "8", "action": "navigate", "url": input }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let resp = execute_command(
+        &json!({ "id": "9", "action": "type", "selector": "#i", "text": "hi" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_evaluate(
+        &mut state,
+        "10",
+        "({ keys: __keys, value: document.getElementById('i').value })",
+        json!({ "keys": [], "value": "hi" }),
+    )
+    .await;
+
+    let resp = execute_command(&json!({ "id": "11", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_keydown_keyup_send_code_and_key_code() {
     let mut state = DaemonState::new();
 
@@ -10831,7 +11197,7 @@ async fn e2e_refs_after_undriven_reload() {
     );
     let snap = ref_cmd(&mut state, json!({ "id": "s2", "action": "snapshot" })).await;
     assert_success(&ref_click(&mut state, &snapshot_ref(&snap, "\"Act\"")).await);
-    ref_wait_until(&mut state, "document.title === 'FA-OK'").await;
+    ref_wait_until(&mut state, "parent.document.title === 'FA-OK'").await;
 
     assert_success(&ref_cmd(&mut state, json!({ "id": "x", "action": "close" })).await);
     server.abort();
@@ -14574,7 +14940,104 @@ async fn e2e_snapshot_selector_keeps_an_iframe_whole_under_an_open_modal_dialog(
     assert_success(&resp);
 }
 
-/// `snapshot -s` scopes to every element the selector matches.
+/// Runs the shared walker in the page realm and returns `role|name|properties|value` per node.
+async fn walked_lines(state: &mut DaemonState, id: &str) -> String {
+    let script = format!(
+        r#"(() => {{
+            const out = (function() {{{}}}).call(null, null, false, [], [], null, false, null, false);
+            return out.nodes.map((n) => n[1] + '|' + n[2] + '|' + (n[4] ? JSON.stringify(n[4]) : '') + '|' + (n[5] || '')).join('\n');
+        }})()"#,
+        super::dom_walk::classic_script()
+    );
+    let resp = execute_command(
+        &json!({ "id": id, "action": "evaluate", "script": script }),
+        state,
+    )
+    .await;
+    assert_success(&resp);
+    get_data(&resp)["result"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Controls named after DOM properties must not break the walker, and a custom element's own
+/// `value` and `checked` stay readable.
+#[tokio::test]
+#[ignore]
+async fn e2e_dom_walk_reads_controls_named_after_dom_properties() {
+    let mut state = DaemonState::new();
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let html = r#"<!doctype html><title>Page</title>
+        <form id="f"><input name="title" value="t"><input name="hidden" value="h"><input name="getAttribute" value="g"><input name="parentElement" value="p"><input name="disabled" value="d"><button>Send</button></form>
+        <x-field role="textbox" aria-label="Custom field"></x-field>
+        <x-check role="checkbox" aria-label="Custom check"></x-check>
+        <script>
+          customElements.define('x-field', class extends HTMLElement { constructor() { super(); this.value = 'own-value'; } });
+          customElements.define('x-check', class extends HTMLElement { constructor() { super(); this.checked = true; } });
+        </script>"#;
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": url }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let lines = walked_lines(&mut state, "3").await;
+    for expected in [
+        "form|||",
+        "textbox|||t",
+        "textbox|||h",
+        "textbox|||g",
+        "textbox|||p",
+        "textbox|||d",
+        "button|Send||",
+        "textbox|Custom field||own-value",
+        "checkbox|Custom check|{\"checked\":\"true\"}|",
+    ] {
+        assert!(lines.contains(expected), "missing {expected}: {lines}");
+    }
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+/// Named elements on the document must not hide the page from the walker.
+#[tokio::test]
+#[ignore]
+async fn e2e_dom_walk_survives_named_document_elements() {
+    let mut state = DaemonState::new();
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let html = r#"<!doctype html><title>Page</title>
+        <form name="title"></form><form name="body"></form>
+        <img name="documentElement" alt="logo" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=">
+        <button>Outside</button>"#;
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": url }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let lines = walked_lines(&mut state, "3").await;
+    assert!(lines.contains("RootWebArea|Page||"), "{lines}");
+    assert!(lines.contains("button|Outside||"), "{lines}");
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
 #[tokio::test]
 #[ignore]
 async fn e2e_snapshot_selector_scopes_to_all_matches() {
@@ -26525,6 +26988,106 @@ async fn e2e_firefox_snapshot_refs_cursor_interactive() {
     firefox_close(&mut state).await;
 }
 
+/// Snapshots the Firefox session, merging `extra` into the request.
+async fn firefox_snapshot(state: &mut DaemonState, id: &str, extra: Value) -> String {
+    let mut request = json!({ "id": id, "action": "snapshot" });
+    request
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    let resp = firefox_command(state, request).await;
+    assert_success(&resp);
+    get_data(&resp)["snapshot"].as_str().unwrap().to_string()
+}
+
+/// A BiDi snapshot scopes to an open modal dialog: an author `aria-modal` dialog, a native
+/// `showModal()` dialog, the top of a reversed z-index stack including one whose paint order comes
+/// from an ancestor stacking context, and the most recently shown of two disjoint native dialogs.
+/// A selector opts out, and a form with a control named `parentElement` cannot trap the visibility
+/// walk.
+#[tokio::test]
+#[ignore = "requires FIREFOX_BIN; run serially"]
+async fn e2e_firefox_snapshot_scopes_modal_dialogs() {
+    required_firefox_binary();
+    let tmp = tempfile::tempdir().unwrap();
+    let _env = firefox_test_environment(tmp.path());
+    let fixture = firefox_fixture().await;
+    let mut state = DaemonState::new();
+    launch_firefox(&mut state, json!({})).await;
+    firefox_open(&mut state, &fixture.url).await;
+
+    firefox_eval(
+        &mut state,
+        r#"document.body.innerHTML = '<main><button>Page background</button></main>'
+          + '<div role="dialog" aria-modal="true" aria-label="Filters" style="position:fixed;inset:20px;background:#fff"><button>Apply filters</button></div>'; 0"#,
+    )
+    .await;
+    let tree = firefox_snapshot(&mut state, "aria", json!({})).await;
+    assert!(tree.contains("Apply filters"), "{tree}");
+    assert!(!tree.contains("Page background"), "{tree}");
+    let tree = firefox_snapshot(&mut state, "opt", json!({ "selector": "main" })).await;
+    assert!(tree.contains("Page background"), "{tree}");
+    assert!(!tree.contains("Apply filters"), "{tree}");
+
+    firefox_eval(
+        &mut state,
+        r#"document.body.innerHTML = '<main><button>Page background</button></main>'
+          + '<div role="dialog" aria-modal="true" aria-label="First" style="position:fixed;inset:20px;background:#fff;z-index:10"><button>First action</button></div>'
+          + '<div role="dialog" aria-modal="true" aria-label="Second" style="position:fixed;inset:40px;background:#fff;z-index:1"><button>Second action</button></div>'; 0"#,
+    )
+    .await;
+    let tree = firefox_snapshot(&mut state, "stack", json!({})).await;
+    assert!(tree.contains("First action"), "{tree}");
+    assert!(!tree.contains("Second action"), "{tree}");
+    assert!(!tree.contains("Page background"), "{tree}");
+
+    firefox_eval(
+        &mut state,
+        r#"document.body.innerHTML = '<main><button>Page background</button></main>'
+          + '<div style="position:fixed;inset:0;z-index:100"><div role="dialog" aria-modal="true" aria-label="High context" style="position:fixed;inset:20px;background:#fff;z-index:1"><button>High context action</button></div></div>'
+          + '<div style="position:fixed;inset:0;z-index:1"><div role="dialog" aria-modal="true" aria-label="Low context" style="position:fixed;inset:40px;background:#fff;z-index:99"><button>Low context action</button></div></div>'; 0"#,
+    )
+    .await;
+    let tree = firefox_snapshot(&mut state, "context", json!({})).await;
+    assert!(tree.contains("High context action"), "{tree}");
+    assert!(!tree.contains("Low context action"), "{tree}");
+    assert!(!tree.contains("Page background"), "{tree}");
+
+    firefox_eval(
+        &mut state,
+        r#"document.body.innerHTML = '<main><button>Page background</button></main>'
+          + '<dialog id="first" aria-label="First" style="position:fixed;margin:0;inset:20px auto auto 20px;width:200px;height:120px"><button>First action</button></dialog>'
+          + '<dialog id="second" aria-label="Second" style="position:fixed;margin:0;inset:20px 20px auto auto;width:200px;height:120px"><button>Second action</button></dialog>';
+          document.getElementById('second').showModal(); document.getElementById('first').showModal(); 0"#,
+    )
+    .await;
+    let tree = firefox_snapshot(&mut state, "disjoint", json!({})).await;
+    assert!(tree.contains("First action"), "{tree}");
+    assert!(!tree.contains("Second action"), "{tree}");
+
+    firefox_eval(
+        &mut state,
+        r#"document.body.innerHTML = '<main><button>Page background</button></main><dialog id="native" aria-label="Native"><button>Native action</button></dialog>';
+          document.getElementById('native').showModal(); 0"#,
+    )
+    .await;
+    let tree = firefox_snapshot(&mut state, "native", json!({})).await;
+    assert!(tree.contains("Native action"), "{tree}");
+    assert!(!tree.contains("Page background"), "{tree}");
+
+    firefox_eval(
+        &mut state,
+        r#"document.body.innerHTML = '<main><button>Page background</button></main>'
+          + '<form><input name="parentElement"><div role="dialog" aria-modal="true" aria-label="Form filters" style="position:fixed;inset:20px;background:#fff"><button>Form apply</button></div></form>'; 0"#,
+    )
+    .await;
+    let tree = firefox_snapshot(&mut state, "parent", json!({})).await;
+    assert!(tree.contains("Form apply"), "{tree}");
+    assert!(!tree.contains("Page background"), "{tree}");
+
+    firefox_close(&mut state).await;
+}
+
 async fn firefox_log(state: &mut DaemonState) -> Vec<String> {
     firefox_eval(state, "window.__log")
         .await
@@ -32846,15 +33409,28 @@ async fn e2e_flow_capture_save_run_and_guards() {
         .await,
     );
     assert!(!plain.flow.active());
+    let plain_pid = plain
+        .browser
+        .as_ref()
+        .expect("a launched browser")
+        .process_id()
+        .expect("an owned Chrome");
     let late = exec(
         &json!({ "id": "p2", "action": "launch", "headless": true, "capture": ["flow"] }),
         &mut plain,
     )
     .await;
     assert_success(&late);
+    // Turning capture on for a running session starts it in place: the same
+    // browser keeps running.
     assert_eq!(
-        late["data"]["lifecycle"]["relaunchedBrowser"], true,
+        late["data"]["lifecycle"]["relaunchedBrowser"], false,
         "{late}"
+    );
+    assert_eq!(
+        plain.browser.as_ref().expect("browser").process_id(),
+        Some(plain_pid),
+        "the browser must not relaunch"
     );
     assert!(plain.flow.active());
     let _ = exec(&json!({ "id": "p3", "action": "close" }), &mut plain).await;
@@ -33085,6 +33661,458 @@ async fn e2e_flow_capture_save_run_and_guards() {
     let closed = exec(&run(&mut n, json!({ "action": "close" })), &mut state).await;
     assert_success(&closed);
     assert!(closed["data"].get("unsaved").is_none(), "{closed}");
+}
+
+/// A Chrome the test starts itself, so an attach drives a browser agent-browser
+/// does not own and its PID is known.
+struct StandaloneChrome {
+    child: std::process::Child,
+    _profile: tempfile::TempDir,
+    ws_url: String,
+}
+
+impl Drop for StandaloneChrome {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Starts a standalone Chrome with a debug port the OS chose, and reads the
+/// port and browser WebSocket path it wrote into its profile.
+async fn start_standalone_chrome() -> StandaloneChrome {
+    let chrome = super::cdp::chrome::find_chrome().expect("Chrome must be installed");
+    let profile = tempfile::tempdir().unwrap();
+    let child = std::process::Command::new(chrome)
+        .args([
+            "--headless=new",
+            "--remote-debugging-port=0",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--no-first-run",
+            "--no-default-browser-check",
+            &format!("--user-data-dir={}", profile.path().display()),
+            "about:blank",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("standalone Chrome must start");
+    // The guard owns the child from here on, so a startup timeout or a panic
+    // below still kills and reaps it instead of leaking the browser.
+    let mut guard = StandaloneChrome {
+        child,
+        _profile: profile,
+        ws_url: String::new(),
+    };
+    let port_file = guard._profile.path().join("DevToolsActivePort");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let (port, path) = loop {
+        if let Ok(text) = std::fs::read_to_string(&port_file) {
+            let mut lines = text.lines();
+            if let (Some(port), Some(path)) = (lines.next(), lines.next()) {
+                break (port.trim().to_string(), path.trim().to_string());
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("standalone Chrome never wrote DevToolsActivePort");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    guard.ws_url = format!("ws://127.0.0.1:{port}{path}");
+    guard
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_flow_capture_in_place_local() {
+    let fx = flow_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let guard = EnvGuard::new(&[
+        "AGENT_BROWSER_FLOWS_DIR",
+        "AGENT_BROWSER_ACTION_POLICY",
+        "AGENT_BROWSER_CONFIRM_ACTIONS",
+        "AGENT_BROWSER_SESSION",
+    ]);
+    guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+    guard.set("AGENT_BROWSER_SESSION", "e2e-flow-capture-in-place-local");
+    guard.remove("AGENT_BROWSER_ACTION_POLICY");
+    guard.remove("AGENT_BROWSER_CONFIRM_ACTIONS");
+    let mut state = DaemonState::new();
+    state.policy = None;
+    state.confirm_actions = None;
+
+    let launch =
+        json!({ "id": "1", "action": "launch", "headless": true, "args": ["--no-sandbox"] });
+    assert_success(&exec(&launch, &mut state).await);
+    let pid = state
+        .browser
+        .as_ref()
+        .expect("a launched browser")
+        .process_id()
+        .expect("an owned Chrome");
+    assert_success(
+        &exec(
+            &json!({ "id": "2", "action": "navigate", "url": format!("{}/", fx.site) }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(&exec(&json!({ "id": "3", "action": "snapshot" }), &mut state).await);
+    let target = state
+        .browser
+        .as_ref()
+        .expect("browser")
+        .active_target_id()
+        .expect("an active tab")
+        .to_string();
+    assert!(!state.flow.active());
+
+    // Enabling capture on the running session starts it in place: same PID,
+    // same target.
+    let capture = exec(
+        &json!({
+            "id": "4",
+            "action": "click",
+            "selector": "#session",
+            "settings": { "capture": ["flow"] },
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&capture);
+    assert_eq!(
+        state.browser.as_ref().expect("browser").process_id(),
+        Some(pid),
+        "capture must not relaunch the local browser"
+    );
+    assert_eq!(
+        state
+            .browser
+            .as_ref()
+            .expect("browser")
+            .active_target_id()
+            .expect("an active tab"),
+        target,
+        "capture must not reattach to another tab"
+    );
+    assert!(state.flow.active());
+    assert!(state.settings.captures_flow());
+    assert_eq!(
+        capture["recorded"]["seq"], 1,
+        "the command that enabled capture is its first step: {capture}"
+    );
+
+    // The next command is recorded too, and a save starts at the open page.
+    let step = fx
+        .run_settled(
+            &mut state,
+            &json!({ "id": "5", "action": "click", "selector": "#login" }),
+        )
+        .await;
+    assert_success(&step);
+    assert_eq!(step["recorded"]["seq"], 2, "{step}");
+    let steps = exec(&json!({ "id": "6", "action": "flow_steps" }), &mut state).await;
+    assert_eq!(
+        steps["data"]["steps"].as_array().unwrap().len(),
+        2,
+        "{steps}"
+    );
+    let saved = exec(
+        &json!({ "id": "7", "action": "flow_save", "name": "inplace" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&saved);
+    let flow_path = dir.path().join("127.0.0.1").join("inplace.json");
+    let flow: Value = serde_json::from_str(&std::fs::read_to_string(&flow_path).unwrap()).unwrap();
+    assert_eq!(
+        flow["startUrl"],
+        json!(format!("{}/", fx.site)),
+        "a save with no navigate step starts at the page capture began on"
+    );
+    let _ = exec(&json!({ "id": "8", "action": "close" }), &mut state).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_flow_capture_in_place_attached_cdp() {
+    let fx = flow_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let guard = EnvGuard::new(&[
+        "AGENT_BROWSER_FLOWS_DIR",
+        "AGENT_BROWSER_ACTION_POLICY",
+        "AGENT_BROWSER_CONFIRM_ACTIONS",
+        "AGENT_BROWSER_CDP",
+        "AGENT_BROWSER_AUTO_CONNECT",
+        "AGENT_BROWSER_SESSION_NAME",
+        "AGENT_BROWSER_SESSION",
+    ]);
+    guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+    guard.set(
+        "AGENT_BROWSER_SESSION",
+        "e2e-flow-capture-in-place-attached",
+    );
+    for key in [
+        "AGENT_BROWSER_ACTION_POLICY",
+        "AGENT_BROWSER_CONFIRM_ACTIONS",
+        "AGENT_BROWSER_CDP",
+        "AGENT_BROWSER_AUTO_CONNECT",
+        "AGENT_BROWSER_SESSION_NAME",
+    ] {
+        guard.remove(key);
+    }
+    let mut chrome = start_standalone_chrome().await;
+    let ws_url = chrome.ws_url.clone();
+
+    let mut state = DaemonState::new();
+    state.policy = None;
+    state.confirm_actions = None;
+    assert_success(
+        &exec(
+            &json!({ "id": "1", "action": "launch", "cdpUrl": ws_url }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "2", "action": "navigate", "url": format!("{}/", fx.site) }),
+            &mut state,
+        )
+        .await,
+    );
+    let target = state
+        .browser
+        .as_ref()
+        .expect("attached browser")
+        .active_target_id()
+        .expect("an active tab")
+        .to_string();
+    let session = state
+        .browser
+        .as_ref()
+        .expect("attached browser")
+        .active_session_id()
+        .expect("an active CDP session")
+        .to_string();
+    assert!(!state.flow.active());
+
+    // #2854: enabling capture on an attached session must not reconnect.
+    let capture = exec(
+        &json!({
+            "id": "3",
+            "action": "click",
+            "selector": "#session",
+            "settings": { "capture": ["flow"] },
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&capture);
+    assert_eq!(
+        chrome.child.try_wait().unwrap(),
+        None,
+        "the attached Chrome must stay alive"
+    );
+    assert_eq!(
+        state
+            .browser
+            .as_ref()
+            .expect("attached browser")
+            .active_target_id()
+            .expect("an active tab"),
+        target,
+        "capture must not reattach to another tab"
+    );
+    assert_eq!(
+        state
+            .browser
+            .as_ref()
+            .expect("attached browser")
+            .active_session_id()
+            .expect("an active CDP session"),
+        session,
+        "capture must not reattach to another CDP session"
+    );
+    assert!(
+        !state
+            .browser
+            .as_ref()
+            .expect("attached browser")
+            .owns_browser(),
+        "the browser must stay the one it attached to"
+    );
+    assert!(state.flow.active());
+    assert!(state.settings.captures_flow());
+    assert_eq!(
+        capture["recorded"]["seq"], 1,
+        "the command that enabled capture is its first step: {capture}"
+    );
+
+    let step = fx
+        .run_settled(
+            &mut state,
+            &json!({ "id": "4", "action": "click", "selector": "#login" }),
+        )
+        .await;
+    assert_success(&step);
+    let steps = exec(&json!({ "id": "5", "action": "flow_steps" }), &mut state).await;
+    assert_eq!(
+        steps["data"]["steps"].as_array().unwrap().len(),
+        2,
+        "{steps}"
+    );
+    let saved = exec(
+        &json!({ "id": "6", "action": "flow_save", "name": "attached" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&saved);
+    let flow_path = dir.path().join("127.0.0.1").join("attached.json");
+    let flow: Value = serde_json::from_str(&std::fs::read_to_string(&flow_path).unwrap()).unwrap();
+    assert_eq!(flow["startUrl"], json!(format!("{}/", fx.site)));
+    let _ = exec(&json!({ "id": "7", "action": "close" }), &mut state).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_flow_capture_records_the_enabling_command() {
+    let fx = flow_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let guard = EnvGuard::new(&[
+        "AGENT_BROWSER_FLOWS_DIR",
+        "AGENT_BROWSER_ACTION_POLICY",
+        "AGENT_BROWSER_CONFIRM_ACTIONS",
+        "AGENT_BROWSER_SESSION",
+    ]);
+    guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+    guard.set("AGENT_BROWSER_SESSION", "e2e-flow-capture-enabling-fill");
+    guard.remove("AGENT_BROWSER_ACTION_POLICY");
+    guard.remove("AGENT_BROWSER_CONFIRM_ACTIONS");
+
+    // The fill that enables capture is step 1, and its password is tracked and
+    // never reaches the saved flow.
+    let mut state = DaemonState::new();
+    state.policy = None;
+    state.confirm_actions = None;
+    assert_success(
+        &exec(
+            &json!({ "id": "1", "action": "launch", "headless": true, "args": ["--no-sandbox"] }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "2", "action": "navigate", "url": format!("{}/", fx.site) }),
+            &mut state,
+        )
+        .await,
+    );
+    assert!(!state.flow.active());
+    let fill = exec(
+        &json!({
+            "id": "3",
+            "action": "fill",
+            "selector": "#pw",
+            "value": "s3cr3t",
+            "settings": { "capture": ["flow"] },
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&fill);
+    assert_eq!(fill["recorded"]["seq"], 1, "{fill}");
+    assert!(state.flow.active());
+    let click = fx
+        .run_settled(
+            &mut state,
+            &json!({ "id": "4", "action": "click", "selector": "#flaky" }),
+        )
+        .await;
+    assert_success(&click);
+    assert_eq!(click["recorded"]["seq"], 2, "{click}");
+    let steps = exec(&json!({ "id": "5", "action": "flow_steps" }), &mut state).await;
+    assert_success(&steps);
+    assert!(
+        steps["data"]["steps"][0]["command"]
+            .as_str()
+            .is_some_and(|command| command.starts_with("fill")),
+        "{steps}"
+    );
+    let saved = exec(
+        &json!({ "id": "6", "action": "flow_save", "name": "enabling-fill" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&saved);
+    let flow_text =
+        std::fs::read_to_string(dir.path().join("127.0.0.1").join("enabling-fill.json"))
+            .expect("the saved flow");
+    assert!(
+        !flow_text.contains("s3cr3t"),
+        "the typed secret must never be saved: {flow_text}"
+    );
+    assert!(flow_text.contains("<redacted>"), "{flow_text}");
+    let _ = exec(&json!({ "id": "7", "action": "close" }), &mut state).await;
+
+    // A click that enables capture is recorded as step 1, ref and all.
+    guard.set("AGENT_BROWSER_SESSION", "e2e-flow-capture-enabling-click");
+    let mut state = DaemonState::new();
+    state.policy = None;
+    state.confirm_actions = None;
+    assert_success(
+        &exec(
+            &json!({ "id": "9", "action": "launch", "headless": true, "args": ["--no-sandbox"] }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "10", "action": "navigate", "url": format!("{}/", fx.site) }),
+            &mut state,
+        )
+        .await,
+    );
+    let snap = exec(&json!({ "id": "11", "action": "snapshot" }), &mut state).await;
+    assert_success(&snap);
+    let login = snapshot_ref(&snap, "\"Login\"");
+    assert!(!state.flow.active());
+    let click = fx
+        .run_settled(
+            &mut state,
+            &json!({
+                "id": "12",
+                "action": "click",
+                "selector": login,
+                "settings": { "capture": ["flow"] },
+            }),
+        )
+        .await;
+    assert_success(&click);
+    assert_eq!(click["recorded"]["seq"], 1, "{click}");
+    let steps = exec(&json!({ "id": "13", "action": "flow_steps" }), &mut state).await;
+    assert_success(&steps);
+    assert_eq!(
+        steps["data"]["steps"].as_array().unwrap().len(),
+        1,
+        "{steps}"
+    );
+    assert!(
+        steps["data"]["steps"][0]["command"]
+            .as_str()
+            .is_some_and(|command| command.starts_with("click")),
+        "{steps}"
+    );
+    let saved = exec(
+        &json!({ "id": "14", "action": "flow_save", "name": "enabling-click" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&saved);
+    let _ = exec(&json!({ "id": "15", "action": "close" }), &mut state).await;
 }
 
 #[tokio::test]
@@ -33882,6 +34910,291 @@ async fn e2e_flow_replay_runs_once_per_run() {
     let _ = exec(&run(&mut n, json!({ "action": "close" })), &mut state).await;
 }
 
+/// A write recorded from one of two identically named controls cannot be
+/// replayed: the replay refuses before it launches a browser or starts a
+/// capture, so the site never sees the request. A uniquely named control
+/// replays and sends the one request it recorded.
+#[tokio::test]
+#[ignore]
+async fn e2e_flow_refuses_ambiguous_write_replay() {
+    const PAGE: &str = r#"<!doctype html><html><body>
+<button class="del" data-row="1">Delete</button>
+<button class="del" data-row="2">Delete</button>
+<button id="row2" data-row="2">Delete Row 2</button>
+<script>
+for (const button of document.querySelectorAll("button")) {
+  button.addEventListener("click", () => {
+    fetch("/api/delete", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ row: button.dataset.row }),
+    });
+  });
+}
+</script>
+</body></html>"#;
+
+    /// Reads one request, head and body, so a POST payload can be asserted.
+    async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
+        const MAX: usize = 32 * 1024;
+        const STALL: std::time::Duration = std::time::Duration::from_secs(5);
+        let mut data = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            if let Some(head_end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&data[..head_end]).to_string();
+                let length = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                if data.len() >= head_end + 4 + length {
+                    break;
+                }
+            }
+            if data.len() >= MAX {
+                break;
+            }
+            match tokio::time::timeout(STALL, stream.read(&mut buf)).await {
+                Ok(Ok(n)) if n > 0 => data.extend_from_slice(&buf[..n]),
+                _ => break,
+            }
+        }
+        String::from_utf8_lossy(&data).into_owned()
+    }
+
+    async fn serve(
+        mut stream: tokio::net::TcpStream,
+        posts: Arc<Mutex<Vec<String>>>,
+        page: &'static str,
+    ) {
+        let request = read_request(&mut stream).await;
+        let split = request.find("\r\n\r\n").map(|at| at + 4).unwrap_or(0);
+        let head = &request[..split];
+        let body = request[split..].to_string();
+        let mut parts = head.lines().next().unwrap_or("").split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let path = parts.next().unwrap_or("").to_string();
+        let route = path.split('?').next().unwrap_or("");
+        let (status, ctype, reply) = match (method.as_str(), route) {
+            ("GET", "/") => ("200 OK", "text/html", page),
+            ("POST", "/api/delete") => {
+                posts.lock().unwrap().push(body);
+                ("200 OK", "application/json", r#"{"deleted":true}"#)
+            }
+            _ => ("404 Not Found", "application/json", "{}"),
+        };
+        let response = format!(
+            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{}",
+            status,
+            ctype,
+            reply.len(),
+            reply
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let posts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let server_posts = posts.clone();
+    let server = LazyServer(tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        for _ in 0..200 {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else {
+                        break;
+                    };
+                    connections.spawn(serve(stream, server_posts.clone(), PAGE));
+                }
+                _ = connections.join_next(), if !connections.is_empty() => {}
+            }
+        }
+    }));
+
+    let dir = tempfile::tempdir().unwrap();
+    let guard = EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+    guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+    let mut state = DaemonState::new();
+    state.policy = None;
+    state.confirm_actions = None;
+    let mut n = 0;
+    fn run(n: &mut u32, mut cmd: Value) -> Value {
+        *n += 1;
+        cmd["id"] = json!(format!("a{}", n));
+        cmd
+    }
+    /// Waits for the clicks to be answered, so each step is saved with its write.
+    async fn answers(state: &mut DaemonState, posts: &Mutex<Vec<String>>, want: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while posts.lock().unwrap().len() < want && std::time::Instant::now() < deadline {
+            let _ = state.drain_cdp_events_background().await;
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        settle_responses(state).await;
+    }
+
+    for cmd in [
+        json!({ "action": "launch", "headless": true, "capture": ["flow"] }),
+        json!({ "action": "navigate", "url": format!("{site}/") }),
+    ] {
+        assert_success(&exec(&run(&mut n, cmd), &mut state).await);
+    }
+    let snapshot = exec(&run(&mut n, json!({ "action": "snapshot" })), &mut state).await;
+    assert_success(&snapshot);
+    let refs = get_data(&snapshot)["refs"].as_object().unwrap().clone();
+    let mut named: Vec<(usize, String, String)> = refs
+        .iter()
+        .map(|(reference, meta)| {
+            (
+                reference
+                    .trim_start_matches('e')
+                    .parse::<usize>()
+                    .unwrap_or(0),
+                meta["name"].as_str().unwrap_or_default().to_string(),
+                reference.clone(),
+            )
+        })
+        .filter(|(_, name, _)| name == "Delete" || name == "Delete Row 2")
+        .collect();
+    named.sort();
+    let deletes_named: Vec<&(usize, String, String)> = named
+        .iter()
+        .filter(|(_, name, _)| name == "Delete")
+        .collect();
+    assert_eq!(deletes_named.len(), 2, "two Delete buttons: {named:?}");
+    let ambiguous = format!("@{}", deletes_named[1].2);
+    let unique = named
+        .iter()
+        .find(|(_, name, _)| name == "Delete Row 2")
+        .map(|(_, _, reference)| format!("@{reference}"))
+        .expect("the uniquely named button");
+
+    let click = exec(
+        &run(&mut n, json!({ "action": "click", "selector": ambiguous })),
+        &mut state,
+    )
+    .await;
+    assert_success(&click);
+    answers(&mut state, &posts, 1).await;
+    let seq = click["recorded"]["seq"].as_u64().expect("a recorded click");
+    let saved = exec(
+        &run(
+            &mut n,
+            json!({ "action": "flow_save", "name": "del", "from": seq, "to": seq }),
+        ),
+        &mut state,
+    )
+    .await;
+    assert_success(&saved);
+    let path = dir.path().join("127.0.0.1").join("del.json");
+    let mut flow: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        flow["steps"][0]["command"]["locator"],
+        json!({ "role": "button", "name": "Delete", "exact": true, "index": 1 }),
+        "the recording keeps the ordinal: {flow}"
+    );
+    assert!(
+        flow["steps"][0]["command"]["selector"]
+            .as_str()
+            .is_some_and(|s| s.starts_with('@')),
+        "the recorded selector stays beside the locator: {flow}"
+    );
+    let writes = flow["writes"].as_array().cloned().unwrap_or_default();
+    assert_eq!(writes.len(), 1, "the click sends one write: {flow}");
+    assert_eq!(writes[0]["step"], 1, "the write names its step: {flow}");
+    flow["output"] = writes[0]["id"].clone();
+    flow["steps"][0]["requests"][0]["tier"] = json!("replay");
+    std::fs::write(&path, serde_json::to_string(&flow).unwrap()).unwrap();
+
+    let click = exec(
+        &run(&mut n, json!({ "action": "click", "selector": unique })),
+        &mut state,
+    )
+    .await;
+    assert_success(&click);
+    answers(&mut state, &posts, 2).await;
+    let seq = click["recorded"]["seq"].as_u64().expect("a recorded click");
+    let saved = exec(
+        &run(
+            &mut n,
+            json!({ "action": "flow_save", "name": "row2", "from": seq, "to": seq }),
+        ),
+        &mut state,
+    )
+    .await;
+    assert_success(&saved);
+    let path = dir.path().join("127.0.0.1").join("row2.json");
+    let mut flow: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        flow["steps"][0]["command"]["locator"],
+        json!({ "role": "button", "name": "Delete Row 2", "exact": true }),
+        "a unique name records no ordinal: {flow}"
+    );
+    let writes = flow["writes"].as_array().cloned().unwrap_or_default();
+    assert_eq!(writes.len(), 1, "the click sends one write: {flow}");
+    flow["output"] = writes[0]["id"].clone();
+    flow["steps"][0]["requests"][0]["tier"] = json!("replay");
+    std::fs::write(&path, serde_json::to_string(&flow).unwrap()).unwrap();
+
+    // The session is cold for the refused run: no browser is left to launch
+    // one, and a refused replay must leave it that way.
+    let _ = exec(&run(&mut n, json!({ "action": "close" })), &mut state).await;
+    assert!(state.browser.is_none(), "the session closed its browser");
+
+    let refused = exec(
+        &run(
+            &mut n,
+            json!({ "action": "flow_run", "name": "del", "params": {}, "allowWrite": "all" }),
+        ),
+        &mut state,
+    )
+    .await;
+    let text = refused.to_string();
+    assert_eq!(refused["success"], json!(false), "{refused}");
+    assert!(
+        text.contains("ambiguous element on step 1, on a flow that sends writes")
+            && text.contains("re-record with a uniquely named control or CSS id/testid"),
+        "{refused}"
+    );
+    assert_eq!(
+        posts.lock().unwrap().len(),
+        2,
+        "the refused replay sends nothing: {text}"
+    );
+    assert!(
+        state.browser.is_none(),
+        "a refused replay never launches a browser: {text}"
+    );
+
+    let sent = exec(
+        &run(
+            &mut n,
+            json!({ "action": "flow_run", "name": "row2", "params": {}, "allowWrite": "all" }),
+        ),
+        &mut state,
+    )
+    .await;
+    assert_eq!(sent["data"]["ok"], json!(true), "{sent}");
+    assert!(state.browser.is_some(), "the replay launched a browser");
+    let recorded = posts.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 3, "the replayed write is sent once: {sent}");
+    assert_eq!(
+        recorded[2], r#"{"row":"2"}"#,
+        "the replay hits the row 2 control, not row 1: {recorded:?}"
+    );
+    assert!(
+        recorded.iter().all(|b| b.contains(r#""row":"2""#)),
+        "no click ever hit row 1: {recorded:?}"
+    );
+    let _ = exec(&run(&mut n, json!({ "action": "close" })), &mut state).await;
+    drop(server);
+}
+
 #[tokio::test]
 #[ignore]
 async fn e2e_flow_replay_leaves_the_session_capture_untouched() {
@@ -34248,6 +35561,777 @@ async fn e2e_flow_a_route_limited_by_resource_type_applies_the_same_on_both_tier
         }
     }
     let _ = exec(&run(&mut n, json!({ "action": "close" })), &mut state).await;
+}
+
+const BEACON_FIXTURE_PAGE: &str = r#"<!doctype html><html><body>
+<input id="q" name="q">
+<button id="rows">Rows</button>
+<input id="name" name="name">
+<input id="email" name="email">
+<button id="items">Items</button>
+<button id="add">Add</button>
+<button id="order">Order</button>
+<script>
+fetch('/__event', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ app: 'shop', type: 'visit' }), keepalive: true }).catch(function () {});
+let items = [];
+document.getElementById('rows').addEventListener('click', async function () {
+  const r = await fetch('/api/rows?q=' + encodeURIComponent(document.getElementById('q').value));
+  const j = await r.json();
+  document.title = 'rows ' + j.rows.length;
+});
+document.getElementById('items').addEventListener('click', async function () {
+  const r = await fetch('/api/items');
+  items = (await r.json()).items;
+  document.title = 'items ' + items.length;
+});
+document.getElementById('add').addEventListener('click', async function () {
+  const r = await fetch('/api/cart/add', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sku: items[0].sku }) });
+  const j = await r.json();
+  document.title = 'cart ' + j.cart.length;
+});
+document.getElementById('order').addEventListener('click', async function () {
+  const r = await fetch('/api/order', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: document.getElementById('name').value, email: document.getElementById('email').value }) });
+  const j = await r.json();
+  document.title = 'order ' + j.orderId;
+});
+</script></body></html>"#;
+
+/// A page reports on load with a `keepalive` fetch the site answers with a
+/// plain `200`, the way `fixtures/server.ts` does, but the browser never reads
+/// the answer, so save finds the request still loading. It cannot have set
+/// session state, so a read flow saved from that page still runs cold over
+/// HTTP without a write allowance, and a two-step checkout keeps both of its
+/// writes on HTTP.
+#[tokio::test]
+#[ignore]
+async fn e2e_flow_keepalive_beacon_does_not_block_cold_http_run_and_checkout() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let event_hits = Arc::new(AtomicUsize::new(0));
+    let cart_hits = Arc::new(AtomicUsize::new(0));
+    let order_hits = Arc::new(AtomicUsize::new(0));
+
+    async fn read_request(stream: &mut tokio::net::TcpStream) -> (String, String, String, String) {
+        let mut data = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            data.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&data).to_string();
+            if let Some(head_end) = text.find("\r\n\r\n") {
+                let length = text[..head_end]
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                if data.len() >= head_end + 4 + length {
+                    break;
+                }
+            }
+        }
+        let text = String::from_utf8_lossy(&data).to_string();
+        let head_end = text.find("\r\n\r\n").unwrap_or(text.len());
+        let mut lines = text[..head_end].lines();
+        let first = lines.next().unwrap_or("").to_string();
+        let mut parts = first.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let path = parts.next().unwrap_or("").to_string();
+        let cookie = lines
+            .find(|l| l.to_ascii_lowercase().starts_with("cookie:"))
+            .unwrap_or("")
+            .to_string();
+        let body = text.get(head_end + 4..).unwrap_or("").to_string();
+        (method, path, cookie, body)
+    }
+
+    async fn reply(
+        stream: &mut tokio::net::TcpStream,
+        status: &str,
+        ctype: &str,
+        extra: &str,
+        body: &str,
+    ) {
+        let response = format!(
+            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\n{}Connection: close\r\n\r\n{}",
+            status, ctype, body.len(), extra, body
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+    }
+
+    let site_log = log.clone();
+    let events = event_hits.clone();
+    let carts = cart_hits.clone();
+    let orders = order_hits.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (method, path, cookie, body) = read_request(&mut stream).await;
+            site_log
+                .lock()
+                .unwrap()
+                .push(format!("{} {} {}", method, path, body));
+            let route = path.split('?').next().unwrap_or("").to_string();
+            match (method.as_str(), route.as_str()) {
+                ("GET", "/") => {
+                    reply(&mut stream, "200 OK", "text/html", "", BEACON_FIXTURE_PAGE).await
+                }
+                ("POST", "/__event") => {
+                    // Answer immediately in one write using Node HTTP/1.1's exact
+                    // wire framing (`Transfer-Encoding: chunked`, `Connection:
+                    // keep-alive`, matching `fixtures/server.ts:56`). Because the
+                    // page fires `fetch('/__event', { keepalive: true })` without
+                    // consuming the body, Chrome emits `responseReceived` (200)
+                    // without `loadingFinished`.
+                    events.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\nb\r\n{\"ok\":true}\r\n0\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.flush().await;
+                        // Keep the HTTP/1.1 keep-alive socket open as Node's
+                        // server does until the peer closes or the test aborts.
+                        let mut buf = [0u8; 64];
+                        let _ = stream.read(&mut buf).await;
+                    });
+                }
+                ("GET", "/api/rows") => {
+                    reply(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        "",
+                        r#"{"rows":[{"id":1,"name":"Kettle"},{"id":2,"name":"Toaster"}]}"#,
+                    )
+                    .await
+                }
+                ("GET", "/api/items") => {
+                    reply(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        "",
+                        r#"{"items":[{"sku":"kettle-7","name":"Kettle","price":3949}]}"#,
+                    )
+                    .await
+                }
+                ("POST", "/api/cart/add") => {
+                    carts.fetch_add(1, Ordering::SeqCst);
+                    reply(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        "Set-Cookie: sid=abc123; Path=/\r\n",
+                        r#"{"cart":[{"sku":"kettle-7","qty":1,"price":3949}],"total":3949,"freeShipping":false}"#,
+                    )
+                    .await
+                }
+                ("POST", "/api/order") if cookie.contains("sid=abc123") => {
+                    orders.fetch_add(1, Ordering::SeqCst);
+                    reply(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        "",
+                        r#"{"orderId":1001,"total":3949}"#,
+                    )
+                    .await
+                }
+                _ => reply(&mut stream, "404 Not Found", "application/json", "", "{}").await,
+            }
+        }
+    });
+    let site = format!("http://127.0.0.1:{}", port);
+    let hits = |needle: &str| {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains(needle))
+            .count()
+    };
+    // A click that fires a request is done when the browser has read it. The
+    // page's own report is sent keepalive and never read, so it stays out of
+    // the wait.
+    async fn settle(state: &mut DaemonState) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let _ = state.drain_cdp_events_background().await;
+            let pending: Vec<String> = state
+                .har_entries
+                .iter()
+                .filter(|e| !e.url.ends_with("/__event"))
+                .filter(|e| e.loading_finished_timestamp.is_none())
+                .map(|e| format!("{} {}", e.method, e.url))
+                .collect();
+            if pending.is_empty() {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "requests still loading after 20s: {pending:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let guard = EnvGuard::new(&[
+        "AGENT_BROWSER_FLOWS_DIR",
+        "AGENT_BROWSER_ACTION_POLICY",
+        "AGENT_BROWSER_CONFIRM_ACTIONS",
+    ]);
+    guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+    guard.remove("AGENT_BROWSER_ACTION_POLICY");
+    guard.remove("AGENT_BROWSER_CONFIRM_ACTIONS");
+    let mut state = DaemonState::new();
+    state.policy = None;
+    state.confirm_actions = None;
+    let mut n = 0;
+    fn run(n: &mut u32, mut cmd: Value) -> Value {
+        *n += 1;
+        cmd["id"] = json!(format!("b{}", n));
+        cmd
+    }
+
+    assert_success(
+        &exec(
+            &run(
+                &mut n,
+                json!({ "action": "launch", "headless": true, "capture": ["flow"] }),
+            ),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &run(
+                &mut n,
+                json!({ "action": "navigate", "url": format!("{}/", site) }),
+            ),
+            &mut state,
+        )
+        .await,
+    );
+    let mut seq_of = std::collections::HashMap::new();
+    for (action, selector, value) in [
+        ("fill", "#q", Some("Kettle")),
+        ("click", "#rows", None),
+        ("fill", "#name", Some("Ada")),
+        ("fill", "#email", Some("ada@example.com")),
+        ("click", "#items", None),
+        ("click", "#add", None),
+        ("click", "#order", None),
+    ] {
+        let mut cmd = json!({ "action": action, "selector": selector });
+        if let Some(v) = value {
+            cmd["value"] = json!(v);
+        }
+        let resp = exec(&run(&mut n, cmd), &mut state).await;
+        assert_success(&resp);
+        settle(&mut state).await;
+        if let Some(seq) = resp["recorded"]["seq"].as_u64() {
+            seq_of.insert(selector, seq);
+        }
+    }
+    assert!(hits("POST /api/order") >= 1, "{:?}", log.lock().unwrap());
+
+    // The read flow: saved from the page load, so the report is in range.
+    let _ = state.drain_cdp_events_background().await;
+    let event_entry = state
+        .har_entries
+        .iter()
+        .find(|e| e.url.ends_with("/__event"))
+        .expect("page-load /__event beacon should be recorded in HAR");
+    assert_eq!(
+        event_entry.status,
+        Some(200),
+        "beacon answered 200 (got {:?})",
+        event_entry.status
+    );
+    assert!(
+        event_entry.loading_finished_timestamp.is_none(),
+        "Chrome keeps a keepalive fetch without loadingFinished (got {:?})",
+        event_entry.loading_finished_timestamp
+    );
+    assert!(
+        !state
+            .flow
+            .set_cookie_requests
+            .contains(&event_entry.request_id),
+        "beacon response carries no Set-Cookie"
+    );
+    let cart_entry = state
+        .har_entries
+        .iter()
+        .find(|e| e.url.ends_with("/api/cart/add"))
+        .expect("/api/cart/add should be recorded in HAR");
+    assert!(
+        state
+            .flow
+            .set_cookie_requests
+            .contains(&cart_entry.request_id),
+        "Network.responseReceivedExtraInfo should record Set-Cookie on /api/cart/add"
+    );
+    let saved = exec(
+        &run(
+            &mut n,
+            json!({
+                "action": "flow_save",
+                "name": "rows",
+                "from": 1,
+                "to": seq_of["#rows"],
+                "params": { "q": "Kettle" },
+            }),
+        ),
+        &mut state,
+    )
+    .await;
+    assert_success(&saved);
+    let rows_id = saved["data"]["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["url"].as_str().unwrap().contains("/api/rows"))
+        .and_then(|r| r["id"].as_str())
+        .unwrap()
+        .to_string();
+    assert_eq!(saved["data"]["output"], rows_id, "{saved}");
+    assert!(
+        saved["data"]["writes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["url"].as_str().unwrap().ends_with("/__event")),
+        "the report is still listed as a write: {saved}"
+    );
+    assert!(
+        saved["data"]["gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["reason"] == "still loading at save: POST /__event"),
+        "the save found the report unfinished: {saved}"
+    );
+    let path = dir.path().join("127.0.0.1").join("rows.json");
+    let flow: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let rows_request = flow["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|s| s["requests"].as_array().unwrap().iter())
+        .find(|r| r["url"].as_str().unwrap().contains("/api/rows"))
+        .unwrap();
+    assert_eq!(
+        rows_request["tier"],
+        Value::Null,
+        "the beacon pins nothing: {flow}"
+    );
+    // No saved request of the read flow starts on the replay tier: the site's
+    // answer to the report was never read, so it changed nothing a run would
+    // have to repeat.
+    for req in flow["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|s| s["requests"].as_array().unwrap().iter())
+    {
+        assert!(
+            req.get("tier").is_none_or(Value::is_null),
+            "{} must keep its own tier: {flow}",
+            req["id"]
+        );
+    }
+
+    // The checkout flow: two writes, and the order step holds the params the
+    // agent passed, so it is what the run answers with.
+    let bought = exec(
+        &run(
+            &mut n,
+            json!({
+                "action": "flow_save",
+                "name": "buy",
+                "from": seq_of["#items"],
+                "to": seq_of["#order"],
+                "params": { "name": "Ada", "email": "ada@example.com" },
+            }),
+        ),
+        &mut state,
+    )
+    .await;
+    assert_success(&bought);
+    let order_id = bought["data"]["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["url"].as_str().unwrap().contains("/api/order"))
+        .and_then(|r| r["id"].as_str())
+        .unwrap()
+        .to_string();
+    let add_id = bought["data"]["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["url"].as_str().unwrap().contains("/api/cart/add"))
+        .and_then(|r| r["id"].as_str())
+        .unwrap()
+        .to_string();
+    assert_eq!(bought["data"]["output"], order_id, "{bought}");
+    let bytes_of = |id: &str| {
+        bought["data"]["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .and_then(|r| r["bytes"].as_u64())
+            .unwrap()
+    };
+    assert!(
+        bytes_of(&add_id) > bytes_of(&order_id),
+        "the cart step answers with the most bytes: {bought}"
+    );
+    assert!(
+        bought["data"]["detectedParams"]
+            .to_string()
+            .contains("kettle-7"),
+        "the cart step repeats a value read from the items response: {bought}"
+    );
+    let buy_path = dir.path().join("127.0.0.1").join("buy.json");
+    let buy_flow: Value =
+        serde_json::from_str(&std::fs::read_to_string(&buy_path).unwrap()).unwrap();
+    for req in buy_flow["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|s| s["requests"].as_array().unwrap().iter())
+    {
+        assert!(
+            req.get("tier").is_none_or(Value::is_null),
+            "{} keeps its own tier: {buy_flow}",
+            req["id"]
+        );
+    }
+
+    let _ = exec(&run(&mut n, json!({ "action": "close" })), &mut state).await;
+    assert!(state.browser.is_none(), "the session closed its browser");
+    // The cold runs are measured on their own: the recording above already
+    // sent the page's report and the checkout requests.
+    for counter in [&event_hits, &cart_hits, &order_hits] {
+        counter.store(0, Ordering::SeqCst);
+    }
+
+    // Cold: the read flow needs no write allowance and no browser.
+    let before = hits("GET /api/rows?q=Crimson");
+    let rows = exec(
+        &run(
+            &mut n,
+            json!({ "action": "flow_run", "name": "rows", "params": { "q": "Crimson" } }),
+        ),
+        &mut state,
+    )
+    .await;
+    assert_eq!(rows["data"]["ok"], true, "{rows}");
+    let steps = rows["data"]["steps"].as_array().unwrap();
+    assert!(
+        steps.iter().all(|s| s["tier"] == "http"),
+        "every request runs over HTTP: {rows}"
+    );
+    assert!(
+        rows["data"]["data"]["rows"]
+            .as_array()
+            .is_some_and(|r| r.len() == 2),
+        "{rows}"
+    );
+    assert_eq!(hits("GET /api/rows?q=Crimson"), before + 1, "{rows}");
+    assert_eq!(
+        event_hits.load(Ordering::SeqCst),
+        0,
+        "the run replays nothing, so the page never reports again: {rows}"
+    );
+    assert!(
+        state.browser.is_none(),
+        "an HTTP run launches no browser: {rows}"
+    );
+
+    // Cold checkout: both writes, once each, and the order the site recorded.
+    let buy = exec(
+        &run(
+            &mut n,
+            json!({
+                "action": "flow_run",
+                "name": "buy",
+                "params": { "name": "Ada", "email": "ada@example.com" },
+                "allowWrite": "all",
+            }),
+        ),
+        &mut state,
+    )
+    .await;
+    assert_eq!(buy["data"]["ok"], true, "{buy}");
+    let steps = buy["data"]["steps"].as_array().unwrap();
+    let ids: Vec<&str> = steps.iter().filter_map(|s| s["id"].as_str()).collect();
+    assert!(
+        ids.contains(&add_id.as_str()) && ids.contains(&order_id.as_str()),
+        "both steps of the checkout run: {buy}"
+    );
+    assert!(
+        steps.iter().all(|s| s["tier"] == "http"),
+        "both writes stay on HTTP: {buy}"
+    );
+    assert_eq!(buy["data"]["data"]["orderId"], 1001, "{buy}");
+    assert_eq!(
+        cart_hits.load(Ordering::SeqCst),
+        1,
+        "the cart write is sent once: {buy}"
+    );
+    assert_eq!(
+        order_hits.load(Ordering::SeqCst),
+        1,
+        "the order is placed once: {buy}"
+    );
+    assert_eq!(
+        event_hits.load(Ordering::SeqCst),
+        0,
+        "the run replays nothing, so the page never reports again: {buy}"
+    );
+    assert!(
+        state.browser.is_none(),
+        "an HTTP run launches no browser: {buy}"
+    );
+    server.abort();
+}
+
+/// A visitor is signed in only by the login click, so a cold run sends the
+/// saved request with no cookies: it must ask for a session instead of
+/// blaming the login, and must not launch a browser that has none either.
+#[tokio::test]
+#[ignore]
+async fn e2e_flow_cold_auth_returns_session_required_without_launching_browser() {
+    const PAGE: &str = r#"<!doctype html><html><body>
+<button id="login">Sign in</button>
+<button id="me">Load me</button>
+<script>
+document.getElementById("login").addEventListener("click", () => { fetch("/login", { method: "POST" }); });
+document.getElementById("me").addEventListener("click", () => { fetch("/api/me"); });
+</script>
+</body></html>"#;
+
+    /// Reads one request, head and body, so a cookie can be asserted.
+    async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
+        let mut data = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            if let Some(head_end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&data[..head_end]).to_string();
+                let length = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                if data.len() >= head_end + 4 + length {
+                    break;
+                }
+            }
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => data.extend_from_slice(&buf[..n]),
+            }
+        }
+        String::from_utf8_lossy(&data).into_owned()
+    }
+
+    async fn serve(mut stream: tokio::net::TcpStream, hits: Arc<AtomicUsize>) {
+        let request = read_request(&mut stream).await;
+        let head_end = request.find("\r\n\r\n").unwrap_or(request.len());
+        let head = &request[..head_end];
+        let mut lines = head.lines();
+        let first = lines.next().unwrap_or("").to_string();
+        let mut parts = first.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let path = parts.next().unwrap_or("").to_string();
+        let route = path.split('?').next().unwrap_or("").to_string();
+        let signed_in =
+            lines.any(|l| l.to_ascii_lowercase().starts_with("cookie:") && l.contains("sid=ok"));
+        let (status, ctype, extra, body) = match (method.as_str(), route.as_str()) {
+            ("GET", "/") => ("200 OK", "text/html", "", PAGE),
+            ("POST", "/login") => (
+                "200 OK",
+                "application/json",
+                "Set-Cookie: sid=ok; Path=/\r\n",
+                r#"{"ok":true}"#,
+            ),
+            ("GET", "/api/me") => {
+                hits.fetch_add(1, Ordering::SeqCst);
+                match signed_in {
+                    true => ("200 OK", "application/json", "", r#"{"user":"ana"}"#),
+                    false => ("401 Unauthorized", "application/json", "", "{}"),
+                }
+            }
+            _ => ("404 Not Found", "application/json", "", "{}"),
+        };
+        let response = format!(
+            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\n{}Connection: close\r\n\r\n{}",
+            status,
+            ctype,
+            body.len(),
+            extra,
+            body
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let server_hits = hits.clone();
+    let server = LazyServer(tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        for _ in 0..200 {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else {
+                        break;
+                    };
+                    connections.spawn(serve(stream, server_hits.clone()));
+                }
+                _ = connections.join_next(), if !connections.is_empty() => {}
+            }
+        }
+    }));
+
+    let dir = tempfile::tempdir().unwrap();
+    let guard = EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+    guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+    let mut state = DaemonState::new();
+    state.policy = None;
+    state.confirm_actions = None;
+    let mut n = 0;
+    fn run(n: &mut u32, mut cmd: Value) -> Value {
+        *n += 1;
+        cmd["id"] = json!(format!("c{}", n));
+        cmd
+    }
+    for cmd in [
+        json!({ "action": "launch", "headless": true, "capture": ["flow"] }),
+        json!({ "action": "navigate", "url": format!("{}/", site) }),
+        json!({ "action": "click", "selector": "#login" }),
+    ] {
+        assert_success(&exec(&run(&mut n, cmd), &mut state).await);
+    }
+    let signed = exec(
+        &run(&mut n, json!({ "action": "click", "selector": "#me" })),
+        &mut state,
+    )
+    .await;
+    assert_success(&signed);
+    let seq = signed["recorded"]["seq"]
+        .as_u64()
+        .expect("a recorded click");
+    let saved = exec(
+        &run(
+            &mut n,
+            json!({ "action": "flow_save", "name": "me", "from": seq, "to": seq }),
+        ),
+        &mut state,
+    )
+    .await;
+    assert_success(&saved);
+    let requests = saved["data"]["requests"].as_array().unwrap();
+    let me_id = requests
+        .iter()
+        .find(|r| r["url"].as_str().unwrap_or("").ends_with("/api/me"))
+        .and_then(|r| r["id"].as_str())
+        .expect("the saved flow holds the read")
+        .to_string();
+    let resaved = exec(
+        &run(
+            &mut n,
+            json!({ "action": "flow_save", "name": "me", "from": seq, "to": seq, "output": me_id }),
+        ),
+        &mut state,
+    )
+    .await;
+    assert_success(&resaved);
+    let path = dir.path().join("127.0.0.1").join("me.json");
+    let flow: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(flow["output"], json!(me_id), "{flow}");
+    assert_eq!(
+        flow["writes"].as_array().map(Vec::len),
+        Some(0),
+        "a read-only flow: {flow}"
+    );
+    let recorded = hits.load(Ordering::SeqCst);
+    assert_eq!(recorded, 1, "the signed-in click was answered: {flow}");
+
+    let _ = exec(&run(&mut n, json!({ "action": "close" })), &mut state).await;
+    assert!(state.browser.is_none(), "the session closed its browser");
+
+    // Cold: the saved request goes out with no cookies, and the run asks for
+    // a session instead of launching a browser that has none.
+    let cold = exec(
+        &run(
+            &mut n,
+            json!({ "action": "flow_run", "name": "me", "params": {} }),
+        ),
+        &mut state,
+    )
+    .await;
+    assert_eq!(cold["success"], json!(false), "{cold}");
+    assert_eq!(cold["code"], json!("session_required"), "{cold}");
+    let error = cold["error"].as_str().unwrap_or("");
+    assert!(
+        error.contains("(http)"),
+        "stopped on the first tier: {error}"
+    );
+    assert!(error.contains("no browser session is open"), "{cold}");
+    assert!(
+        !error.contains("Sign in again"),
+        "the run must not blame the login: {error}"
+    );
+    assert!(
+        state.browser.is_none(),
+        "a cold denial launches no browser: {cold}"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        recorded + 1,
+        "one anonymous request, then the run stopped: {cold}"
+    );
+
+    // Signed in again in the session: the same flow answers with data.
+    for cmd in [
+        json!({ "action": "launch", "headless": true }),
+        json!({ "action": "navigate", "url": format!("{}/", site) }),
+        json!({ "action": "click", "selector": "#login" }),
+    ] {
+        assert_success(&exec(&run(&mut n, cmd), &mut state).await);
+    }
+    let warm = exec(
+        &run(
+            &mut n,
+            json!({ "action": "flow_run", "name": "me", "params": {} }),
+        ),
+        &mut state,
+    )
+    .await;
+    assert_eq!(warm["data"]["ok"], json!(true), "{warm}");
+    assert_eq!(warm["data"]["data"]["user"], json!("ana"), "{warm}");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        recorded + 2,
+        "the signed-in read answered: {warm}"
+    );
+    let _ = exec(&run(&mut n, json!({ "action": "close" })), &mut state).await;
+    drop(server);
 }
 
 struct PublicAddressForTest;
@@ -38733,6 +40817,130 @@ async fn e2e_overflow_container_smooth_scroll_settles() {
     let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
 }
 
+/// A button whose click animates an overflow container from its own animation
+/// frames, so the container is still scrolling one frame after the click.
+const RAF_OVERFLOW_SCROLL_CLICK_PAGE: &str = concat!(
+    "<!doctype html><html><head><style>",
+    "body{margin:0}#go{display:block;margin:8px}",
+    "#box{width:300px;height:200px;overflow:auto}#tall{height:2000px}",
+    "</style></head><body><button id='go'>Go</button>",
+    "<div id='box'><div id='tall'></div></div><script>",
+    "document.getElementById('go').addEventListener('click', () => {",
+    "const box = document.getElementById('box');",
+    "const step = () => { box.scrollTop += 40; if (box.scrollTop < 800) requestAnimationFrame(step); };",
+    "requestAnimationFrame(step);",
+    "});",
+    "</script></body></html>"
+);
+
+/// A page whose key press animates an overflow container from its own animation
+/// frames, so the scroll is still running after the command's frame settle.
+const RAF_OVERFLOW_SCROLL_KEY_PAGE: &str = concat!(
+    "<!doctype html><html><head><style>",
+    "body{margin:0}#box{width:300px;height:200px;overflow:auto}#tall{height:2000px}",
+    "</style></head><body>",
+    "<div id='box'><div id='tall'></div></div><script>",
+    "document.addEventListener('keydown', (e) => {",
+    "if (e.key !== 'PageDown') return;",
+    "const box = document.getElementById('box');",
+    "const step = () => { box.scrollTop += 40; if (box.scrollTop < 800) requestAnimationFrame(step); };",
+    "requestAnimationFrame(step);",
+    "});",
+    "</script></body></html>"
+);
+
+/// A click on default owned Chrome, where smooth scrolling is disabled, returns
+/// only once the overflow scroll its own animation frame started has finished.
+#[tokio::test]
+#[ignore]
+async fn e2e_default_chrome_waits_for_a_raf_overflow_scroll() {
+    let (_env, _dir) = scroll_test_environment();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "launch", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": scroll_page_url(RAF_OVERFLOW_SCROLL_CLICK_PAGE)
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let resp = execute_command(
+        &json!({ "id": "click", "action": "click", "selector": "#go" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_no_warning(&resp);
+    assert_eq!(
+        evaluate_value(
+            &mut state,
+            "Math.round(document.getElementById('box').scrollTop)"
+        )
+        .await,
+        json!(800),
+        "a click must wait for the overflow scroll it started in an animation frame: {resp}"
+    );
+
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
+/// A key press on default owned Chrome returns only once the overflow scroll its
+/// own animation frame started has finished.
+#[tokio::test]
+#[ignore]
+async fn e2e_default_chrome_waits_for_a_raf_overflow_scroll_after_a_key() {
+    let (_env, _dir) = scroll_test_environment();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "launch", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": scroll_page_url(RAF_OVERFLOW_SCROLL_KEY_PAGE)
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let resp = execute_command(
+        &json!({ "id": "press", "action": "press", "key": "PageDown" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_no_warning(&resp);
+    assert_eq!(
+        evaluate_value(
+            &mut state,
+            "Math.round(document.getElementById('box').scrollTop)"
+        )
+        .await,
+        json!(800),
+        "a key press must wait for the overflow scroll it started in an animation frame: {resp}"
+    );
+
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
 /// Filling an off-screen input on a smooth-scrolling page waits out the scroll
 /// its focus handler starts, so the offset is already final when `fill` returns.
 #[tokio::test]
@@ -40084,6 +42292,111 @@ async fn e2e_observe_failed_click_has_no_observation() {
             .and_then(|data| data.get("observation"))
             .is_none(),
         "a failed action must not carry an observation: {failed}"
+    );
+
+    assert_success(&execute_command(&json!({ "id": "9", "action": "close" }), &mut state).await);
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_observe_wait_text_returns_delta() {
+    // Enough fixed rows that the late result still yields a delta, not a full fallback.
+    let items: String = (1..=30)
+        .map(|i| format!("<li><button>Item {i}</button></li>"))
+        .collect();
+    let html = format!(
+        "<!doctype html><title>wait</title><ul>{items}</ul><input id='q'><script>\
+         document.getElementById('q').addEventListener('input', () => {{\
+           setTimeout(() => {{\
+             const results = document.createElement('div');\
+             results.id = 'results';\
+             results.innerHTML = '<button id=\"item\">Result Alpha</button>';\
+             document.body.appendChild(results);\
+           }}, 300);\
+         }});\
+         </script>"
+    );
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": url }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let baseline = execute_command(
+        &json!({ "id": "3", "action": "snapshot", "delta": true, "interactive": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&baseline);
+    assert_eq!(get_data(&baseline)["snapshot"]["revision"], 1, "{baseline}");
+    assert!(
+        !get_data(&baseline)["snapshot"]["tree"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Result Alpha"),
+        "the baseline must be recorded before the result appears: {baseline}"
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "4", "action": "fill", "selector": "#q", "value": "alpha" }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let waited = execute_command(
+        &json!({ "id": "5", "action": "wait", "text": "Result Alpha", "observe": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&waited);
+    let snapshot = &observe_data(&waited)["snapshot"];
+    assert_eq!(snapshot["kind"], "delta", "{waited}");
+    assert_eq!(snapshot["baseRevision"], 1, "{waited}");
+    assert!(
+        snapshot.to_string().contains("Result Alpha"),
+        "the delta must carry the element the wait observed: {waited}"
+    );
+
+    let missing = execute_command(
+        &json!({
+            "id": "6",
+            "action": "wait",
+            "text": "NeverAppears",
+            "timeout": 200,
+            "observe": true
+        }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(missing["success"], false, "{missing}");
+    let error = missing
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_lowercase();
+    assert!(
+        error.contains("timeout") || error.contains("timed out"),
+        "the failed wait must report its timeout: {missing}"
+    );
+    assert!(
+        missing
+            .get("data")
+            .and_then(|data| data.get("observation"))
+            .is_none(),
+        "a failed wait must not carry an observation: {missing}"
     );
 
     assert_success(&execute_command(&json!({ "id": "9", "action": "close" }), &mut state).await);

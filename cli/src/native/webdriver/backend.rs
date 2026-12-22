@@ -7,14 +7,16 @@ use url::Url;
 use super::super::bidi::client::BidiClient;
 use super::super::bidi::session::{BidiLink, SessionEnd, CORE_CONTEXT_EVENTS};
 use super::appium::AppiumManager;
-use super::client::{WebDriverClient, ELEMENT_KEY};
+use super::client::{ProtocolError, WebDriverClient, ELEMENT_KEY};
 use super::driver::DriverProcess;
 use crate::native::browser::format_tab_id;
 use crate::native::connect::{is_loopback_url, Endpoint};
 use crate::native::cookies::Cookie;
+use crate::native::dom_walk::DOM_ACCESS_JS;
 use crate::native::element::{
-    intercepted_error, not_actionable_error, parse_ref, RefMap, ACTIONABILITY_JS, BLOCKER_AT_JS,
+    actionability_js, blocker_at_js, intercepted_error, not_actionable_error, parse_ref, RefMap,
 };
+use crate::native::error_code;
 use crate::native::state::StorageEntry;
 
 const BIDI_GUARD_TIMEOUT: Duration = Duration::from_secs(5);
@@ -179,6 +181,10 @@ pub(crate) enum OwnedDriver {
 }
 
 impl OwnedDriver {
+    fn is_safari(&self) -> bool {
+        matches!(self, OwnedDriver::Local(process) if process.driver.is_safari())
+    }
+
     fn owns_process(&self) -> bool {
         match self {
             OwnedDriver::Local(_) => true,
@@ -1253,14 +1259,15 @@ pub async fn open(
     owned_driver: Option<OwnedDriver>,
 ) -> Result<Opened, String> {
     let (retry_without_bidi, negotiated) = request_bidi(&capabilities);
+    let safari = owned_driver.as_ref().is_some_and(OwnedDriver::is_safari);
     let client = match WebDriverClient::new_session(endpoint, negotiated).await {
         Ok(client) => client,
         Err(error) if retry_without_bidi && error.rejects_bidi_capability() => {
             WebDriverClient::new_session(endpoint, capabilities)
                 .await
-                .map_err(String::from)?
+                .map_err(|error| session_creation_error(error, safari))?
         }
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(session_creation_error(error, safari)),
     };
 
     if let Some(target) = bidi_target(
@@ -1300,6 +1307,16 @@ pub async fn open(
         client,
         owned_driver,
     )))
+}
+
+/// Reports a refused session, naming Safari's automation setting only when the
+/// refusal came from the Safari this launch started.
+fn session_creation_error(error: ProtocolError, safari: bool) -> String {
+    if safari && error.is_remote_automation_disabled() {
+        error_code::remote_automation_disabled()
+    } else {
+        error.to_string()
+    }
 }
 
 /// Proves the socket is bound to the HTTP session, and that the core context events this daemon
@@ -1440,28 +1457,32 @@ fn bidi_target(
 
 /// Scrolls the target element into view and checks actionability and hit-test blockers.
 fn click_preflight_js() -> String {
+    let blocker = blocker_at_js();
+    let actionability = actionability_js();
     format!(
         r#"
+{DOM_ACCESS_JS}
 const el = arguments[0];
-if (el.localName === 'option') return {{ elementClick: true }};
-el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
-const rect = el.getClientRects()[0] || el.getBoundingClientRect();
-const vw = window.innerWidth || document.documentElement.clientWidth;
-const vh = window.innerHeight || document.documentElement.clientHeight;
+if (get(el, 'localName') === 'option') return {{ elementClick: true }};
+call(el, 'scrollIntoView', {{ block: 'center', inline: 'center', behavior: 'instant' }});
+const rect = call(el, 'getClientRects')[0] || call(el, 'getBoundingClientRect');
+const docEl = get(document, 'documentElement');
+const vw = window.innerWidth || get(docEl, 'clientWidth');
+const vh = window.innerHeight || get(docEl, 'clientHeight');
 const left = Math.max(0, Math.min(rect.left, rect.right));
 const right = Math.min(vw, Math.max(rect.left, rect.right));
 const top = Math.max(0, Math.min(rect.top, rect.bottom));
 const bottom = Math.min(vh, Math.max(rect.top, rect.bottom));
 const inView = rect.width > 0 && rect.height > 0 && right > left && bottom > top;
-const notActionable = {ACTIONABILITY_JS};
+const notActionable = {actionability};
 const reason = notActionable(el, inView);
 if (reason) return {{ reason }};
 const x = Math.floor((left + right) / 2);
 const y = Math.floor((top + bottom) / 2);
-const blockerAt = {BLOCKER_AT_JS};
-const root = el.getRootNode && el.getRootNode();
+const blockerAt = {blocker};
+const root = call(el, 'getRootNode');
 const blocker = blockerAt(document, el, x, y, false)
-    || (root && root !== document && root.elementFromPoint ? blockerAt(root, el, x, y, false) : null);
+    || (root && root !== document && get(root, 'elementFromPoint') ? blockerAt(root, el, x, y, false) : null);
 return {{ blocker, x, y, vw, vh }};
 "#
     )
@@ -1469,6 +1490,7 @@ return {{ blocker, x, y, vw, vh }};
 
 /// Maps a point from a child frame into the parent frame containing `arguments[0]` and checks blockers.
 fn ancestor_blocker_js() -> String {
+    let blocker = blocker_at_js();
     format!(
         r#"
 const [fe, x, y, vw, vh] = arguments;
@@ -1492,7 +1514,7 @@ const px = Math.floor(contentLeft + (vw > 0 ? x * (renderedWidth / vw) : 0));
 const py = Math.floor(contentTop + (vh > 0 ? y * (renderedHeight / vh) : 0));
 const pvw = window.innerWidth || document.documentElement.clientWidth;
 const pvh = window.innerHeight || document.documentElement.clientHeight;
-const blockerAt = {BLOCKER_AT_JS};
+const blockerAt = {blocker};
 const root = fe.getRootNode && fe.getRootNode();
 const blocker = blockerAt(document, fe, px, py, false)
     || (root && root !== document && root.elementFromPoint ? blockerAt(root, fe, px, py, false) : null);
@@ -2572,5 +2594,23 @@ mod tests {
             panic!("no socket was offered");
         };
         assert!(!session.is_ios_appium());
+    }
+
+    #[tokio::test]
+    async fn an_automation_refusal_is_coded_only_for_safari() {
+        let server = spawn_http(|_| {
+            HttpReply::status(
+                "500 Internal Server Error",
+                r#"{"value":{"error":"session not created","message":"Could not create a session: You must enable the 'Allow Remote Automation' option in Safari's Develop menu to control Safari via WebDriver.","stacktrace":""}}"#,
+            )
+        })
+        .await;
+        let error = WebDriverClient::new_session(&endpoint(server.port, Vec::new()), json!({}))
+            .await
+            .err()
+            .expect("a refused session must fail");
+
+        assert!(session_creation_error(error.clone(), true).contains("remote_automation_disabled"));
+        assert!(!session_creation_error(error, false).contains("remote_automation_disabled"));
     }
 }

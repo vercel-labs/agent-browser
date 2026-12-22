@@ -15,8 +15,9 @@ use super::target::{resolve_target, Target};
 use crate::native::actions::{
     next_mouse_buttons, raw_mouse, DaemonState, MouseState, PendingDialog, PointerMoveOptions,
 };
+use crate::native::dom_walk::DOM_ACCESS_JS;
 use crate::native::element::{
-    intercepted_error, not_actionable_error, ACTIONABILITY_JS, BLOCKER_AT_JS,
+    actionability_js, blocker_at_js, intercepted_error, not_actionable_error,
 };
 use crate::native::interaction::PendingRelease;
 use crate::native::interaction::{page_scroll_js, ScrollOutcome, CLICK_HREF_JS, SCROLL_BY_JS};
@@ -30,8 +31,11 @@ fn prepare_js(reject_interactive_descendant: bool) -> String {
     } else {
         "false"
     };
+    let blocker = blocker_at_js();
+    let actionability = actionability_js();
     format!(
         r#"async function() {{
+            {DOM_ACCESS_JS}
             {SETTLE_JS}
             const el = this;
             const inView = (r) => r && r.width > 0 && r.height > 0 &&
@@ -39,8 +43,8 @@ fn prepare_js(reject_interactive_descendant: bool) -> String {
                 r.top < (window.innerHeight || document.documentElement.clientHeight) &&
                 r.left < (window.innerWidth || document.documentElement.clientWidth);
             const measure = () => {{
-                const connected = el.isConnected && el.ownerDocument === document;
-                const rect = el.getClientRects()[0];
+                const connected = get(el, 'isConnected') && get(el, 'ownerDocument') === document;
+                const rect = call(el, 'getClientRects')[0];
                 if (!rect || rect.width <= 0 || rect.height <= 0) {{
                     return {{ x: 0, y: 0, width: 0, height: 0, visible: false, inView: false, connected: connected }};
                 }}
@@ -51,8 +55,8 @@ fn prepare_js(reject_interactive_descendant: bool) -> String {
                 return {{ x: Math.floor((left + right) / 2), y: Math.floor((top + bottom) / 2), stableX: rect.x, stableY: rect.y, width: rect.width, height: rect.height, visible: true, inView: inView(rect), connected: connected }};
             }};
             let point = measure();
-            if (point.visible && point.inView && el.scrollIntoView) {{
-                el.scrollIntoView({{ block: 'nearest', inline: 'nearest', behavior: 'instant' }});
+            if (point.visible && point.inView && typeof get(el, 'scrollIntoView') === 'function') {{
+                call(el, 'scrollIntoView', {{ block: 'nearest', inline: 'nearest', behavior: 'instant' }});
                 const next = measure();
                 if (next.stableX !== point.stableX || next.stableY !== point.stableY) {{
                     const settled = await frameSettle(measure);
@@ -67,7 +71,7 @@ fn prepare_js(reject_interactive_descendant: bool) -> String {
                 }}
             }}
             for (let attempt = 0; attempt < 3 && point.visible && !point.inView; attempt++) {{
-                el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
+                call(el, 'scrollIntoView', {{ block: 'center', inline: 'center', behavior: 'instant' }});
                 const settled = await frameSettle(measure);
                 if (!settled.stable) {{
                     return {{ error: settled.value && settled.value.connected === false
@@ -83,8 +87,8 @@ fn prepare_js(reject_interactive_descendant: bool) -> String {
             if (!point.visible) {{
                 return {{ x: 0, y: 0, reason: 'not visible', blocker: null, viewport: viewport }};
             }}
-            const blockerAt = {BLOCKER_AT_JS};
-            const notActionable = {ACTIONABILITY_JS};
+            const blockerAt = {blocker};
+            const notActionable = {actionability};
             const blocker = blockerAt(document, el, point.x, point.y, {strict});
             const reachable = point.x >= 0 && point.y >= 0 && point.x < window.innerWidth && point.y < window.innerHeight;
             return {{ x: point.x, y: point.y, reason: notActionable(el, reachable), blocker: blocker, viewport: viewport }};

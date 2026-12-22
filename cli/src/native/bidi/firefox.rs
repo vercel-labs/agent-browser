@@ -129,7 +129,9 @@ fn find_firefox_with(
     };
     let found = match explicit {
         Some(p) if Path::new(p).is_file() || is_snap(Path::new(p)) => PathBuf::from(p),
-        Some(p) => return Err(format!("Firefox executable not found at {p}")),
+        Some(p) => {
+            return Err(format!("engine_not_installed: Firefox executable not found at {p}"))
+        }
         None => path
             .iter()
             .flat_map(std::env::split_paths)
@@ -138,12 +140,12 @@ fn find_firefox_with(
             .find(|p| p.is_file())
             .or_else(|| zen_executable(path, zen_fixed))
             .ok_or_else(|| {
-                format!("Firefox not found. Install Firefox {MIN_MAJOR}+ from {DOWNLOAD_LINK} or pass --executable-path")
+                format!("engine_not_installed: Firefox not found. Install Firefox {MIN_MAJOR}+ from {DOWNLOAD_LINK} or pass --executable-path")
             })?,
     };
     if is_snap(&found) {
         return Err(format!(
-            "Snap-packaged Firefox cannot use temporary profiles. Install the Mozilla tarball from {DOWNLOAD_LINK} and pass --executable-path"
+            "engine_unsupported_version: Snap-packaged Firefox cannot use temporary profiles. Install the Mozilla tarball from {DOWNLOAD_LINK} and pass --executable-path"
         ));
     }
     Ok(found)
@@ -232,25 +234,25 @@ pub fn check_firefox_version(version: &str) -> Result<(), String> {
 
 fn firefox_version_error(version: &str) -> String {
     format!(
-        "Firefox {version} is not supported, need {MIN_MAJOR} or newer. Download it from {DOWNLOAD_LINK}"
+        "engine_unsupported_version: Firefox {version} is not supported, need {MIN_MAJOR} or newer. Download it from {DOWNLOAD_LINK}"
     )
 }
 
 fn gecko_version_error(reported: u32) -> String {
     format!(
-        "Zen Browser (Gecko {reported}) is not supported, need Gecko {MIN_MAJOR} or newer. Download Firefox from {DOWNLOAD_LINK}"
+        "engine_unsupported_version: Zen Browser (Gecko {reported}) is not supported, need Gecko {MIN_MAJOR} or newer. Download Firefox from {DOWNLOAD_LINK}"
     )
 }
 
 fn gecko_version_missing_error() -> String {
     format!(
-        "Zen Browser did not report a Gecko version, need Gecko {MIN_MAJOR} or newer. Download Firefox from {DOWNLOAD_LINK}"
+        "engine_unsupported_version: Zen Browser did not report a Gecko version, need Gecko {MIN_MAJOR} or newer. Download Firefox from {DOWNLOAD_LINK}"
     )
 }
 
 fn gecko_version_malformed_error() -> String {
     format!(
-        "Zen Browser reported a malformed Gecko version, need Gecko {MIN_MAJOR} or newer. Download Firefox from {DOWNLOAD_LINK}"
+        "engine_unsupported_version: Zen Browser reported a malformed Gecko version, need Gecko {MIN_MAJOR} or newer. Download Firefox from {DOWNLOAD_LINK}"
     )
 }
 
@@ -301,13 +303,13 @@ pub fn check_firefox_capabilities(capabilities: &Value) -> Result<(), String> {
 
 fn unsupported_browser_error(browser_name: &str) -> String {
     format!(
-        "The Firefox engine only supports Firefox and Zen Browser, but the browser reports {browser_name}. Use --engine chrome or attach a Firefox build from {DOWNLOAD_LINK}"
+        "engine_unsupported_version: The Firefox engine only supports Firefox and Zen Browser, but the browser reports {browser_name}. Use --engine chrome or attach a Firefox build from {DOWNLOAD_LINK}"
     )
 }
 
 fn unnamed_browser_error() -> String {
     format!(
-        "The Firefox engine only supports Firefox and Zen Browser, but this browser reports no name and its user agent does not identify Firefox or Gecko. Use --engine chrome or attach a Firefox build from {DOWNLOAD_LINK}"
+        "engine_unsupported_version: The Firefox engine only supports Firefox and Zen Browser, but this browser reports no name and its user agent does not identify Firefox or Gecko. Use --engine chrome or attach a Firefox build from {DOWNLOAD_LINK}"
     )
 }
 
@@ -459,11 +461,14 @@ impl FirefoxProcess {
     pub fn launch(path: &Path, options: &LaunchOptions, timeout: Duration) -> Result<Self, String> {
         let id = &uuid::Uuid::new_v4().simple().to_string()[..8];
         let profile_dir = std::env::temp_dir().join(format!("agent-browser-firefox-{id}"));
-        create_private_dir(&profile_dir)
-            .map_err(|e| format!("Failed to create Firefox profile dir: {e}"))?;
-        let mut child = prepare(path, &profile_dir, options).inspect_err(|_| {
-            let _ = std::fs::remove_dir_all(&profile_dir);
+        create_private_dir(&profile_dir).map_err(|e| {
+            format!("driver_failed_to_start: Failed to create Firefox profile dir: {e}")
         })?;
+        let mut child = prepare(path, &profile_dir, options)
+            .map_err(|e| crate::native::error_code::ensure_code(e, "driver_failed_to_start"))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_dir_all(&profile_dir);
+            })?;
         let stderr: Option<Box<dyn Read + Send>> = child.stderr.take().map(|s| Box::new(s) as _);
         let tail = Arc::new(Mutex::new(VecDeque::new()));
         let (tx, rx) = mpsc::channel();
@@ -513,7 +518,10 @@ impl FirefoxProcess {
         if let Some(r) = p.reader.take() {
             let _ = r.join();
         }
-        Err(format!("{failure}\nstderr:\n{}", p.stderr_tail()))
+        Err(format!(
+            "driver_failed_to_start: {failure}\nstderr:\n{}",
+            p.stderr_tail()
+        ))
     }
 
     /// Returns true if the process has exited.
@@ -559,10 +567,18 @@ pub(crate) fn kill_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
+fn spawn_error(path: &Path, error: std::io::Error) -> String {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => {
+            crate::native::error_code::engine_not_installed("Firefox", path)
+        }
+        _ => format!("driver_failed_to_start: Failed to launch Firefox at {path:?}: {error}"),
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn spawn(path: &Path, args: &[String], headless: bool) -> Result<Child, String> {
-    Child::spawn(path, args, headless)
-        .map_err(|e| format!("Failed to launch Firefox at {path:?}: {e}"))
+    Child::spawn(path, args, headless).map_err(|e| spawn_error(path, e))
 }
 
 #[cfg(not(windows))]
@@ -579,8 +595,7 @@ pub(crate) fn spawn(path: &Path, args: &[String], _headless: bool) -> Result<Chi
             Ok(())
         });
     }
-    cmd.spawn()
-        .map_err(|e| format!("Failed to launch Firefox at {path:?}: {e}"))
+    cmd.spawn().map_err(|e| spawn_error(path, e))
 }
 
 #[cfg(test)]

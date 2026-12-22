@@ -3,7 +3,7 @@
     "/commands": [
       {
         "from": "--content-boundaries     # Wrap page output in boundary markers for LLM safety\n--max-output <chars>     # Truncate page output to N characters",
-        "to": "--content-boundaries     # Wrap page output in boundary markers for LLM safety\n--observe                # Attach a delta snapshot to the reply of a command that changes the page (or AGENT_BROWSER_OBSERVE)\n--max-output <chars>     # Truncate page output to N characters"
+        "to": "--content-boundaries     # Wrap page output in boundary markers for LLM safety\n--observe                # Attach a delta snapshot after a bounded best-effort wait for the action's requests, plus network: and page error: lines (or AGENT_BROWSER_OBSERVE)\n--max-output <chars>     # Truncate page output to N characters"
       },
       {
         "from": "--max-output <chars>     # Truncate page output to N characters\n--allowed-domains <list>",
