@@ -50,6 +50,34 @@ fn dimension_mismatch_screenshot(expected: (u32, u32), actual: (u32, u32)) -> Sc
     }
 }
 
+/// The image formats this build decodes, named in the error for any capture in
+/// another format.
+const SUPPORTED_IMAGE_FORMATS: &str = "png, jpeg, gif and bmp";
+
+#[cfg(test)]
+thread_local! {
+    /// Image decodes and pixel loops run on this test thread, so a test can
+    /// prove a fast path skipped the work instead of checking result fields
+    /// that the unfastened path also produces.
+    static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PIXEL_LOOPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Decodes one capture. A format without a compiled in decoder, such as a WebP
+/// or TIFF baseline saved by an older build, is rejected with an error that
+/// names the formats that do work.
+fn decode_image(bytes: &[u8], which: &str) -> Result<image::DynamicImage, String> {
+    #[cfg(test)]
+    DECODES.with(|decodes| decodes.set(decodes.get() + 1));
+
+    image::load_from_memory(bytes).map_err(|err| match err {
+        image::ImageError::Unsupported(_) => format!(
+            "Failed to decode {which} image: {err} (this build reads {SUPPORTED_IMAGE_FORMATS})"
+        ),
+        err => format!("Failed to decode {which} image: {err}"),
+    })
+}
+
 pub fn diff_screenshot(
     baseline: &[u8],
     current: &[u8],
@@ -60,15 +88,12 @@ pub fn diff_screenshot(
     // supplies the pixel total, so the second decode, the pixel loop, and the
     // diff buffer are skipped while a corrupt capture still reports its error.
     if baseline == current {
-        let img = image::load_from_memory(baseline)
-            .map_err(|e| format!("Failed to decode baseline image: {}", e))?;
+        let img = decode_image(baseline, "baseline")?;
         return Ok(matched_screenshot(img.width(), img.height()));
     }
 
-    let img_a = image::load_from_memory(baseline)
-        .map_err(|e| format!("Failed to decode baseline image: {}", e))?;
-    let img_b = image::load_from_memory(current)
-        .map_err(|e| format!("Failed to decode current image: {}", e))?;
+    let img_a = decode_image(baseline, "baseline")?;
+    let img_b = decode_image(current, "current")?;
 
     let (wa, ha) = (img_a.width(), img_a.height());
     let (wb, hb) = (img_b.width(), img_b.height());
@@ -96,6 +121,9 @@ pub fn diff_screenshot(
     let (pixels_a, _) = rgba_a.as_raw().as_chunks::<4>();
     let (pixels_b, _) = rgba_b.as_raw().as_chunks::<4>();
     let (rendered, _) = diff_pixels.as_chunks_mut::<4>();
+
+    #[cfg(test)]
+    PIXEL_LOOPS.with(|loops| loops.set(loops.get() + 1));
 
     for ((pa, pb), out) in pixels_a
         .iter()
@@ -366,12 +394,15 @@ mod tests {
     #[test]
     fn test_diff_screenshot_identical_bytes_match_after_one_decode() {
         let png = solid_png(64, 32, [10, 20, 30]);
-        let result = diff_screenshot(&png, &png, 0.1).unwrap();
+        let (result, decodes, pixel_loops) = work(|| diff_screenshot(&png, &png, 0.1).unwrap());
         assert!(result.matched);
         assert_eq!(result.total_pixels, 64 * 32);
         assert_eq!(result.different_pixels, 0);
         assert!(result.diff_image.is_none());
         assert!(result.dimension_mismatch.is_none());
+        // Removing the byte-identical fast path decodes the capture twice.
+        assert_eq!(decodes, 1, "identical captures must decode one image");
+        assert_eq!(pixel_loops, 0);
     }
 
     #[test]
@@ -384,6 +415,47 @@ mod tests {
             err.contains("Failed to decode baseline image"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn test_diff_screenshot_rejects_unsupported_formats_by_name() {
+        // This build compiles in the bmp, gif, jpeg and png decoders only, so a
+        // webp, tiff or ico baseline saved by an older build has its magic bytes
+        // recognized and is rejected instead of decoded. The magic bytes alone
+        // reach that error, so the sample needs no pixel data.
+        let unsupported: [(&str, &[u8]); 3] = [
+            ("WebP", b"RIFF\x1a\x00\x00\x00WEBPVP8L"),
+            ("Tiff", b"II*\x00\x08\x00\x00\x00"),
+            ("Ico", b"\x00\x00\x01\x00\x01\x00"),
+        ];
+
+        for (format, sample) in unsupported {
+            let Err(err) = diff_screenshot(sample, &solid_png(2, 2, [0, 0, 0]), 0.1) else {
+                panic!("a {format} baseline must be rejected");
+            };
+            assert!(
+                err.contains("Failed to decode baseline image"),
+                "{format} baseline error: {err}"
+            );
+            assert!(
+                err.to_lowercase().contains(&format.to_lowercase()),
+                "{format} baseline error should name the format: {err}"
+            );
+            assert!(
+                err.contains("png, jpeg, gif and bmp"),
+                "{format} baseline error should list the supported formats: {err}"
+            );
+
+            // The identical byte fast path decodes once and reports the same
+            // error rather than matching an image it cannot read.
+            let Err(err) = diff_screenshot(sample, sample, 0.1) else {
+                panic!("identical {format} captures must be rejected");
+            };
+            assert!(
+                err.contains("png, jpeg, gif and bmp"),
+                "identical {format} baseline error: {err}"
+            );
+        }
     }
 
     #[test]
@@ -404,11 +476,16 @@ mod tests {
         let reencoded = encode_png(&page, image::codecs::png::CompressionType::Fast);
         assert_ne!(original, reencoded);
 
-        let result = diff_screenshot(&original, &reencoded, 0.1).unwrap();
+        let (result, decodes, pixel_loops) =
+            work(|| diff_screenshot(&original, &reencoded, 0.1).unwrap());
         assert!(result.matched);
         assert_eq!(result.total_pixels, 96 * 64);
         assert_eq!(result.different_pixels, 0);
         assert!(result.diff_image.is_none());
+        assert_eq!(decodes, 2, "a re-encoded capture needs both decodes");
+        // Removing the equal buffer fast path walks and renders every pixel,
+        // which still reports a match, so only this proves it was skipped.
+        assert_eq!(pixel_loops, 0, "equal pixels must skip the pixel loop");
     }
 
     #[test]
@@ -466,6 +543,8 @@ mod tests {
         assert_eq!(result.different_pixels, 1);
         assert!((result.mismatch_percentage - 12.5).abs() < f64::EPSILON);
         assert!(result.dimension_mismatch.is_none());
+        let (_, _, pixel_loops) = work(|| diff_screenshot(&before, &after, 0.1).unwrap());
+        assert_eq!(pixel_loops, 1, "changed pixels must walk the pixel loop");
 
         let rendered = image::load_from_memory(result.diff_image.as_ref().unwrap())
             .unwrap()
@@ -733,6 +812,19 @@ mod tests {
                 image::Rgb([shade, shade, shade])
             }
         })
+    }
+
+    /// Runs `run` and returns its value with the image decodes and pixel loops it
+    /// performed, so a test can assert that a fast path skipped the work.
+    fn work<T>(run: impl FnOnce() -> T) -> (T, usize, usize) {
+        DECODES.with(|decodes| decodes.set(0));
+        PIXEL_LOOPS.with(|loops| loops.set(0));
+        let value = run();
+        (
+            value,
+            DECODES.with(std::cell::Cell::get),
+            PIXEL_LOOPS.with(std::cell::Cell::get),
+        )
     }
 
     fn encode_png(
