@@ -1520,7 +1520,8 @@ fn collect_stderr_tail(
 ///
 /// The endpoint comes from DevToolsActivePort or from the stderr line the
 /// reader forwards. A silent launch is reported at the deadline instead of
-/// blocking on a pipe, so a wedged Chrome cannot outlast the caller.
+/// blocking on a pipe, so a wedged Chrome cannot outlast the caller. An exited
+/// child fails before the file is read: the port in it belongs to another Chrome.
 fn wait_for_devtools_endpoint(
     child: &mut Child,
     user_data_dir: &Path,
@@ -1540,10 +1541,6 @@ fn wait_for_devtools_endpoint(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
 
-        if let Some((port, ws_path)) = read_devtools_active_port(user_data_dir) {
-            return Ok(format!("ws://127.0.0.1:{}{}", port, ws_path));
-        }
-
         if let Ok(Some(status)) = child.try_wait() {
             let code = status
                 .code()
@@ -1553,6 +1550,10 @@ fn wait_for_devtools_endpoint(
                 "Chrome exited early (exit code: {}) without a DevTools endpoint",
                 code
             ));
+        }
+
+        if let Some((port, ws_path)) = read_devtools_active_port(user_data_dir) {
+            return Ok(format!("ws://127.0.0.1:{}{}", port, ws_path));
         }
 
         if stderr_closed {
@@ -2933,6 +2934,27 @@ exec sleep 60
             .unwrap();
         let alive = unsafe { libc::kill(pid, 0) } == 0;
         assert!(!alive, "a launch that timed out left Chrome {pid} running");
+    }
+
+    /// A Chrome that lost the profile exits while the winner's port file sits in
+    /// the shared directory. The loser must not adopt the winner's browser.
+    #[cfg(unix)]
+    #[test]
+    fn an_exited_chrome_does_not_adopt_another_browsers_port_file() {
+        let profile = tempfile::tempdir().unwrap();
+        std::fs::write(
+            profile.path().join("DevToolsActivePort"),
+            "9222\n/devtools/browser/winner\n",
+        )
+        .unwrap();
+        let mut child = Command::new("sh").args(["-c", "exit 21"]).spawn().unwrap();
+        child.wait().unwrap();
+        let (_ws_tx, ws_rx) = mpsc::channel();
+
+        let error = wait_for_devtools_endpoint(&mut child, profile.path(), &ws_rx, test_deadline())
+            .unwrap_err();
+
+        assert!(error.contains("exit code: 21"), "{error}");
     }
 
     #[cfg(unix)]
