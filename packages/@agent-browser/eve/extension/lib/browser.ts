@@ -30,7 +30,7 @@ async function withDeadline<T>(work: PromiseLike<T>, label: string): Promise<T> 
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
           reject(
-            new StaleInstallError(
+            new UnconfirmedInstallError(
               `${label} did not respond within ${SANDBOX_DEADLINE_MS / 1000}s. The browser sandbox may be starting up or unavailable — try again shortly.`,
             ),
           );
@@ -53,14 +53,15 @@ interface McpCallResult {
 
 /**
  * A failure that leaves the sandbox install check unconfirmed: the call could
- * not run, or its result cannot prove which CLI ran. The caller drops the
- * cached check for the session so the next call probes again and can reinstall.
- * A failed call is never replayed, because the tool may already have run.
+ * not reach the sandbox, did not finish, or its result cannot prove which CLI
+ * ran. The caller drops the cached check for the session so the next call
+ * probes again and can reinstall. A failed call is never replayed, because the
+ * tool may already have run.
  */
-class StaleInstallError extends Error {
+class UnconfirmedInstallError extends Error {
   constructor(message: string) {
     super(message);
-    this.name = "StaleInstallError";
+    this.name = "UnconfirmedInstallError";
   }
 }
 
@@ -77,6 +78,9 @@ export async function runMcpTool<TData = unknown>(
   args: Record<string, unknown>,
 ): Promise<TData> {
   const key = installKey(ctx);
+  // Set once this call's own result proves which CLI ran. Until then the call
+  // has not confirmed the install, whatever the failure looks like.
+  let installConfirmed = false;
   try {
     const sandbox = await requireSandbox(ctx);
     const install = await ensureInstalled(ctx, sandbox);
@@ -99,13 +103,15 @@ export async function runMcpTool<TData = unknown>(
     try {
       result = JSON.parse((raw.stdout ?? "").trim().split("\n").at(-1) ?? "") as McpCallResult;
     } catch {
-      throw new StaleInstallError(
+      throw new UnconfirmedInstallError(
         `agent-browser in the sandbox does not support \`mcp call\`. Install agent-browser@${AGENT_BROWSER_SANDBOX_VERSION} or set installSpec to it.\n${
           (raw.stderr ?? "").trim() || (raw.stdout ?? "").trim()
         }`,
       );
     }
     assertResultVersion(result._meta?.agentBrowserVersion, install.requireResultVersion);
+    // The result proved which CLI ran, so the session's check holds from here on.
+    installConfirmed = true;
     if (result.error !== undefined) {
       throw new Error(`agent-browser ${tool} failed: ${result.error.message}`);
     }
@@ -115,9 +121,11 @@ export async function runMcpTool<TData = unknown>(
     }
     return (result.structuredContent?.response?.data ?? null) as TData;
   } catch (error) {
-    // The sandbox can be rebuilt beneath a live session, so a check the sandbox
-    // itself contradicts stops counting: the next call probes and reinstalls.
-    if (error instanceof StaleInstallError) {
+    // The sandbox can be rebuilt beneath a live session, so any call that did
+    // not confirm the install stops counting: the next call probes and can
+    // reinstall. This call already reached the sandbox, so it is never retried
+    // here; the tool may have run.
+    if (!installConfirmed) {
       forgetVerifiedInstall(key);
     }
     throw error;
@@ -137,8 +145,8 @@ function assertResultVersion(reported: unknown, requireVersion: boolean): void {
     if (!requireVersion) {
       return;
     }
-    throw new StaleInstallError(
-      `agent-browser in the sandbox returned a result without a usable version, so the install check could not be confirmed. Retry the call so the sandbox install is probed again.`,
+    throw new UnconfirmedInstallError(
+      `agent-browser in the sandbox returned a result without a usable version, so the install check could not be confirmed. This call already ran, so it is not repeated here: the next call probes the sandbox install again and can reinstall.`,
     );
   }
   if (!matchesPackageMinor(version)) {
@@ -147,8 +155,8 @@ function assertResultVersion(reported: unknown, requireVersion: boolean): void {
 }
 
 /** The catalog this package ships describes one agent-browser minor; another minor may take different arguments. */
-function versionMismatchError(installed: string): StaleInstallError {
-  return new StaleInstallError(
+function versionMismatchError(installed: string): UnconfirmedInstallError {
+  return new UnconfirmedInstallError(
     `agent-browser ${installed} in the sandbox does not match @agent-browser/eve ${AGENT_BROWSER_SANDBOX_VERSION}. Install agent-browser@${AGENT_BROWSER_SANDBOX_VERSION} or set installSpec to it.`,
   );
 }
@@ -185,7 +193,7 @@ function configEnv(): string[] {
 async function requireSandbox(ctx: BrowserToolContext): Promise<EveSandboxSession> {
   const sandbox = await withDeadline(ctx.getSandbox(), "The sandbox session");
   if (sandbox === null || sandbox === undefined) {
-    throw new StaleInstallError(
+    throw new UnconfirmedInstallError(
       "The browser tools require an eve sandbox. Configure agent/sandbox.ts in the consuming agent.",
     );
   }
@@ -219,7 +227,7 @@ async function ensureInstalled(
  * the CLI version and are checked on every call, so a sandbox rebuilt beneath a
  * live session fails loudly rather than running another minor.
  */
-const verifiedInstalls = new Map<string, string>();
+const verifiedInstalls = new Set<string>();
 
 /** A process serves many sessions, so keep the most recently verified ones only. */
 const MAX_VERIFIED_INSTALLS = 256;
@@ -238,15 +246,15 @@ function installKey(ctx: BrowserToolContext): string | undefined {
   return [id, config.binary, config.installSpec ?? ""].join("\u0000");
 }
 
-function rememberVerifiedInstall(key: string | undefined, version: string): void {
+function rememberVerifiedInstall(key: string | undefined): void {
   if (key === undefined) {
     return;
   }
   // Reinsert so the oldest entry stays the least recently verified one.
   verifiedInstalls.delete(key);
-  verifiedInstalls.set(key, version);
+  verifiedInstalls.add(key);
   if (verifiedInstalls.size > MAX_VERIFIED_INSTALLS) {
-    const oldest = verifiedInstalls.keys().next().value;
+    const oldest = verifiedInstalls.values().next().value;
     if (oldest !== undefined) {
       verifiedInstalls.delete(oldest);
     }
@@ -293,15 +301,16 @@ async function installIfMissingOrStale(
 async function verifyAndInstall(ctx: BrowserToolContext, sandbox: EveSandboxSession): Promise<void> {
   const config = extension.config;
   const key = installKey(ctx);
-  const installed = await probeVersion(sandbox, ctx.abortSignal);
-  if (installed !== undefined && matchesPackageMinor(installed)) {
-    rememberVerifiedInstall(key, installed);
+  const probe = await probeVersion(sandbox, ctx.abortSignal);
+  if (probe.kind === "version" && matchesPackageMinor(probe.version)) {
+    rememberVerifiedInstall(key);
     return;
   }
-  // Reinstalling a custom spec or binary would repeat on every call, so report the mismatch instead.
+  // A custom spec or binary is the app's own install, so reinstalling it would
+  // repeat on every call and cannot fix what the probe found. Report it instead.
   const userOwned = config.installSpec !== undefined || config.binary !== "agent-browser";
-  if (installed !== undefined && userOwned) {
-    throw versionMismatchError(installed);
+  if (probe.kind !== "missing" && userOwned) {
+    throw probeError(probe);
   }
   await withDeadline(
     installAgentBrowser(sandbox, {
@@ -313,17 +322,52 @@ async function verifyAndInstall(ctx: BrowserToolContext, sandbox: EveSandboxSess
     "Installing agent-browser",
   );
   const reinstalled = await probeVersion(sandbox, ctx.abortSignal);
-  if (reinstalled === undefined || !matchesPackageMinor(reinstalled)) {
-    throw versionMismatchError(reinstalled ?? "missing");
+  if (reinstalled.kind !== "version" || !matchesPackageMinor(reinstalled.version)) {
+    throw probeError(reinstalled);
   }
-  rememberVerifiedInstall(key, reinstalled);
+  rememberVerifiedInstall(key);
 }
 
-/** The installed CLI version, or undefined when the binary is missing. */
+/** What a version probe found: nothing runnable, output this package cannot read, or a version. */
+type ProbeResult =
+  | { readonly kind: "missing" }
+  | { readonly kind: "unreadable"; readonly output: string }
+  | { readonly kind: "version"; readonly version: string };
+
+/** The error for a probe that did not confirm a matching install. */
+function probeError(probe: ProbeResult): Error {
+  if (probe.kind === "version") {
+    return versionMismatchError(probe.version);
+  }
+  if (probe.kind === "missing") {
+    return versionMismatchError("missing");
+  }
+  return unreadableVersionError(probe.output);
+}
+
+/**
+ * The binary ran but printed something that is not a plain version, so the
+ * package cannot tell which build it is and a reinstall is not the answer.
+ */
+function unreadableVersionError(output: string): UnconfirmedInstallError {
+  const printed = output.split("\n")[0]?.trim() ?? "";
+  return new UnconfirmedInstallError(
+    `${extension.config.binary} --version in the sandbox printed ${
+      printed === "" ? "nothing" : `"${printed}"`
+    }, which is not a version this package can read, so the sandbox install check could not be confirmed. Check the configured binary and installSpec: @agent-browser/eve ${AGENT_BROWSER_SANDBOX_VERSION} expects that command to print an agent-browser version like ${AGENT_BROWSER_SANDBOX_VERSION}.`,
+  );
+}
+
+/**
+ * The probe result for the sandbox: a plain version, a binary that is not
+ * there, or output this package cannot read. The last two are kept apart so a
+ * custom binary printing `agent-browser v0.45.1` is reported rather than
+ * mistaken for a missing install and reinstalled on every call.
+ */
 async function probeVersion(
   sandbox: EveSandboxSession,
   abortSignal?: AbortSignal,
-): Promise<string | undefined> {
+): Promise<ProbeResult> {
   const probe = await withDeadline(
     sandbox.run({
       abortSignal,
@@ -332,7 +376,12 @@ async function probeVersion(
     "The browser install probe",
   );
   if ((probe.exitCode ?? 0) !== 0) {
-    return undefined;
+    return { kind: "missing" };
   }
-  return readVersion((probe.stdout ?? "").trim().split(/\s+/).at(-1) ?? "");
+  const output = (probe.stdout ?? "").trim();
+  const version = readVersion(output.split(/\s+/).at(-1) ?? "");
+  if (version === undefined) {
+    return { kind: "unreadable", output };
+  }
+  return { kind: "version", version };
 }
