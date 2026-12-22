@@ -8827,9 +8827,31 @@ mod tests {
             flags.engine = engine.map(String::from);
             assert!(
                 Patch::from_flags(&flags).get(Key::ProxyBypass).is_none(),
-                "only Obscura clears the bypass"
+                "only Obscura and Diting clear the bypass"
             );
         }
+        flags.engine = Some("diting".to_string());
+        assert_eq!(
+            Patch::from_flags(&flags).get(Key::ProxyBypass),
+            Some(&Requested::Default),
+            "an unset bypass is an explicit clear for Diting"
+        );
+    }
+
+    #[test]
+    fn diting_extra_args_use_the_canonical_cli_parser() {
+        let guard = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_EXECUTABLE_PATH",
+            "AGENT_BROWSER_PROXY_BYPASS",
+        ]);
+        guard.set("AGENT_BROWSER_EXECUTABLE_PATH", "/tmp/diting");
+        guard.set("AGENT_BROWSER_PROXY_BYPASS", "localhost");
+        let arguments = json!({"extraArgs": ["--engine", "diting"]});
+        let args = cli_tool_args(&arguments, vec!["open".to_string()], None).unwrap();
+        let flags = crate::flags::parse_flags(&args);
+        assert_eq!(flags.engine.as_deref(), Some("diting"));
+        assert_eq!(flags.executable_path.as_deref(), Some("/tmp/diting"));
+        assert_eq!(flags.proxy_bypass.as_deref(), Some("localhost"));
     }
 
     #[test]

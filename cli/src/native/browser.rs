@@ -12,6 +12,10 @@ use super::cdp::client::{
     is_session_detached_error, is_target_crashed_error, is_transport_failure_error, CdpClient,
 };
 use super::cdp::discovery::{discover_cdp_target_with_tls, discover_cdp_url_with_headers_and_tls};
+use super::cdp::diting::{
+    allow_private_network_from_env as diting_allow_private_network_from_env, launch_diting,
+    DitingLaunchOptions, DitingProcess,
+};
 use super::cdp::lightpanda::{launch_lightpanda, LightpandaLaunchOptions, LightpandaProcess};
 use super::cdp::obscura::{
     launch_obscura, stealth_from_env as obscura_stealth_from_env, ObscuraLaunchOptions,
@@ -190,6 +194,37 @@ fn validate_obscura_options(options: &LaunchOptions) -> Result<(), String> {
     }
     if !options.args.is_empty() {
         return Err("Custom Chrome arguments (--args) are not supported with Obscura".to_string());
+    }
+    Ok(())
+}
+
+/// Rejects unsupported Diting launch options, including proxy bypass rules.
+fn validate_diting_options(options: &LaunchOptions) -> Result<(), String> {
+    if options
+        .extensions
+        .as_ref()
+        .map(|e| !e.is_empty())
+        .unwrap_or(false)
+    {
+        return Err("Extensions are not supported with Diting".to_string());
+    }
+    if options.storage_state.is_some() {
+        return Err("Storage state is not supported with Diting".to_string());
+    }
+    if !options.headless {
+        return Err("Headed mode is not supported with Diting (headless only)".to_string());
+    }
+    if options.webgpu {
+        return Err("WebGPU (--webgpu) is not supported with Diting".to_string());
+    }
+    if options.ca_cert.is_some() {
+        return Err("--ca-cert is not supported with Diting (Chromium only)".to_string());
+    }
+    if options.proxy_bypass.is_some() {
+        return Err("--proxy-bypass is not supported with Diting (including AGENT_BROWSER_PROXY_BYPASS and NO_PROXY)".to_string());
+    }
+    if !options.args.is_empty() {
+        return Err("Custom Chrome arguments (--args) are not supported with Diting".to_string());
     }
     Ok(())
 }
@@ -757,6 +792,7 @@ pub enum BrowserProcess {
     Chrome(ChromeProcess),
     Lightpanda(LightpandaProcess),
     Obscura(ObscuraProcess),
+    Diting(DitingProcess),
 }
 
 impl BrowserProcess {
@@ -765,6 +801,7 @@ impl BrowserProcess {
             BrowserProcess::Chrome(p) => p.kill(),
             BrowserProcess::Lightpanda(p) => p.kill(),
             BrowserProcess::Obscura(p) => p.kill(),
+            BrowserProcess::Diting(p) => p.kill(),
         }
     }
 
@@ -773,6 +810,7 @@ impl BrowserProcess {
             BrowserProcess::Chrome(p) => p.wait_or_kill(timeout),
             BrowserProcess::Lightpanda(p) => p.kill(),
             BrowserProcess::Obscura(p) => p.kill(),
+            BrowserProcess::Diting(p) => p.kill(),
         }
     }
 
@@ -788,6 +826,10 @@ impl BrowserProcess {
                 p.kill();
                 Ok(())
             }
+            BrowserProcess::Diting(p) => {
+                p.kill();
+                Ok(())
+            }
         }
     }
 
@@ -797,6 +839,7 @@ impl BrowserProcess {
             BrowserProcess::Chrome(p) => p.has_exited(),
             BrowserProcess::Lightpanda(_) => false,
             BrowserProcess::Obscura(p) => p.has_exited(),
+            BrowserProcess::Diting(p) => p.has_exited(),
         }
     }
 }
@@ -1013,6 +1056,10 @@ const OBSCURA_CDP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const OBSCURA_CDP_CONNECT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const OBSCURA_TARGET_INIT_TIMEOUT: Duration = Duration::from_secs(10);
 
+const DITING_CDP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const DITING_CDP_CONNECT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const DITING_TARGET_INIT_TIMEOUT: Duration = Duration::from_secs(10);
+
 const CDP_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Budget for the liveness probe. A slow reply only condemns an owned browser.
 const LIVENESS_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -1065,6 +1112,14 @@ impl BrowserManager {
         )
     }
 
+    #[cfg(test)]
+    pub(super) fn owns_diting_process(&self) -> bool {
+        matches!(
+            self.browser_process.as_ref(),
+            Some(BrowserProcess::Diting(_))
+        )
+    }
+
     /// True when a *default* idle timeout must not close this browser:
     /// a headed window may be in direct human use outside the daemon's socket
     /// commands and dashboard input, and a user-attached browser
@@ -1103,9 +1158,12 @@ impl BrowserManager {
             "obscura" => {
                 validate_obscura_options(&options)?;
             }
+            "diting" => {
+                validate_diting_options(&options)?;
+            }
             _ => {
                 return Err(format!(
-                    "unknown_engine: Unknown engine '{}'. Supported engines: chrome, lightpanda, obscura, firefox",
+                    "unknown_engine: Unknown engine '{}'. Supported engines: chrome, lightpanda, obscura, firefox, diting",
                     engine
                 ));
             }
@@ -1139,6 +1197,20 @@ impl BrowserManager {
                 let url = ob.ws_url.clone();
                 (url, BrowserProcess::Obscura(ob))
             }
+            "diting" => {
+                let diting_options = DitingLaunchOptions {
+                    executable_path: options.executable_path.clone(),
+                    proxy: options.proxy.clone(),
+                    port: None,
+                    profile: options.profile.clone(),
+                    allow_file_access: options.allow_file_access,
+                    hide_scrollbars: options.hide_scrollbars,
+                    allow_private_network: diting_allow_private_network_from_env(),
+                };
+                let dt = launch_diting(&diting_options).await?;
+                let url = dt.ws_url.clone();
+                (url, BrowserProcess::Diting(dt))
+            }
             _ => {
                 let mut launch =
                     tokio::task::spawn_blocking(move || launch_chrome(&options, deadline));
@@ -1162,6 +1234,8 @@ impl BrowserManager {
             initialize_lightpanda_manager(ws_url, process).await?
         } else if engine == "obscura" {
             initialize_obscura_manager(ws_url, process).await?
+        } else if engine == "diting" {
+            initialize_diting_manager(ws_url, process).await?
         } else {
             let client =
                 Arc::new(within_launch_deadline(deadline, CdpClient::connect(&ws_url)).await?);
@@ -4434,6 +4508,108 @@ fn obscura_target_init_timeout(last_error: Option<&str>) -> String {
     message
 }
 
+async fn initialize_diting_manager(
+    ws_url: String,
+    process: BrowserProcess,
+) -> Result<BrowserManager, String> {
+    let deadline = Instant::now() + DITING_TARGET_INIT_TIMEOUT;
+    let mut process = Some(process);
+
+    loop {
+        let client = match run_with_diting_deadline(
+            deadline,
+            connect_cdp_with_retry(
+                &ws_url,
+                DITING_CDP_CONNECT_TIMEOUT,
+                DITING_CDP_CONNECT_POLL_INTERVAL,
+            ),
+            "CDP WebSocket connection exceeded the remaining startup deadline",
+        )
+        .await
+        {
+            Ok(client) => client,
+            Err(err) => {
+                if Instant::now() >= deadline {
+                    return Err(diting_target_init_timeout(Some(&err)));
+                }
+                tokio::time::sleep(DITING_CDP_CONNECT_POLL_INTERVAL).await;
+                continue;
+            }
+        };
+
+        let mut manager = BrowserManager {
+            client: Arc::new(client),
+            browser_process: None,
+            ws_url: ws_url.clone(),
+            pages: Vec::new(),
+            tab_keep: HashMap::new(),
+            observed_control_sessions: HashMap::new(),
+            active_page_index: 0,
+            download_path: None,
+            ignore_https_errors: false,
+            visited_origins: HashSet::new(),
+            next_tab_id: 1,
+            direct_page: false,
+            pin_tab: false,
+            bound_target_id: None,
+            bound_target_gone: None,
+            wedge_suspect: None,
+            headless: true,
+            product_checked: false,
+        };
+
+        match run_with_diting_deadline(
+            deadline,
+            manager.discover_and_attach_targets(),
+            "Target domain initialization attempt exceeded the remaining startup deadline",
+        )
+        .await
+        {
+            Ok(()) => {
+                manager.browser_process = process.take();
+                return Ok(manager);
+            }
+            Err(err) => {
+                let _ = manager
+                    .close_with_timeout(Some(FAILED_INITIALIZATION_CLOSE_TIMEOUT))
+                    .await;
+                if Instant::now() >= deadline {
+                    return Err(diting_target_init_timeout(Some(&err)));
+                }
+                tokio::time::sleep(DITING_CDP_CONNECT_POLL_INTERVAL).await;
+            }
+        }
+    }
+}
+
+/// Bounds Diting connection and target setup; failed managers still need explicit cleanup.
+async fn run_with_diting_deadline<F, T>(
+    deadline: Instant,
+    operation: F,
+    timeout_context: &'static str,
+) -> Result<T, String>
+where
+    F: Future<Output = Result<T, String>>,
+{
+    let remaining = remaining_until(deadline)
+        .ok_or_else(|| diting_target_init_timeout(Some("deadline expired before retry")))?;
+    match tokio::time::timeout(remaining, operation).await {
+        Ok(result) => result,
+        Err(_) => Err(diting_target_init_timeout(Some(timeout_context))),
+    }
+}
+
+fn diting_target_init_timeout(last_error: Option<&str>) -> String {
+    let mut message = format!(
+        "Timed out after {}ms waiting for Diting Target domain to initialize",
+        DITING_TARGET_INIT_TIMEOUT.as_millis(),
+    );
+    if let Some(last_error) = last_error {
+        message.push_str(&format!("\nLast error: {}", last_error));
+    }
+    message
+}
+
 /// Returns the `host:port` a CDP target listens on, or `None` when the input has no
 /// explicit port, such as a provider `wss://` endpoint.
 fn cdp_port_address(input: &str) -> Option<String> {
@@ -6801,6 +6977,129 @@ mod tests {
         )
         .await
         .expect("Obscura target setup must obey its startup deadline")
+        .err()
+        .expect("stalled target setup must fail");
+        assert!(
+            error.contains("Target domain initialization attempt"),
+            "{error}"
+        );
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_initialization_process_reaped(dir.path());
+    }
+
+    #[cfg(unix)]
+    fn diting_initialization_process(url: &str) -> (tempfile::TempDir, BrowserProcess) {
+        let dir = tempfile::tempdir().unwrap();
+        let child = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        std::fs::write(dir.path().join("pid"), child.id().to_string()).unwrap();
+        (
+            dir,
+            BrowserProcess::Diting(DitingProcess::for_test(child, url.to_string())),
+        )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_diting_failed_initialization_disconnects_before_retry() {
+        for method in [
+            "Target.setDiscoverTargets",
+            "Target.getTargets",
+            "Target.createTarget",
+            "Target.attachToTarget",
+            "Page.enable",
+            "Runtime.enable",
+            "Network.enable",
+        ] {
+            let (url, server) = initialization_server(method, false, 2, false).await;
+            let (dir, process) = diting_initialization_process(&url);
+            let mut manager = tokio::time::timeout(
+                Duration::from_secs(4),
+                initialize_diting_manager(url, process),
+            )
+            .await
+            .expect("Diting should disconnect before retrying")
+            .unwrap();
+            assert!(manager.owns_diting_process());
+            assert!(!manager.browser_process.as_mut().unwrap().has_exited());
+            manager.close().await.unwrap();
+            let observed = server.await.unwrap();
+            assert!(!observed[0].iter().any(|method| method == "Browser.close"));
+            assert!(observed[1].iter().any(|method| method == "Browser.close"));
+            assert_initialization_process_reaped(dir.path());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_diting_stalled_websocket_handshake_is_bounded_and_reaps() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            stream.read_to_end(&mut request).await.unwrap();
+            assert!(String::from_utf8_lossy(&request).contains("Upgrade: websocket"));
+        });
+        let (dir, process) = diting_initialization_process(&url);
+        let started = Instant::now();
+        let error = tokio::time::timeout(
+            DITING_TARGET_INIT_TIMEOUT + Duration::from_secs(2),
+            initialize_diting_manager(url, process),
+        )
+        .await
+        .expect("Diting handshake must obey its startup deadline")
+        .err()
+        .expect("stalled handshake must fail");
+        assert!(error.contains("CDP WebSocket connection"), "{error}");
+        assert!(started.elapsed() >= DITING_TARGET_INIT_TIMEOUT);
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_initialization_process_reaped(dir.path());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_diting_stalled_target_initialization_disconnects_and_reaps() {
+        use futures_util::StreamExt;
+        use tokio::io::AsyncReadExt;
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut target_seen = false;
+            while let Some(Ok(message)) = ws.next().await {
+                match message {
+                    Message::Text(text) => {
+                        let command: Value = serde_json::from_str(&text).unwrap();
+                        assert_ne!(command["method"], "Browser.close");
+                        target_seen |= command["method"] == "Target.setDiscoverTargets";
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+            assert!(target_seen);
+            let mut byte = [0u8; 1];
+            assert_eq!(ws.get_mut().read(&mut byte).await.unwrap(), 0);
+        });
+        let (dir, process) = diting_initialization_process(&url);
+        let error = tokio::time::timeout(
+            DITING_TARGET_INIT_TIMEOUT + Duration::from_secs(2),
+            initialize_diting_manager(url, process),
+        )
+        .await
+        .expect("Diting target setup must obey its startup deadline")
         .err()
         .expect("stalled target setup must fail");
         assert!(

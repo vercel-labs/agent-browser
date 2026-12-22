@@ -1045,9 +1045,11 @@ impl DaemonState {
         self.protocol() == Some(Protocol::Cdp)
     }
 
-    /// Whether the active backend exposes the Chrome-only WebMCP domain.
+    /// Whether the active backend exposes the CDP WebMCP domain.
     pub fn supports_webmcp(&self) -> bool {
-        self.protocol() == Some(Protocol::Cdp) && engine_has_chrome_extensions(&self.engine)
+        self.protocol() == Some(Protocol::Cdp)
+            && (engine_has_chrome_extensions(&self.engine)
+                || self.engine.eq_ignore_ascii_case("diting"))
     }
 
     /// Whether the active backend can stream frames through `Page.startScreencast`.
@@ -9815,9 +9817,9 @@ fn launch_envelope_patch(cmd: &Value, engine: Option<&str>) -> Result<Patch, Str
         }
     }
     drop(set);
-    // Obscura takes its proxy bypass from every launch, so an explicit null
-    // clears it.
-    if engine == Some("obscura") {
+    // Obscura and Diting reject proxy bypass on every launch, so an explicit
+    // null clears it.
+    if matches!(engine, Some("obscura" | "diting")) {
         match cmd.get("proxyBypass") {
             Some(Value::String(bypass)) => {
                 entries.retain(|(key, _)| *key != Key::ProxyBypass);
@@ -40215,6 +40217,18 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             .is_noop());
         assert_eq!(
             launch_envelope_patch(&json!({ "proxyBypass": "localhost" }), Some("obscura"))
+                .unwrap()
+                .value(Key::ProxyBypass),
+            Some(&json!("localhost"))
+        );
+        assert_eq!(
+            launch_envelope_patch(&cmd, Some("diting"))
+                .unwrap()
+                .get(Key::ProxyBypass),
+            Some(&Requested::Default)
+        );
+        assert_eq!(
+            launch_envelope_patch(&json!({ "proxyBypass": "localhost" }), Some("diting"))
                 .unwrap()
                 .value(Key::ProxyBypass),
             Some(&json!("localhost"))

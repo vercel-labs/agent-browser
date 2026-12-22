@@ -1,5 +1,5 @@
 //! Check the Chrome install: binary path, version, cache dirs, user-data
-//! dir, and the optional lightpanda and obscura engines.
+//! dir, and the optional lightpanda, obscura, and diting engines.
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -147,6 +147,25 @@ pub(super) fn check(checks: &mut Vec<Check>) {
                         "AGENT_BROWSER_ENGINE=obscura but no obscura binary found",
                     )
                     .with_fix("install obscura or unset AGENT_BROWSER_ENGINE"),
+                );
+            }
+        } else if engine == "diting" {
+            if crate::native::cdp::diting::find_diting().is_some() {
+                checks.push(Check::new(
+                    "chrome.engine_diting",
+                    category,
+                    Status::Pass,
+                    "Diting binary found",
+                ));
+            } else {
+                checks.push(
+                    Check::new(
+                        "chrome.engine_diting",
+                        category,
+                        Status::Fail,
+                        "AGENT_BROWSER_ENGINE=diting but no diting binary found",
+                    )
+                    .with_fix("install diting or unset AGENT_BROWSER_ENGINE"),
                 );
             }
         }

@@ -6185,7 +6185,7 @@ Options:
   --idle-timeout <time>      Shut down daemon after inactivity: 10s, 3m, 1h, or raw ms
                              (default: 1h; 0 disables; dashboard input resets the timer)
                              Values too large to convert to milliseconds produce a warning and are ignored
-  --engine <name>            Browser engine: chrome (default), lightpanda, obscura, firefox
+  --engine <name>            Browser engine: chrome (default), lightpanda, obscura, firefox, diting
                              (or AGENT_BROWSER_ENGINE)
                              Engine and driver failures report a code: engine_not_installed,
                              engine_unsupported_version, driver_not_installed, driver_failed_to_start,
@@ -6325,7 +6325,10 @@ Environment:
   AGENT_BROWSER_CONFIRM_INTERACTIVE Enable interactive confirmation prompts
   AGENT_BROWSER_NO_AUTO_DIALOG   Disable automatic dismissal of alert/beforeunload dialogs
   AGENT_BROWSER_PLUGINS          JSON plugin registry override
-  AGENT_BROWSER_ENGINE           Browser engine: chrome (default), lightpanda, firefox, obscura (experimental)
+  AGENT_BROWSER_ENGINE           Browser engine: chrome (default), lightpanda, firefox, obscura, diting (experimental)
+  DITING_BIN                     Source E2E tests only: required executable path when explicitly
+                                 running cargo test e2e_diting -- --ignored --test-threads=1
+  DITING_ALLOW_PRIVATE_NETWORK   Allow Diting to access local/private pages (set before launch)
   OBSCURA_BIN                   Source E2E tests only: required executable path when explicitly
                                 running cargo test e2e_obscura -- --ignored --test-threads=1
                                 Tests clear AGENT_BROWSER_CDP, AGENT_BROWSER_AUTO_CONNECT,
@@ -6354,6 +6357,7 @@ Examples:
   agent-browser open example.com
   agent-browser --engine firefox open example.com
   agent-browser --engine obscura --executable-path /path/to/obscura open example.com
+  agent-browser --engine diting open example.com
   agent-browser snapshot -i              # Interactive elements only
   agent-browser click @e2                # Click by ref from snapshot
   agent-browser fill @e3 "test@example.com"

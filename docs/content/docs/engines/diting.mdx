@@ -1,0 +1,103 @@
+---
+title: "Diting (experimental)"
+navTitle: "Diting"
+---
+
+This adapter does not fix upstream engine bugs or imply Chrome parity. Review the limitations below before choosing Diting.
+
+[Diting](https://github.com/yinnho/diting) is a single-binary headless browser engine written in Rust with an embedded V8 runtime, CPU screenshot renderer, and Chrome DevTools Protocol server (no Chromium dependency). It runs on macOS, Linux, and Windows.
+
+agent-browser manages Diting the same way it manages Chrome. It spawns a local `diting` process bound to `127.0.0.1` on an ephemeral port, connects over CDP, and shuts it down when done. All downstream commands (snapshot, click, fill, screenshot, and so on) run through the same CDP path.
+
+## Installation
+
+Install the Diting binary before using it with agent-browser:
+
+<table>
+  <thead>
+    <tr><th>Platform</th><th>Command</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>macOS (Homebrew)</td>
+      <td><code>brew install yinnho/tap/diting</code></td>
+    </tr>
+    <tr>
+      <td>macOS / Linux (installer)</td>
+      <td><code>curl -fsSL https://diting.aginx.net/install.sh -o install.sh &amp;&amp; sh install.sh</code></td>
+    </tr>
+    <tr>
+      <td>Windows (Scoop)</td>
+      <td><code>scoop bucket add yinnho https://github.com/yinnho/scoop-bucket &amp;&amp; scoop install diting</code></td>
+    </tr>
+  </tbody>
+</table>
+
+Or download prebuilt archives (macOS Apple Silicon, Linux x86_64/arm64 `musl`/`gnu`, Windows x86_64) from [Diting Releases](https://github.com/yinnho/diting/releases) and place `diting` on your `PATH` (for example `/usr/local/bin/diting` or `~/.local/bin/diting`).
+
+## Usage
+
+Set `--engine` on the command that launches the browser. Later commands in the same session use Diting without the flag:
+
+```bash
+agent-browser --engine diting open example.com
+agent-browser snapshot
+agent-browser screenshot
+```
+
+Or set it as the default via environment variable:
+
+```bash
+export AGENT_BROWSER_ENGINE=diting
+agent-browser open example.com
+```
+
+Or in `~/.agent-browser/config.json` or a file loaded with `--config`:
+
+```json
+{
+  "engine": "diting"
+}
+```
+
+## Custom Binary Path
+
+If the `diting` binary is not in your `PATH`, use `--executable-path`:
+
+```bash
+agent-browser --engine diting --executable-path /path/to/diting open example.com
+```
+
+## Differences from Chrome
+
+Diting is a purpose-built headless engine. Some Chrome-specific features are not available:
+
+<table>
+  <thead>
+    <tr><th>Feature</th><th>Status</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Screenshots, snapshots, iframes, JS evaluation</td><td>Supported</td></tr>
+    <tr><td>Native WebMCP (<code>webmcp list</code> / <code>webmcp invoke</code>)</td><td>Supported</td></tr>
+    <tr><td>Persistent profiles (<code>--profile</code>)</td><td>Supported (via <code>DITING_COOKIE_STORE_DIR</code>)</td></tr>
+    <tr><td>File access (<code>--allow-file-access</code>)</td><td>Supported</td></tr>
+    <tr><td>Proxy (<code>--proxy</code>)</td><td>Supported (via <code>DITING_PROXY</code>)</td></tr>
+    <tr><td>Extensions (<code>--extension</code>)</td><td>Not supported</td></tr>
+    <tr><td>Storage state (<code>--state</code>)</td><td>Not supported</td></tr>
+    <tr><td>Headed mode (<code>--headed</code>)</td><td>Not applicable (headless only)</td></tr>
+    <tr><td>Proxy bypass (<code>--proxy-bypass</code>, config, or environment)</td><td>Rejected, even without a proxy</td></tr>
+    <tr><td>WebGPU, custom CA certificates, Chrome arguments</td><td>Not supported</td></tr>
+  </tbody>
+</table>
+
+agent-browser returns a clear error if you combine `--engine diting` with unsupported flags.
+
+## Experimental Diting provider
+
+Select `--engine diting --executable-path /path/to/diting` to launch a local Diting binary. This provider is experimental. Successful CDP connection does not establish full Chrome parity; validate against your target pages and use Chrome when you need full Chromium fidelity, extensions, or `--state`.
+
+Local development pages require `DITING_ALLOW_PRIVATE_NETWORK=1` in the environment before the session starts (which passes `--allow-private-network` to `diting`). When `--profile` is not set, agent-browser launches Diting with `DITING_EPHEMERAL=1` and `DITING_NO_PLUGINS=1` so sessions stay isolated from `~/.diting`. Close and relaunch the named session when changing engine launch settings. Unsupported options including `--webgpu`, `--ca-cert`, `--args`, `--extension`, `--state`, `--headed`, and `--proxy-bypass` are rejected. Proxy bypass rules from `proxyBypass` config, `AGENT_BROWSER_PROXY_BYPASS`, `NO_PROXY`, or `no_proxy` are also rejected, even without a proxy. Explicit `--engine diting` launches validate the current invocation's resolved bypass settings, even with an existing daemon; clearing those settings does not reuse stale daemon environment values. Startup discovery and CDP initialization each have a 10-second deadline, with bounded connection cleanup on initialization failure.
+
+MCP tools use the same provider: set `AGENT_BROWSER_EXECUTABLE_PATH` in the MCP server's environment and pass `extraArgs: ["--engine", "diting"]`, because `--executable-path` is rejected in `extraArgs`.
+
+For source-build testing, see the [Diting adapter contributor guide](https://github.com/vercel-labs/agent-browser/blob/main/AGENTS.md#diting-adapter).

@@ -395,6 +395,11 @@ fn obscura_clears_an_unset_proxy_bypass() {
         Patch::from_flags(&f).get(Key::ProxyBypass),
         Some(&Requested::Default)
     );
+    f.engine = Some("diting".to_string());
+    assert_eq!(
+        Patch::from_flags(&f).get(Key::ProxyBypass),
+        Some(&Requested::Default)
+    );
     f.engine = Some("chrome".to_string());
     assert_eq!(Patch::from_flags(&f).get(Key::ProxyBypass), None);
 }

@@ -4,6 +4,7 @@ mod batch_cli;
 mod chat_output_cli;
 mod daemon_acquire_cli;
 mod dashboard_cli;
+mod diting_cli;
 mod doctor_cli;
 #[cfg(unix)]
 mod firefox_proxy_cli;
