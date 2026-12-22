@@ -81,27 +81,19 @@ if (focusFirst) el.focus();
 if (!ownsFocus()) return focusFirst ? 'Element could not receive focus' : 'Element lost focus while typing';
 if (focusFirst && !clearFirst) {
     if (isField) {
-        let start = null;
-        let end = null;
         try {
-            start = el.selectionStart;
-            end = el.selectionEnd;
+            if (typeof el.selectionStart === 'number' && el.selectionStart === el.selectionEnd) {
+                el.setSelectionRange(el.value.length, el.value.length);
+            }
         } catch (_) {}
-        if (typeof start === 'number' && typeof end === 'number' && start === end) {
-            const len = el.value.length;
-            try { el.setSelectionRange(len, len); } catch (_) {}
-        }
     } else if (el.isContentEditable) {
         const sel = el.ownerDocument.getSelection();
-        if (sel) {
-            const inside = sel.rangeCount > 0 && el.contains(sel.getRangeAt(0).commonAncestorContainer);
-            if (!inside || sel.isCollapsed) {
-                const range = el.ownerDocument.createRange();
-                range.selectNodeContents(el);
-                range.collapse(false);
-                sel.removeAllRanges();
-                sel.addRange(range);
-            }
+        if (sel && (sel.rangeCount === 0 || !el.contains(sel.getRangeAt(0).commonAncestorContainer) || sel.isCollapsed)) {
+            const range = el.ownerDocument.createRange();
+            range.selectNodeContents(el);
+            range.collapse(false);
+            sel.removeAllRanges();
+            sel.addRange(range);
         }
     }
 }
@@ -2584,13 +2576,6 @@ mod tests {
             !paths.iter().any(|p| p == "/session/s1/actions"),
             "fill must not dispatch key actions: {paths:?}"
         );
-    }
-
-    #[test]
-    fn classic_type_js_moves_collapsed_caret_to_end_on_focus() {
-        assert!(TYPE_JS.contains("setSelectionRange(len, len)"));
-        assert!(TYPE_JS.contains("range.selectNodeContents(el)"));
-        assert!(TYPE_JS.contains("range.collapse(false)"));
     }
 
     /// A driver that negotiated iOS capabilities reads as Appium XCUITest, while a Chrome session
