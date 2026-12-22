@@ -13,7 +13,7 @@ use tokio::sync::{Notify, RwLock};
 
 use super::actions::{
     auto_save_restore_state, close_all_browser_backends, execute_command,
-    maybe_autosave_restore_state, DaemonState,
+    has_active_browser_session, maybe_autosave_restore_state, DaemonState,
 };
 use super::cdp::client::CdpClient;
 use super::state;
@@ -751,17 +751,19 @@ async fn handle_connection<S>(
                     .unwrap_or_default()
                     .to_string();
 
-                let response = {
+                let (response, refused_profile) = {
                     let mut s = state.lock().await;
                     let response = execute_command(&cmd, &mut s).await;
                     // Refresh while the state lock is still held. An idle
                     // timer waiting on this command will observe the updated
                     // clock as soon as it acquires the lock.
                     idle_activity.mark();
-                    response
+                    let refused_profile =
+                        profile_busy_response(&response) && !has_active_browser_session(&s);
+                    (response, refused_profile)
                 };
 
-                let closing = close_completed_response(&action, &response);
+                let closing = refused_profile || close_completed_response(&action, &response);
                 if closing {
                     close.requested.notify_one();
                     close.listener_closed.notified().await;
@@ -794,6 +796,15 @@ fn looks_like_http(line: &str) -> bool {
         "GET ", "POST ", "PUT ", "DELETE ", "PATCH ", "HEAD ", "OPTIONS ", "CONNECT ", "TRACE ",
     ];
     prefixes.iter().any(|p| line.starts_with(p))
+}
+
+/// Whether the launch was refused because its profile is in use, directly or
+/// through `confirm`. A daemon left without a browser by that has no work.
+fn profile_busy_response(response: &Value) -> bool {
+    [response.get("code"), response.pointer("/data/result/code")]
+        .into_iter()
+        .flatten()
+        .any(|code| code == "profile_busy")
 }
 
 fn close_completed_response(action: &str, response: &Value) -> bool {

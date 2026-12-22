@@ -244,6 +244,55 @@ fn e2e_chrome_exits_and_flushes_profile_when_daemon_is_sigkilled() {
     );
 }
 
+/// The test process holds the lock, so no Chrome is needed: the refusal comes
+/// before one would be spawned.
+#[test]
+fn a_busy_profile_is_refused_without_touching_it_or_leaving_a_daemon() {
+    let tmp = Builder::new().prefix("ab-busy").tempdir_in("/tmp").unwrap();
+    let sock = tmp.path().join("sock");
+    let profile = tmp.path().join("profile");
+    fs::create_dir_all(&sock).unwrap();
+    fs::create_dir_all(&profile).unwrap();
+    let port_file = profile.join("DevToolsActivePort");
+    fs::write(&port_file, "9222\n/devtools/browser/owner\n").unwrap();
+    let mut lock = fs::File::create(profile.join(".agent-browser.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let owner = std::process::id();
+    write!(
+        lock,
+        r#"{{"session":"owner","daemon_pid":{owner},"chrome_pid":null}}"#
+    )
+    .unwrap();
+
+    let out = cli(
+        &sock,
+        &[
+            "--session",
+            "second",
+            "--profile",
+            profile.to_str().unwrap(),
+            "--executable-path",
+            "/usr/bin/true",
+            "open",
+            "about:blank",
+            "--json",
+        ],
+    )
+    .output()
+    .unwrap();
+
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["code"], "profile_busy", "{json}");
+    let error = json["error"].as_str().unwrap();
+    assert!(
+        error.contains(&format!("session 'owner' (daemon pid {owner})")),
+        "{error}"
+    );
+    assert!(port_file.exists());
+    assert!(!sock.join("second.pid").exists());
+    assert!(!sock.join("second.sock").exists());
+}
+
 #[test]
 #[ignore = "launches real Chrome through a wrapper that closes the DevTools pipe; run serially"]
 fn e2e_chrome_wrapper_closing_pipe_fds_falls_back_with_warning() {

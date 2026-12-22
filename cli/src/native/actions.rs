@@ -26,6 +26,7 @@ use super::browser::{should_track_target, BrowserManager, TabKeep, WaitUntil, We
 use super::browser_process;
 use super::cdp::chrome::{prepare_nss_home, LaunchOptions};
 use super::cdp::client::{is_session_detached_error, is_target_crashed_error, CdpClient};
+use super::cdp::profile_lock::ProfileLock;
 use super::cdp::types::{
     session_matches, AttachToTargetParams, AttachToTargetResult, CdpEvent,
     DispatchMouseEventParams, ExceptionThrownEvent, GetFullAXTreeResult,
@@ -3997,7 +3998,7 @@ fn apply_restore_settings(state: &mut DaemonState, rows: &[Key]) {
 
 /// Whether the session holds a browser of any backend: CDP, a provider
 /// session, or a WebDriver session (Safari, iOS).
-fn has_active_browser_session(state: &DaemonState) -> bool {
+pub(crate) fn has_active_browser_session(state: &DaemonState) -> bool {
     state.browser.is_some()
         || state.bidi.is_some()
         || state.active_provider_session.is_some()
@@ -7582,6 +7583,7 @@ async fn launch_browser_from_settings(
     prepared: Option<Probe>,
 ) -> Result<Value, String> {
     let mut options = state.settings.launch_options();
+    options.session = state.session_id.clone();
     let effective_ca_cert = state.effective_ca_cert.clone();
     apply_effective_ca_cert(&mut options, &effective_ca_cert);
     if state.settings.engine().as_deref() == Some("firefox") {
@@ -9019,6 +9021,11 @@ async fn prepare_transition(
         prepared.as_ref(),
     ) {
         return Err(error);
+    }
+    if matches!(&connection, Connection::Local) && has_active_browser_session(state) {
+        if let Some(profile) = options.persistent_profile() {
+            ProfileLock::ensure_available(&profile, &state.session_id).await?;
+        }
     }
     let bidi = matches!(engine, Some(Engine::Bidi))
         || engine.is_none() && plan.next.engine().as_deref() == Some("firefox");

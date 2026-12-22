@@ -15,6 +15,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use super::discovery::discover_cdp_url;
+use super::profile_lock::ProfileLock;
 use crate::ca_bundle::CaBundle;
 use crate::native::error_code;
 
@@ -33,6 +34,8 @@ pub struct ChromeProcess {
     /// Final argv passed to Chrome (including launch mutators), checked by
     /// `poppy join` so raw TLS/proxy switches cannot bypass its refusals.
     launch_args: Vec<String>,
+    /// Held until the process tree is gone, because fields drop after `Drop::drop`.
+    profile_lock: Option<ProfileLock>,
     /// Private Xvfb server auto-started for headed mode on displayless Linux
     /// hosts. Dropped (and killed) after the Chrome tree is torn down.
     #[cfg(target_os = "linux")]
@@ -163,6 +166,7 @@ impl ChromeProcess {
             temp_user_data_dir: None,
             temp_nss_home: None,
             launch_args: Vec::new(),
+            profile_lock: None,
             #[cfg(target_os = "linux")]
             xvfb: None,
         }
@@ -180,6 +184,7 @@ impl ChromeProcess {
             pgid,
             lifetime_pipe: None,
             launch_args: Vec::new(),
+            profile_lock: None,
             #[cfg(target_os = "linux")]
             xvfb: None,
         }
@@ -514,6 +519,8 @@ pub struct LaunchOptions {
     pub proxy_username: Option<String>,
     pub proxy_password: Option<String>,
     pub profile: Option<String>,
+    /// The session launching the browser, named to others that want its profile.
+    pub session: String,
     pub args: Vec<String>,
     pub allow_file_access: bool,
     pub extensions: Option<Vec<String>>,
@@ -569,6 +576,15 @@ impl LaunchOptions {
                 .as_ref()
                 .is_some_and(|exts| !exts.is_empty())
     }
+
+    /// The user's own profile directory. A Chrome profile name is not one: it is
+    /// copied to a private temporary directory.
+    pub(crate) fn persistent_profile(&self) -> Option<PathBuf> {
+        self.profile
+            .as_deref()
+            .filter(|profile| !is_chrome_profile_name(profile))
+            .map(|profile| PathBuf::from(expand_tilde(profile)))
+    }
 }
 
 impl Default for LaunchOptions {
@@ -581,6 +597,7 @@ impl Default for LaunchOptions {
             proxy_username: None,
             proxy_password: None,
             profile: None,
+            session: String::new(),
             args: Vec::new(),
             allow_file_access: false,
             extensions: None,
@@ -1060,9 +1077,11 @@ const STDERR_TAIL_LINES: usize = 64;
 const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(200);
 
 /// Launches Chrome and waits for its DevTools endpoint until `deadline`, which
-/// also covers the profile copy this launch needs first.
+/// also covers the profile copy this launch needs first. `profile_lock` is the
+/// lock on the persistent profile, when the options name one.
 pub fn launch_chrome(
     options: &LaunchOptions,
+    mut profile_lock: Option<ProfileLock>,
     deadline: std::time::Instant,
 ) -> Result<ChromeProcess, String> {
     let chrome_path = match &options.executable_path {
@@ -1132,6 +1151,10 @@ pub fn launch_chrome(
                 if let Some(ref dir) = profile_temp_dir {
                     process.temp_user_data_dir = Some(dir.clone());
                 }
+                if let Some(lock) = profile_lock.as_mut() {
+                    lock.record_chrome(process.id())?;
+                }
+                process.profile_lock = profile_lock;
                 return Ok(process);
             }
             Err(e) => {
@@ -1457,6 +1480,7 @@ fn try_launch_chrome_with_seed(
         #[cfg(unix)]
         lifetime_pipe: daemon_lifetime_pipe,
         launch_args: args,
+        profile_lock: None,
         #[cfg(target_os = "linux")]
         xvfb,
     })
@@ -4115,6 +4139,7 @@ exec sleep 60
                 #[cfg(unix)]
                 lifetime_pipe: None,
                 launch_args: Vec::new(),
+                profile_lock: None,
                 #[cfg(target_os = "linux")]
                 xvfb: None,
             };

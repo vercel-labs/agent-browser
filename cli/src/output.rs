@@ -6045,7 +6045,9 @@ Snapshot Options:
 
 Authentication:
   --profile <name|path>      Chrome profile name (e.g., Default) to reuse login state,
-                             or a directory path for a persistent custom profile
+                             or a directory path for a persistent custom profile.
+                             One session at a time can use a directory; another one
+                             fails with the code profile_busy
                              (or AGENT_BROWSER_PROFILE env)
   --restore [name]           Auto-save/restore cookies and localStorage.
                              Without a name, uses --session as the restore key
@@ -6164,7 +6166,7 @@ Options:
                              (or AGENT_BROWSER_ENGINE)
                              Engine and driver failures report a code: engine_not_installed,
                              engine_unsupported_version, driver_not_installed, driver_failed_to_start,
-                             remote_automation_disabled, or unknown_engine. A command the backend
+                             profile_busy, remote_automation_disabled, or unknown_engine. A command the backend
                              cannot run reports action_unsupported
                              Obscura rejects --proxy-bypass,
                              proxyBypass config, AGENT_BROWSER_PROXY_BYPASS, NO_PROXY/no_proxy,
