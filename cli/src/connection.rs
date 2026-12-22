@@ -102,11 +102,11 @@ impl Connection {
     }
 }
 
-/// Get the base directory for socket/pid files, without applying any namespace.
+/// Get the base directory for socket/pid files, optionally scoped to `namespace`.
 /// Priority: AGENT_BROWSER_SOCKET_DIR > XDG_RUNTIME_DIR > ~/.agent-browser > tmpdir
-fn get_socket_dir_base() -> PathBuf {
+pub(crate) fn get_socket_dir_for_namespace(namespace: Option<&str>) -> PathBuf {
     // 1. Explicit override (ignore empty string)
-    if let Ok(dir) = env::var("AGENT_BROWSER_SOCKET_DIR") {
+    let base = if let Ok(dir) = env::var("AGENT_BROWSER_SOCKET_DIR") {
         if !dir.is_empty() {
             PathBuf::from(dir)
         } else if let Ok(runtime_dir) = env::var("XDG_RUNTIME_DIR") {
@@ -134,17 +134,15 @@ fn get_socket_dir_base() -> PathBuf {
         home.join(".agent-browser")
     } else {
         env::temp_dir().join("agent-browser")
-    }
-}
+    };
 
-pub(crate) fn get_socket_dir_for_namespace(namespace: Option<&str>) -> PathBuf {
-    let base = get_socket_dir_base();
     if let Some(namespace) = namespace {
         let namespace = sanitize_session_component(namespace);
         if !namespace.is_empty() {
             return base.join("namespaces").join(namespace).join("run");
         }
     }
+
     base
 }
 
@@ -762,11 +760,7 @@ fn daemon_config_compatible(stored: &str, opts: &DaemonOptions) -> bool {
 /// Default timeout the session's running daemon was started with, so a
 /// command that omits it waits on the client as long as the daemon does.
 pub fn running_daemon_default_timeout(session: &str) -> Option<u64> {
-    let stored = fs::read_to_string(get_config_path(session)).ok()?;
-    serde_json::from_str::<Value>(&stored)
-        .ok()?
-        .get("default_timeout")?
-        .as_u64()
+    read_daemon_config_u64(&get_socket_dir(), session, "default_timeout")
 }
 
 /// Records a default timeout changed while the daemon runs, so a command that
@@ -780,23 +774,19 @@ pub fn record_daemon_default_timeout(session: &str, timeout: Option<u64>) {
 /// that omits `--connect-timeout` waits on the client as long as the daemon
 /// will while attaching over `--auto-connect` or `--cdp`.
 pub fn running_daemon_connect_timeout(session: &str) -> Option<u64> {
-    running_daemon_connect_timeout_for_namespace(
-        session,
-        env::var("AGENT_BROWSER_NAMESPACE").ok().as_deref(),
-    )
+    read_daemon_config_u64(&get_socket_dir(), session, "connect_timeout").filter(|&ms| ms > 0)
 }
 
 pub(crate) fn running_daemon_connect_timeout_for_namespace(
     session: &str,
     namespace: Option<&str>,
 ) -> Option<u64> {
-    let path = SessionFile::Config.path_in(&get_socket_dir_for_namespace(namespace), session);
-    let stored = fs::read_to_string(path).ok()?;
-    serde_json::from_str::<Value>(&stored)
-        .ok()?
-        .get("connect_timeout")?
-        .as_u64()
-        .filter(|&ms| ms > 0)
+    read_daemon_config_u64(
+        &get_socket_dir_for_namespace(namespace),
+        session,
+        "connect_timeout",
+    )
+    .filter(|&ms| ms > 0)
 }
 
 /// Records a connect timeout changed while the daemon runs, so a later command
@@ -804,6 +794,14 @@ pub(crate) fn running_daemon_connect_timeout_for_namespace(
 /// now does. `None` removes it. A missing or legacy config is left alone.
 pub fn record_daemon_connect_timeout(session: &str, timeout: Option<u64>) {
     record_daemon_config_u64(session, "connect_timeout", timeout.filter(|&ms| ms > 0));
+}
+
+fn read_daemon_config_u64(socket_dir: &Path, session: &str, key: &str) -> Option<u64> {
+    let stored = fs::read_to_string(SessionFile::Config.path_in(socket_dir, session)).ok()?;
+    serde_json::from_str::<Value>(&stored)
+        .ok()?
+        .get(key)?
+        .as_u64()
 }
 
 fn record_daemon_config_u64(session: &str, key: &str, value: Option<u64>) {
@@ -1667,7 +1665,8 @@ pub(crate) fn read_timeout_for(cmd: &Value, session: &str) -> Duration {
     if action == "mousemove" {
         op_ms = op_ms.max(cmd.get("duration").and_then(Value::as_u64).unwrap_or(0));
     }
-    let wire_connect = wire_connect_timeout(cmd);
+    let wire_connect =
+        wire_setting_u64(cmd, crate::session_settings::Key::ConnectTimeout).filter(|&ms| ms > 0);
     let mut budget = Duration::from_millis(op_ms.saturating_add(10_000).max(30_000));
     if let Some(ms) = wire_connect {
         budget = budget.max(Duration::from_millis(ms.saturating_add(10_000)));
@@ -1696,7 +1695,7 @@ pub(crate) fn read_timeout_for(cmd: &Value, session: &str) -> Duration {
 /// bounded launch (or configured connect wait, whichever is larger) plus the
 /// command's own timeout or navigation budgets.
 fn cold_start_budget(cmd: &Value, session: &str, op_ms: u64, connect_ms: u64) -> Duration {
-    let load_wait_ms = wire_default_timeout(cmd)
+    let load_wait_ms = wire_setting_u64(cmd, crate::session_settings::Key::DefaultTimeout)
         .or_else(|| running_daemon_default_timeout(session))
         .unwrap_or(crate::session_settings::DEFAULT_TIMEOUT_MS);
     let navigations = if cmd.get("action").and_then(Value::as_str) == Some("diff_url") {
@@ -1712,24 +1711,13 @@ fn cold_start_budget(cmd: &Value, session: &str, op_ms: u64, connect_ms: u64) ->
         .saturating_add(COLD_START_MARGIN)
 }
 
-/// The load wait this invocation set, so the first command for a session waits
-/// as long as the daemon it is about to start will.
-fn wire_default_timeout(cmd: &Value) -> Option<u64> {
-    let key = crate::session_settings::spec(crate::session_settings::Key::DefaultTimeout).name;
+/// Reads a `u64` setting carried on this command's wire `settings` map so the
+/// client read deadline matches what the daemon is about to apply.
+fn wire_setting_u64(cmd: &Value, key: crate::session_settings::Key) -> Option<u64> {
+    let name = crate::session_settings::spec(key).name;
     cmd.get("settings")
-        .and_then(|settings| settings.get(key))
+        .and_then(|settings| settings.get(name))
         .and_then(Value::as_u64)
-}
-
-/// The connect wait this invocation set (`--connect-timeout` /
-/// `AGENT_BROWSER_CONNECT_TIMEOUT`), so the client does not time out before
-/// the daemon finishes waiting for CDP discovery or Chrome's approval prompt.
-fn wire_connect_timeout(cmd: &Value) -> Option<u64> {
-    let key = crate::session_settings::spec(crate::session_settings::Key::ConnectTimeout).name;
-    cmd.get("settings")
-        .and_then(|settings| settings.get(key))
-        .and_then(Value::as_u64)
-        .filter(|&ms| ms > 0)
 }
 
 fn send_command_once(cmd: &Value, session: &str) -> Result<Response, SendError> {

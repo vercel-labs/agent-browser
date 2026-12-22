@@ -376,10 +376,15 @@ pub async fn probe_with_timeout(
     }
 }
 
-fn budget_or(deadline: Option<Instant>, default: Duration) -> Duration {
+/// Remaining time before `deadline` (`None` if already expired), or `default`
+/// when no shared deadline was configured.
+pub(crate) fn remaining_budget(deadline: Option<Instant>, default: Duration) -> Option<Duration> {
     match deadline {
-        Some(d) => d.saturating_duration_since(Instant::now()),
-        None => default,
+        Some(d) => {
+            let remaining = d.saturating_duration_since(Instant::now());
+            (!remaining.is_zero()).then_some(remaining)
+        }
+        None => Some(default),
     }
 }
 
@@ -431,7 +436,8 @@ async fn probe_inner(endpoint: &Endpoint, deadline: Option<Instant>) -> Result<P
         }
         "http" | "https" => {
             if endpoint.explicit_port {
-                wait_while_port_refuses(endpoint.url(), budget_or(deadline, PORT_WAIT)).await;
+                let window = remaining_budget(deadline, PORT_WAIT).unwrap_or(Duration::ZERO);
+                wait_while_port_refuses(endpoint.url(), window).await;
             }
             probe_http_endpoint(endpoint, deadline).await
         }
@@ -453,7 +459,7 @@ async fn probe_http_root(endpoint: &Endpoint, deadline: Option<Instant>) -> Resu
     };
 
     let (cdp_failure, credentials_rejected) =
-        match BrowserManager::resolve_cdp_target_with_http_discovery_and_timeout(
+        match BrowserManager::resolve_cdp_target_with_http_discovery(
             endpoint.url().as_str(),
             Some(endpoint.headers().to_vec()),
             endpoint.trust(),
@@ -498,7 +504,7 @@ async fn probe_http_endpoint(
     deadline: Option<Instant>,
 ) -> Result<Probe, Failure> {
     let (cdp_failure, credentials_rejected) =
-        match BrowserManager::resolve_cdp_target_with_discovery_and_timeout(
+        match BrowserManager::resolve_cdp_target_with_discovery(
             endpoint.url().as_str(),
             Some(endpoint.headers().to_vec()),
             endpoint.trust(),
@@ -666,10 +672,9 @@ async fn dial_websocket(
     };
     let config = websocket_config();
     let label = endpoint.label();
-    let timeout = budget_or(deadline, CONNECT_TIMEOUT);
-    if deadline.is_some() && timeout.is_zero() {
+    let Some(timeout) = remaining_budget(deadline, CONNECT_TIMEOUT) else {
         return Err(Failure::retry(format!("Timed out connecting to {label}")));
-    }
+    };
     match tokio::time::timeout(
         timeout,
         super::cdp::proxy::connect(request, Some(config), connector),
@@ -844,12 +849,11 @@ async fn probe_webdriver(
 ) -> Result<WebDriverProbe, Failure> {
     let url = endpoint.appended_path("status");
     let label = endpoint.label();
-    let timeout = budget_or(deadline, PROBE_TIMEOUT);
-    if deadline.is_some() && timeout.is_zero() {
+    let Some(timeout) = remaining_budget(deadline, PROBE_TIMEOUT) else {
         return Err(Failure::retry(format!(
             "Timed out probing WebDriver at {label}"
         )));
-    }
+    };
     let mut builder = crate::tls::apply_to_reqwest(reqwest::Client::builder(), endpoint.trust())
         .map_err(|error| Failure::terminal(format!("Endpoint TLS error: {error}")))?
         .no_proxy();

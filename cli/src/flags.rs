@@ -293,12 +293,7 @@ where
 {
     match serde_json::Value::deserialize(deserializer)? {
         serde_json::Value::Null => Ok(None),
-        serde_json::Value::Number(number) => match number.as_u64() {
-            Some(ms) if ms > 0 => Ok(Some(ms)),
-            _ => Err(serde::de::Error::custom(
-                "connectTimeout must be a positive integer in milliseconds",
-            )),
-        },
+        serde_json::Value::Number(n) if n.as_u64().is_some_and(|ms| ms > 0) => Ok(n.as_u64()),
         _ => Err(serde::de::Error::custom(
             "connectTimeout must be a positive integer in milliseconds",
         )),
@@ -3852,46 +3847,46 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.json");
         std::fs::write(&config, r#"{"connectTimeout": 30000}"#).unwrap();
-        let config_str = config.to_string_lossy().into_owned();
+        let cfg = config.to_string_lossy().into_owned();
+        let argv = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
 
-        // Config provides the base value.
-        let from_config = try_parse_flags(&[
-            "--config".to_string(),
-            config_str.clone(),
-            "snapshot".to_string(),
-        ])
-        .unwrap();
-        assert_eq!(from_config.connect_timeout, Some(30_000));
-
-        // Env overrides config.
+        // Config provides the base value, env overrides config, flag overrides env.
+        assert_eq!(
+            try_parse_flags(&argv(&["--config", &cfg, "snapshot"]))
+                .unwrap()
+                .connect_timeout,
+            Some(30_000)
+        );
         guard.set("AGENT_BROWSER_CONNECT_TIMEOUT", "45000");
-        let from_env = try_parse_flags(&[
-            "--config".to_string(),
-            config_str.clone(),
-            "snapshot".to_string(),
-        ])
-        .unwrap();
-        assert_eq!(from_env.connect_timeout, Some(45_000));
-
-        // Flag overrides env (both space-separated and `=` forms).
-        let from_flag = try_parse_flags(&[
-            "--config".to_string(),
-            config_str.clone(),
-            "--connect-timeout".to_string(),
-            "90000".to_string(),
-            "snapshot".to_string(),
-        ])
-        .unwrap();
-        assert_eq!(from_flag.connect_timeout, Some(90_000));
-
-        let from_equals = try_parse_flags(&[
-            "--config".to_string(),
-            config_str.clone(),
-            "--connect-timeout=120000".to_string(),
-            "snapshot".to_string(),
-        ])
-        .unwrap();
-        assert_eq!(from_equals.connect_timeout, Some(120_000));
+        assert_eq!(
+            try_parse_flags(&argv(&["--config", &cfg, "snapshot"]))
+                .unwrap()
+                .connect_timeout,
+            Some(45_000)
+        );
+        assert_eq!(
+            try_parse_flags(&argv(&[
+                "--config",
+                &cfg,
+                "--connect-timeout",
+                "90000",
+                "snapshot"
+            ]))
+            .unwrap()
+            .connect_timeout,
+            Some(90_000)
+        );
+        assert_eq!(
+            try_parse_flags(&argv(&[
+                "--config",
+                &cfg,
+                "--connect-timeout=120000",
+                "snapshot"
+            ]))
+            .unwrap()
+            .connect_timeout,
+            Some(120_000)
+        );
 
         assert_eq!(
             clean_args(&args("--connect-timeout 90000 open https://example.com")),
@@ -3909,35 +3904,28 @@ mod tests {
     fn test_connect_timeout_rejects_invalid_values() {
         let guard = EnvGuard::new(&["AGENT_BROWSER_CONNECT_TIMEOUT"]);
         guard.remove("AGENT_BROWSER_CONNECT_TIMEOUT");
+        let argv = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
 
         for bad in ["0", "-5", "abc", "12.5", ""] {
-            let err = try_parse_flags(&[
-                "--connect-timeout".to_string(),
-                bad.to_string(),
-                "snapshot".to_string(),
-            ])
-            .expect_err("invalid --connect-timeout must fail");
-            assert!(
-                err.contains("--connect-timeout") && err.contains("positive integer"),
-                "bad={bad:?}, err={err}"
-            );
-
-            let err_eq =
-                try_parse_flags(&[format!("--connect-timeout={bad}"), "snapshot".to_string()])
-                    .expect_err("invalid --connect-timeout= must fail");
-            assert!(
-                err_eq.contains("--connect-timeout") && err_eq.contains("positive integer"),
-                "bad={bad:?}, err={err_eq}"
-            );
+            for case in [
+                argv(&["--connect-timeout", bad, "snapshot"]),
+                vec![format!("--connect-timeout={bad}"), "snapshot".to_string()],
+            ] {
+                let err = try_parse_flags(&case).expect_err("invalid --connect-timeout must fail");
+                assert!(
+                    err.contains("--connect-timeout") && err.contains("positive integer"),
+                    "bad={bad:?}, err={err}"
+                );
+            }
         }
 
-        let missing = try_parse_flags(&["--connect-timeout".to_string()])
+        let missing = try_parse_flags(&argv(&["--connect-timeout"]))
             .expect_err("missing --connect-timeout value must fail");
         assert!(missing.contains("--connect-timeout"), "{missing}");
 
         for bad in ["0", "-1", "soon", ""] {
             guard.set("AGENT_BROWSER_CONNECT_TIMEOUT", bad);
-            let err = try_parse_flags(&["snapshot".to_string()])
+            let err = try_parse_flags(&argv(&["snapshot"]))
                 .expect_err("invalid AGENT_BROWSER_CONNECT_TIMEOUT must fail");
             assert!(
                 err.contains("AGENT_BROWSER_CONNECT_TIMEOUT") && err.contains("positive integer"),
@@ -3947,12 +3935,11 @@ mod tests {
 
         // An explicit valid CLI flag still overrides an invalid env value.
         guard.set("AGENT_BROWSER_CONNECT_TIMEOUT", "invalid");
-        let overridden = try_parse_flags(&[
-            "--connect-timeout".to_string(),
-            "60000".to_string(),
-            "snapshot".to_string(),
-        ])
-        .unwrap();
-        assert_eq!(overridden.connect_timeout, Some(60_000));
+        assert_eq!(
+            try_parse_flags(&argv(&["--connect-timeout", "60000", "snapshot"]))
+                .unwrap()
+                .connect_timeout,
+            Some(60_000)
+        );
     }
 }

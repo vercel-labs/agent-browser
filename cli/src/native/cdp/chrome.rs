@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-use super::discovery::{discover_cdp_url, discover_cdp_url_with_timeout};
+use super::discovery::{discover_cdp_url_with_timeout, DEFAULT_DISCOVERY_TIMEOUT};
 use crate::ca_bundle::CaBundle;
 use crate::native::error_code;
 
@@ -1708,13 +1708,7 @@ fn awaiting_approval_error(port: u16, timeout: Duration) -> String {
 }
 
 pub async fn auto_connect_cdp() -> Result<String, String> {
-    auto_connect_cdp_with_timeout(None).await
-}
-
-pub async fn auto_connect_cdp_with_timeout(
-    connect_timeout: Option<Duration>,
-) -> Result<String, String> {
-    match auto_connect_cdp_prepared(connect_timeout).await? {
+    match auto_connect_cdp_prepared(None).await? {
         AutoConnectCdp::Stream { ws_url, mut stream } => {
             let _ = stream.close(None).await;
             Ok(ws_url)
@@ -1731,14 +1725,7 @@ pub(crate) async fn auto_connect_cdp_prepared(
 
     for dir in &user_data_dirs {
         if let Some((port, ws_path)) = read_devtools_active_port(dir) {
-            match resolve_cdp_from_active_port_with_timeouts(
-                port,
-                &ws_path,
-                ws_timeout,
-                connect_timeout,
-            )
-            .await
-            {
+            match resolve_cdp_from_active_port_prepared(port, &ws_path, connect_timeout).await {
                 Ok(connected) => return Ok(connected),
                 // Chrome is alive and still showing the permission prompt.
                 // Probing further would open another prompt (#1365).
@@ -1754,12 +1741,11 @@ pub(crate) async fn auto_connect_cdp_prepared(
     }
 
     // Fallback: probe common ports
+    let discovery_timeout = connect_timeout.unwrap_or(DEFAULT_DISCOVERY_TIMEOUT);
     for port in [9222u16, 9229] {
-        let result = match connect_timeout {
-            Some(timeout) => discover_cdp_url_with_timeout("127.0.0.1", port, None, timeout).await,
-            None => discover_cdp_url("127.0.0.1", port, None).await,
-        };
-        if let Ok(ws_url) = result {
+        if let Ok(ws_url) =
+            discover_cdp_url_with_timeout("127.0.0.1", port, None, discovery_timeout).await
+        {
             return Ok(AutoConnectCdp::Url(ws_url));
         }
     }
@@ -1792,7 +1778,7 @@ async fn resolve_cdp_from_active_port_within(
     ws_path: &str,
     timeout: Duration,
 ) -> Result<String, ActivePortError> {
-    match resolve_cdp_from_active_port_with_timeouts(port, ws_path, timeout, None).await? {
+    match resolve_cdp_from_active_port_prepared(port, ws_path, Some(timeout)).await? {
         AutoConnectCdp::Stream { ws_url, mut stream } => {
             let _ = stream.close(None).await;
             Ok(ws_url)
@@ -1801,25 +1787,28 @@ async fn resolve_cdp_from_active_port_within(
     }
 }
 
-async fn resolve_cdp_from_active_port_with_timeouts(
+async fn resolve_cdp_from_active_port_prepared(
     port: u16,
     ws_path: &str,
-    ws_timeout: Duration,
-    discovery_timeout: Option<Duration>,
+    connect_timeout: Option<Duration>,
 ) -> Result<AutoConnectCdp, ActivePortError> {
     let ws_url = format!("ws://127.0.0.1:{}{}", port, ws_path);
-    match verify_ws_endpoint(&ws_url, ws_timeout).await {
+    match verify_ws_endpoint(
+        &ws_url,
+        connect_timeout.unwrap_or(AUTO_CONNECT_WS_VERIFY_TIMEOUT),
+    )
+    .await
+    {
         WsVerify::Live(stream) => return Ok(AutoConnectCdp::Stream { ws_url, stream }),
         WsVerify::TimedOut => return Err(ActivePortError::AwaitingApproval),
         WsVerify::Failed => {}
     }
 
     // Pre-M144 fallback: HTTP endpoints (/json/version, /json/list, etc.)
-    let http_result = match discovery_timeout {
-        Some(timeout) => discover_cdp_url_with_timeout("127.0.0.1", port, None, timeout).await,
-        None => discover_cdp_url("127.0.0.1", port, None).await,
-    };
-    if let Ok(ws_url) = http_result {
+    let discovery_timeout = connect_timeout.unwrap_or(DEFAULT_DISCOVERY_TIMEOUT);
+    if let Ok(ws_url) =
+        discover_cdp_url_with_timeout("127.0.0.1", port, None, discovery_timeout).await
+    {
         return Ok(AutoConnectCdp::Url(ws_url));
     }
 
@@ -4608,48 +4597,51 @@ exec sleep 60
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message as WsMsg;
 
-        // First server holds the handshake for 350ms: a 100ms connect timeout
-        // must report AwaitingApproval without retrying.
-        let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let slow_port = slow_listener.local_addr().unwrap().port();
-        let slow_server = tokio::spawn(async move {
-            let (stream, _) = slow_listener.accept().await.unwrap();
-            tokio::time::sleep(Duration::from_millis(350)).await;
-            drop(stream);
-        });
-        let short_res = resolve_cdp_from_active_port_within(
-            slow_port,
-            "/devtools/browser/slow-prompt",
-            Duration::from_millis(100),
-        )
-        .await;
-        assert_eq!(short_res, Err(ActivePortError::AwaitingApproval));
+        async fn spawn_delayed_prompt(
+            delay: Duration,
+            approve: bool,
+        ) -> (u16, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                tokio::time::sleep(delay).await;
+                if !approve {
+                    return;
+                }
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                if let Some(Ok(WsMsg::Text(text))) = ws.next().await {
+                    let id =
+                        serde_json::from_str::<serde_json::Value>(&text).unwrap()["id"].clone();
+                    let reply = format!(
+                        r#"{{"id":{id},"result":{{"protocolVersion":"1.3","product":"Chrome/148"}}}}"#
+                    );
+                    ws.send(WsMsg::Text(reply)).await.unwrap();
+                }
+                let _ = ws.close(None).await;
+            });
+            (port, server)
+        }
+
+        let (slow_port, slow_server) =
+            spawn_delayed_prompt(Duration::from_millis(350), false).await;
+        assert_eq!(
+            resolve_cdp_from_active_port_within(
+                slow_port,
+                "/devtools/browser/slow-prompt",
+                Duration::from_millis(100),
+            )
+            .await,
+            Err(ActivePortError::AwaitingApproval)
+        );
         slow_server.await.unwrap();
 
-        // Second server approves after 350ms: a 2000ms connect timeout must
-        // keep the single WebSocket handshake open and succeed.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let (port, server) = spawn_delayed_prompt(Duration::from_millis(350), true).await;
         let ws_path = "/devtools/browser/custom-timeout-uuid";
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            tokio::time::sleep(Duration::from_millis(350)).await;
-            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-            if let Some(Ok(WsMsg::Text(text))) = ws.next().await {
-                let req: serde_json::Value = serde_json::from_str(&text).unwrap();
-                let id = req.get("id").unwrap();
-                let reply = format!(
-                    r#"{{"id":{},"result":{{"protocolVersion":"1.3","product":"Chrome/148"}}}}"#,
-                    id
-                );
-                ws.send(WsMsg::Text(reply)).await.unwrap();
-            }
-            let _ = ws.close(None).await;
-        });
-
-        let long_res =
-            resolve_cdp_from_active_port_within(port, ws_path, Duration::from_secs(2)).await;
-        assert_eq!(long_res, Ok(format!("ws://127.0.0.1:{}{}", port, ws_path)));
+        assert_eq!(
+            resolve_cdp_from_active_port_within(port, ws_path, Duration::from_secs(2)).await,
+            Ok(format!("ws://127.0.0.1:{port}{ws_path}"))
+        );
         server.await.unwrap();
     }
 

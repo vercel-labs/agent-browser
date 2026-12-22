@@ -5093,11 +5093,11 @@ fn parse_string_array(value: &Value, key: &str) -> Result<Vec<String>, ProtocolE
 }
 
 fn optional_positive_u64(arguments: &Value, key: &str) -> Result<Option<u64>, ProtocolError> {
-    match arguments.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v.as_u64().filter(|ms| *ms > 0).map(Some).ok_or_else(|| {
+    match optional_value(arguments, key)? {
+        Some(v) => v.as_u64().filter(|&ms| ms > 0).map(Some).ok_or_else(|| {
             ProtocolError::invalid_params(format!("{key} must be a positive integer"))
         }),
+        None => Ok(None),
     }
 }
 
