@@ -5103,7 +5103,6 @@ pub(crate) fn dialog_block_error(action: &str, cmd: &Value, state: &DaemonState)
         || matches!(
             action,
             "dialog"
-                | "screenshot"
                 | "url"
                 | "title"
                 | "tab_list"
@@ -43790,6 +43789,28 @@ mod firefox_routing_tests {
             .unwrap()
             .contains("confirm dialog is blocking the page"));
         assert_eq!(navigations(&calls), 1);
+    }
+
+    #[test]
+    fn screenshot_fails_fast_while_a_dialog_is_open() {
+        let _guard = clean_env();
+        let mut state = DaemonState::new();
+        state.pending_dialog = Some(PendingDialog {
+            dialog_type: "confirm".into(),
+            message: "Continue?".into(),
+            ..Default::default()
+        });
+        let cmd = json!({"id": "1", "action": "screenshot"});
+        let error = dialog_block_error("screenshot", &cmd, &state)
+            .expect("screenshot must not wait on Page.captureScreenshot behind a dialog");
+        assert!(
+            error.contains("confirm dialog is blocking the page")
+                && error.contains("retry `screenshot`"),
+            "{error}"
+        );
+        // The escape hatches stay open.
+        assert!(dialog_block_error("dialog", &cmd, &state).is_none());
+        assert!(dialog_block_error("tab_list", &cmd, &state).is_none());
     }
 
     #[tokio::test]
