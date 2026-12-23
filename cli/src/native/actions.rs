@@ -14971,13 +14971,67 @@ async fn handle_upload(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
 
     let files = upload_files(cmd);
 
-    let warning = check_upload_files(&files, upload_browser_is_remote(state))?;
-    mgr.upload_files(selector, &files, &state.ref_map, &state.iframe_sessions)
-        .await?;
-    if let Some(warning) = warning {
-        state.push_action_warning(&warning);
+    let remote = upload_browser_is_remote(state) || mgr.browser_os_differs().await;
+    if remote {
+        let selection = classify_upload_files(&files);
+        if selection.passthrough.is_empty() && !selection.inline.is_empty() {
+            mgr.upload_files_inline(
+                selector,
+                &selection.inline,
+                &state.ref_map,
+                &state.iframe_sessions,
+            )
+            .await?;
+        } else {
+            mgr.upload_files(selector, &files, &state.ref_map, &state.iframe_sessions)
+                .await?;
+            if !selection.warned.is_empty() {
+                state.push_action_warning(&format!(
+                    "Not found on this host: {}. A browser on another machine reads upload paths on its own host.",
+                    selection.warned.join(", ")
+                ));
+            }
+        }
+    } else {
+        let warning = check_upload_files(&files, false)?;
+        mgr.upload_files(selector, &files, &state.ref_map, &state.iframe_sessions)
+            .await?;
+        if let Some(warning) = warning {
+            state.push_action_warning(&warning);
+        }
     }
     Ok(json!({ "uploaded": files.len(), "selector": selector }))
+}
+
+pub(crate) struct UploadSelection {
+    pub inline: Vec<(String, Vec<u8>)>,
+    pub passthrough: Vec<String>,
+    pub warned: Vec<String>,
+}
+
+pub(crate) fn classify_upload_files(files: &[String]) -> UploadSelection {
+    let mut selection = UploadSelection {
+        inline: Vec::new(),
+        passthrough: Vec::new(),
+        warned: Vec::new(),
+    };
+    for file in files {
+        match std::fs::metadata(file) {
+            Ok(meta) if meta.is_file() => match std::fs::read(file) {
+                Ok(bytes) => selection.inline.push((file.clone(), bytes)),
+                Err(_) => {
+                    selection.passthrough.push(file.clone());
+                    selection.warned.push(file.clone());
+                }
+            },
+            Ok(_) => selection.passthrough.push(file.clone()),
+            Err(_) => {
+                selection.passthrough.push(file.clone());
+                selection.warned.push(file.clone());
+            }
+        }
+    }
+    selection
 }
 
 /// Whether the active browser reads upload paths on a host other than the daemon's.
@@ -36441,6 +36495,28 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             .unwrap()
             .unwrap();
         assert!(warning.contains(&ghost));
+    }
+
+    #[test]
+    fn test_classify_upload_files_splits_readable_from_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.txt");
+        std::fs::write(&real, "bytes").unwrap();
+        let real = real.to_string_lossy().into_owned();
+        let ghost = dir.path().join("ghost.txt").to_string_lossy().into_owned();
+        let folder = dir.path().to_string_lossy().into_owned();
+
+        let selection = classify_upload_files(&[real.clone(), ghost.clone(), folder.clone()]);
+        assert_eq!(selection.inline.len(), 1);
+        assert_eq!(selection.inline[0].0, real);
+        assert_eq!(selection.inline[0].1, b"bytes");
+        assert_eq!(selection.passthrough, vec![ghost.clone(), folder]);
+        assert_eq!(selection.warned, vec![ghost]);
+
+        let selection = classify_upload_files(&[real]);
+        assert_eq!(selection.inline.len(), 1);
+        assert!(selection.passthrough.is_empty());
+        assert!(selection.warned.is_empty());
     }
 
     #[test]

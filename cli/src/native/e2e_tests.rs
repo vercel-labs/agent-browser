@@ -19676,6 +19676,72 @@ async fn e2e_upload_with_css_selector() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_upload_inline_sets_files_and_fires_change() {
+    let mut state = DaemonState::new();
+
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": native_test_fixture_url("upload_probe") }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let tmp = std::env::temp_dir().join(format!("ab-upload-inline-{}.bin", std::process::id()));
+    let bytes = b"inline bytes".to_vec();
+    std::fs::write(&tmp, &bytes).unwrap();
+    let path = tmp.to_string_lossy().into_owned();
+    let name = std::path::Path::new(&path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap()
+        .to_string();
+
+    let browser = state.browser.as_ref().unwrap();
+    browser
+        .upload_files_inline(
+            "#fileInput",
+            &[(path.clone(), bytes.clone())],
+            &state.ref_map,
+            &state.iframe_sessions,
+        )
+        .await
+        .unwrap();
+
+    let size = browser
+        .evaluate("document.getElementById('fileInput').files[0].size", None)
+        .await
+        .unwrap();
+    assert_eq!(size.as_i64(), Some(bytes.len() as i64));
+
+    let attached_name = browser
+        .evaluate("document.getElementById('fileInput').files[0].name", None)
+        .await
+        .unwrap();
+    assert_eq!(attached_name.as_str(), Some(name.as_str()));
+
+    let result_text = browser
+        .evaluate("document.getElementById('result').textContent", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        result_text.as_str(),
+        Some(format!("uploaded:{name}").as_str())
+    );
+
+    let _ = std::fs::remove_file(&tmp);
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_upload_rejects_unmet_preconditions() {
     let mut state = DaemonState::new();
 
