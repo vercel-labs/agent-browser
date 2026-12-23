@@ -17,6 +17,7 @@ use super::cdp::obscura::{
     launch_obscura, stealth_from_env as obscura_stealth_from_env, ObscuraLaunchOptions,
     ObscuraProcess,
 };
+use super::cdp::profile_lock::ProfileLock;
 use super::cdp::types::*;
 use super::element::{resolve_element_object_id, RefMap};
 use super::tab_binding;
@@ -1076,7 +1077,6 @@ impl BrowserManager {
 
     pub async fn launch(options: LaunchOptions, engine: Option<&str>) -> Result<Self, String> {
         let engine = engine.unwrap_or("chrome");
-        let deadline = Instant::now() + CHROME_STARTUP_BUDGET;
 
         match engine {
             "chrome" => {
@@ -1109,6 +1109,12 @@ impl BrowserManager {
             }
         }
 
+        let profile_lock = match options.persistent_profile() {
+            Some(profile) => Some(ProfileLock::acquire(&profile, &options.session).await?),
+            None => None,
+        };
+        let deadline = Instant::now() + CHROME_STARTUP_BUDGET;
+
         let ignore_https_errors = options.ignore_https_errors;
         let user_agent = options.user_agent.clone();
         let color_scheme = options.color_scheme.clone();
@@ -1138,8 +1144,9 @@ impl BrowserManager {
                 (url, BrowserProcess::Obscura(ob))
             }
             _ => {
-                let mut launch =
-                    tokio::task::spawn_blocking(move || launch_chrome(&options, deadline));
+                let mut launch = tokio::task::spawn_blocking(move || {
+                    launch_chrome(&options, profile_lock, deadline)
+                });
                 let chrome = match tokio::time::timeout_at(deadline.into(), &mut launch).await {
                     Ok(Ok(Ok(chrome))) => chrome,
                     Ok(Ok(Err(error))) => return Err(error),
@@ -6585,7 +6592,7 @@ mod tests {
         let (url, server) = initialization_server("Network.enable", false, 2, false).await;
         let (dir, options) = initialization_process(&url);
         let process = tokio::task::spawn_blocking(move || {
-            launch_chrome(&options, Instant::now() + CHROME_STARTUP_BUDGET)
+            launch_chrome(&options, None, Instant::now() + CHROME_STARTUP_BUDGET)
         })
         .await
         .unwrap()

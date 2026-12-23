@@ -9,11 +9,12 @@ const PRECONDITION_CODES: [&str; 6] = [
     "unsupported_event_group",
 ];
 
-pub(crate) const ENGINE_CODES: [&str; 8] = [
+pub(crate) const ENGINE_CODES: [&str; 9] = [
     "engine_not_installed",
     "engine_unsupported_version",
     "driver_not_installed",
     "driver_failed_to_start",
+    "profile_busy",
     "remote_automation_disabled",
     "unknown_engine",
     "unknown_provider",
