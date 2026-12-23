@@ -468,9 +468,10 @@ const UPLOAD_INLINE_FUNCTION: &str = r#"function(entries) {
     transfer.items.add(new File([bytes], entry.name, { type: entry.type }));
   }
   this.files = transfer.files;
+  const attached = this.files.length;
   this.dispatchEvent(new Event('input', { bubbles: true }));
   this.dispatchEvent(new Event('change', { bubbles: true }));
-  return this.files.length;
+  return attached;
 }"#;
 
 pub(crate) fn os_of_user_agent(user_agent: &str) -> Option<&'static str> {

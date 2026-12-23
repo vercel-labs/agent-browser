@@ -19742,6 +19742,62 @@ async fn e2e_upload_inline_sets_files_and_fires_change() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_upload_inline_succeeds_when_handler_clears_the_input() {
+    let mut state = DaemonState::new();
+
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": native_test_fixture_url("upload_probe") }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let tmp = std::env::temp_dir().join(format!("ab-upload-clearing-{}.bin", std::process::id()));
+    let bytes = b"clearing bytes".to_vec();
+    std::fs::write(&tmp, &bytes).unwrap();
+    let path = tmp.to_string_lossy().into_owned();
+    let name = std::path::Path::new(&path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap()
+        .to_string();
+
+    let browser = state.browser.as_ref().unwrap();
+    browser
+        .evaluate(
+            "var f = document.getElementById('fileInput'); f.addEventListener('change', function() { window.got = f.files[0] ? f.files[0].name : ''; f.value = ''; });",
+            None,
+        )
+        .await
+        .unwrap();
+
+    browser
+        .upload_files_inline(
+            "#fileInput",
+            &[(path.clone(), bytes.clone())],
+            &state.ref_map,
+            &state.iframe_sessions,
+        )
+        .await
+        .unwrap();
+
+    let got = browser.evaluate("window.got", None).await.unwrap();
+    assert_eq!(got.as_str(), Some(name.as_str()));
+
+    let _ = std::fs::remove_file(&tmp);
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_upload_rejects_unmet_preconditions() {
     let mut state = DaemonState::new();
 
