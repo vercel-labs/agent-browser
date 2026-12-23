@@ -2021,6 +2021,9 @@ fn main() {
     if flags.observe && native::observe::is_observable_command(&cmd) {
         cmd["observe"] = json!(true);
     }
+    if let Some(ms) = flags.profile_wait {
+        cmd["profileWaitMs"] = json!(ms);
+    }
     if cmd.get("action").and_then(|v| v.as_str()) == Some("poppy_join") {
         cmd["cwd"] = json!(std::env::current_dir()
             .map(|dir| dir.to_string_lossy().into_owned())
@@ -2548,6 +2551,9 @@ fn run_batch(
         }
         if Some(i) == observe_at {
             parsed["observe"] = json!(true);
+        }
+        if let Some(ms) = flags.profile_wait {
+            parsed["profileWaitMs"] = json!(ms);
         }
 
         match send_command_with_respawn(parsed, &flags.session, daemon_opts) {

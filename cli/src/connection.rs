@@ -1648,8 +1648,12 @@ fn cold_start_budget(cmd: &Value, session: &str, op_ms: u64) -> Duration {
         1
     };
     let work_ms = op_ms.max(load_wait_ms.saturating_mul(navigations));
+    let profile_wait_ms = cmd
+        .get("profileWaitMs")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     crate::native::cdp::chrome::CHROME_STARTUP_BUDGET
-        + Duration::from_millis(work_ms)
+        + Duration::from_millis(work_ms.saturating_add(profile_wait_ms))
         + COLD_START_MARGIN
 }
 
@@ -1917,6 +1921,17 @@ mod tests {
         assert!(!is_read_only(&json!({"action": "evaluate"})));
         assert!(!is_read_only(&json!({"action": "some_future_action"})));
         assert!(!is_read_only(&json!({})));
+    }
+
+    #[test]
+    fn a_profile_wait_extends_the_launch_budget() {
+        let plain = json!({"action": "navigate", "url": "about:blank"});
+        let mut waiting = plain.clone();
+        waiting["profileWaitMs"] = json!(60_000);
+        assert_eq!(
+            read_timeout_for(&waiting, "timeout-budget"),
+            read_timeout_for(&plain, "timeout-budget") + Duration::from_secs(60)
+        );
     }
 
     #[test]

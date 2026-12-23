@@ -521,6 +521,8 @@ pub struct LaunchOptions {
     pub profile: Option<String>,
     /// The session launching the browser, named to others that want its profile.
     pub session: String,
+    /// Until when the launch may wait for a busy profile.
+    pub(crate) profile_wait_until: Option<std::time::Instant>,
     pub args: Vec<String>,
     pub allow_file_access: bool,
     pub extensions: Option<Vec<String>>,
@@ -598,6 +600,7 @@ impl Default for LaunchOptions {
             proxy_password: None,
             profile: None,
             session: String::new(),
+            profile_wait_until: None,
             args: Vec::new(),
             allow_file_access: false,
             extensions: None,

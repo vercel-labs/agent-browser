@@ -650,6 +650,7 @@ agent-browser --engine <name> ...     # chrome (default), lightpanda, obscura, f
 agent-browser --auto-connect ...      # Connect to an already-running Chrome
 agent-browser --no-auto-connect ...   # Return an --auto-connect session to a local launch
 agent-browser --profile <name|path>   # Use a Chrome profile (login state survives)
+agent-browser --profile-wait <ms>     # Wait up to this long for a busy profile directory
 agent-browser --state <path> ...      # Load saved auth state from JSON
 agent-browser --restore [name] ...    # Auto-save and restore session state; defaults to --session
 agent-browser --restore-save <policy> # auto (default), always, or never

@@ -6048,6 +6048,7 @@ Authentication:
                              or a directory path for a persistent custom profile.
                              One session at a time can use a directory; another one
                              fails with the code profile_busy
+  --profile-wait <ms>        Wait up to this long for another session to release the profile
                              (or AGENT_BROWSER_PROFILE env)
   --restore [name]           Auto-save/restore cookies and localStorage.
                              Without a name, uses --session as the restore key

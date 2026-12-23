@@ -1110,7 +1110,10 @@ impl BrowserManager {
         }
 
         let profile_lock = match options.persistent_profile() {
-            Some(profile) => Some(ProfileLock::acquire(&profile, &options.session).await?),
+            Some(profile) => Some(
+                ProfileLock::acquire(&profile, &options.session, options.profile_wait_until)
+                    .await?,
+            ),
             None => None,
         };
         let deadline = Instant::now() + CHROME_STARTUP_BUDGET;

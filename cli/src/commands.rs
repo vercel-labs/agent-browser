@@ -5329,6 +5329,7 @@ mod tests {
             quiet: false,
             input_mode: "instant".to_string(),
             observe: false,
+            profile_wait: None,
         }
     }
 

@@ -101,7 +101,7 @@ export AGENT_BROWSER_PROFILE=~/.myapp-profile
 agent-browser open https://app.example.com/dashboard
 ```
 
-One session at a time can use a profile directory. While a session has it open, a launch from another session fails right away with the JSON `code` `profile_busy`, and the error names the session and daemon process that hold it. Close that session or use a different directory. On Linux and macOS, a Chrome you started yourself on the directory is refused the same way. The lock is released when the browser closes or its daemon dies, so a crash never leaves the profile locked. It is advisory and may not work between machines that share the directory over a network. `--cdp`, `--auto-connect`, and profile names such as `Default` do not take the lock.
+One session at a time can use a profile directory. While a session has it open, a launch from another session fails right away with the JSON `code` `profile_busy`, and the error names the session and daemon process that hold it. Close that session, use a different directory, or pass `--profile-wait <ms>` to wait up to that long for the directory to be released. The wait applies only to the command that carries the flag. On Linux and macOS, a Chrome you started yourself on the directory is refused the same way. The lock is released when the browser closes or its daemon dies, so a crash never leaves the profile locked. It is advisory and may not work between machines that share the directory over a network. `--cdp`, `--auto-connect`, and profile names such as `Default` do not take the lock.
 
 ## Session Persistence
 

@@ -48,8 +48,13 @@ pub struct ProfileLock {
 }
 
 impl ProfileLock {
-    /// Takes the profile for `session`, or fails with `profile_busy`.
-    pub(crate) async fn acquire(profile: &Path, session: &str) -> Result<Self, String> {
+    /// Takes the profile for `session`, or fails with `profile_busy` once
+    /// `wait_until` has passed.
+    pub(crate) async fn acquire(
+        profile: &Path,
+        session: &str,
+        wait_until: Option<Instant>,
+    ) -> Result<Self, String> {
         let dir = prepare_dir(profile)?;
         let orphan_deadline = Instant::now() + ORPHAN_EXIT_TIMEOUT;
         loop {
@@ -61,23 +66,32 @@ impl ProfileLock {
                 ProfileState::Orphaned(_) if Instant::now() < orphan_deadline => {
                     tokio::time::sleep(POLL).await;
                 }
+                _ if may_wait(wait_until) => tokio::time::sleep(POLL).await,
                 state => return Err(busy_error(&dir, &state)),
             }
         }
     }
 
-    /// Fails with `profile_busy` when someone other than this daemon controls
-    /// the profile, so a relaunch is refused before it closes its browser.
-    pub(crate) async fn ensure_available(profile: &Path, session: &str) -> Result<(), String> {
+    /// Fails with `profile_busy` when someone other than this daemon still
+    /// controls the profile at `wait_until`, so a relaunch is refused before it
+    /// closes its browser.
+    pub(crate) async fn ensure_available(
+        profile: &Path,
+        session: &str,
+        wait_until: Option<Instant>,
+    ) -> Result<(), String> {
         let dir = prepare_dir(profile)?;
-        match inspect(&dir, session).await? {
-            ProfileState::Free(_) | ProfileState::Orphaned(_) => Ok(()),
-            ProfileState::HeldBySession(Some(holder))
-                if holder.session == session && holder.daemon_pid == std::process::id() =>
-            {
-                Ok(())
+        loop {
+            match inspect(&dir, session).await? {
+                ProfileState::Free(_) | ProfileState::Orphaned(_) => return Ok(()),
+                ProfileState::HeldBySession(Some(holder))
+                    if holder.session == session && holder.daemon_pid == std::process::id() =>
+                {
+                    return Ok(())
+                }
+                _ if may_wait(wait_until) => tokio::time::sleep(POLL).await,
+                state => return Err(busy_error(&dir, &state)),
             }
-            state => Err(busy_error(&dir, &state)),
         }
     }
 
@@ -96,6 +110,10 @@ impl ProfileLock {
             .and_then(|()| self.file.write_all(&record))
             .map_err(|e| format!("Failed to write the profile lock: {e}"))
     }
+}
+
+fn may_wait(until: Option<Instant>) -> bool {
+    until.is_some_and(|until| Instant::now() < until)
 }
 
 /// Creates the profile directory the way Chrome does (owner-only) and resolves
@@ -239,7 +257,7 @@ fn busy_error(dir: &Path, state: &ProfileState) -> String {
         ),
     };
     format!(
-        "profile_busy: Profile {} is in use by {owner}. {release}, or use a different --profile.",
+        "profile_busy: Profile {} is in use by {owner}. {release}, wait for it with --profile-wait <ms>, or use a different --profile.",
         dir.display()
     )
 }
@@ -252,26 +270,36 @@ mod tests {
     async fn one_session_owns_a_profile_until_it_lets_go() {
         let root = tempfile::tempdir().unwrap();
         let profile = root.path().join("profile");
-        let owner = ProfileLock::acquire(&profile, "owner").await.unwrap();
+        let owner = ProfileLock::acquire(&profile, "owner", None).await.unwrap();
 
-        let error = ProfileLock::acquire(&profile, "other").await.unwrap_err();
+        let error = ProfileLock::acquire(&profile, "other", None)
+            .await
+            .unwrap_err();
         assert!(error.starts_with("profile_busy: "), "{error}");
         assert!(error.contains("session 'owner'"), "{error}");
         #[cfg(unix)]
         {
             let link = root.path().join("link");
             std::os::unix::fs::symlink(&profile, &link).unwrap();
-            assert!(ProfileLock::acquire(&link, "other").await.is_err());
+            assert!(ProfileLock::acquire(&link, "other", None).await.is_err());
         }
-        assert!(ProfileLock::ensure_available(&profile, "other")
+        assert!(ProfileLock::ensure_available(&profile, "other", None)
             .await
             .is_err());
-        ProfileLock::ensure_available(&profile, "owner")
+        ProfileLock::ensure_available(&profile, "owner", None)
             .await
             .unwrap();
 
-        drop(owner);
-        ProfileLock::acquire(&profile, "other").await.unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        let (waited, ()) = tokio::join!(
+            ProfileLock::acquire(&profile, "other", Some(until)),
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                drop(owner);
+            }
+        );
+        waited.unwrap();
+        assert!(Instant::now() < until);
     }
 
     /// Only the Chrome a dead daemon recorded is waited for. One agent-browser
@@ -288,7 +316,7 @@ mod tests {
         symlink("host-77", profile.join("SingletonLock")).unwrap();
         symlink(&socket, profile.join("SingletonSocket")).unwrap();
 
-        let error = ProfileLock::acquire(profile, "a").await.unwrap_err();
+        let error = ProfileLock::acquire(profile, "a", None).await.unwrap_err();
         assert!(error.starts_with("profile_busy: "), "{error}");
         assert!(error.contains("Chrome (pid 77)"), "{error}");
         chrome.set_nonblocking(true).unwrap();
@@ -303,7 +331,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
             drop(chrome);
         });
-        ProfileLock::acquire(profile, "a").await.unwrap();
+        ProfileLock::acquire(profile, "a", None).await.unwrap();
         exit.await.unwrap();
     }
 }
