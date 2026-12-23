@@ -5102,13 +5102,7 @@ pub(crate) fn dialog_block_error(action: &str, cmd: &Value, state: &DaemonState)
     let safe_during_dialog = (skip_launch_action(action) && !read_touches_active_tab)
         || matches!(
             action,
-            "dialog"
-                | "url"
-                | "title"
-                | "tab_list"
-                | "tab_new"
-                | "tab_switch"
-                | "tab_close"
+            "dialog" | "url" | "title" | "tab_list" | "tab_new" | "tab_switch" | "tab_close"
         );
     (!safe_during_dialog).then(|| {
         format!(
