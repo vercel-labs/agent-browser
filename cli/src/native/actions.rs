@@ -4817,6 +4817,26 @@ fn navigates_before_running(action: &str, cmd: &Value) -> bool {
     }
 }
 
+/// Check only navigation targets. A URL pattern such as `wait --url` runs no script.
+fn navigates_to_javascript(action: &str, cmd: &Value) -> bool {
+    let is_script = |field: &str| {
+        cmd.get(field).and_then(Value::as_str).is_some_and(|url| {
+            // Let the URL parser normalize case, leading controls, tabs and newlines.
+            // Parse just the scheme so the script body can't affect the check.
+            let Some(colon) = url.find(':') else {
+                return false;
+            };
+            url::Url::parse(&url[..=colon]).is_ok_and(|parsed| parsed.scheme() == "javascript")
+        })
+    };
+    match action {
+        "navigate" | "tab_new" | "pushstate" | "a11y" | "vitals" | "recording_start"
+        | "recording_restart" => is_script("url"),
+        "diff_url" => is_script("url1") || is_script("url2"),
+        _ => false,
+    }
+}
+
 /// Whether a plain `wait` waits on page script. `wait` probes text, a selector,
 /// a URL pattern, then a function, so only a `function` those earlier probes
 /// do not shadow reaches the page, and an empty string still runs as the probe.
@@ -4839,9 +4859,9 @@ fn keyboard_types_text(cmd: &Value) -> bool {
 }
 
 /// Every action a command performs, so policy and confirmation gates check each one. A command
-/// that navigates first is also checked as `navigate`, a `wait` that runs page script as
-/// `evaluate`, a `keyboard` command as `keyboard_type` or `keyboard_key`, and a `find` command as
-/// the standalone action it runs on the match.
+/// that navigates first is also checked as `navigate`, and a `javascript:` navigation or a
+/// script wait as `evaluate`. A `keyboard` command is checked as `keyboard_type` or
+/// `keyboard_key`, and a `find` command as the standalone action it runs on the match.
 fn policy_actions_for_command(
     cmd: &Value,
     action: &str,
@@ -4895,6 +4915,9 @@ fn policy_actions_for_command(
             .is_some_and(|url| !url.is_empty())
     {
         actions.push("navigate".to_string());
+    }
+    if navigates_to_javascript(action, cmd) {
+        actions.push("evaluate".to_string());
     }
     if FIND_SUBACTION_COMMANDS.contains(&action) {
         let subaction = cmd
@@ -31814,6 +31837,120 @@ pub(crate) mod tests {
                 .contains("does not accept a semantic locator"),
             "{bad}"
         );
+    }
+
+    #[tokio::test]
+    async fn javascript_navigation_respects_evaluate_policy() {
+        let (_env, mut state) = isolated_state();
+        let (client, calls) = mock_cdp(|request| match request["method"].as_str() {
+            Some("Page.navigate") => Ok(json!({ "frameId": "page" })),
+            _ => Ok(json!({})),
+        })
+        .await;
+        let mut browser = BrowserManager::for_test(client, "ws://test".into());
+        browser.add_page(tab_page(1, "page"));
+        state.browser = Some(browser);
+        let dir = tempfile::tempdir().unwrap();
+        let nav = |url: &str| json!({ "id": "nav", "action": "navigate", "url": url });
+
+        state.policy = Some(policy_file(&dir, r#"{"deny":["evaluate"]}"#));
+        for url in [
+            "javascript:alert(1)",
+            "JAVASCRIPT:void(0)",
+            "  javascript:1+1",
+            "\0\u{1f}  JaVa\tScRi\nPt\r:1",
+        ] {
+            let resp = execute_command(&nav(url), &mut state).await;
+            assert_eq!(resp["success"], false, "{url:?}: {resp}");
+            assert!(
+                resp["error"].as_str().unwrap().contains("'evaluate'"),
+                "{resp}"
+            );
+        }
+        let https = "https://example.com";
+        let resp = execute_command(&nav(https), &mut state).await;
+        assert_eq!(resp["success"], true, "{resp}");
+
+        let script = "javascript:void(0)";
+        state.policy = Some(policy_file(&dir, r#"{"allow":["navigate","evaluate"]}"#));
+        let resp = execute_command(&nav(script), &mut state).await;
+        assert_eq!(resp["success"], true, "{resp}");
+        let calls = calls.lock().unwrap();
+        let urls: Vec<_> = calls
+            .iter()
+            .filter(|c| c["method"] == "Page.navigate")
+            .map(|c| c["params"]["url"].as_str().unwrap())
+            .collect();
+        assert_eq!(urls, [https, script]);
+    }
+
+    #[tokio::test]
+    async fn javascript_navigation_requires_evaluate_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = running_cdp_state().await;
+        let cmd = json!({ "id": "nav", "action": "navigate", "url": "  JaVaScRiPt:1" });
+        for (policy, confirm) in [
+            (Some(policy_file(&dir, r#"{"confirm":["evaluate"]}"#)), None),
+            (None, ConfirmActions::parse("eval")),
+        ] {
+            state.policy = policy;
+            state.confirm_actions = confirm;
+            let resp = execute_command(&cmd, &mut state).await;
+            assert_eq!(resp["data"]["confirmation_required"], true, "{resp}");
+            assert_eq!(resp["data"]["action"], "evaluate");
+            assert_eq!(
+                state.pending_confirmation.take().unwrap().cmd["url"],
+                cmd["url"]
+            );
+        }
+    }
+
+    #[test]
+    fn javascript_navigation_checks_only_target_schemes() {
+        let actions = |cmd: Value| {
+            let action = cmd["action"].as_str().unwrap();
+            policy_actions_for_command(&cmd, action, false, None, None, &Running::defaults(), None)
+        };
+        for url in [
+            "http://example.com/javascript:1",
+            "https://example.com/?next=javascript:1",
+            "about:blank",
+            "file:///tmp/page.html",
+            "data:text/plain,javascript:1",
+        ] {
+            assert_eq!(
+                actions(json!({"action": "navigate", "url": url})),
+                ["navigate"]
+            );
+        }
+        assert_eq!(
+            actions(json!({"action": "wait", "url": "javascript:1"})),
+            ["wait"]
+        );
+        for action in ["navigate", "pushstate"] {
+            assert_eq!(
+                actions(json!({"action": action, "url": "javascript://[invalid"})),
+                [action, "evaluate"]
+            );
+        }
+        for action in [
+            "tab_new",
+            "a11y",
+            "vitals",
+            "recording_start",
+            "recording_restart",
+        ] {
+            assert_eq!(
+                actions(json!({"action": action, "url": "javascript:1"})),
+                [action, "navigate", "evaluate"]
+            );
+        }
+        for field in ["url1", "url2"] {
+            let mut cmd =
+                json!({"action": "diff_url", "url1": "about:blank", "url2": "about:blank"});
+            cmd[field] = json!("javascript:1");
+            assert_eq!(actions(cmd), ["diff_url", "navigate", "evaluate"]);
+        }
     }
 
     #[test]
