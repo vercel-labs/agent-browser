@@ -177,12 +177,18 @@ async fn live_holder(path: &Path) -> Option<Holder> {
 }
 
 /// The pid of a Chrome running on the profile. Chrome leaves `SingletonLock`
-/// behind when it is killed and pids are reused, so its socket must answer too.
+/// behind when it is killed and pids are reused, so its socket must be live too.
+/// A datagram connect to that stream socket fails with `EPROTOTYPE` only while a
+/// process has it open, and never waits for or fills the queue Chrome accepts from.
 #[cfg(unix)]
 fn running_chrome(dir: &Path) -> Option<u32> {
     let owner = std::fs::read_link(dir.join("SingletonLock")).ok()?;
     let socket = std::fs::read_link(dir.join("SingletonSocket")).ok()?;
-    std::os::unix::net::UnixStream::connect(dir.join(socket)).ok()?;
+    let probe = std::os::unix::net::UnixDatagram::unbound().ok()?;
+    let error = probe.connect(dir.join(socket)).err()?;
+    if error.raw_os_error() != Some(libc::EPROTOTYPE) {
+        return None;
+    }
     owner.to_str()?.rsplit_once('-')?.1.parse().ok()
 }
 
@@ -313,6 +319,8 @@ mod tests {
         let error = ProfileLock::acquire(profile, "a", None).await.unwrap_err();
         assert!(error.starts_with("profile_busy: "), "{error}");
         assert!(error.contains("Chrome (pid 77)"), "{error}");
+        chrome.set_nonblocking(true).unwrap();
+        assert!(chrome.accept().is_err(), "the check queued a connection");
 
         std::fs::write(
             profile.join(LOCK_FILE),
