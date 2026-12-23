@@ -1,3 +1,4 @@
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -456,6 +457,61 @@ fn ensure_file_input(selector: &str, describe: &Value) -> Result<(), String> {
                 .and_then(|v| v.as_str())
         });
     ensure_file_input_shape(selector, name, input_type)
+}
+
+const UPLOAD_INLINE_FUNCTION: &str = r#"function(entries) {
+  const transfer = new DataTransfer();
+  for (const entry of entries) {
+    const binary = atob(entry.data);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    transfer.items.add(new File([bytes], entry.name, { type: entry.type }));
+  }
+  this.files = transfer.files;
+  this.dispatchEvent(new Event('input', { bubbles: true }));
+  this.dispatchEvent(new Event('change', { bubbles: true }));
+  return this.files.length;
+}"#;
+
+pub(crate) fn os_of_user_agent(user_agent: &str) -> Option<&'static str> {
+    if user_agent.contains("Windows") {
+        Some("windows")
+    } else if user_agent.contains("Mac") {
+        Some("macos")
+    } else if user_agent.contains("Linux") {
+        Some("linux")
+    } else {
+        None
+    }
+}
+
+pub(crate) fn mime_for_upload_path(path: &str) -> &'static str {
+    match std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("avif") => "image/avif",
+        Some("bmp") => "image/bmp",
+        Some("svg") => "image/svg+xml",
+        Some("ico") => "image/x-icon",
+        Some("pdf") => "application/pdf",
+        Some("txt") => "text/plain",
+        Some("csv") => "text/csv",
+        Some("json") => "application/json",
+        Some("html") => "text/html",
+        Some("mp4") => "video/mp4",
+        Some("mov") => "video/quicktime",
+        Some("webm") => "video/webm",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        _ => "",
+    }
 }
 
 /// Converts common error messages into AI-friendly, actionable descriptions.
@@ -3620,6 +3676,100 @@ impl BrowserManager {
         Ok(())
     }
 
+    pub async fn browser_os_differs(&self) -> bool {
+        let version = match self
+            .client
+            .send_command("Browser.getVersion", None, None)
+            .await
+        {
+            Ok(version) => version,
+            Err(_) => return false,
+        };
+        let user_agent = version
+            .get("userAgent")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        match os_of_user_agent(user_agent) {
+            Some(os) => os != std::env::consts::OS,
+            None => false,
+        }
+    }
+
+    pub async fn upload_files_inline(
+        &self,
+        selector: &str,
+        files: &[(String, Vec<u8>)],
+        ref_map: &RefMap,
+        iframe_sessions: &HashMap<String, String>,
+    ) -> Result<(), String> {
+        let session_id = self.active_session_id()?;
+
+        let (object_id, effective_session_id) =
+            resolve_element_object_id(&self.client, session_id, ref_map, selector, iframe_sessions)
+                .await?;
+
+        let describe: Value = self
+            .client
+            .send_command(
+                "DOM.describeNode",
+                Some(json!({ "objectId": object_id })),
+                Some(&effective_session_id),
+            )
+            .await?;
+
+        ensure_file_input(selector, &describe)?;
+
+        let entries: Vec<Value> = files
+            .iter()
+            .map(|(path, bytes)| {
+                json!({
+                    "name": std::path::Path::new(path)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or(""),
+                    "type": mime_for_upload_path(path),
+                    "data": STANDARD.encode(bytes),
+                })
+            })
+            .collect();
+
+        let result: Value = self
+            .client
+            .send_command(
+                "Runtime.callFunctionOn",
+                Some(json!({
+                    "objectId": object_id,
+                    "functionDeclaration": UPLOAD_INLINE_FUNCTION,
+                    "arguments": [{ "value": entries }],
+                    "returnByValue": true,
+                })),
+                Some(&effective_session_id),
+            )
+            .await?;
+
+        if let Some(details) = result.get("exceptionDetails") {
+            let message = details
+                .get("exception")
+                .and_then(|exception| exception.get("description"))
+                .and_then(Value::as_str)
+                .unwrap_or("the page threw while attaching files");
+            return Err(format!("the page threw while attaching files: {message}"));
+        }
+
+        match result
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .and_then(Value::as_i64)
+        {
+            Some(count) if count == files.len() as i64 => Ok(()),
+            Some(count) => Err(format!(
+                "the page reports {count} attached files, expected {}",
+                files.len()
+            )),
+            None => Err("the page reports no attached files after inline upload".to_string()),
+        }
+    }
+
     pub async fn add_script_to_evaluate(&self, source: &str) -> Result<String, String> {
         let session_id = self.active_session_id()?;
         let result = self
@@ -4594,6 +4744,38 @@ pub(crate) fn parse_default_execution_context(params: &Value) -> Option<(String,
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn os_of_user_agent_maps_the_three_desktops() {
+        assert_eq!(
+            os_of_user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"),
+            Some("windows")
+        );
+        assert_eq!(
+            os_of_user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"),
+            Some("macos")
+        );
+        assert_eq!(
+            os_of_user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"),
+            Some("linux")
+        );
+        assert_eq!(os_of_user_agent(""), None);
+        assert_eq!(
+            os_of_user_agent("Mozilla/5.0 (CrOS) Chrome/140.0.0.0"),
+            None
+        );
+    }
+
+    #[test]
+    fn mime_for_upload_path_covers_common_extensions() {
+        assert_eq!(mime_for_upload_path("/tmp/a.PNG"), "image/png");
+        assert_eq!(mime_for_upload_path("/tmp/a.jpg"), "image/jpeg");
+        assert_eq!(mime_for_upload_path("/tmp/a.jpeg"), "image/jpeg");
+        assert_eq!(mime_for_upload_path("/tmp/a.pdf"), "application/pdf");
+        assert_eq!(mime_for_upload_path("/tmp/a.webm"), "video/webm");
+        assert_eq!(mime_for_upload_path("/tmp/a"), "");
+        assert_eq!(mime_for_upload_path("/tmp/a.unknownext"), "");
+    }
+
     /// A blocking kill that panics must still hand the process handle back, so a
     /// quarantine keeps a way to retry.
     #[cfg(unix)]
