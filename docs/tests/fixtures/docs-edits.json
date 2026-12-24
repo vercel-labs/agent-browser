@@ -771,6 +771,28 @@
         "from": "Close command: Shuts down simulator and Appium server",
         "to": "Close command: Deletes the WebDriver session and stops Appium only when agent-browser started it; it does not shut down the simulator"
       }
+    ],
+    "/next": [
+      {
+        "from": "import { runAgentBrowserCommand, withAgentBrowserSandbox } from \"@agent-browser/sandbox/vercel\";\n\nexport async function screenshotUrl(url: string) {\n  return withAgentBrowserSandbox(async (sandbox) => {\n    await runAgentBrowserCommand(sandbox, [\"open\", url]);",
+        "to": "import { runAgentBrowserCommand, withAgentBrowserSandbox } from \"@agent-browser/sandbox/vercel\";\nimport { requireUser } from \"@/lib/auth\";\n\nasync function checkRequest(url: string) {\n  await requireUser();\n  const target = new URL(url);\n  if (target.protocol !== \"http:\" && target.protocol !== \"https:\") {\n    throw new Error(\"Only http and https URLs are allowed.\");\n  }\n  return target.href;\n}\n\nexport async function screenshotUrl(url: string) {\n  const target = await checkRequest(url);\n  return withAgentBrowserSandbox(async (sandbox) => {\n    await runAgentBrowserCommand(sandbox, [\"open\", target]);"
+      },
+      {
+        "from": "export async function snapshotUrl(url: string) {\n  return withAgentBrowserSandbox(async (sandbox) => {",
+        "to": "export async function snapshotUrl(url: string) {\n  const target = await checkRequest(url);\n  return withAgentBrowserSandbox(async (sandbox) => {"
+      },
+      {
+        "from": "await runAgentBrowserCommand(sandbox, [\"open\", url]);",
+        "to": "await runAgentBrowserCommand(sandbox, [\"open\", target]);"
+      },
+      {
+        "from": "For recurring tasks like daily monitoring, use Vercel Cron Jobs:",
+        "to": "For recurring tasks like daily monitoring, use Vercel Cron Jobs."
+      },
+      {
+        "from": "export async function GET() {\n  const result = await withAgentBrowserSandbox(async (sandbox) => {",
+        "to": "export async function GET(request: Request) {\n  const secret = process.env.CRON_SECRET;\n  if (!secret || request.headers.get(\"authorization\") !== `Bearer ${secret}`) {\n    return new Response(\"Unauthorized\", { status: 401 });\n  }\n\n  const result = await withAgentBrowserSandbox(async (sandbox) => {"
+      }
     ]
   },
   "resources": {
