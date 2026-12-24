@@ -400,7 +400,7 @@ fn attach_capabilities(cmd: &mut Value, flags: &Flags, endpoint: &str) -> Result
 fn absolute_path_arg(path: &str) -> String {
     // A dry parse classifies the command without looking up the home directory
     // or the working directory; the run resolves the path when it reaches it.
-    if !parse_reads_input() {
+    if !PARSE_EFFECTS.with(Cell::get) {
         return path.to_string();
     }
     let expanded = match path.strip_prefix('~') {
@@ -477,15 +477,20 @@ thread_local! {
     /// The batch observation planner parses items it may never run, so it turns
     /// them off; the run then parses each item for real when it reaches it.
     static PARSE_EFFECTS: Cell<bool> = const { Cell::new(true) };
+    static PARSE_SKIPPED_HOST_INPUT: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether the current parse may read stdin and files and print notices.
 fn parse_reads_input() -> bool {
-    PARSE_EFFECTS.with(Cell::get)
+    let enabled = PARSE_EFFECTS.with(Cell::get);
+    if !enabled {
+        PARSE_SKIPPED_HOST_INPUT.with(|skipped| skipped.set(true));
+    }
+    enabled
 }
 
 fn parse_notice(message: std::fmt::Arguments<'_>) {
-    if parse_reads_input() {
+    if PARSE_EFFECTS.with(Cell::get) {
         eprintln!("{message}");
     }
 }
@@ -495,10 +500,18 @@ fn parse_notice(message: std::fmt::Arguments<'_>) {
 /// import file, or reporting on a command the run has not reached yet. Syntax,
 /// arguments, and command resolution still run exactly as they do live.
 pub(crate) fn dry_parse<T>(f: impl FnOnce() -> T) -> T {
-    let previous = PARSE_EFFECTS.with(|enabled| enabled.replace(false));
+    dry_parse_checked(f).0
+}
+
+/// Runs `f` with stdin, file reads, and notices turned off and also reports
+/// whether the parsed command would have read stdin or a host file.
+pub(crate) fn dry_parse_checked<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    let prev_effects = PARSE_EFFECTS.with(|enabled| enabled.replace(false));
+    let prev_skipped = PARSE_SKIPPED_HOST_INPUT.with(|skipped| skipped.replace(false));
     let result = f();
-    PARSE_EFFECTS.with(|enabled| enabled.set(previous));
-    result
+    let skipped = PARSE_SKIPPED_HOST_INPUT.with(|flag| flag.replace(prev_skipped));
+    PARSE_EFFECTS.with(|enabled| enabled.set(prev_effects));
+    (result, skipped)
 }
 
 fn parse_command_with_batch_scope(

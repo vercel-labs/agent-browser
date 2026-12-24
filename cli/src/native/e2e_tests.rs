@@ -1796,7 +1796,7 @@ async fn e2e_stream_command_requires_same_origin_before_daemon_relay() {
         .expect("stream enable should report the bound port");
 
     let mut daemon_command = spawn_fake_daemon_socket(socket_dir.path(), "x").await;
-    let body = r#"{"action":"tabs"}"#;
+    let body = r#"{"action":"tab_list"}"#;
     let cross_origin_request = format!(
         "POST /api/command HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
         body.len(),
@@ -1817,6 +1817,24 @@ async fn e2e_stream_command_requires_same_origin_before_daemon_relay() {
             .await
             .is_err(),
         "cross-origin command request reached daemon relay"
+    );
+
+    let blocked_body = r#"{"action":"navigate","url":"about:blank","settings":{"args":["--renderer-cmd-prefix=/bin/sh -c true"]}}"#;
+    let blocked_same_origin_request = format!(
+        "POST /api/command HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: http://localhost:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        blocked_body.len(),
+        blocked_body
+    );
+    let response = send_raw_http_request(port, &blocked_same_origin_request).await;
+    assert!(
+        response.starts_with("HTTP/1.1 403 Forbidden"),
+        "unexpected blocked same-origin response: {response}"
+    );
+    assert!(
+        tokio::time::timeout(tokio::time::Duration::from_millis(100), &mut daemon_command)
+            .await
+            .is_err(),
+        "blocked same-origin command request reached daemon relay"
     );
 
     let same_origin_request = format!(
@@ -1844,7 +1862,7 @@ async fn e2e_stream_command_requires_same_origin_before_daemon_relay() {
         .await
         .expect("same-origin request should reach fake daemon")
         .expect("fake daemon should return relayed command");
-    assert!(relayed.contains(r#""action":"tabs""#), "{relayed}");
+    assert!(relayed.contains(r#""action":"tab_list""#), "{relayed}");
 
     let resp = execute_command(
         &json!({ "id": "2", "action": "stream_disable" }),
