@@ -7713,6 +7713,19 @@ async fn launch_browser_from_settings(
         &connection,
         attach_record::LocalLaunch::Fallback,
     )?;
+    let attach = match &connection {
+        Connection::Cdp(_) => Some("--cdp"),
+        Connection::AutoConnect => Some("--auto-connect"),
+        Connection::Local | Connection::Provider(_) => None,
+    };
+    if let Err(error) = ensure_attached_browser_keeps_its_state(
+        attach,
+        state.session_name.as_deref(),
+        options.storage_state.as_deref(),
+    ) {
+        close_prepared(prepared).await;
+        return Err(error);
+    }
     if has_active_browser_session(state) {
         close_before_implicit_relaunch(state).await?;
     }
@@ -9177,7 +9190,7 @@ async fn prepare_transition(
             contained,
             cdp_url: cdp,
             cdp_port: None,
-            auto_connect: false,
+            auto_connect: matches!(&connection, Connection::AutoConnect),
             profile: options.profile.as_deref(),
             provider_name: None,
             args: &options.args,
@@ -9185,22 +9198,29 @@ async fn prepare_transition(
             storage_state: options.storage_state.as_deref(),
         })?;
     }
-    // A CDP attach that carries a restore key or a state file is refused once
-    // the endpoint's protocol is known, so the mode checks above keep the first
-    // word on what an attach cannot do (#2988).
-    if !bidi && matches!(&connection, Connection::Cdp(_)) {
-        let restore = cmd
-            .get("restoreKey")
-            .and_then(Value::as_str)
-            .filter(|key| !key.is_empty())
-            .map(String::from)
-            .or_else(|| plan.next.restore().key)
-            .or_else(|| state.session_name.clone());
-        ensure_attached_browser_keeps_its_state(
-            Some("--cdp"),
-            restore.as_deref(),
-            options.storage_state.as_deref(),
-        )?;
+    // An attach that carries a restore key or a state file is refused once any
+    // endpoint's protocol is known, before an active browser is closed for
+    // relaunch (#2988).
+    if !bidi {
+        let attach = match &connection {
+            Connection::Cdp(_) => Some("--cdp"),
+            Connection::AutoConnect => Some("--auto-connect"),
+            Connection::Local | Connection::Provider(_) => None,
+        };
+        if attach.is_some() {
+            let restore = cmd
+                .get("restoreKey")
+                .and_then(Value::as_str)
+                .filter(|key| !key.is_empty())
+                .map(String::from)
+                .or_else(|| plan.next.restore().key)
+                .or_else(|| state.session_name.clone());
+            let requested_state = patch
+                .value(Key::StorageState)
+                .and_then(Value::as_str)
+                .or(options.storage_state.as_deref());
+            ensure_attached_browser_keeps_its_state(attach, restore.as_deref(), requested_state)?;
+        }
     }
     Ok((prepared, engine))
 }
@@ -35933,6 +35953,46 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             "a refused attach must not drop the restore key"
         );
         server.abort();
+    }
+
+    /// #2988: `--auto-connect` with a session restore key or saved state is
+    /// preflighted in `prepare_transition`, before an active browser is closed
+    /// for relaunch.
+    #[tokio::test]
+    async fn test_auto_connect_preflight_refuses_saved_state_before_closing_browser() {
+        {
+            let (_env, mut state) = isolated_state();
+            state.session_name = Some("invite".to_string());
+            let cmd = json!({
+                "id": "1",
+                "action": "navigate",
+                "url": "about:blank",
+                "autoConnect": true
+            });
+            let patch = launch_envelope_patch(&cmd, None).unwrap();
+            let Err(error) = prepare_transition(&state, &patch, &cmd).await else {
+                panic!("expected --auto-connect with restore key to fail preflight");
+            };
+            assert!(error.contains("--auto-connect"), "got: {}", error);
+            assert!(error.contains("restore key"), "got: {}", error);
+        }
+
+        {
+            let (_env, state) = isolated_state();
+            let cmd = json!({
+                "id": "2",
+                "action": "navigate",
+                "url": "about:blank",
+                "autoConnect": true,
+                "storageState": "/tmp/agent-browser-state.json"
+            });
+            let patch = launch_envelope_patch(&cmd, None).unwrap();
+            let Err(error) = prepare_transition(&state, &patch, &cmd).await else {
+                panic!("expected --auto-connect with --state to fail preflight");
+            };
+            assert!(error.contains("--auto-connect"), "got: {}", error);
+            assert!(error.contains("--state"), "got: {}", error);
+        }
     }
 
     /// #2988: `--state` is refused on an attach too, instead of being dropped
