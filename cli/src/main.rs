@@ -32,6 +32,7 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{exit, Command};
+use std::time::Duration;
 
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::CloseHandle;
@@ -1949,6 +1950,20 @@ fn forward_security_globals(flags: &Flags) {
     }
 }
 
+/// The most a daemon exit waits for the runtime's worker and blocking-pool
+/// threads. `Runtime::drop` waits with no limit, so an exit-path await that
+/// never finishes, such as a Chrome child's `wait()` or a CDP websocket send,
+/// would keep the process alive after `run_daemon` has already removed the
+/// session's sidecar files, leaving a daemon that nothing can see or stop
+/// (issue #2994).
+const DAEMON_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Ends the daemon's runtime once `run_daemon` has returned, bounding the wait
+/// for threads that may never finish instead of leaving it to `Runtime::drop`.
+fn shutdown_daemon_runtime(rt: tokio::runtime::Runtime) {
+    rt.shutdown_timeout(DAEMON_SHUTDOWN_TIMEOUT);
+}
+
 fn main() {
     // Rust ignores SIGPIPE by default, causing println! to panic on broken pipes.
     // Reset to SIG_DFL so the OS terminates the process cleanly instead.
@@ -1981,6 +1996,10 @@ fn main() {
         tls::configure_process_from_env();
         let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
         rt.block_on(native::daemon::run_daemon(&session));
+        // The exit path has already removed this session's sidecars, so a
+        // stuck await on the way out must not keep the process alive in a
+        // state no CLI command can find or stop.
+        shutdown_daemon_runtime(rt);
         return;
     }
 
@@ -2994,6 +3013,31 @@ fn batch_parse_error_result(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn daemon_exit_does_not_wait_for_a_blocking_task_that_never_finishes() {
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
+            rt.block_on(async {
+                // Stands in for a Chrome child's `wait()` or a CDP websocket
+                // send that never completes on the daemon's exit path.
+                tokio::task::spawn_blocking(|| {
+                    std::thread::sleep(std::time::Duration::from_secs(600))
+                });
+            });
+            super::shutdown_daemon_runtime(rt);
+            let _ = finished_tx.send(());
+        });
+
+        // Without the bounded shutdown the runtime is dropped here instead,
+        // which waits for the blocking task forever and never signals.
+        let bound = super::DAEMON_SHUTDOWN_TIMEOUT + std::time::Duration::from_secs(10);
+        assert!(
+            finished_rx.recv_timeout(bound).is_ok(),
+            "the daemon exit waited for a blocking task that never finishes"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn relative_state_paths_keep_parent_components() {
