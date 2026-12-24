@@ -7723,6 +7723,9 @@ async fn launch_browser_from_settings(
         state.session_name.as_deref(),
         options.storage_state.as_deref(),
     ) {
+        if !has_active_browser_session(state) {
+            store_proxy_credentials(state, &options, false).await;
+        }
         close_prepared(prepared).await;
         return Err(error);
     }
