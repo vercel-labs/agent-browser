@@ -13844,6 +13844,106 @@ async fn e2e_snapshot_cursor_many_elements() {
     assert_success(&resp);
 }
 
+/// A card, a closed shadow root and an iframe, for the `-s @ref` scope tests.
+const REF_SCOPE_HTML: &str = "data:text/html,<main><article aria-label=\"Card A\"><h2>Card A</h2>\
+    <a href=\"/a\">View A</a><button>Buy A</button></article><article aria-label=\"Card B\">\
+    <button>Buy B</button></article><select><option>Small</option><option>Large</option></select>\
+    </main><div id=\"host\"></div>\
+    <iframe title=\"Pay\" srcdoc=\"<button>Confirm</button><button>Cancel</button>\"></iframe><script>\
+    document.getElementById('host').attachShadow({ mode: 'closed' }).innerHTML = '<button>Claim</button>';\
+    </script>";
+
+/// Checks `snapshot -s @ref` on the engine `state` runs: a card, a closed shadow root and an
+/// iframe each render alone, refs outside the scope stay issued, a CSS scope still skips the
+/// iframe, and a removed element fails with `stale_ref`.
+async fn assert_snapshot_ref_scopes(state: &mut DaemonState) {
+    let snap = execute_command(
+        &json!({ "id": "s", "action": "snapshot", "interactive": true }),
+        state,
+    )
+    .await;
+    assert_success(&snap);
+    let scoped =
+        |selector: String| json!({ "id": "r", "action": "snapshot", "selector": selector });
+    let tree = |resp: &Value| get_data(resp)["snapshot"].as_str().unwrap().to_string();
+
+    let card = execute_command(&scoped(snapshot_ref(&snap, "\"Card A\"")), state).await;
+    assert_success(&card);
+    let card = tree(&card);
+    assert!(card.contains("View A") && card.contains("Buy A"), "{card}");
+    assert!(!card.contains("Buy B"), "{card}");
+
+    let claim_ref = snapshot_ref(&snap, "\"Claim\"");
+    let claim = execute_command(&scoped(claim_ref.clone()), state).await;
+    assert_success(&claim);
+    assert!(tree(&claim).starts_with("- button \"Claim\""), "{claim}");
+
+    let confirm = execute_command(&scoped(snapshot_ref(&snap, "\"Confirm\"")), state).await;
+    assert_success(&confirm);
+    assert!(
+        tree(&confirm).starts_with("- button \"Confirm\""),
+        "{confirm}"
+    );
+    let outside = execute_command(&scoped(snapshot_ref(&snap, "\"Buy B\"")), state).await;
+    assert_success(&outside);
+    let option = execute_command(&scoped(snapshot_ref(&snap, "\"Large\"")), state).await;
+    assert_success(&option);
+    assert!(tree(&option).starts_with("- option \"Large\""), "{option}");
+
+    let frame = json!({ "id": "f", "action": "frame", "selector": "iframe" });
+    assert_success(&execute_command(&frame, state).await);
+    let framed = execute_command(&json!({ "id": "s", "action": "snapshot" }), state).await;
+    let confirm_ref = snapshot_ref(&framed, "\"Confirm\"");
+    let confirm = execute_command(&scoped(confirm_ref.clone()), state).await;
+    assert_success(&confirm);
+    assert!(tree(&confirm).contains(&confirm_ref[1..]), "{confirm}");
+    let cancel = execute_command(&scoped(snapshot_ref(&framed, "\"Cancel\"")), state).await;
+    assert_success(&cancel);
+    assert_success(&execute_command(&json!({ "id": "m", "action": "mainframe" }), state).await);
+
+    let main = execute_command(&scoped("main".to_string()), state).await;
+    assert_success(&main);
+    let main = tree(&main);
+    assert!(
+        main.contains("Card A") && !main.contains("Confirm"),
+        "{main}"
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "e", "action": "evaluate", "script": "document.getElementById('host').remove(); document.querySelectorAll('article')[1].hidden = true" }),
+            state,
+        )
+        .await,
+    );
+    for gone in [claim_ref, snapshot_ref(&snap, "\"Buy B\"")] {
+        let stale = execute_command(&scoped(gone), state).await;
+        assert_eq!(stale["code"], "stale_ref", "{stale}");
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_snapshot_selector_scopes_to_a_ref() {
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": REF_SCOPE_HTML }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_snapshot_ref_scopes(&mut state).await;
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+}
+
 /// Test that a selector-scoped snapshot of a web component includes the
 /// content of its shadow root.
 #[tokio::test]
