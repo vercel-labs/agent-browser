@@ -3657,7 +3657,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Emulate a device by name. Firefox does not support set device; use set viewport plus the --user-agent launch flag or AGENT_BROWSER_USER_AGENT instead of set device.",
+      "description": "Emulate a device by name. A later set viewport drops the device user agent. Firefox does not support set device; use set viewport plus the --user-agent launch flag or AGENT_BROWSER_USER_AGENT instead of set device.",
       "inputSchema": {
         "properties": {
           "device": {
@@ -3808,7 +3808,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Set viewport size. The optional scale must be finite. Firefox does not support mobile mode.",
+      "description": "Set viewport size. After set device, it also restores the user agent that was active before the device. The optional scale must be finite. Firefox does not support mobile mode.",
       "inputSchema": {
         "properties": {
           "height": {

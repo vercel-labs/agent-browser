@@ -619,8 +619,13 @@ pub struct ViewportSetup {
 /// new tabs in the default context.
 #[derive(Debug, Default, Clone)]
 pub struct SessionSetup {
-    /// `--user-agent`, `useragent`, or the UA half of `device`.
+    /// `--user-agent`, `useragent`, or the user agent half of `device`.
     pub user_agent: Option<String>,
+    /// Whether `user_agent` came from the current `device` emulation.
+    user_agent_from_device: bool,
+    /// The explicit or launch user agent to restore when `viewport` ends the
+    /// current `device` emulation. `None` restores the browser default.
+    user_agent_before_device: Option<String>,
     /// Last `Emulation.setEmulatedMedia` call: `--color-scheme` at launch or
     /// `set_media` / `emulatemedia`.
     pub emulated_media: Option<EmulatedMedia>,
@@ -689,6 +694,8 @@ impl SessionSetup {
     fn carried_into_relaunch(mut self, launch: SessionSetup) -> Self {
         if self.launch_seed.user_agent != launch.launch_seed.user_agent {
             self.user_agent = launch.user_agent;
+            self.user_agent_from_device = false;
+            self.user_agent_before_device = None;
         }
         if self.launch_seed.emulated_media != launch.launch_seed.emulated_media {
             self.emulated_media = launch.emulated_media;
@@ -14278,6 +14285,16 @@ async fn handle_viewport(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     )
     .await?;
 
+    if state.session_setup.user_agent_from_device {
+        let user_agent = state.session_setup.user_agent_before_device.clone();
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        mgr.set_user_agent(user_agent.as_deref().unwrap_or(""))
+            .await?;
+        state.session_setup.user_agent = user_agent;
+        state.session_setup.user_agent_from_device = false;
+        state.session_setup.user_agent_before_device = None;
+    }
+
     Ok(with_session_setup_warning(
         state,
         json!({ "width": width, "height": height, "deviceScaleFactor": scale, "mobile": mobile }),
@@ -14293,6 +14310,8 @@ async fn handle_user_agent(cmd: &Value, state: &mut DaemonState) -> Result<Value
         .ok_or("Missing 'userAgent' parameter")?;
     mgr.set_user_agent(ua).await?;
     state.session_setup.user_agent = Some(ua.to_string());
+    state.session_setup.user_agent_from_device = false;
+    state.session_setup.user_agent_before_device = None;
     Ok(json!({ "userAgent": ua }))
 }
 
@@ -15637,7 +15656,11 @@ async fn handle_device(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
     .await?;
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     mgr.set_user_agent(ua).await?;
+    if !state.session_setup.user_agent_from_device {
+        state.session_setup.user_agent_before_device = state.session_setup.user_agent.clone();
+    }
     state.session_setup.user_agent = Some(ua.to_string());
+    state.session_setup.user_agent_from_device = true;
 
     Ok(with_session_setup_warning(
         state,
@@ -29182,6 +29205,88 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn viewport_after_device_clears_the_device_user_agent() {
+        let (mut state, seen) = recording_state(&[], &["S-A"]).await;
+
+        handle_device(&json!({ "name": "iPhone 14" }), &mut state)
+            .await
+            .unwrap();
+        handle_viewport(&json!({ "width": 1280, "height": 720 }), &mut state)
+            .await
+            .unwrap();
+
+        let user_agents = sent(&seen, "Emulation.setUserAgentOverride");
+        assert_eq!(user_agents.len(), 2);
+        assert_eq!(user_agents[1].1, json!({ "userAgent": "" }));
+        assert_eq!(state.session_setup.user_agent, None);
+    }
+
+    #[tokio::test]
+    async fn viewport_after_device_restores_the_launch_user_agent() {
+        let (mut state, seen) = recording_state(&[], &["S-A"]).await;
+        state.session_setup = setup_with("launch-ua", None);
+
+        handle_device(&json!({ "name": "iPhone 14" }), &mut state)
+            .await
+            .unwrap();
+        handle_viewport(&json!({ "width": 1280, "height": 720 }), &mut state)
+            .await
+            .unwrap();
+
+        let user_agents = sent(&seen, "Emulation.setUserAgentOverride");
+        assert_eq!(user_agents.len(), 2);
+        assert_eq!(user_agents[1].1, json!({ "userAgent": "launch-ua" }));
+        assert_eq!(state.session_setup.user_agent.as_deref(), Some("launch-ua"));
+    }
+
+    #[tokio::test]
+    async fn explicit_user_agent_after_device_survives_viewport() {
+        let (mut state, seen) = recording_state(&[], &["S-A"]).await;
+
+        handle_device(&json!({ "name": "iPhone 14" }), &mut state)
+            .await
+            .unwrap();
+        handle_user_agent(&json!({ "userAgent": "explicit-ua" }), &mut state)
+            .await
+            .unwrap();
+        handle_viewport(&json!({ "width": 1280, "height": 720 }), &mut state)
+            .await
+            .unwrap();
+
+        let user_agents = sent(&seen, "Emulation.setUserAgentOverride");
+        assert_eq!(user_agents.len(), 2);
+        assert_eq!(user_agents[1].1, json!({ "userAgent": "explicit-ua" }));
+        assert_eq!(
+            state.session_setup.user_agent.as_deref(),
+            Some("explicit-ua")
+        );
+    }
+
+    #[tokio::test]
+    async fn viewport_after_two_devices_restores_the_original_user_agent() {
+        let (mut state, seen) = recording_state(&[], &["S-A"]).await;
+        state.session_setup = setup_with("original-ua", None);
+
+        handle_device(&json!({ "name": "iPhone 14" }), &mut state)
+            .await
+            .unwrap();
+        handle_device(&json!({ "name": "Pixel 9" }), &mut state)
+            .await
+            .unwrap();
+        handle_viewport(&json!({ "width": 1280, "height": 720 }), &mut state)
+            .await
+            .unwrap();
+
+        let user_agents = sent(&seen, "Emulation.setUserAgentOverride");
+        assert_eq!(user_agents.len(), 3);
+        assert_eq!(user_agents[2].1, json!({ "userAgent": "original-ua" }));
+        assert_eq!(
+            state.session_setup.user_agent.as_deref(),
+            Some("original-ua")
+        );
+    }
+
+    #[tokio::test]
     async fn a_rejected_device_viewport_leaves_the_session_setup_unchanged() {
         let (mut state, _seen) = recording_state(&[METRICS], &["S-A"]).await;
 
@@ -29205,6 +29310,8 @@ pub(crate) mod tests {
     fn a_relaunch_carries_runtime_settings_and_drops_launch_owned_scripts() {
         let mut previous = setup_with("launch-ua", None);
         previous.user_agent = Some("device-ua".to_string());
+        previous.user_agent_from_device = true;
+        previous.user_agent_before_device = Some("launch-ua".to_string());
         previous.timezone = Some("Asia/Tokyo".to_string());
         previous.offline = Some(true);
         previous.viewport = Some(viewport(390, 844, true));
@@ -29219,6 +29326,8 @@ pub(crate) mod tests {
         let next = previous.carried_into_relaunch(setup_with("launch-ua", None));
 
         assert_eq!(next.user_agent.as_deref(), Some("device-ua"));
+        assert!(next.user_agent_from_device);
+        assert_eq!(next.user_agent_before_device.as_deref(), Some("launch-ua"));
         assert_eq!(next.timezone.as_deref(), Some("Asia/Tokyo"));
         assert_eq!(next.offline, Some(true));
         assert_eq!(next.viewport, Some(viewport(390, 844, true)));
@@ -29230,6 +29339,9 @@ pub(crate) mod tests {
     #[test]
     fn a_relaunch_that_changes_only_the_user_agent_keeps_the_runtime_media() {
         let mut previous = setup_with("old-ua", Some("dark"));
+        previous.user_agent = Some("device-ua".to_string());
+        previous.user_agent_from_device = true;
+        previous.user_agent_before_device = Some("old-ua".to_string());
         previous.emulated_media = Some(EmulatedMedia {
             media: None,
             features: vec![("prefers-color-scheme".to_string(), "light".to_string())],
@@ -29238,6 +29350,8 @@ pub(crate) mod tests {
         let next = previous.carried_into_relaunch(setup_with("new-ua", Some("dark")));
 
         assert_eq!(next.user_agent.as_deref(), Some("new-ua"));
+        assert!(!next.user_agent_from_device);
+        assert_eq!(next.user_agent_before_device, None);
         assert_eq!(
             next.emulated_media.unwrap().features,
             vec![("prefers-color-scheme".to_string(), "light".to_string())]

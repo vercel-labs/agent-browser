@@ -4336,9 +4336,11 @@ Configures various browser settings and emulation options.
 Settings:
   viewport <w> <h> [scale]   Set viewport size (scale = deviceScaleFactor, e.g. 2 for retina;
                              scale must be finite; mobile mode is unsupported in Firefox);
-                             kept across relaunches and new tabs
+                             kept across relaunches and new tabs; after set device, also
+                             restores the user agent that was active before the device
   device <name>              Emulate device (e.g., "iPhone 12"): viewport, user agent and
                              touch input (touch events exist after the next navigation);
+                             a later set viewport drops this device user agent;
                              unsupported in Firefox (use set viewport plus the --user-agent
                              launch flag or AGENT_BROWSER_USER_AGENT)
   geo <lat> <lng>            Set geolocation (coordinates must be finite)
