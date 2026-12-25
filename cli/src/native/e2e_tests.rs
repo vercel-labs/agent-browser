@@ -21531,7 +21531,7 @@ async fn e2e_cleared_session_setup_is_not_pending() {
     .await;
     assert_success(&resp);
 
-    assert!(state.session_setup.offline.is_none());
+    assert!(state.network_conditions.read().await.is_online());
     assert!(state.session_setup.extra_headers.is_none());
 
     let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
