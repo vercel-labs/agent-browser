@@ -15,13 +15,26 @@ pnpm add @agent-browser/sandbox @vercel/sandbox
 
 The Vercel Sandbox runs Amazon Linux. Chromium requires system libraries that are not installed by default, so fresh sandboxes need a `dnf install` step before agent-browser can launch Chrome. Use a sandbox snapshot (below) to skip this entirely in production. The `@agent-browser/sandbox` helper installs those system dependencies by default and handles command execution.
 
+Anyone who can reach your app can call its server actions, and each call starts a billable sandbox. Check that the caller is signed in and accept only `http:` and `https:` URLs before you create a sandbox. Replace `requireUser` with your app's own auth check.
+
 ```ts
 "use server";
 import { runAgentBrowserCommand, withAgentBrowserSandbox } from "@agent-browser/sandbox/vercel";
+import { requireUser } from "@/lib/auth";
+
+async function checkRequest(url: string) {
+  await requireUser();
+  const target = new URL(url);
+  if (target.protocol !== "http:" && target.protocol !== "https:") {
+    throw new Error("Only http and https URLs are allowed.");
+  }
+  return target.href;
+}
 
 export async function screenshotUrl(url: string) {
+  const target = await checkRequest(url);
   return withAgentBrowserSandbox(async (sandbox) => {
-    await runAgentBrowserCommand(sandbox, ["open", url]);
+    await runAgentBrowserCommand(sandbox, ["open", target]);
 
     const ssResult = await runAgentBrowserCommand<{ data?: { path?: string } }>(sandbox, [
       "screenshot",
@@ -37,8 +50,9 @@ export async function screenshotUrl(url: string) {
 }
 
 export async function snapshotUrl(url: string) {
+  const target = await checkRequest(url);
   return withAgentBrowserSandbox(async (sandbox) => {
-    await runAgentBrowserCommand(sandbox, ["open", url]);
+    await runAgentBrowserCommand(sandbox, ["open", target]);
 
     const result = await runAgentBrowserCommand(sandbox, ["snapshot", "-i", "-c"], {
       json: false,
@@ -109,13 +123,18 @@ When all three are set, they are passed to `Sandbox.create()`. When absent, the 
 
 ## Scheduled workflows (cron)
 
-For recurring tasks like daily monitoring, use Vercel Cron Jobs:
+For recurring tasks like daily monitoring, use Vercel Cron Jobs. A cron route is a public URL, so set a `CRON_SECRET` environment variable: Vercel sends it as a bearer token with each cron request, and the route rejects requests without it.
 
 ```ts
 // app/api/cron/monitor/route.ts
 import { runAgentBrowserCommand, withAgentBrowserSandbox } from "@agent-browser/sandbox/vercel";
 
-export async function GET() {
+export async function GET(request: Request) {
+  const secret = process.env.CRON_SECRET;
+  if (!secret || request.headers.get("authorization") !== `Bearer ${secret}`) {
+    return new Response("Unauthorized", { status: 401 });
+  }
+
   const result = await withAgentBrowserSandbox(async (sandbox) => {
     await runAgentBrowserCommand(sandbox, [
       "open", "https://example.com/pricing",
@@ -149,6 +168,7 @@ export async function GET() {
   </thead>
   <tbody>
     <tr><td><code>AGENT_BROWSER_SNAPSHOT_ID</code></td><td>Sandbox snapshot ID for sub-second startup (see above)</td></tr>
+    <tr><td><code>CRON_SECRET</code></td><td>Secret that Vercel sends with cron requests; the cron route rejects requests without it</td></tr>
     <tr><td><code>VERCEL_TOKEN</code></td><td>Vercel personal access token (for local dev; OIDC is automatic on Vercel)</td></tr>
     <tr><td><code>VERCEL_TEAM_ID</code></td><td>Vercel team ID (for local dev)</td></tr>
     <tr><td><code>VERCEL_PROJECT_ID</code></td><td>Vercel project ID (for local dev)</td></tr>
