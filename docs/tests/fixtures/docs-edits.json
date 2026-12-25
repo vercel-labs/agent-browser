@@ -154,6 +154,10 @@
         "to": "agent-browser set offline [on|off]    # Toggle offline mode; also blocks browser-initiated downloads on every tab, popup and iframe"
       },
       {
+        "from": "agent-browser set offline [on|off]    # Toggle offline mode; also blocks browser-initiated downloads on every tab, popup and iframe\nagent-browser set headers <json>      # Extra HTTP headers",
+        "to": "agent-browser set offline [on|off]    # Toggle offline mode; also blocks browser-initiated downloads on every tab, popup and iframe\nagent-browser set network slow-4g     # Throttle the connection: slow-3g, slow-4g, fast-4g, or off\nagent-browser set network 300 500 250 # Custom: latency (ms), download (kbps), upload (kbps)\nagent-browser set headers <json>      # Extra HTTP headers"
+      },
+      {
         "from": "agent-browser set media [dark|light]  # Emulate color scheme (persists for session)",
         "to": "agent-browser set media [dark|light] [reduced-motion]  # Emulate color scheme or reduced motion (persists for session)"
       },

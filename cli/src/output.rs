@@ -2248,6 +2248,10 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
                 return;
             }
         }
+        if let Some(output) = format_network_conditions_text(action, data) {
+            println!("{} {}", color::success_indicator(), output);
+            return;
+        }
         if let Some(output) = format_stream_status_text(action, data) {
             println!("{}", output);
             return;
@@ -3150,6 +3154,33 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
         // Default success
         println!("{} Done", color::success_indicator());
     }
+}
+
+/// Text for `set network` results: the active shape, or the cleared state.
+fn format_network_conditions_text(
+    action: Option<&str>,
+    data: &serde_json::Value,
+) -> Option<String> {
+    if action != Some("network_conditions") {
+        return None;
+    }
+    if data
+        .get("cleared")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return Some("Network throttling off".to_string());
+    }
+    let latency = data.get("latency").and_then(|v| v.as_f64())?;
+    let download = data.get("downloadThroughput").and_then(|v| v.as_f64())?;
+    let upload = data.get("uploadThroughput").and_then(|v| v.as_f64())?;
+    let kbps = |bytes_per_second: f64| (bytes_per_second * 8.0 / 1000.0).round();
+    Some(format!(
+        "Network throttled: {} ms latency, {} kbps down, {} kbps up",
+        latency,
+        kbps(download),
+        kbps(upload)
+    ))
 }
 
 fn print_state_clear_result(data: &serde_json::Value) -> bool {
@@ -4345,6 +4376,9 @@ Settings:
   offline [on|off]           Toggle offline mode; blocks browser-initiated downloads
                              on every tab, popup and iframe; off restores the new-tab
                              default
+  network <preset|off>       Throttle the connection so loading states can be
+                             watched: slow-3g, slow-4g, fast-4g, or
+                             <latency-ms> <download-kbps> <upload-kbps>; off clears it
   headers <json>             Set extra HTTP headers; use {} to clear them for new tabs
   credentials <user> <pass>  Set HTTP authentication for current and future tabs
   media [dark|light]         Set color scheme preference
@@ -4360,6 +4394,8 @@ Examples:
   agent-browser set device "iPhone 12"
   agent-browser set geo 37.7749 -122.4194
   agent-browser set offline on
+  agent-browser set network slow-4g
+  agent-browser set network 300 500 250
   agent-browser set headers '{"X-Custom": "value"}'
   agent-browser set credentials admin secret123
   agent-browser set media dark
@@ -5934,7 +5970,7 @@ Mouse:  agent-browser mouse <action> [args]
 
 Browser Settings:  agent-browser set <setting> [value]
   viewport <w> <h>, device <name>, geo <lat> <lng>
-  offline [on|off], headers <json>, credentials <user> <pass>
+  offline [on|off], network <preset|off>, headers <json>, credentials <user> <pass>
   media [dark|light] [reduced-motion]
 
 Network:  agent-browser network <action>
