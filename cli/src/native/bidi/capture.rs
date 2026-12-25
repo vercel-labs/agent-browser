@@ -199,6 +199,7 @@ pub async fn screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
         Box::pin(super::snapshot::take_snapshot(
             ff,
             &snapshot_options,
+            &crate::native::element::RefMap::new(),
             &mut state.ref_map,
         ))
         .await?;
