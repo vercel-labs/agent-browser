@@ -1590,14 +1590,19 @@ pub(crate) const HINT_FUNCTION: &str = r#"function() {
     };
 }"#;
 
-/// Calls `function` on each DOM node in parallel and returns the values it produced.
+/// Calls `function` on each DOM node and returns the values it produced.
+/// The nodes resolve concurrently and their calls run in batches, so the browser handles
+/// one call per batch instead of one call per node.
 async fn call_on_nodes(
     client: &CdpClient,
     session_id: &str,
     nodes: &[(usize, i64)],
     function: &str,
 ) -> Vec<(usize, Value)> {
-    let calls = nodes.iter().map(|&(idx, bid)| async move {
+    if nodes.is_empty() {
+        return Vec::new();
+    }
+    let resolved = futures_util::future::join_all(nodes.iter().map(|&(idx, bid)| async move {
         let node = client
             .send_command(
                 "DOM.resolveNode",
@@ -1606,26 +1611,129 @@ async fn call_on_nodes(
             )
             .await
             .ok()?;
-        let result = client
+        let object_id = node["object"]["objectId"].as_str()?;
+        Some((idx, object_id.to_string()))
+    }))
+    .await;
+    let resolved: Vec<(usize, String)> = resolved.into_iter().flatten().collect();
+    let call_on_batch = format!(
+        "function() {{ const f = {function}; const out = []; for (let i = 0; i < arguments.length; i++) {{ try {{ out.push(f.call(arguments[i])); }} catch (e) {{ out.push(null); }} }} return out; }}"
+    );
+    let mut results = Vec::new();
+    for batch in resolved.chunks(CALL_ON_NODES_BATCH) {
+        let arguments: Vec<Value> = batch
+            .iter()
+            .map(|(_, object_id)| serde_json::json!({ "objectId": object_id }))
+            .collect();
+        let response = client
             .send_command(
                 "Runtime.callFunctionOn",
                 Some(serde_json::json!({
-                    "objectId": node["object"]["objectId"],
-                    "functionDeclaration": function,
+                    "objectId": batch[0].1,
+                    "functionDeclaration": call_on_batch,
+                    "arguments": arguments,
                     "returnByValue": true,
                 })),
                 Some(session_id),
             )
-            .await
-            .ok()?;
-        let value = result.get("result")?.get("value")?.clone();
-        (!value.is_null() && value.as_str() != Some("")).then_some((idx, value))
-    });
-    futures_util::future::join_all(calls)
-        .await
-        .into_iter()
-        .flatten()
-        .collect()
+            .await;
+        let values = response
+            .ok()
+            .and_then(|value| value["result"]["value"].as_array().cloned())
+            .unwrap_or_default();
+        for ((idx, _), value) in batch.iter().zip(values) {
+            if !value.is_null() && value.as_str() != Some("") {
+                results.push((*idx, value));
+            }
+        }
+    }
+    results
+}
+
+const CALL_ON_NODES_BATCH: usize = 64;
+
+#[cfg(test)]
+mod call_on_nodes_tests {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn batches_node_calls_and_keeps_tree_indices() {
+        let batches: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let server_batches = batches.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(message)) = ws.next().await {
+                let Ok(text) = message.to_text() else {
+                    continue;
+                };
+                let request: Value = serde_json::from_str(text).unwrap();
+                let reply = match request["method"].as_str().unwrap() {
+                    "DOM.resolveNode" => {
+                        let id = request["params"]["backendNodeId"].as_i64().unwrap();
+                        if id == 7 {
+                            json!({"id": request["id"], "error": {"code": -32000, "message": "No node"}})
+                        } else {
+                            json!({"id": request["id"], "result": {"object": {"objectId": format!("obj-{id}")}}})
+                        }
+                    }
+                    "Runtime.callFunctionOn" => {
+                        let ids: Vec<String> = request["params"]["arguments"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|arg| arg["objectId"].as_str().unwrap().to_string())
+                            .collect();
+                        let values: Vec<Value> = ids
+                            .iter()
+                            .map(|id| {
+                                let backend_id: i64 =
+                                    id.trim_start_matches("obj-").parse().unwrap();
+                                if backend_id % 10 == 0 {
+                                    json!("")
+                                } else if backend_id == 113 {
+                                    Value::Null
+                                } else {
+                                    json!(format!("value-{backend_id}"))
+                                }
+                            })
+                            .collect();
+                        server_batches.lock().unwrap().push(ids);
+                        json!({"id": request["id"], "result": {"result": {"value": values}}})
+                    }
+                    _ => json!({"id": request["id"], "result": {}}),
+                };
+                ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                    reply.to_string(),
+                ))
+                .await
+                .unwrap();
+            }
+        });
+        let client = CdpClient::connect(&url).await.unwrap();
+        let nodes: Vec<(usize, i64)> = (0..70)
+            .map(|i| (i as usize, 100 + i as i64))
+            .chain(std::iter::once((200, 7)))
+            .collect();
+        let results = call_on_nodes(&client, "session", &nodes, "function() {}").await;
+
+        let expected: Vec<(usize, Value)> = nodes
+            .iter()
+            .filter(|(_, backend_id)| *backend_id != 7)
+            .filter(|(_, backend_id)| backend_id % 10 != 0 && *backend_id != 113)
+            .map(|(index, backend_id)| (*index, json!(format!("value-{backend_id}"))))
+            .collect();
+        assert_eq!(results, expected);
+        let batch_sizes: Vec<usize> = batches.lock().unwrap().iter().map(Vec::len).collect();
+        assert_eq!(batch_sizes, vec![CALL_ON_NODES_BATCH, 6]);
+        drop(client);
+        server.abort();
+    }
 }
 
 /// Loader of the document currently shown in a frame of a `Page.getFrameTree` result.
