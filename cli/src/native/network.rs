@@ -25,6 +25,16 @@ pub async fn set_extra_headers(
     Ok(())
 }
 
+/// A throttling shape: added latency in milliseconds and download and upload
+/// throughput in bytes per second, the units `Network.emulateNetworkConditions`
+/// takes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NetworkShape {
+    pub latency_ms: f64,
+    pub download_bytes_per_second: f64,
+    pub upload_bytes_per_second: f64,
+}
+
 /// A session's network state.
 ///
 /// `set offline` and `set network` move this value between states. Chrome keeps
@@ -36,29 +46,51 @@ pub enum NetworkConditions {
     #[default]
     Online,
     Offline,
+    Throttled(NetworkShape),
+    OfflineThrottled(NetworkShape),
 }
 
 /// A command event that moves [`NetworkConditions`] to another state.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum NetworkEvent {
     Offline(bool),
+    Throttle(Option<NetworkShape>),
 }
 
 impl NetworkConditions {
-    /// Applies one event and returns the resulting state.
+    /// Applies one event and returns the resulting state. Each command moves
+    /// only its own axis and keeps the other, because both share one CDP
+    /// record.
     pub fn apply(self, event: NetworkEvent) -> Self {
-        match event {
-            NetworkEvent::Offline(true) => Self::Offline,
-            NetworkEvent::Offline(false) => Self::Online,
+        let (offline, shape) = match event {
+            NetworkEvent::Offline(offline) => (offline, self.shape()),
+            NetworkEvent::Throttle(shape) => (self.is_offline(), shape),
+        };
+        Self::from_parts(offline, shape)
+    }
+
+    fn from_parts(offline: bool, shape: Option<NetworkShape>) -> Self {
+        match (offline, shape) {
+            (false, None) => Self::Online,
+            (true, None) => Self::Offline,
+            (false, Some(shape)) => Self::Throttled(shape),
+            (true, Some(shape)) => Self::OfflineThrottled(shape),
         }
     }
 
     pub fn is_offline(self) -> bool {
-        self == Self::Offline
+        matches!(self, Self::Offline | Self::OfflineThrottled(_))
     }
 
     pub fn is_online(self) -> bool {
         self == Self::Online
+    }
+
+    pub fn shape(self) -> Option<NetworkShape> {
+        match self {
+            Self::Throttled(shape) | Self::OfflineThrottled(shape) => Some(shape),
+            Self::Online | Self::Offline => None,
+        }
     }
 }
 
@@ -68,14 +100,21 @@ pub async fn apply_network_conditions(
     session_id: &str,
     conditions: NetworkConditions,
 ) -> Result<(), String> {
+    let (latency, download, upload) = conditions.shape().map_or((0.0, -1.0, -1.0), |shape| {
+        (
+            shape.latency_ms,
+            shape.download_bytes_per_second,
+            shape.upload_bytes_per_second,
+        )
+    });
     client
         .send_command(
             "Network.emulateNetworkConditions",
             Some(json!({
                 "offline": conditions.is_offline(),
-                "latency": 0,
-                "downloadThroughput": -1,
-                "uploadThroughput": -1,
+                "latency": latency,
+                "downloadThroughput": download,
+                "uploadThroughput": upload,
             })),
             Some(session_id),
         )
@@ -1962,5 +2001,33 @@ mod tests {
         assert!(!offline.is_online());
 
         assert_eq!(offline.apply(NetworkEvent::Offline(false)), online);
+    }
+
+    #[test]
+    fn network_conditions_keep_offline_and_throttle_across_events() {
+        let shape = NetworkShape {
+            latency_ms: 300.0,
+            download_bytes_per_second: 62_500.0,
+            upload_bytes_per_second: 31_250.0,
+        };
+
+        let throttled = NetworkConditions::Online.apply(NetworkEvent::Throttle(Some(shape)));
+        assert_eq!(throttled, NetworkConditions::Throttled(shape));
+        assert!(!throttled.is_offline());
+        assert_eq!(throttled.shape(), Some(shape));
+
+        let both = throttled.apply(NetworkEvent::Offline(true));
+        assert_eq!(both, NetworkConditions::OfflineThrottled(shape));
+        assert!(both.is_offline());
+        assert_eq!(both.shape(), Some(shape));
+
+        let offline = both.apply(NetworkEvent::Throttle(None));
+        assert_eq!(offline, NetworkConditions::Offline);
+        assert_eq!(offline.shape(), None);
+
+        assert_eq!(
+            offline.apply(NetworkEvent::Offline(false)),
+            NetworkConditions::Online
+        );
     }
 }
