@@ -39085,14 +39085,14 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
 
         assert!(ref_is_gone("Element not found: @e1"));
         assert!(ref_is_gone(
-            "Ref @e1 is from a document that is no longer loaded (the page navigated or the frame was removed). Take a new snapshot and use a fresh ref."
+            "stale_ref: Ref @e1 is from a document that is no longer loaded (the page navigated or the frame was removed). Take a new snapshot and use a fresh ref."
         ));
         assert!(ref_is_gone("Frame f1 not found in active tab"));
         assert!(ref_is_gone(
-            "Could not locate element with role=button name=Outer"
+            "stale_ref: Could not locate element with role=button name=Outer"
         ));
         assert!(ref_is_gone(
-            "Stale ref for role=button name=Outer cannot be recovered: the snapshot had several matching elements. Run snapshot again and use a fresh ref."
+            "stale_ref: Stale ref for role=button name=Outer cannot be recovered: the snapshot had several matching elements. Run snapshot again and use a fresh ref."
         ));
         // An unknown ref is a typo, not a detached element: it must fail fast.
         assert!(!ref_is_gone("Unknown ref: e9"));

@@ -270,10 +270,10 @@ mod tests {
     #[test]
     fn test_wait_bidi_ref_gone_classifies_a_ref_that_left_the_page() {
         assert!(bidi_ref_gone(
-            "Stale ref for role=button name=OK: no node was recorded. Run snapshot again and use a fresh ref."
+            "stale_ref: Stale ref for role=button name=OK: no node was recorded. Run snapshot again and use a fresh ref."
         ));
         assert!(bidi_ref_gone(
-            "Could not locate element with role=button name=OK: the ref is stale. Run snapshot again and use a fresh ref."
+            "stale_ref: Could not locate element with role=button name=OK: the ref is stale. Run snapshot again and use a fresh ref."
         ));
         assert!(bidi_ref_gone(
             "no such node: Node is not present in the document"

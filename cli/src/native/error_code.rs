@@ -22,6 +22,8 @@ pub(crate) const ENGINE_CODES: [&str; 8] = [
 
 const SESSION_CODES: [&str; 3] = ["tab_gone", "page_wedged", "attach_required"];
 
+const REF_CODES: [&str; 1] = ["stale_ref"];
+
 /// The code an error declares with a `<code>: ` prefix and a message after it.
 pub(crate) fn declared_code(error: &str) -> Option<&'static str> {
     let (head, _) = error.split_once(": ")?;
@@ -32,6 +34,7 @@ pub(crate) fn declared_code(error: &str) -> Option<&'static str> {
         .iter()
         .chain(ENGINE_CODES.iter())
         .chain(SESSION_CODES.iter())
+        .chain(REF_CODES.iter())
         .copied()
         .find(|code| *code == head)
 }
@@ -94,6 +97,7 @@ mod tests {
             .iter()
             .chain(ENGINE_CODES.iter())
             .chain(SESSION_CODES.iter())
+            .chain(REF_CODES.iter())
         {
             let error = format!("{code}: something went wrong");
 

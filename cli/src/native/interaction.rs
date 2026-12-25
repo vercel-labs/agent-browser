@@ -2045,7 +2045,7 @@ mod tests {
         for error in [
             "CDP error (Runtime.callFunctionOn): Cannot find context with specified id",
             "Element not found: #cb",
-            "Ref @e1 is from a document that is no longer loaded (x)",
+            "stale_ref: Ref @e1 is from a document that is no longer loaded (x)",
         ] {
             assert!(
                 matches!(cdp_error(error.to_string()), CallError::Gone),

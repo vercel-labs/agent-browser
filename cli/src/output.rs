@@ -4046,7 +4046,8 @@ BFCache or navigates within the same document, its previous refs remain valid
 and are validated lazily on use. History commands report refsValid: true when
 refs are available. Ref preservation across BFCache is Chrome CDP only; BiDi
 and WebDriver Classic return refsValid: false. A ref from a document that is
-no longer loaded fails; take a fresh snapshot.
+no longer loaded, or whose element is gone and cannot be recovered, fails with
+the code stale_ref; take a fresh snapshot.
 A snapshot taken while the document is being replaced
 fails with "The document changed while the snapshot was being captured"; run it
 again. After a BFCache restore, a replaced element fails as stale. Otherwise,
