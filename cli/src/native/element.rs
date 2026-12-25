@@ -2311,6 +2311,28 @@ pub(crate) const ELEMENT_BOUNDING_BOX_JS: &str = r#"function() {
                     return { x: r.x, y: r.y, width: r.width, height: r.height };
                 }"#;
 
+pub(crate) fn element_bounding_box_probe_js() -> String {
+    format!(
+        r#"function() {{
+                    {DOM_ACCESS_JS}
+                    const r = call(this, 'getBoundingClientRect');
+                    if (!r) return null;
+                    const doc = get(this, 'ownerDocument');
+                    const view = (doc && get(doc, 'defaultView')) || window;
+                    const rects = call(this, 'getClientRects');
+                    const hasBox = rects ? rects.length > 0 : (r.width > 0 || r.height > 0);
+                    return {{
+                        x: r.x,
+                        y: r.y,
+                        width: r.width,
+                        height: r.height,
+                        inFrame: Boolean(view && view.top !== view),
+                        hasBox: hasBox
+                    }};
+                }}"#
+    )
+}
+
 pub(crate) const ELEMENT_STYLES_ALL_JS: &str = r#"function() {
                     const s = window.getComputedStyle(this);
                     const result = {};
