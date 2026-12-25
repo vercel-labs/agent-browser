@@ -1251,9 +1251,15 @@ fn parse_command_inner(
                                 obj.insert("direction".to_string(), json!(value));
                             }
                             1 => {
-                                if let Ok(n) = value.parse::<i32>() {
-                                    obj.insert("amount".to_string(), json!(n));
-                                }
+                                let n =
+                                    value.parse::<i32>().map_err(|_| ParseError::InvalidValue {
+                                        message: format!(
+                                            "scroll amount expects a whole number of pixels, got '{}'",
+                                            value
+                                        ),
+                                        usage: USAGE,
+                                    })?;
+                                obj.insert("amount".to_string(), json!(n));
                             }
                             _ => {}
                         }
@@ -2834,11 +2840,18 @@ fn parse_command_inner(
             }
             let mut cmd = json!({ "id": id, "action": "swipe", "direction": direction });
             if let Some(distance) = rest.get(1) {
-                if let Ok(d) = distance.parse::<u32>() {
-                    cmd.as_object_mut()
-                        .unwrap()
-                        .insert("distance".to_string(), json!(d));
-                }
+                let d = distance
+                    .parse::<u32>()
+                    .map_err(|_| ParseError::InvalidValue {
+                        message: format!(
+                            "swipe distance expects a whole number of pixels, got '{}'",
+                            distance
+                        ),
+                        usage: "swipe <up|down|left|right> [distance]",
+                    })?;
+                cmd.as_object_mut()
+                    .unwrap()
+                    .insert("distance".to_string(), json!(d));
             }
             Ok(cmd)
         }
@@ -9646,6 +9659,23 @@ mod tests {
         assert_eq!(cmd["action"], "scroll");
         assert_eq!(cmd["direction"], "up");
         assert_eq!(cmd["amount"], 200);
+    }
+
+    #[test]
+    fn test_scroll_and_swipe_reject_invalid_amount() {
+        for input in [
+            "scroll down 500px",
+            "scroll down 1.5",
+            "scroll up abc",
+            "swipe up 500px",
+            "swipe up -5",
+        ] {
+            let result = parse_command(&args(input), &default_flags());
+            assert!(
+                matches!(result, Err(ParseError::InvalidValue { .. })),
+                "{input}: {result:?}"
+            );
+        }
     }
 
     #[test]
