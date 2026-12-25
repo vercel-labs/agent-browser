@@ -1,5 +1,6 @@
 #[allow(dead_code)]
 pub mod a11y;
+pub(crate) mod ab_guard;
 #[allow(dead_code)]
 pub mod actions;
 pub mod attach_record;
