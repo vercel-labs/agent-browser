@@ -26872,6 +26872,7 @@ fn firefox_test_environment(tmp: &std::path::Path) -> EnvGuard<'static> {
             &ENGINE_TEST_ENV_KEYS[..],
             &[
                 "TMPDIR",
+                "AGENT_BROWSER_SOCKET_DIR",
                 "TMP",
                 "TEMP",
                 "HOME",
@@ -33691,6 +33692,8 @@ async fn start_standalone_chrome() -> StandaloneChrome {
             "--disable-dev-shm-usage",
             "--no-first-run",
             "--no-default-browser-check",
+            "--password-store=basic",
+            "--use-mock-keychain",
             &format!("--user-data-dir={}", profile.path().display()),
             "about:blank",
         ])
@@ -42607,4 +42610,302 @@ async fn e2e_observe_frame_drops_tab_baseline_selector() {
     assert_eq!(get_data(&follow)["snapshot"]["baseRevision"], 1, "{follow}");
 
     assert_success(&execute_command(&json!({ "id": "9", "action": "close" }), &mut state).await);
+}
+
+#[rustfmt::skip]
+mod origin_policy_e2e {
+use super::*;
+const DENY_BASE: &str = r#"["click","fill","type","press","eval","interact","navigate"]"#;
+const DENY_SNAP: &str = r#"["click","fill","type","press","eval","interact","snapshot","navigate"]"#;
+const ORIGIN_HTML_HEADERS: &str = "Content-Type: text/html; charset=utf-8\r\n";
+const CENTER_JS: &str = "(()=>{const f=document.getElementById('__ID__');f.scrollIntoView({block:'center'});const r=f.getBoundingClientRect();return [r.left+r.width/2,r.top+r.height/2]})()";
+const ORIGIN_CHILD_PAGE: &str = r#"<!doctype html><style>html,body{margin:0}</style><button id="cbtn" style="position:absolute;left:20px;top:20px;width:120px;height:40px" aria-label="Child button">Child button</button><input id="cinput" aria-label="Child field" style="position:absolute;left:20px;top:80px;width:120px"><script>const f=()=>document.getElementById('cinput').focus();f();addEventListener('message',e=>{if(e.data==='focus')f()});document.addEventListener('click',e=>{if(e.isTrusted)parent.postMessage('c-click','*')},true);document.addEventListener('keydown',e=>{if(e.isTrusted)parent.postMessage('c-key','*')},true);parent.postMessage('ready','*')</script>"#;
+const ORIGIN_PARENT_PAGE: &str = r#"<!doctype html><head><style>html,body{margin:0;height:2400px}</style><script>window.__pClicks=0;window.__pKeys=0;window.__c={click:0,key:0};window.__ready=0;window.__child2=false;window.focusChild=()=>{const f=document.getElementById('frame');f.focus();f.contentWindow.postMessage('focus','*')};addEventListener('message',e=>{if(e.data==='ready')window.__ready++;if(e.data==='child2')window.__child2=true;if(e.data==='c-click')window.__c.click++;if(e.data==='c-key')window.__c.key++});addEventListener('click',()=>window.__pClicks++,true);addEventListener('keydown',()=>window.__pKeys++,true)</script></head><body><button id='pbtn' style='position:absolute;left:10px;top:10px;width:100px;height:40px;border:0' aria-label='Parent button'>Parent button</button><input id='pinput' aria-label='Parent field' style='position:absolute;left:120px;top:10px;width:100px'><a id='ext' href='__CHILD__/dest' style='position:absolute;left:10px;top:80px'>External link</a><iframe id='frame' src='__CHILD__/child' style='position:absolute;left:40px;top:1200px;width:300px;height:200px;border:0'></iframe>__SANDBOX__</body>"#;
+const ORIGIN_SANDBOX_FRAME: &str = r#"<iframe id='sbox' sandbox='allow-scripts' src='__CHILD__/child' style='position:absolute;left:360px;top:1200px;width:300px;height:200px;border:0'></iframe>"#;
+
+#[rustfmt::skip]
+macro_rules! send { ($state:expr, $cmd:expr) => { exec(&$cmd, $state).await }; }
+#[rustfmt::skip]
+macro_rules! ok { ($state:expr, $cmd:expr) => { assert_success(&exec(&$cmd, $state).await) }; }
+#[rustfmt::skip]
+macro_rules! deny { ($state:expr, $cmd:expr, $needle:expr) => { assert_policy_denied(&exec(&$cmd, $state).await, $needle) }; }
+#[rustfmt::skip]
+macro_rules! eval_is { ($state:expr, $script:expr, $expected:expr) => { assert_eq!(evaluate_value($state, $script).await, $expected) }; }
+#[rustfmt::skip]
+macro_rules! ff_eval_is { ($state:expr, $script:expr, $expected:expr) => { assert_eq!(firefox_eval($state, $script).await, $expected) }; }
+
+fn policy_file(dir: &std::path::Path, p: &str, c: &str, t: &str, deny: &str) -> String {
+    let path = dir.join("origin-policy.json");
+    let json = format!(r#"{{"default":"allow","origins":{{"{p}":{{"allow":["snapshot","click","fill","interact","eval","navigate","frame","mainframe"]}},"{c}":{{"deny":{deny}}},"{t}":{{"confirm":["eval"]}}}}}}"#);
+    std::fs::write(&path, json).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+async fn origin_policy_fixture(sandbox: bool) -> (String, String, String) {
+    let child = start_origin_server("127.0.0.1", vec![("/", ORIGIN_CHILD_PAGE.to_string()), ("/child", ORIGIN_CHILD_PAGE.to_string()), ("/child2", "<script>parent.postMessage('child2','*')</script>".to_string()), ("/dest", "<p>Destination</p>".to_string())]).await;
+    let parent = start_origin_server("localhost", vec![("/", ORIGIN_PARENT_PAGE.replace("__SANDBOX__", if sandbox { ORIGIN_SANDBOX_FRAME } else { "" }).replace("__CHILD__", &child))]).await;
+    let third = start_origin_server("127.0.0.1", vec![("/", "<title>Third</title>".to_string())]).await;
+    (parent, child, third)
+}
+
+async fn start_origin_server(host: &str, routes: Vec<(&'static str, String)>) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{host}:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        let routes = Arc::new(routes);
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let routes = routes.clone();
+            tokio::spawn(async move {
+                let head = read_http_request(&mut stream).await;
+                let path = head.split_whitespace().nth(1).unwrap_or("/");
+                let body = routes.iter().find(|entry| entry.0 == path).map_or("", |(_, s)| s.as_str());
+                let _ = stream.write_all(http_response("200 OK", ORIGIN_HTML_HEADERS, body).as_bytes()).await;
+            });
+        }
+    });
+    url
+}
+
+async fn wait_expression(state: &mut DaemonState, expr: &str) {
+    for _ in 0..200 {
+        if evaluate_value(state, expr).await == json!(true) {
+            return;
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(25)).await;
+    }
+    panic!("condition never became true: {expr}");
+}
+
+async fn center_of(state: &mut DaemonState, id: &str) -> (f64, f64) {
+    let v = evaluate_value(state, &CENTER_JS.replace("__ID__", id)).await;
+    (v[0].as_f64().unwrap(), v[1].as_f64().unwrap())
+}
+
+fn assert_policy_denied(resp: &Value, needle: &str) {
+    let err = resp["error"].as_str().unwrap_or("");
+    assert_eq!(resp["success"], false, "{resp}");
+    assert!(err.contains("denied by policy") && err.contains(needle), "{resp}");
+}
+
+fn mouse_cmd(x: f64, y: f64, kind: &str) -> Value {
+    json!({"action":"input_mouse","type":kind,"x":x,"y":y,"button":"left","clickCount":1})
+}
+
+fn mouse_event(x: f64, y: f64) -> Value {
+    json!({"action":"mouse","eventType":"mousePressed","x":x,"y":y,"button":"left","clickCount":1})
+}
+
+type Cdp = crate::native::cdp::client::CdpClient;
+type Bidi = crate::native::bidi::client::BidiClient;
+
+async fn cdp(client: &Cdp, method: &str, params: Option<Value>, sid: Option<&str>) -> Value {
+    client.send_command(method, params, sid).await.unwrap()
+}
+
+async fn raw_click(client: &Cdp, sid: &str, x: f64, y: f64) {
+    for (t, b) in [("mousePressed", 1), ("mouseReleased", 0)] {
+        let p = json!({"type": t, "x": x, "y": y, "button": "left", "buttons": b, "clickCount": 1});
+        cdp(client, "Input.dispatchMouseEvent", Some(p), Some(sid)).await;
+    }
+}
+
+async fn raw_key(client: &Cdp, sid: &str) {
+    for t in ["keyDown", "keyUp"] {
+        let p = json!({"type": t, "key": "a", "code": "KeyA", "text": "a", "unmodifiedText": "a", "windowsVirtualKeyCode": 65, "nativeVirtualKeyCode": 65});
+        cdp(client, "Input.dispatchKeyEvent", Some(p), Some(sid)).await;
+    }
+}
+
+async fn bidi_click(bidi: &Bidi, context: &str, x: f64, y: f64) {
+    let click = json!([{"type":"pointer","id":"mouse","parameters":{"pointerType":"mouse"},"actions":[{"type":"pointerMove","x":x,"y":y,"origin":"viewport"},{"type":"pointerDown","button":0},{"type":"pointerUp","button":0}]}]);
+    let params = json!({"context": context, "actions": click});
+    bidi.send("input.performActions", params).await.unwrap();
+}
+
+async fn bidi_key(bidi: &Bidi, context: &str) {
+    let key = json!([{"type":"key","id":"key","actions":[{"type":"keyDown","value":"a"},{"type":"keyUp","value":"a"}]}]);
+    let params = json!({"context": context, "actions": key});
+    bidi.send("input.performActions", params).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_origin_policy_cdp_dispatch() {
+    let (parent, child, third) = origin_policy_fixture(true).await;
+    let dir = tempfile::tempdir().unwrap(); let _env = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR"]); _env.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+    let path = policy_file(dir.path(), &parent, &child, &third, DENY_SNAP);
+    let mut state = DaemonState::new(); state.confirm_actions = None; state.policy = Some(crate::native::policy::ActionPolicy::load(&path).unwrap()); state.session_id = "e2e-op-dispatch".to_string();
+    ok!(&mut state, json!({"action":"launch","headless":true,"args":["--no-sandbox"]}));
+    ok!(&mut state, json!({"action":"navigate","url":format!("{parent}/")}));
+    wait_expression(&mut state, "window.__ready>=2").await;
+    let snap = send!(&mut state, json!({"action":"snapshot"}));
+    assert_success(&snap);
+    let text = get_data(&snap)["snapshot"].as_str().unwrap();
+    assert!(!text.contains("Child button") && !text.contains("Child field"), "{snap}");
+    let refs = get_data(&snap)["refs"].as_object().unwrap();
+    assert!(refs.values().all(|v| v["name"] != "Child button"), "{snap}");
+    policy_file(dir.path(), &parent, &child, &third, DENY_BASE);
+    let snap = send!(&mut state, json!({"action":"snapshot"}));
+    assert_success(&snap);
+    let pbtn = snapshot_ref(&snap, "Parent button");
+    let pinput = snapshot_ref(&snap, "Parent field");
+    let cbtn = snapshot_ref(&snap, "Child button");
+    let cinput = snapshot_ref(&snap, "Child field");
+    let ext = snapshot_ref(&snap, "External link");
+    ok!(&mut state, json!({"action":"click","selector":&pbtn}));
+    ok!(&mut state, json!({"action":"fill","selector":&pinput,"value":"ok"}));
+    deny!(&mut state, json!({"action":"click","selector":&cbtn}), &child);
+    deny!(&mut state, json!({"action":"fill","selector":&cinput,"value":"no"}), &child);
+    let (x, y) = center_of(&mut state, "frame").await;
+    deny!(&mut state, mouse_cmd(x, y, "mousePressed"), &child);
+    deny!(&mut state, mouse_event(x, y), &child);
+    evaluate_value(&mut state, "scrollTo(0,0); true").await;
+    for t in ["mousePressed", "mouseReleased"] { ok!(&mut state, mouse_cmd(60.0, 30.0, t)); }
+    eval_is!(&mut state, "window.__pClicks", json!(2));
+    evaluate_value(&mut state, "focusChild(); true").await;
+    eval_is!(&mut state, "document.activeElement.id", json!("frame"));
+    deny!(&mut state, json!({"action":"keyboard","subaction":"type","text":"a"}), &child);
+    deny!(&mut state, json!({"action":"press","key":"a"}), &child);
+    let (sx, sy) = center_of(&mut state, "sbox").await;
+    deny!(&mut state, mouse_cmd(sx, sy, "mousePressed"), &child);
+    ok!(&mut state, json!({"action":"frame","selector":"#frame"}));
+    deny!(&mut state, json!({"action":"evaluate","script":"1+1"}), &child);
+    ok!(&mut state, json!({"action":"mainframe"}));
+    ok!(&mut state, json!({"action":"frame","selector":"#sbox"}));
+    deny!(&mut state, json!({"action":"click","selector":"#cbtn"}), &child);
+    deny!(&mut state, json!({"action":"evaluate","script":"1+1"}), &child);
+    ok!(&mut state, json!({"action":"mainframe"}));
+    let nav = format!("document.getElementById('frame').src='{child}/child2'; true");
+    evaluate_value(&mut state, &nav).await;
+    wait_expression(&mut state, "window.__child2").await;
+    let stale = send!(&mut state, json!({"action":"click","selector":&cbtn}));
+    assert_policy_denied(&stale, "stale ref");
+    let err = stale["error"].as_str().unwrap_or("");
+    assert!(err.contains("on frame '") && err.contains(&child), "{stale}");
+    deny!(&mut state, json!({"action":"click","selector":&ext,"newTab":true}), &child);
+    std::fs::write(dir.path().join("origin-policy.json"), r#"{"denny":["eval"]}"#).unwrap();
+    deny!(&mut state, json!({"action":"evaluate","script":"1+1"}), "action policy failed to load");
+    policy_file(dir.path(), &parent, &child, &third, DENY_SNAP);
+    ok!(&mut state, json!({"action":"navigate","url":format!("{third}/")}));
+    let ask = send!(&mut state, json!({"action":"evaluate","script":"40+2"}));
+    assert_success(&ask);
+    assert_eq!(get_data(&ask)["confirmation_required"], true, "{ask}");
+    let id = get_data(&ask)["confirmation_id"].as_str().unwrap();
+    let wrong = send!(&mut state, json!({"action":"confirm","confirmationId":"wrong"}));
+    assert_eq!(wrong["success"], false, "{wrong}");
+    let err = wrong["error"].as_str().unwrap_or("");
+    assert!(err.contains("does not match pending confirmation"), "{wrong}");
+    let done = send!(&mut state, json!({"action":"confirm","confirmationId":id}));
+    assert_success(&done);
+    assert_eq!(get_data(&done)["confirmed"], true, "{done}");
+    assert_eq!(get_data(&done)["result"]["data"]["result"], json!(42), "{done}");
+    let _ = send!(&mut state, json!({"action":"close"}));
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_origin_policy_ab_guard_and_cdp_attach() {
+    let (parent, child, third) = origin_policy_fixture(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let chrome = start_standalone_chrome().await;
+    let raw = crate::native::cdp::client::CdpClient::connect(&chrome.ws_url).await.unwrap();
+    let targets = cdp(&raw, "Target.getTargets", None, None).await;
+    let ts = targets["targetInfos"].as_array().unwrap();
+    let tid = ts.iter().find(|t| t["type"] == "page").unwrap()["targetId"].as_str().unwrap();
+    let attached = cdp(&raw, "Target.attachToTarget", Some(json!({"targetId": tid, "flatten": true})), None).await;
+    let sid = attached["sessionId"].as_str().unwrap();
+    cdp(&raw, "Page.navigate", Some(json!({"url": format!("{parent}/")})), Some(sid)).await;
+    let ready = Some(json!({"expression":"window.__ready","returnByValue":true}));
+    for _ in 0..200 {
+        let r = cdp(&raw, "Runtime.evaluate", ready.clone(), Some(sid)).await;
+        if r["result"]["value"].as_i64().unwrap_or(0) >= 1 { break; }
+        tokio::time::sleep(tokio::time::Duration::from_millis(25)).await;
+    }
+    raw.close().await;
+    let env = EnvGuard::new(&["AGENT_BROWSER_CDP", "AGENT_BROWSER_AUTO_CONNECT", "AGENT_BROWSER_SOCKET_DIR"]);
+    env.remove("AGENT_BROWSER_CDP");
+    env.remove("AGENT_BROWSER_AUTO_CONNECT"); env.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+    let path = policy_file(dir.path(), &parent, &child, &third, DENY_SNAP);
+    let mut state = DaemonState::new(); state.confirm_actions = None; state.policy = Some(crate::native::policy::ActionPolicy::load(&path).unwrap()); state.session_id = "e2e-op-cdp".to_string();
+    ok!(&mut state, json!({"action":"launch","cdpUrl":chrome.ws_url}));
+    let mgr = state.browser.as_ref().unwrap();
+    let (client, sid) = (mgr.client.clone(), mgr.active_session_id().unwrap().to_string());
+    for _ in 0..200 { if !client.attached_iframe_sessions().is_empty() { break; } tokio::time::sleep(tokio::time::Duration::from_millis(25)).await; }
+    assert!(!client.attached_iframe_sessions().is_empty(), "expected attached cross-origin iframe session");
+    let (x, y) = center_of(&mut state, "frame").await;
+    raw_click(&client, &sid, x, y).await;
+    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    eval_is!(&mut state, "window.__c.click", json!(0));
+    evaluate_value(&mut state, "scrollTo(0,0); window.__pClicks=0; window.__pKeys=0; document.getElementById('pinput').focus(); true").await;
+    raw_click(&client, &sid, 60.0, 30.0).await;
+    raw_key(&client, &sid).await;
+    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    eval_is!(&mut state, "window.__pClicks", json!(1));
+    eval_is!(&mut state, "window.__pKeys", json!(1));
+    evaluate_value(&mut state, "document.getElementById('frame').scrollIntoView({block:'center'}); document.getElementById('frame').contentWindow.postMessage('focus','*'); true").await;
+    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    raw_key(&client, &sid).await;
+    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    eval_is!(&mut state, "window.__c.key", json!(0));
+    std::fs::write(dir.path().join("origin-policy.json"), r#"{"default":"allow"}"#).unwrap();
+    evaluate_value(&mut state, "document.getElementById('frame').scrollIntoView({block:'center'}); document.getElementById('frame').contentWindow.postMessage('focus','*'); true").await;
+    let (x, y) = center_of(&mut state, "frame").await;
+    raw_click(&client, &sid, x, y).await;
+    wait_expression(&mut state, "window.__c.click>=1").await;
+    raw_key(&client, &sid).await;
+    wait_expression(&mut state, "window.__c.key>=1").await;
+    let _ = send!(&mut state, json!({"action":"close"}));
+}
+
+#[tokio::test]
+#[ignore = "requires Firefox; run serially"]
+async fn e2e_origin_policy_firefox_bidi() {
+    let binary = crate::native::bidi::firefox::find_firefox(None).expect("Firefox is required for e2e_origin_policy_firefox_bidi");
+    let (parent, child, third) = origin_policy_fixture(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let _env = firefox_test_environment(dir.path()); _env.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+    let path = policy_file(dir.path(), &parent, &child, &third, DENY_BASE);
+    let mut state = DaemonState::new(); state.confirm_actions = None; state.policy = Some(crate::native::policy::ActionPolicy::load(&path).unwrap()); state.session_id = "e2e-op-ff".to_string();
+    let launch = json!({"action":"launch","headless":true,"engine":"firefox","executablePath":binary.to_str().unwrap()});
+    assert_success(&firefox_command(&mut state, launch).await);
+    firefox_open(&mut state, &format!("{parent}/")).await;
+    wait_expression(&mut state, "window.__ready>=1").await;
+    let cbtn = firefox_ref(&mut state, "Child button").await;
+    let cinput = firefox_ref(&mut state, "Child field").await;
+    deny!(&mut state, json!({"action":"click","selector":&cbtn}), &child);
+    deny!(&mut state, json!({"action":"fill","selector":&cinput,"value":"no"}), &child);
+    let (x, y) = center_of(&mut state, "frame").await;
+    deny!(&mut state, mouse_cmd(x, y, "mousePressed"), &child);
+    ok!(&mut state, json!({"action":"frame","selector":"#frame"}));
+    deny!(&mut state, json!({"action":"evaluate","script":"1+1"}), &child);
+    ok!(&mut state, json!({"action":"mainframe"}));
+    let bidi = state.bidi.as_ref().unwrap().bidi.clone();
+    let tree = bidi.send("browsingContext.getTree", json!({})).await.unwrap();
+    let node = &tree["contexts"][0];
+    let top = node["context"].as_str().unwrap();
+    let child_ctx = node["children"][0]["context"].as_str().unwrap().to_string();
+    bidi_click(&bidi, &child_ctx, 80.0, 40.0).await;
+    tokio::time::sleep(tokio::time::Duration::from_millis(80)).await;
+    ff_eval_is!(&mut state, "window.__c.click", json!(0));
+    firefox_eval(&mut state, "scrollTo(0,0); true").await;
+    bidi_click(&bidi, top, 60.0, 30.0).await;
+    tokio::time::sleep(tokio::time::Duration::from_millis(80)).await;
+    ff_eval_is!(&mut state, "window.__pClicks", json!(1));
+    firefox_eval(&mut state, "const f=document.getElementById('frame'); f.scrollIntoView({block:'center'}); f.focus(); f.contentWindow.postMessage('focus','*'); true").await;
+    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    bidi_key(&bidi, &child_ctx).await;
+    tokio::time::sleep(tokio::time::Duration::from_millis(80)).await;
+    ff_eval_is!(&mut state, "window.__c.key", json!(0));
+    ff_eval_is!(&mut state, "document.activeElement.id", json!("frame"));
+    std::fs::write(dir.path().join("origin-policy.json"), r#"{"default":"allow"}"#).unwrap();
+    firefox_eval(&mut state, "document.getElementById('frame').scrollIntoView({block:'center'}); 1").await;
+    bidi_click(&bidi, &child_ctx, 80.0, 40.0).await;
+    wait_expression(&mut state, "window.__c.click>=1").await;
+    firefox_eval(&mut state, "document.getElementById('frame').contentWindow.postMessage('focus','*'); true").await;
+    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    bidi_key(&bidi, &child_ctx).await;
+    wait_expression(&mut state, "window.__c.key>=1").await;
+    firefox_close(&mut state).await;
+}
+
 }

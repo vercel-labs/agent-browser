@@ -292,7 +292,31 @@ A `wait` that runs page script is checked as `eval` as well as `wait`, so `wait 
   </tbody>
 </table>
 
+Policy files are strictly validated on load and reload: unknown keys, duplicate keys, invalid `default` values (anything other than `allow` or `deny`), and malformed JSON fail closed as a policy load error rather than silently ignoring rules, while `close` stays allowed so the session can always be stopped. Run `AGENT_BROWSER_ACTION_POLICY=./policy.json agent-browser doctor` to validate a policy file before use.
+
 Auth vault operations keep secrets out of normal command output and LLM context. Domain allowlist restrictions still apply to `auth login` navigations. Plugin-backed logins also expose the capability action `plugin:<name>:credential.read` for policy and confirmation gates.
+
+### Origin-Scoped Rules
+
+An `origins` object in the policy file applies rules to specific origins. Each key is an origin pattern and each value accepts `allow`, `deny`, and `confirm` arrays. The top-level `default`, `allow`, `deny`, and `confirm` settings still apply everywhere else.
+
+```json
+{
+  "default": "allow",
+  "origins": {
+    "https://pay.example": { "deny": ["fill", "click"] },
+    "https://*.stripe.com": { "confirm": ["fill"] }
+  }
+}
+```
+
+Supported origin patterns are `https://host`, `http://host:port`, `https://*.domain`, `http://host:*`, scheme-less `domain` and `*.domain`, `file://`, and `*`. A pattern with a path, query, or fragment is rejected. Unknown keys at the top level or inside an origin rule, invalid `default` values, and invalid origin patterns make the file a load error, which blocks every command except `close`.
+
+Precedence follows the action and origin: a global `deny` always wins, and a matching origin `deny` overrides a global `allow`. A matching origin `confirm` prompts for confirmation. With a permissive global default, an origin `allow` list restricts that origin to the listed actions. Under `"default": "deny"`, an origin `allow` list grants those actions on that origin.
+
+Dispatch-time origin enforcement runs across CDP engines (Chromium, Lightpanda, Obscura), Firefox over WebDriver BiDi, and WebDriver Classic (Safari, iOS, Ladybird), with live cross-origin iframe E2E verification on Chrome and Firefox BiDi. Run `AGENT_BROWSER_ACTION_POLICY=./policy.json agent-browser doctor` for pre-flight validation. Refs resolve through the live node's owner document, and a stale ref is denied with the frame name rather than falling back to another frame. Coordinate commands hit-test through cross-origin iframes, using CDP hit-testing on Chromium, BiDi browsing-context traversal on Firefox, and DOM hit-testing with iframe URL fallback on WebDriver Classic, while keyboard commands follow the focus chain into iframes. Rules match the frame's real security origin and fall back to the URL origin when the frame is sandboxed.
+
+Frames whose origin denies keyboard or mouse input also receive an isolated world named `ab_guard` on CDP engines, including already-loaded frames and cross-origin iframes when attaching with `--cdp`, and a matching `ab_guard` sandbox on Firefox over WebDriver BiDi that cancels trusted key and mouse events in that frame. WebDriver Classic engines (Safari, iOS, Ladybird) have no isolated-world API and rely on the dispatch-time check. An adversarial focus flip can still race input dispatch, attaching to an already-loaded document is best-effort against window capture listeners registered earlier, and `ab_guard` does not block the page's own JavaScript, so `eval` inside a denied frame relies on the dispatch-time check.
 
 ## Action Confirmation
 
