@@ -109,7 +109,7 @@ pub async fn resolve_target(
         .clone();
     let (role, name) = (&entry.role, &entry.name);
     let id = entry.backend_node_id.ok_or_else(|| {
-        format!("Stale ref for role={role} name={name}: no node was recorded. Run snapshot again and use a fresh ref.")
+        format!("stale_ref: Stale ref for role={role} name={name}: no node was recorded. Run snapshot again and use a fresh ref.")
     })?;
     let ff = session(state)?;
     let target = ff
@@ -123,13 +123,13 @@ pub async fn resolve_target(
             }, document_id.clone())
         })
         .ok_or_else(|| {
-            format!("Stale ref for role={role} name={name}: no node was recorded. Run snapshot again and use a fresh ref.")
+            format!("stale_ref: Stale ref for role={role} name={name}: no node was recorded. Run snapshot again and use a fresh ref.")
         })?;
     if is_connected(ff, &target.0).await {
         if current_document_id(ff, &target.0.context).await.as_deref() == Some(target.1.as_str()) {
             return Ok(target.0);
         }
-        return Err(format!("Stale ref for role={role} name={name}: the page changed since the snapshot. Run snapshot again and use a fresh ref."));
+        return Err(format!("stale_ref: Stale ref for role={role} name={name}: the page changed since the snapshot. Run snapshot again and use a fresh ref."));
     }
     recover(ff, &entry, &target.0.context, &target.1).await
 }
@@ -145,13 +145,13 @@ async fn recover(
         .backend_node_id
         .is_some_and(|id| ff.shadow_ids.contains(&id))
     {
-        return Err(format!("Stale ref for role={role} name={name}: the element was inside a shadow root and is gone. Run snapshot again and use a fresh ref."));
+        return Err(format!("stale_ref: Stale ref for role={role} name={name}: the element was inside a shadow root and is gone. Run snapshot again and use a fresh ref."));
     }
     if entry.nth.is_some() {
-        return Err(format!("Stale ref for role={role} name={name} cannot be recovered: the snapshot had several matching elements. Run snapshot again and use a fresh ref."));
+        return Err(format!("stale_ref: Stale ref for role={role} name={name} cannot be recovered: the snapshot had several matching elements. Run snapshot again and use a fresh ref."));
     }
     if current_document_id(ff, context).await.as_deref() != Some(document_id) {
-        return Err(format!("Stale ref for role={role} name={name}: the page changed since the snapshot. Run snapshot again and use a fresh ref."));
+        return Err(format!("stale_ref: Stale ref for role={role} name={name}: the page changed since the snapshot. Run snapshot again and use a fresh ref."));
     }
     let found = ff
         .bidi
@@ -166,10 +166,10 @@ async fn recover(
         .await?;
     let nodes = found["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     match nodes {
-        [] => Err(format!("Could not locate element with role={role} name={name}: the ref is stale. Run snapshot again and use a fresh ref.")),
+        [] => Err(format!("stale_ref: Could not locate element with role={role} name={name}: the ref is stale. Run snapshot again and use a fresh ref.")),
         [node] => {
             if current_document_id(ff, context).await.as_deref() != Some(document_id) {
-                return Err(format!("Stale ref for role={role} name={name}: the page changed since the snapshot. Run snapshot again and use a fresh ref."));
+                return Err(format!("stale_ref: Stale ref for role={role} name={name}: the page changed since the snapshot. Run snapshot again and use a fresh ref."));
             }
             let shared_id = node["sharedId"]
                 .as_str()
@@ -187,7 +187,7 @@ async fn recover(
                 shared_id,
             })
         }
-        _ => Err(format!("Stale ref for role={role} name={name} cannot be recovered: several elements now match. Run snapshot again and use a fresh ref.")),
+        _ => Err(format!("stale_ref: Stale ref for role={role} name={name} cannot be recovered: several elements now match. Run snapshot again and use a fresh ref.")),
     }
 }
 

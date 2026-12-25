@@ -606,11 +606,16 @@ impl WebDriverSession {
     }
 
     /// Resolves `@eN`, `eN`, `ref=eN` or a CSS selector to the element and its frame chain.
+    /// A ref is checked in the page first, so a gone element fails with `stale_ref`.
     pub(super) async fn element_handle(
         &mut self,
         ref_map: &RefMap,
         selector: &str,
     ) -> Result<ElementHandle, String> {
+        if parse_ref(selector).is_some() {
+            self.call_on_element(ref_map, selector, "return true;", vec![])
+                .await?;
+        }
         self.resolve(ref_map, selector).await
     }
 
@@ -1594,7 +1599,7 @@ pub(super) fn is_stale(error: &str) -> bool {
 }
 
 fn stale_ref(ref_id: &str) -> String {
-    format!("Stale ref @{ref_id}: the page changed since the snapshot. Run snapshot again and use a fresh ref.")
+    format!("stale_ref: Stale ref @{ref_id}: the page changed since the snapshot. Run snapshot again and use a fresh ref.")
 }
 
 #[cfg(test)]
