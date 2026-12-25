@@ -1107,3 +1107,382 @@ pub(crate) struct FrameTreeIndex {
     pub(crate) top_session_id: String,
     pub(crate) frames: HashMap<String, FrameNode>,
 }
+
+fn collect_frame_nodes(
+    tree: &Value,
+    parent_sid: &str,
+    iframe_sessions: &HashMap<String, String>,
+    nodes: &mut HashMap<String, FrameNode>,
+) -> String {
+    let sid = if let Some(frame) = tree.get("frame") {
+        let Some(id) = frame.get("id").and_then(Value::as_str) else {
+            return parent_sid.to_string();
+        };
+        let sid = iframe_sessions
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| parent_sid.to_string());
+        let mut node = FrameNode {
+            frame_id: id.to_string(),
+            parent_id: frame
+                .get("parentId")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            session_id: sid.clone(),
+            name: non_empty_string(frame.get("name")).map(str::to_string),
+            url: frame
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            loader_id: non_empty_string(frame.get("loaderId")).map(str::to_string),
+            security_origin: frame
+                .get("securityOrigin")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            effective_origin: None,
+        };
+        match nodes.entry(id.to_string()) {
+            Entry::Vacant(slot) => {
+                slot.insert(node);
+            }
+            Entry::Occupied(mut slot) => {
+                let existing = slot.get_mut();
+                if parent_sid == sid {
+                    node.fill_missing_from(existing);
+                    *existing = node;
+                } else {
+                    existing.fill_missing_from(&node);
+                }
+            }
+        }
+        sid
+    } else {
+        parent_sid.to_string()
+    };
+    if let Some(children) = tree.get("childFrames").and_then(Value::as_array) {
+        for child in children {
+            collect_frame_nodes(child, &sid, iframe_sessions, nodes);
+        }
+    }
+    sid
+}
+
+fn build_frame_tree_index(
+    top_session_id: &str,
+    trees: &[(String, Option<Value>)],
+    iframe_sessions: &HashMap<String, String>,
+) -> FrameTreeIndex {
+    let mut nodes = HashMap::new();
+    for (sid, tree) in trees {
+        if let Some(t) = tree {
+            collect_frame_nodes(t, sid, iframe_sessions, &mut nodes);
+        }
+    }
+    let top_frame_id = trees
+        .first()
+        .and_then(|(_, t)| t.as_ref()?.get("frame")?.get("id")?.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let mut frames = HashMap::new();
+    if !top_frame_id.is_empty() {
+        let mut children: HashMap<String, Vec<String>> = HashMap::new();
+        for n in nodes.values() {
+            if let Some(pid) = &n.parent_id {
+                children
+                    .entry(pid.clone())
+                    .or_default()
+                    .push(n.frame_id.clone());
+            }
+        }
+        let mut queue = VecDeque::from([(top_frame_id.clone(), None::<String>)]);
+        while let Some((fid, parent_origin)) = queue.pop_front() {
+            let Some(node) = nodes.get(&fid) else {
+                continue;
+            };
+            if frames.contains_key(&fid) {
+                continue;
+            }
+            let (origin, _) = effective_frame_origin(
+                node.security_origin.as_deref(),
+                &node.url,
+                parent_origin.as_deref(),
+            );
+            let mut resolved = node.clone();
+            resolved.effective_origin = origin.clone();
+            frames.insert(fid.clone(), resolved);
+            if let Some(kids) = children.get(&fid) {
+                for k in kids {
+                    queue.push_back((k.clone(), origin.clone()));
+                }
+            }
+        }
+    }
+    FrameTreeIndex {
+        top_frame_id,
+        top_session_id: top_session_id.to_string(),
+        frames,
+    }
+}
+
+/// Reads the active page's frame tree across the top and every attached OOPIF session.
+///
+/// A failed `Page.getFrameTree` yields an empty index, so callers fail closed instead of
+/// evaluating in an unisolated world.
+pub(crate) async fn collect_frame_tree(
+    client: &CdpClient,
+    top_session_id: &str,
+    iframe_sessions: &HashMap<String, String>,
+) -> FrameTreeIndex {
+    let mut known = iframe_sessions.clone();
+    known.extend(client.attached_iframe_sessions());
+    let mut sessions = vec![top_session_id.to_string()];
+    let mut dedicated: Vec<&str> = known.values().map(String::as_str).collect();
+    dedicated.sort_unstable();
+    dedicated.dedup();
+    for sid in dedicated {
+        if !sessions.iter().any(|k| k == sid) {
+            sessions.push(sid.to_string());
+        }
+    }
+    let trees = futures_util::future::join_all(sessions.into_iter().map(|sid| async move {
+        let tree = client
+            .send_command_no_params("Page.getFrameTree", Some(&sid))
+            .await
+            .ok()
+            .and_then(|r| r.get("frameTree").cloned());
+        (sid, tree)
+    }))
+    .await;
+    build_frame_tree_index(top_session_id, &trees, &known)
+}
+
+pub(crate) async fn probe_context_id(
+    client: &CdpClient,
+    session_id: &str,
+    frame_id: &str,
+) -> Result<i64, String> {
+    let reply = client
+        .send_command(
+            "Page.createIsolatedWorld",
+            Some(json!({ "frameId": frame_id, "worldName": POLICY_WORLD_NAME, "grantUniveralAccess": false })),
+            Some(session_id),
+        )
+        .await?;
+    reply
+        .get("executionContextId")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "missing executionContextId".to_string())
+}
+
+async fn resolve_backend_in_world(
+    client: &CdpClient,
+    session_id: &str,
+    backend_node_id: i64,
+    context_id: i64,
+) -> Option<String> {
+    client
+        .send_command(
+            "DOM.resolveNode",
+            Some(json!({
+                "backendNodeId": backend_node_id,
+                "objectGroup": "agent-browser-policy",
+                "executionContextId": context_id,
+            })),
+            Some(session_id),
+        )
+        .await
+        .ok()?
+        .get("object")?
+        .get("objectId")?
+        .as_str()
+        .map(str::to_string)
+}
+
+pub(crate) async fn describe_node_frame_id(
+    client: &CdpClient,
+    session_id: &str,
+    backend_node_id: Option<i64>,
+    object_id: Option<&str>,
+) -> Option<String> {
+    let params = match (backend_node_id, object_id) {
+        (Some(id), _) => json!({ "backendNodeId": id, "depth": 0 }),
+        (None, Some(id)) => json!({ "objectId": id, "depth": 0 }),
+        (None, None) => return None,
+    };
+    let node = client
+        .send_command("DOM.describeNode", Some(params), Some(session_id))
+        .await
+        .ok()?
+        .get("node")?
+        .clone();
+    node.get("contentDocument")
+        .and_then(|d| d.get("frameId"))
+        .and_then(Value::as_str)
+        .or_else(|| node.get("frameId").and_then(Value::as_str))
+        .map(str::to_string)
+}
+
+fn is_frame_tag(tag: &str) -> bool {
+    tag.eq_ignore_ascii_case("IFRAME") || tag.eq_ignore_ascii_case("FRAME")
+}
+
+pub(crate) fn frame_label(frame_id: &str) -> String {
+    if frame_id.is_empty() {
+        "main".to_string()
+    } else {
+        frame_id.to_string()
+    }
+}
+
+impl FrameTreeIndex {
+    pub(crate) fn frames(&self) -> impl Iterator<Item = &FrameNode> + '_ {
+        self.frames.values()
+    }
+
+    pub(crate) fn get(&self, frame_id: &str) -> Option<&FrameNode> {
+        self.frames.get(frame_id)
+    }
+
+    pub(crate) fn frame_origin(&self, frame_id: &str) -> FrameResolution {
+        match self.frames.get(frame_id) {
+            Some(node) => FrameResolution::Resolved(node.to_frame_origin()),
+            None => FrameResolution::Unresolved {
+                frame: frame_label(frame_id),
+                reason: "frame is not in the frame tree".to_string(),
+            },
+        }
+    }
+
+    pub(crate) fn top_frame_resolution(&self) -> FrameResolution {
+        self.frame_origin(&self.top_frame_id)
+    }
+
+    pub(crate) fn active_frame_node(
+        &self,
+        active_frame_id: Option<&str>,
+    ) -> Result<&FrameNode, FrameResolution> {
+        if let Some(fid) = active_frame_id.filter(|s| !s.is_empty()) {
+            return self
+                .frames
+                .get(fid)
+                .ok_or_else(|| FrameResolution::Unresolved {
+                    frame: fid.to_string(),
+                    reason: "active frame is not in the frame tree".to_string(),
+                });
+        }
+        self.frames
+            .get(&self.top_frame_id)
+            .ok_or_else(|| FrameResolution::Unresolved {
+                frame: "main".to_string(),
+                reason: "top frame is not in the frame tree".to_string(),
+            })
+    }
+
+    pub(crate) fn active_frame_resolution(&self, active_frame_id: Option<&str>) -> FrameResolution {
+        match self.active_frame_node(active_frame_id) {
+            Ok(node) => FrameResolution::Resolved(node.to_frame_origin()),
+            Err(res) => res,
+        }
+    }
+
+    fn stale_ref(&self, ref_id: &str, frame_id: Option<&str>) -> FrameResolution {
+        let node = frame_id.map_or_else(
+            || self.frames.get(&self.top_frame_id),
+            |f| self.frames.get(f),
+        );
+        let label = frame_id
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| (!self.top_frame_id.is_empty()).then(|| self.top_frame_id.clone()))
+            .unwrap_or_else(|| "main".to_string());
+        FrameResolution::StaleRef {
+            ref_id: ref_id.to_string(),
+            frame_label: label,
+            origin: node.and_then(|n| n.effective_origin.clone()),
+        }
+    }
+
+    pub(crate) async fn resolve_ref_frame(
+        &self,
+        client: &CdpClient,
+        top_session_id: &str,
+        ref_map: &RefMap,
+        ref_id: &str,
+        descend_iframe: bool,
+    ) -> FrameResolution {
+        let entry = match ref_map.resolve_entry(top_session_id, ref_id) {
+            Ok(e) => e,
+            Err(_) => {
+                let fid = ref_map
+                    .stale_entry(top_session_id, ref_id)
+                    .and_then(|e| e.frame_id.as_deref());
+                return self.stale_ref(ref_id, fid);
+            }
+        };
+        let fid = entry
+            .frame_id
+            .as_deref()
+            .unwrap_or(self.top_frame_id.as_str());
+        let (Some(backend_id), Some(node)) = (entry.backend_node_id, self.get(fid)) else {
+            return self.stale_ref(ref_id, Some(fid));
+        };
+        if entry
+            .loader_id()
+            .is_some_and(|exp| node.loader_id.as_deref() != Some(exp))
+        {
+            return self.stale_ref(ref_id, Some(&node.frame_id));
+        }
+        let Ok(ctx_id) = probe_context_id(client, &node.session_id, &node.frame_id).await else {
+            return self.stale_ref(ref_id, Some(&node.frame_id));
+        };
+        let Some(obj_id) =
+            resolve_backend_in_world(client, &node.session_id, backend_id, ctx_id).await
+        else {
+            return self.stale_ref(ref_id, Some(&node.frame_id));
+        };
+        let called = client
+            .send_command(
+                "Runtime.callFunctionOn",
+                Some(json!({ "objectId": obj_id, "functionDeclaration": NODE_DOCUMENT_JS, "returnByValue": true, "awaitPromise": false })),
+                Some(&node.session_id),
+            )
+            .await;
+        let _ = client
+            .send_command(
+                "Runtime.releaseObject",
+                Some(json!({ "objectId": obj_id })),
+                Some(&node.session_id),
+            )
+            .await;
+        let Some(val) = called
+            .ok()
+            .and_then(|r| r.get("result")?.get("value").cloned())
+        else {
+            return self.stale_ref(ref_id, Some(&node.frame_id));
+        };
+        if val.get("connected").and_then(Value::as_bool) != Some(true) {
+            return self.stale_ref(ref_id, Some(&node.frame_id));
+        }
+        let origin = val.get("origin").and_then(Value::as_str).unwrap_or("");
+        let doc_url = val.get("url").and_then(Value::as_str).unwrap_or("");
+        let tag = val.get("tagName").and_then(Value::as_str).unwrap_or("");
+        if descend_iframe && is_frame_tag(tag) {
+            let Some(child_id) =
+                describe_node_frame_id(client, &node.session_id, Some(backend_id), None).await
+            else {
+                return FrameResolution::Unresolved {
+                    frame: node.frame_id.clone(),
+                    reason: "iframe target frame id unresolved".to_string(),
+                };
+            };
+            return self.frame_origin(&child_id);
+        }
+        let (eff_origin, _) =
+            effective_frame_origin(Some(origin), doc_url, node.effective_origin.as_deref());
+        FrameResolution::Resolved(FrameOrigin {
+            frame_id: node.frame_id.clone(),
+            origin: eff_origin,
+        })
+    }
+}
