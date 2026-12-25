@@ -656,7 +656,7 @@ agent-browser --no-ca-cert            # Clear CA trust retained by the running s
 agent-browser --use-system-ca         # OS trust store for CLI requests (read, install, upgrade, doctor)
 agent-browser --hide-scrollbars false # Keep native scrollbars visible in headless Chromium screenshots
 agent-browser --smooth-scrolling true # Keep smooth scrolling so scroll and scrollintoview animate (default: false; applies in place on an attached browser)
-agent-browser --engine <name> ...     # chrome (default), lightpanda, obscura, firefox
+agent-browser --engine <name> ...     # chrome (default), lightpanda, obscura, firefox, diting
 agent-browser --auto-connect ...      # Connect to an already-running Chrome
 agent-browser --no-auto-connect ...   # Return an --auto-connect session to a local launch
 agent-browser --profile <name|path>   # Use a Chrome profile (login state survives)
