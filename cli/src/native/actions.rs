@@ -28332,6 +28332,41 @@ pub(crate) mod tests {
         );
     }
 
+    /// An auto-attached target with no network controls installed still gets
+    /// the session's throttle before it resumes, so a popup or iframe opened
+    /// while `set network` is on does not load at full speed.
+    #[tokio::test]
+    async fn an_auto_attached_target_gets_the_throttle_without_controls() {
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let target = setup_test_target("T-POPUP", "page");
+        let shape = network::NetworkShape {
+            latency_ms: 300.0,
+            download_bytes_per_second: 62_500.0,
+            upload_bytes_per_second: 31_250.0,
+        };
+
+        let outcome = setup_auto_attached_session_with_offline(
+            &client,
+            "S-POPUP",
+            Some(&target),
+            false,
+            None,
+            false,
+            None,
+            NetworkConditions::Throttled(shape),
+        )
+        .await;
+
+        assert_eq!(outcome, AutoAttachedSetup::Resumed);
+        assert!(
+            sent(&seen, "Network.emulateNetworkConditions")
+                .iter()
+                .any(|(session, params)| session == "S-POPUP" && params["latency"] == 300.0),
+            "the attached popup gets the conditions before it resumes"
+        );
+    }
+
     #[cfg(unix)]
     fn process_alive(pid: u32) -> bool {
         // Signal 0 only checks for the process; once it is killed and reaped the
@@ -29954,6 +29989,178 @@ pub(crate) mod tests {
             }),
             "the popup's downloads are intercepted"
         );
+    }
+
+    fn network_shape(latency: f64, download: f64, upload: f64) -> network::NetworkShape {
+        network::NetworkShape {
+            latency_ms: latency,
+            download_bytes_per_second: download,
+            upload_bytes_per_second: upload,
+        }
+    }
+
+    /// `set network` reaches every controlled tab and attached iframe, and a
+    /// command without a shape clears it from all of them.
+    #[tokio::test]
+    async fn network_conditions_apply_to_every_controlled_page_and_iframe() {
+        let (mut state, seen) = recording_state(&[], &["S-A", "S-B"]).await;
+        state
+            .iframe_sessions
+            .insert("F-ONE".to_string(), "S-IFRAME".to_string());
+
+        handle_network_conditions(
+            &json!({
+                "latency": 562.5,
+                "downloadThroughput": 180000.0,
+                "uploadThroughput": 84375.0
+            }),
+            &mut state,
+        )
+        .await
+        .unwrap();
+
+        let mut shaped: Vec<String> = sent(&seen, "Network.emulateNetworkConditions")
+            .into_iter()
+            .map(|(session, params)| {
+                assert_eq!(params["latency"], 562.5);
+                assert_eq!(params["downloadThroughput"], 180000.0);
+                assert_eq!(params["uploadThroughput"], 84375.0);
+                assert_eq!(params["offline"], false);
+                session
+            })
+            .collect();
+        shaped.sort();
+        assert_eq!(shaped, vec!["S-A", "S-B", "S-IFRAME"]);
+        assert_eq!(
+            *state.network_conditions.read().await,
+            NetworkConditions::Throttled(network_shape(562.5, 180000.0, 84375.0))
+        );
+
+        handle_network_conditions(&json!({}), &mut state)
+            .await
+            .unwrap();
+        assert!(state.network_conditions.read().await.is_online());
+        let mut cleared: Vec<String> = sent(&seen, "Network.emulateNetworkConditions")
+            .into_iter()
+            .filter(|(_, params)| params["latency"] == 0.0 && params["downloadThroughput"] == -1.0)
+            .map(|(session, _)| session)
+            .collect();
+        cleared.sort();
+        assert_eq!(cleared, vec!["S-A", "S-B", "S-IFRAME"]);
+    }
+
+    /// A new tab replays the shape before its first document loads.
+    #[tokio::test]
+    async fn a_new_tab_inherits_the_network_shape() {
+        let (mut state, seen) = recording_state(&[], &["S-A"]).await;
+        handle_network_conditions(
+            &json!({
+                "latency": 300.0,
+                "downloadThroughput": 62500.0,
+                "uploadThroughput": 31250.0
+            }),
+            &mut state,
+        )
+        .await
+        .unwrap();
+
+        apply_session_setup(&mut state, "S-NEW").await.unwrap();
+
+        assert!(sent(&seen, "Network.emulateNetworkConditions")
+            .iter()
+            .any(|(session, params)| session == "S-NEW"
+                && params["latency"] == 300.0
+                && params["downloadThroughput"] == 62500.0));
+    }
+
+    /// A popup the page opens while throttled is shaped before it resumes.
+    #[tokio::test]
+    async fn a_page_reported_while_throttled_is_shaped_before_it_resumes() {
+        let (mut state, seen) = recording_state(&[], &["S-A"]).await;
+        handle_network_conditions(
+            &json!({
+                "latency": 300.0,
+                "downloadThroughput": 62500.0,
+                "uploadThroughput": 31250.0
+            }),
+            &mut state,
+        )
+        .await
+        .unwrap();
+
+        let mut drained = DrainedEvents::default();
+        drained
+            .attached_page_sessions
+            .push((setup_test_target("T-POPUP", "page"), "S-POPUP".to_string()));
+        state.apply_drained_events(drained).await.unwrap();
+
+        assert!(
+            sent(&seen, "Network.emulateNetworkConditions")
+                .iter()
+                .any(|(session, params)| session == "S-POPUP" && params["latency"] == 300.0),
+            "the popup is throttled with the tab that opened it"
+        );
+    }
+
+    /// Both controls share one CDP conditions record, so toggling offline on or
+    /// off keeps the shape instead of resetting it to full speed.
+    #[tokio::test]
+    async fn offline_toggle_keeps_the_network_shape() {
+        let (mut state, seen) = recording_state(&[], &["S-A"]).await;
+        handle_network_conditions(
+            &json!({
+                "latency": 300.0,
+                "downloadThroughput": 62500.0,
+                "uploadThroughput": 31250.0
+            }),
+            &mut state,
+        )
+        .await
+        .unwrap();
+
+        handle_offline(&json!({ "offline": true }), &mut state)
+            .await
+            .unwrap();
+        let offline_call = sent(&seen, "Network.emulateNetworkConditions")
+            .into_iter()
+            .last()
+            .unwrap();
+        assert_eq!(offline_call.1["offline"], true);
+        assert_eq!(offline_call.1["latency"], 300.0);
+
+        handle_offline(&json!({ "offline": false }), &mut state)
+            .await
+            .unwrap();
+        let online_call = sent(&seen, "Network.emulateNetworkConditions")
+            .into_iter()
+            .last()
+            .unwrap();
+        assert_eq!(online_call.1["offline"], false);
+        assert_eq!(online_call.1["latency"], 300.0);
+    }
+
+    #[tokio::test]
+    async fn network_conditions_reject_incomplete_or_negative_shapes() {
+        let (mut state, seen) = recording_state(&[], &["S-A"]).await;
+        let error = handle_network_conditions(
+            &json!({ "latency": 300.0, "downloadThroughput": 62500.0 }),
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("together"), "{error}");
+        let error = handle_network_conditions(
+            &json!({
+                "latency": -1.0,
+                "downloadThroughput": 62500.0,
+                "uploadThroughput": 31250.0
+            }),
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("non-negative"), "{error}");
+        assert!(sent(&seen, "Network.emulateNetworkConditions").is_empty());
     }
 
     #[test]
