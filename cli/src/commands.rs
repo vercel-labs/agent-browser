@@ -4795,6 +4795,17 @@ fn parse_set(rest: &[&str], id: &str) -> Result<Value, ParseError> {
             Ok(json!({ "id": id, "action": "credentials", "username": user, "password": pass }))
         }
         Some("media") => {
+            // A misspelled value must not fall through to the defaults, which
+            // would reset the emulation already in place.
+            if let Some(value) = rest[1..]
+                .iter()
+                .find(|v| !matches!(**v, "dark" | "light" | "reduced-motion" | "no-preference"))
+            {
+                return Err(ParseError::InvalidValue {
+                    message: format!("Unknown set media value: {}", value),
+                    usage: "set media [dark|light] [reduced-motion]",
+                });
+            }
             let color = if rest.contains(&"dark") {
                 "dark"
             } else if rest.contains(&"light") {
@@ -8226,6 +8237,27 @@ mod tests {
         assert_eq!(cmd["action"], "emulatemedia");
         assert_eq!(cmd["colorScheme"], "light");
         assert_eq!(cmd["reducedMotion"], "reduce");
+    }
+
+    #[test]
+    fn test_set_media_rejects_unknown_value() {
+        for input in [
+            "set media drak",
+            "set media Dark",
+            "set media dark reduce-motion",
+        ] {
+            let result = parse_command(&args(input), &default_flags());
+            assert!(
+                matches!(result, Err(ParseError::InvalidValue { .. })),
+                "{input}: {result:?}"
+            );
+        }
+        for input in ["set media", "set media no-preference no-preference"] {
+            assert!(
+                parse_command(&args(input), &default_flags()).is_ok(),
+                "{input}"
+            );
+        }
     }
 
     #[test]
