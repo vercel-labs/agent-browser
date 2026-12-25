@@ -397,7 +397,7 @@ fn attach_capabilities(cmd: &mut Value, flags: &Flags, endpoint: &str) -> Result
 /// Resolves a local file path argument against this process's working
 /// directory, expanding a leading `~`. The daemon runs elsewhere, so a relative
 /// path sent as-is would resolve there.
-fn absolute_path_arg(path: &str) -> String {
+pub(crate) fn absolute_path_arg(path: &str) -> String {
     // A dry parse classifies the command without looking up the home directory
     // or the working directory; the run resolves the path when it reaches it.
     if !parse_reads_input() {
@@ -1158,7 +1158,9 @@ fn parse_command_inner(
                     context: "download".to_string(),
                     usage: USAGE,
                 })?;
-            Ok(json!({ "id": id, "action": "download", "selector": sel, "path": path }))
+            Ok(
+                json!({ "id": id, "action": "download", "selector": sel, "path": absolute_path_arg(path) }),
+            )
         }
 
         // === Keyboard ===
@@ -1424,7 +1426,7 @@ fn parse_command_inner(
                     .unwrap();
                 if let Some(path) = rest.get(download_idx + 1) {
                     if !path.starts_with("--") {
-                        cmd["path"] = json!(path);
+                        cmd["path"] = json!(absolute_path_arg(path));
                     }
                 }
                 return Ok(with_timeout(cmd));
@@ -1541,7 +1543,7 @@ fn parse_command_inner(
                     })?;
             let mut cmd = json!({
                 "id": id, "action": "screenshot",
-                "path": path, "selector": selector,
+                "path": path.map(absolute_path_arg), "selector": selector,
                 "fullPage": full_page, "annotate": flags.annotate
             });
             // Forward the requested format, not the resolved one: the daemon
@@ -1576,7 +1578,7 @@ fn parse_command_inner(
                     usage: USAGE,
                 }
             })?;
-            Ok(json!({ "id": id, "action": "pdf", "path": path }))
+            Ok(json!({ "id": id, "action": "pdf", "path": absolute_path_arg(path) }))
         }
 
         // === Snapshot ===
@@ -2523,7 +2525,7 @@ fn parse_command_inner(
                     if let Some(path) =
                         scan_single(&rest[1..], "trace stop", "trace stop <path>", batch_item)?
                     {
-                        cmd["path"] = json!(path);
+                        cmd["path"] = json!(absolute_path_arg(path));
                     }
                     Ok(cmd)
                 }
@@ -2582,7 +2584,7 @@ fn parse_command_inner(
                         "profiler stop <path>",
                         batch_item,
                     )? {
-                        cmd["path"] = json!(path);
+                        cmd["path"] = json!(absolute_path_arg(path));
                     }
                     Ok(cmd)
                 }
@@ -3621,6 +3623,20 @@ fn parse_read(rest: &[&str], id: &str, flags: &Flags) -> Result<Value, ParseErro
     Ok(cmd)
 }
 
+/// Whether ffmpeg reads `path` as a protocol URL: a scheme of two or more
+/// characters before a colon, as ffmpeg's own check, so a Windows drive path
+/// such as `C:\take.webm` stays a file path.
+fn ffmpeg_protocol_url(path: &str) -> bool {
+    let Some((scheme, _)) = path.split_once(':') else {
+        return false;
+    };
+    scheme.len() >= 2
+        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+}
+
 /// Parse the arguments shared by `record start` and `record restart`:
 /// `<path> [url] [--fps <n>] [--cursor] [--contact-sheet]` plus an optional
 /// contact-sheet pixel-difference threshold.
@@ -3743,6 +3759,13 @@ fn parse_record_take(
     crate::native::recording::validate_output_path(path)
         .map_err(|message| ParseError::InvalidValue { message, usage })?;
 
+    // ffmpeg also writes to protocol URLs such as file:/tmp/take.mp4 or
+    // tee:a.webm|b.webm; only a file path is resolved here.
+    let path = if ffmpeg_protocol_url(path) {
+        path.to_string()
+    } else {
+        absolute_path_arg(path)
+    };
     let mut cmd = json!({ "id": id, "action": action, "path": path });
     if let Some(u) = url {
         let url_str = normalize_navigation_url(u);
@@ -3971,7 +3994,7 @@ fn parse_diff(rest: &[&str], id: &str) -> Result<Value, ParseError> {
                 match rest[i] {
                     "-b" | "--baseline" => {
                         if let Some(path) = rest.get(i + 1) {
-                            obj.insert("baseline".to_string(), json!(path));
+                            obj.insert("baseline".to_string(), json!(absolute_path_arg(path)));
                             i += 1;
                         } else {
                             return Err(ParseError::MissingArguments {
@@ -3982,7 +4005,7 @@ fn parse_diff(rest: &[&str], id: &str) -> Result<Value, ParseError> {
                     }
                     "-o" | "--output" => {
                         if let Some(path) = rest.get(i + 1) {
-                            obj.insert("output".to_string(), json!(path));
+                            obj.insert("output".to_string(), json!(absolute_path_arg(path)));
                             i += 1;
                         } else {
                             return Err(ParseError::MissingArguments {
@@ -6880,7 +6903,7 @@ mod tests {
     fn test_screenshot_path() {
         let cmd = parse_command(&args("screenshot out.png"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "screenshot");
-        assert_eq!(cmd["path"], "out.png");
+        assert_eq!(cmd["path"], absolute_path_arg("out.png"));
     }
 
     #[test]
@@ -6926,7 +6949,7 @@ mod tests {
         let cmd = parse_command(&args("screenshot ./output.png"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "screenshot");
         assert_eq!(cmd["selector"], serde_json::Value::Null);
-        assert_eq!(cmd["path"], "./output.png");
+        assert_eq!(cmd["path"], absolute_path_arg("./output.png"));
     }
 
     #[test]
@@ -6934,7 +6957,7 @@ mod tests {
         let cmd = parse_command(&args("screenshot .btn ./button.png"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "screenshot");
         assert_eq!(cmd["selector"], ".btn");
-        assert_eq!(cmd["path"], "./button.png");
+        assert_eq!(cmd["path"], absolute_path_arg("./button.png"));
     }
 
     #[test]
@@ -6976,12 +6999,12 @@ mod tests {
         }
 
         let cmd = parse_command(&args("screenshot shot.JPG"), &default_flags()).unwrap();
-        assert_eq!(cmd["path"], "shot.JPG");
+        assert_eq!(cmd["path"], absolute_path_arg("shot.JPG"));
         assert!(cmd["selector"].is_null());
         assert_eq!(cmd["format"], "jpeg");
 
         let cmd = parse_command(&args("screenshot shot.PNG"), &default_flags()).unwrap();
-        assert_eq!(cmd["path"], "shot.PNG");
+        assert_eq!(cmd["path"], absolute_path_arg("shot.PNG"));
         assert_eq!(cmd["format"], "png");
 
         let err = parse_command(&args("screenshot shot.WEBP"), &default_flags()).unwrap_err();
@@ -6995,7 +7018,7 @@ mod tests {
             ..default_flags()
         };
         let cmd = parse_command(&args("screenshot out.png"), &flags).unwrap();
-        assert_eq!(cmd["path"], "out.png");
+        assert_eq!(cmd["path"], absolute_path_arg("out.png"));
         assert_eq!(cmd["format"], "jpeg");
 
         let options = crate::native::screenshot::screenshot_options(&cmd).unwrap();
@@ -7030,7 +7053,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cmd["selector"], ".btn");
-        assert_eq!(cmd["path"], "./button.png");
+        assert_eq!(cmd["path"], absolute_path_arg("./button.png"));
         assert_eq!(cmd["ifChanged"], true);
         assert_eq!(cmd["threshold"], 0.025);
     }
@@ -7051,7 +7074,7 @@ mod tests {
     fn test_screenshot_double_dash_treats_following_tokens_as_data() {
         let cmd = parse_command(&args("screenshot -- --full-page.png"), &default_flags()).unwrap();
         assert_eq!(cmd["selector"], serde_json::Value::Null);
-        assert_eq!(cmd["path"], "--full-page.png");
+        assert_eq!(cmd["path"], absolute_path_arg("--full-page.png"));
 
         let cmd = parse_command(
             &args("screenshot body -- --full-page.png"),
@@ -7059,7 +7082,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cmd["selector"], "body");
-        assert_eq!(cmd["path"], "--full-page.png");
+        assert_eq!(cmd["path"], absolute_path_arg("--full-page.png"));
     }
 
     #[test]
@@ -7087,7 +7110,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cmd["selector"], ".btn");
-        assert_eq!(cmd["path"], "./button.png");
+        assert_eq!(cmd["path"], absolute_path_arg("./button.png"));
         assert_eq!(cmd["fullPage"], true);
         assert_eq!(cmd["ifChanged"], true);
         assert_eq!(cmd["threshold"], 0.025);
@@ -7189,18 +7212,18 @@ mod tests {
     #[test]
     fn test_scanner_preserves_double_dash_paths_and_negative_values() {
         let cmd = parse_command(&args("pdf -- --full-page.pdf"), &default_flags()).unwrap();
-        assert_eq!(cmd["path"], "--full-page.pdf");
+        assert_eq!(cmd["path"], absolute_path_arg("--full-page.pdf"));
 
         let cmd = parse_command(&args("state save -- --full-page.json"), &default_flags()).unwrap();
         assert_eq!(cmd["path"], "--full-page.json");
 
         let cmd = parse_command(&args("trace stop -- --full-page.zip"), &default_flags()).unwrap();
-        assert_eq!(cmd["path"], "--full-page.zip");
+        assert_eq!(cmd["path"], absolute_path_arg("--full-page.zip"));
 
         let cmd =
             parse_command(&args("download -- #btn --full-page.pdf"), &default_flags()).unwrap();
         assert_eq!(cmd["selector"], "#btn");
-        assert_eq!(cmd["path"], "--full-page.pdf");
+        assert_eq!(cmd["path"], absolute_path_arg("--full-page.pdf"));
 
         let cmd = parse_command(&args("open -- --full-page"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "navigate");
@@ -7275,11 +7298,11 @@ mod tests {
             &default_flags(),
         )
         .unwrap();
-        assert_eq!(cmd["path"], "demo.webm");
+        assert_eq!(cmd["path"], absolute_path_arg("demo.webm"));
         assert_eq!(cmd["fps"], 60);
         assert_eq!(cmd["cursor"], true);
         let cmd = parse_command(&args("record start -- -demo.webm"), &default_flags()).unwrap();
-        assert_eq!(cmd["path"], "-demo.webm");
+        assert_eq!(cmd["path"], absolute_path_arg("-demo.webm"));
 
         let cmd = parse_command(
             &args("click --button right #item --human"),
@@ -7705,7 +7728,7 @@ mod tests {
     fn test_record_start() {
         let cmd = parse_command(&args("record start output.webm"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "recording_start");
-        assert_eq!(cmd["path"], "output.webm");
+        assert_eq!(cmd["path"], absolute_path_arg("output.webm"));
         assert!(cmd.get("url").is_none());
         // Omitting --fps lets the daemon apply its 30 fps default.
         assert!(cmd.get("fps").is_none());
@@ -7716,7 +7739,7 @@ mod tests {
         let cmd =
             parse_command(&args("record start output.webm --fps 60"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "recording_start");
-        assert_eq!(cmd["path"], "output.webm");
+        assert_eq!(cmd["path"], absolute_path_arg("output.webm"));
         assert_eq!(cmd["fps"], 60);
     }
 
@@ -7771,7 +7794,7 @@ mod tests {
             &default_flags(),
         )
         .unwrap();
-        assert_eq!(cmd["path"], "demo.webm");
+        assert_eq!(cmd["path"], absolute_path_arg("demo.webm"));
         assert_eq!(cmd["url"], "https://example.com");
         assert_eq!(cmd["fps"], 24);
     }
@@ -7783,7 +7806,7 @@ mod tests {
             &default_flags(),
         )
         .unwrap();
-        assert_eq!(cmd["path"], "demo.webm");
+        assert_eq!(cmd["path"], absolute_path_arg("demo.webm"));
         assert_eq!(cmd["url"], "https://example.com");
         assert_eq!(cmd["fps"], 60);
     }
@@ -7821,7 +7844,7 @@ mod tests {
             let cmd = parse_command(&args(&format!("record start {}", path)), &default_flags())
                 .unwrap_or_else(|e| panic!("{} should parse: {:?}", path, e));
             assert_eq!(cmd["action"], "recording_start");
-            assert_eq!(cmd["path"], path);
+            assert_eq!(cmd["path"], absolute_path_arg(path));
         }
     }
 
@@ -7918,7 +7941,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cmd["action"], "recording_restart");
-        assert_eq!(cmd["path"], "take2.webm");
+        assert_eq!(cmd["path"], absolute_path_arg("take2.webm"));
         assert_eq!(cmd["fps"], 60);
     }
 
@@ -7930,7 +7953,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cmd["action"], "recording_start");
-        assert_eq!(cmd["path"], "demo.webm");
+        assert_eq!(cmd["path"], absolute_path_arg("demo.webm"));
         assert_eq!(cmd["url"], "https://example.com");
     }
 
@@ -7942,7 +7965,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cmd["action"], "recording_start");
-        assert_eq!(cmd["path"], "demo.webm");
+        assert_eq!(cmd["path"], absolute_path_arg("demo.webm"));
         assert_eq!(cmd["url"], "https://example.com");
     }
 
@@ -7954,7 +7977,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cmd["action"], "recording_start");
-        assert_eq!(cmd["path"], "demo.webm");
+        assert_eq!(cmd["path"], absolute_path_arg("demo.webm"));
         assert_eq!(cmd["url"], "chrome-extension://abcdef/popup.html");
     }
 
@@ -7978,7 +8001,7 @@ mod tests {
     fn test_record_restart() {
         let cmd = parse_command(&args("record restart output.webm"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "recording_restart");
-        assert_eq!(cmd["path"], "output.webm");
+        assert_eq!(cmd["path"], absolute_path_arg("output.webm"));
         assert!(cmd.get("url").is_none());
     }
 
@@ -7990,7 +8013,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cmd["action"], "recording_restart");
-        assert_eq!(cmd["path"], "demo.webm");
+        assert_eq!(cmd["path"], absolute_path_arg("demo.webm"));
         assert_eq!(cmd["url"], "https://example.com");
     }
 
@@ -8061,7 +8084,7 @@ mod tests {
     fn test_profiler_stop_with_path() {
         let cmd = parse_command(&args("profiler stop trace.json"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "profiler_stop");
-        assert_eq!(cmd["path"], "trace.json");
+        assert_eq!(cmd["path"], absolute_path_arg("trace.json"));
     }
 
     #[test]
@@ -8453,7 +8476,7 @@ mod tests {
         let cmd = parse_command(&args("download #btn ./file.pdf"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "download");
         assert_eq!(cmd["selector"], "#btn");
-        assert_eq!(cmd["path"], "./file.pdf");
+        assert_eq!(cmd["path"], absolute_path_arg("./file.pdf"));
     }
 
     #[test]
@@ -8461,7 +8484,7 @@ mod tests {
         let cmd = parse_command(&args("download @e5 ./report.xlsx"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "download");
         assert_eq!(cmd["selector"], "@e5");
-        assert_eq!(cmd["path"], "./report.xlsx");
+        assert_eq!(cmd["path"], absolute_path_arg("./report.xlsx"));
     }
 
     #[test]
@@ -8497,7 +8520,7 @@ mod tests {
     fn test_wait_download_with_path() {
         let cmd = parse_command(&args("wait --download ./file.pdf"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "waitfordownload");
-        assert_eq!(cmd["path"], "./file.pdf");
+        assert_eq!(cmd["path"], absolute_path_arg("./file.pdf"));
     }
 
     #[test]
@@ -8516,7 +8539,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cmd["action"], "waitfordownload");
-        assert_eq!(cmd["path"], "./file.pdf");
+        assert_eq!(cmd["path"], absolute_path_arg("./file.pdf"));
         assert_eq!(cmd["timeout"], 30000);
     }
 
@@ -8524,7 +8547,7 @@ mod tests {
     fn test_wait_download_short_flag() {
         let cmd = parse_command(&args("wait -d ./file.pdf"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "waitfordownload");
-        assert_eq!(cmd["path"], "./file.pdf");
+        assert_eq!(cmd["path"], absolute_path_arg("./file.pdf"));
     }
 
     // === Default timeout (AGENT_BROWSER_DEFAULT_TIMEOUT) tests ===
@@ -9109,7 +9132,7 @@ mod tests {
     fn test_trace_stop_with_path() {
         let cmd = parse_command(&args("trace stop ./trace.zip"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "trace_stop");
-        assert_eq!(cmd["path"], "./trace.zip");
+        assert_eq!(cmd["path"], absolute_path_arg("./trace.zip"));
     }
 
     #[test]
@@ -9141,6 +9164,63 @@ mod tests {
         assert_eq!(files[0], cwd.join("rel.txt").to_string_lossy());
         assert_eq!(files[1], cwd.join("sub").join("rel2.txt").to_string_lossy());
         assert_eq!(files[2], abs_arg);
+    }
+
+    #[test]
+    fn test_output_paths_resolve_against_the_cli_cwd() {
+        // The daemon keeps the working directory of the first command, so each
+        // file argument is resolved here before it is sent.
+        let cases = [
+            ("screenshot out/shot.png", "path", "out/shot.png"),
+            ("screenshot #main out/shot.png", "path", "out/shot.png"),
+            ("pdf out/page.pdf", "path", "out/page.pdf"),
+            ("download #link out/file.zip", "path", "out/file.zip"),
+            ("wait --download out/file.zip", "path", "out/file.zip"),
+            ("trace stop out/trace.json", "path", "out/trace.json"),
+            ("profiler stop out/profile.json", "path", "out/profile.json"),
+            ("record start out/take.webm", "path", "out/take.webm"),
+            ("record restart out/take.webm", "path", "out/take.webm"),
+            (
+                "diff screenshot --baseline out/before.png",
+                "baseline",
+                "out/before.png",
+            ),
+            (
+                "diff screenshot --baseline /tmp/b.png --output out/diff.png",
+                "output",
+                "out/diff.png",
+            ),
+        ];
+        for (line, key, rel) in cases {
+            let cmd = parse_command(&args(line), &default_flags()).unwrap();
+            // Compared as paths: on Windows the resolved path uses `\` throughout.
+            assert_eq!(
+                std::path::Path::new(cmd[key].as_str().unwrap()),
+                std::path::Path::new(&cwd_path(rel)),
+                "{line}"
+            );
+        }
+
+        let abs = std::env::temp_dir().join("shot.png");
+        let abs_arg = abs.to_string_lossy().into_owned();
+        let argv = vec!["screenshot".to_string(), abs_arg.clone()];
+        let cmd = parse_command(&argv, &default_flags()).unwrap();
+        assert_eq!(cmd["path"], abs_arg);
+
+        let cmd = parse_command(&args("screenshot"), &default_flags()).unwrap();
+        assert!(cmd["path"].is_null());
+
+        for url in [
+            "file:///tmp/take.mp4",
+            "file:/tmp/take.mp4",
+            "tee:/tmp/one.webm|/tmp/two.webm",
+        ] {
+            let cmd =
+                parse_command(&args(&format!("record start {url}")), &default_flags()).unwrap();
+            assert_eq!(cmd["path"], url);
+        }
+        let cmd = parse_command(&args("record start C:/take.webm"), &default_flags()).unwrap();
+        assert_ne!(cmd["path"], "C:/take.webm");
     }
 
     fn cwd_path(rel: &str) -> String {
@@ -9205,7 +9285,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cmd["action"], "diff_screenshot");
-        assert_eq!(cmd["baseline"], "before.png");
+        assert_eq!(cmd["baseline"], absolute_path_arg("before.png"));
     }
 
     #[test]
@@ -9216,8 +9296,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cmd["action"], "diff_screenshot");
-        assert_eq!(cmd["baseline"], "b.png");
-        assert_eq!(cmd["output"], "d.png");
+        assert_eq!(cmd["baseline"], absolute_path_arg("b.png"));
+        assert_eq!(cmd["output"], absolute_path_arg("d.png"));
         assert_eq!(cmd["threshold"], 0.2);
         assert_eq!(cmd["selector"], "#hero");
         assert_eq!(cmd["fullPage"], true);

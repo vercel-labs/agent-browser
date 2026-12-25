@@ -190,6 +190,8 @@ agent-browser pdf output.pdf      # Save as PDF
 
 Headless Chromium screenshots hide native scrollbars for consistent image output. Pass `--hide-scrollbars false` when launching to keep native scrollbars visible.
 
+Paths given to `screenshot`, `pdf`, `download`, `wait --download`, `record start|restart`, `trace stop`, `profiler stop`, and `diff screenshot --baseline|--output` resolve against the directory the command runs in, as `upload` paths do, and a leading `~` expands to the home directory. The daemon keeps the directory of the command that started it, so a relative path is resolved before it is sent.
+
 ## Video Recording
 
 ```bash
