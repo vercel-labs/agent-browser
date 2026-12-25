@@ -47,6 +47,8 @@ impl DashboardProxyError {
 }
 
 const PROXY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const PROXY_MAX_RESPONSE_SIZE: u64 = 16 * 1024 * 1024;
 const DASHBOARD_ACCESS_TOKEN_COOKIE: &str = "__Host-agent-browser-dashboard-token";
 
@@ -461,7 +463,7 @@ async fn proxy_session_http_route(
 }
 
 /// Bridge a dashboard-origin WebSocket upgrade to the loopback session stream.
-async fn proxy_session_stream(mut stream: tokio::net::TcpStream, port: u16) {
+async fn proxy_session_stream(mut stream: tokio::net::TcpStream, port: u16, initial: &[u8]) {
     let upstream_url = format!("ws://127.0.0.1:{port}");
     let (upstream_ws, _) = match tokio_tungstenite::connect_async(&upstream_url).await {
         Ok(ws) => ws,
@@ -475,7 +477,9 @@ async fn proxy_session_stream(mut stream: tokio::net::TcpStream, port: u16) {
             return;
         }
     };
-    let client_ws = match tokio_tungstenite::accept_async(stream).await {
+    let (reader, writer) = stream.split();
+    let client = tokio::io::join(initial.chain(reader), writer);
+    let client_ws = match tokio_tungstenite::accept_async(client).await {
         Ok(ws) => ws,
         Err(_) => return,
     };
@@ -621,17 +625,57 @@ async fn run_dashboard_listener(listener: TcpListener) {
     }
 }
 
+enum HeaderRead {
+    Complete { header_end: usize, total: usize },
+    TooLarge,
+    Closed,
+}
+
+async fn read_request_headers(stream: &mut tokio::net::TcpStream, buf: &mut [u8]) -> HeaderRead {
+    let mut n: usize = 0;
+    loop {
+        let start = n.saturating_sub(3);
+        match stream.read(&mut buf[n..]).await {
+            Ok(0) | Err(_) => return HeaderRead::Closed,
+            Ok(count) => n += count,
+        }
+        if let Some(end) = super::http::find_header_end(&buf[start..n]) {
+            return HeaderRead::Complete {
+                header_end: start + end,
+                total: n,
+            };
+        }
+        if n == buf.len() {
+            return HeaderRead::TooLarge;
+        }
+    }
+}
+
 async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
     let mut buf = vec![0u8; 8192];
-    let peeked_len = match stream.peek(&mut buf).await {
-        Ok(n) if n > 0 => n,
-        _ => return,
+    let (header_end, n) = match tokio::time::timeout(
+        HEADER_READ_TIMEOUT,
+        read_request_headers(&mut stream, &mut buf),
+    )
+    .await
+    {
+        Ok(HeaderRead::Complete { header_end, total }) => (header_end, total),
+        Ok(HeaderRead::TooLarge) => {
+            write_json_error_response_no_cors(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                "Dashboard request headers are too large.",
+            )
+            .await;
+            return;
+        }
+        Ok(HeaderRead::Closed) | Err(_) => return,
     };
-    let peeked_request = String::from_utf8_lossy(&buf[..peeked_len]);
-    let (peeked_method, peeked_path) = parse_request_method_and_path(&peeked_request);
+    let request = String::from_utf8_lossy(&buf[..header_end]);
+    let (method, path) = parse_request_method_and_path(&request);
 
-    if peeked_path.starts_with("/api/session/") {
-        let (port, endpoint) = match parse_session_proxy_route(peeked_path) {
+    let session_route = if path.starts_with("/api/session/") {
+        let (port, endpoint) = match parse_session_proxy_route(path) {
             Ok(route) => route,
             Err(error) => {
                 write_json_error_response_no_cors(&mut stream, "400 Bad Request", error).await;
@@ -641,7 +685,7 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
 
         match endpoint {
             SessionProxyEndpoint::Stream => {
-                if peeked_method != "GET" {
+                if method != "GET" {
                     write_json_error_response_no_cors(
                         &mut stream,
                         "400 Bad Request",
@@ -650,7 +694,7 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
                     .await;
                     return;
                 }
-                if !is_websocket_upgrade(&peeked_request) {
+                if !is_websocket_upgrade(&request) {
                     write_json_error_response_no_cors(
                         &mut stream,
                         "400 Bad Request",
@@ -659,7 +703,7 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
                     .await;
                     return;
                 }
-                if !is_authorized_dashboard_websocket_request(&peeked_request) {
+                if !is_authorized_dashboard_websocket_request(&request) {
                     write_json_error_response_no_cors(
                         &mut stream,
                         "403 Forbidden",
@@ -673,11 +717,11 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
                         .await;
                     return;
                 }
-                proxy_session_stream(stream, port).await;
+                proxy_session_stream(stream, port, &buf[..n]).await;
                 return;
             }
             SessionProxyEndpoint::Tabs | SessionProxyEndpoint::Status => {
-                if peeked_method != "GET" {
+                if method != "GET" {
                     write_json_error_response_no_cors(
                         &mut stream,
                         "400 Bad Request",
@@ -686,17 +730,12 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
                     .await;
                     return;
                 }
+                Some((port, endpoint))
             }
         }
-    }
-
-    let n = match stream.read(&mut buf).await {
-        Ok(n) if n > 0 => n,
-        _ => return,
+    } else {
+        None
     };
-
-    let request = String::from_utf8_lossy(&buf[..n]).to_string();
-    let (method, path) = parse_request_method_and_path(&request);
 
     if path.starts_with("/api/") && !is_same_origin_dashboard_request(&request) {
         write_json_error_response_no_cors(
@@ -715,7 +754,10 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
     }
 
     if method == "POST" && path == "/api/chat" {
-        let body_str = read_post_body(&mut stream, &buf, n).await;
+        let Some(body_str) = read_post_body(&mut stream, &request, &buf[header_end..n]).await
+        else {
+            return;
+        };
         handle_chat_request(&mut stream, &body_str).await;
         return;
     }
@@ -726,7 +768,10 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
     }
 
     if method == "POST" && (path == "/api/sessions" || path == "/api/exec" || path == "/api/kill") {
-        let body_str = read_post_body(&mut stream, &buf, n).await;
+        let Some(body_str) = read_post_body(&mut stream, &request, &buf[header_end..n]).await
+        else {
+            return;
+        };
         let result = if path == "/api/exec" {
             exec_cli(&body_str).await
         } else if path == "/api/kill" {
@@ -748,43 +793,16 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
         return;
     }
 
-    if path.starts_with("/api/session/") {
-        let (port, endpoint) = match parse_session_proxy_route(path) {
-            Ok(route) => route,
+    if let Some((port, endpoint)) = session_route {
+        match proxy_session_http_route(port, endpoint).await {
+            Ok((status, content_type, body)) => {
+                write_http_response_no_cors(&mut stream, &status, &content_type, &body).await;
+            }
             Err(error) => {
-                write_json_error_response_no_cors(&mut stream, "400 Bad Request", error).await;
-                return;
-            }
-        };
-
-        match endpoint {
-            SessionProxyEndpoint::Tabs | SessionProxyEndpoint::Status => {
-                match proxy_session_http_route(port, endpoint).await {
-                    Ok((status, content_type, body)) => {
-                        write_http_response_no_cors(&mut stream, &status, &content_type, &body)
-                            .await;
-                    }
-                    Err(error) => {
-                        write_json_error_response_no_cors(
-                            &mut stream,
-                            error.status,
-                            &error.message,
-                        )
-                        .await;
-                    }
-                }
-                return;
-            }
-            SessionProxyEndpoint::Stream => {
-                write_json_error_response_no_cors(
-                    &mut stream,
-                    "400 Bad Request",
-                    "Session stream proxy requires a WebSocket upgrade request.",
-                )
-                .await;
-                return;
+                write_json_error_response_no_cors(&mut stream, error.status, &error.message).await;
             }
         }
+        return;
     }
 
     let (status, content_type, body): (&str, &str, Vec<u8>) = if path == "/api/sessions" {
@@ -806,29 +824,17 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
     write_http_response_no_cors(&mut stream, status, content_type, &body).await;
 }
 
-async fn read_post_body(stream: &mut tokio::net::TcpStream, initial: &[u8], n: usize) -> String {
-    let header_end = initial[..n]
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|p| p + 4)
-        .or_else(|| {
-            initial[..n]
-                .windows(2)
-                .position(|w| w == b"\n\n")
-                .map(|p| p + 2)
-        });
-    let Some(header_end) = header_end else {
-        return String::new();
-    };
-
-    let header_str = String::from_utf8_lossy(&initial[..header_end]);
-    let content_length = super::http::parse_content_length(&header_str).unwrap_or(0);
+async fn read_post_body(
+    stream: &mut tokio::net::TcpStream,
+    headers: &str,
+    read_body: &[u8],
+) -> Option<String> {
+    let content_length = super::http::parse_content_length(headers).unwrap_or(0);
 
     if content_length == 0 {
-        return String::new();
+        return Some(String::new());
     }
 
-    let read_body = &initial[header_end..n];
     let already_read = read_body.len().min(content_length);
 
     let mut body = Vec::with_capacity(content_length);
@@ -837,12 +843,13 @@ async fn read_post_body(stream: &mut tokio::net::TcpStream, initial: &[u8], n: u
     let remaining = content_length - already_read;
     if remaining > 0 {
         let mut rest = vec![0u8; remaining];
-        if stream.read_exact(&mut rest).await.is_ok() {
-            body.extend_from_slice(&rest);
+        match tokio::time::timeout(BODY_READ_TIMEOUT, stream.read_exact(&mut rest)).await {
+            Ok(Ok(_)) => body.extend_from_slice(&rest),
+            Ok(Err(_)) | Err(_) => return None,
         }
     }
 
-    String::from_utf8(body).unwrap_or_default()
+    Some(String::from_utf8(body).unwrap_or_default())
 }
 
 async fn exec_cli(body: &str) -> Result<String, String> {
@@ -1001,23 +1008,145 @@ mod tests {
     }
 
     async fn send_request_to_dashboard_handler(request: &str) -> String {
+        send_dashboard_chunks(request, "").await
+    }
+
+    async fn send_dashboard_chunks(first: &str, rest: &str) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            handle_dashboard_connection(stream).await;
-        });
-
-        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
-        client.write_all(request.as_bytes()).await.unwrap();
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        client.write_all(first.as_bytes()).await.unwrap();
+        stream.readable().await.unwrap();
+        let handler = handle_dashboard_connection(stream);
+        tokio::pin!(handler);
+        if !rest.is_empty() {
+            assert!(futures_util::poll!(&mut handler).is_pending());
+            client.write_all(rest.as_bytes()).await.unwrap();
+        }
         client.shutdown().await.unwrap();
+        let mut response = Vec::new();
+        let (_, read) = tokio::join!(handler, client.read_to_end(&mut response));
+        read.unwrap();
+        String::from_utf8(response).unwrap()
+    }
+
+    #[tokio::test]
+    async fn dashboard_waits_for_delayed_origin() {
+        let response = send_dashboard_chunks(
+            "GET /api/session/9222/stream HTTP/1.1\r\nHost: localhost:4848\r\nUpgrade: websocket\r\n",
+            "Origin: https://example.invalid\r\n\r\n",
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 403"));
+    }
+
+    #[tokio::test]
+    async fn dashboard_waits_for_split_terminator() {
+        let request = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        for trailing in 1..=3 {
+            let (first, rest) = request.split_at(request.len() - trailing);
+            let response = send_dashboard_chunks(first, rest).await;
+            assert!(response.starts_with("HTTP/1.1 200"));
+        }
+    }
+
+    #[tokio::test]
+    async fn dashboard_rejects_oversized_websocket_upgrade() {
+        let mut request = String::from(
+            "GET /api/session/9222/stream HTTP/1.1\r\nHost: localhost:4848\r\nUpgrade: websocket\r\nX-Test: ",
+        );
+        request.push_str(&"a".repeat(8192 - request.len()));
+        let response = send_request_to_dashboard_handler(&request).await;
+        assert!(response.starts_with("HTTP/1.1 431"));
+    }
+
+    #[tokio::test]
+    async fn dashboard_rejects_unfinished_headers_at_the_limit() {
+        let mut request = String::from("GET / HTTP/1.1\r\nHost: localhost\r\nX-Test: ");
+        request.push_str(&"a".repeat(8192 - request.len()));
+        let response = send_request_to_dashboard_handler(&request).await;
+        assert!(response.starts_with("HTTP/1.1 431"));
+        request.truncate(request.len() - 4);
+        request.push_str("\r\n\r\n");
+        let response = send_request_to_dashboard_handler(&request).await;
+        assert!(response.starts_with("HTTP/1.1 200"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dashboard_closes_stalled_headers_after_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Stall: a")
+            .await
+            .unwrap();
+        stream.readable().await.unwrap();
+        let handler = handle_dashboard_connection(stream);
+        tokio::pin!(handler);
+        assert!(futures_util::poll!(&mut handler).is_pending());
+
+        tokio::time::advance(HEADER_READ_TIMEOUT / 2).await;
+        client.write_all(b"b\r\n").await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(1), &mut handler)
+                .await
+                .is_err(),
+            "handler completed before the header deadline"
+        );
+
+        tokio::time::advance(HEADER_READ_TIMEOUT / 2 + std::time::Duration::from_millis(1)).await;
+        assert!(futures_util::poll!(&mut handler).is_ready());
 
         let mut response = Vec::new();
         client.read_to_end(&mut response).await.unwrap();
-        server.await.unwrap();
+        assert!(
+            response.is_empty(),
+            "unexpected response: {}",
+            String::from_utf8_lossy(&response)
+        );
+    }
 
-        String::from_utf8(response).unwrap()
+    #[tokio::test(start_paused = true)]
+    async fn dashboard_closes_stalled_body_after_deadline() {
+        let _guard = EnvGuard::new(&[]);
+        EXEC_CLI_INVOCATIONS.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        client
+            .write_all(
+                b"POST /api/exec HTTP/1.1\r\nHost: localhost:4848\r\nOrigin: http://localhost:4848\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"args\":[",
+            )
+            .await
+            .unwrap();
+        stream.readable().await.unwrap();
+        let handler = handle_dashboard_connection(stream);
+        tokio::pin!(handler);
+        assert!(futures_util::poll!(&mut handler).is_pending());
+
+        tokio::time::advance(BODY_READ_TIMEOUT).await;
+        assert!(futures_util::poll!(&mut handler).is_ready());
+        assert_eq!(
+            EXEC_CLI_INVOCATIONS.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "stalled request reached exec_cli"
+        );
+
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        assert!(
+            response.is_empty(),
+            "unexpected response: {}",
+            String::from_utf8_lossy(&response)
+        );
     }
 
     fn dashboard_request(method: &str, path: &str, headers: &str, body: &str) -> String {
