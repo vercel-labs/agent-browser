@@ -751,3 +751,34 @@ fn mcp_call_cli_enforces_max_sessions_flag() {
 
     let _ = run(command(&home).args(["--session", "cli", "close"]), "");
 }
+
+#[test]
+fn action_policy_unknown_key_fails_closed_in_mcp() {
+    let home = tempfile::tempdir().unwrap();
+    let policy = home.path().join("policy.json");
+    std::fs::write(&policy, r#"{"default":"allow","dney":["click"]}"#).unwrap();
+
+    let mut cmd = command(&home);
+    cmd.env("AGENT_BROWSER_IDLE_TIMEOUT_MS", "5000");
+    cmd.args([
+        "--action-policy",
+        policy.to_str().unwrap(),
+        "mcp",
+        "call",
+        "agent_browser_stream_status",
+        "-",
+    ]);
+    let out = run(&mut cmd, r#"{"session":"mcp-bad-policy"}"#);
+    let result: Value =
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+    assert_eq!(result["isError"], true, "{result}");
+    let err = result["structuredContent"]["response"]["error"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(err.contains("unknown field"), "{result}");
+
+    let _ = run(
+        command(&home).args(["--session", "mcp-bad-policy", "close"]),
+        "",
+    );
+}
