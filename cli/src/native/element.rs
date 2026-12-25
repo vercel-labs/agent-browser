@@ -533,6 +533,12 @@ pub fn parse_ref(input: &str) -> Option<String> {
     None
 }
 
+/// The error for a `-s @ref` scope whose element is attached but has nothing to render, such as one
+/// a client-side navigation hid.
+pub(crate) fn unrendered_ref(selector: &str) -> String {
+    format!("stale_ref: {selector} is no longer in the accessibility tree: its element was hidden or changed since the snapshot. Run snapshot again and use a fresh ref.")
+}
+
 /// Mirror of DaemonState.active_frame_id, refreshed before every command
 /// (commands are serialized by the daemon's state lock, so this cannot
 /// race). It lets CSS-selector resolution honor `frame <sel>` without

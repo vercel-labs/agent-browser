@@ -36,6 +36,8 @@ agent-browser snapshot
 agent-browser snapshot -i
 ```
 
+`-s` scopes a snapshot to every match of a CSS selector, or to the subtree of a ref from an earlier snapshot: `snapshot -s @e4 -i` prints a card's heading, links, and buttons without the rest of the page. A ref scope reaches into iframes and closed shadow roots, keeps the refs you already hold, and leaves refs outside it valid. A ref whose element is gone or hidden fails with `stale_ref`; take a new snapshot.
+
 Compact snapshots (`-c`) keep visible text, status text, and their direct ancestors. Empty sibling branches are removed. Interactive snapshots (`-i`) filter out noninteractive content. MCP snapshots default to interactive; set `interactive: false` to retain visible text and status text.
 
 While a visible modal dialog (`aria-modal="true"` on a `dialog` or `alertdialog`) is open, a snapshot without a selector shows only the content inside the topmost one, the way a screen reader ignores the page behind it. The topmost dialog is the one the browser paints last, so nesting depth, DOM order, and `z-index` do not decide it on their own. A dialog that is closed, hidden, transparent, off-canvas, clipped, or has no size does not hide the page, and `-s "<selector>"` keeps an explicit scope.
@@ -168,7 +170,7 @@ For complex pages, snapshot specific areas:
 
 ```bash
 # Snapshot just the form
-agent-browser snapshot @e9
+agent-browser snapshot -s @e9
 ```
 
 ## Ref Notation Details
@@ -260,7 +262,7 @@ In Chrome and Firefox, input commands such as `click`, `scroll`, `press`, and `m
 
 ```bash
 # Snapshot specific container
-agent-browser snapshot @e5
+agent-browser snapshot -s @e5
 
 # Or use get text for content-only extraction
 agent-browser get text @e5

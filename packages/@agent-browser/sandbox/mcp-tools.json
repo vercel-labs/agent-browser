@@ -3964,7 +3964,7 @@
             "type": "boolean"
           },
           "selector": {
-            "description": "Scope the snapshot to every element matching a CSS selector. BiDi also accepts text= and xpath= scope selectors.",
+            "description": "Scope the snapshot to every element matching a CSS selector, or to the subtree of a ref such as @e4 from an earlier snapshot, including inside iframes and closed shadow roots. A ref whose element is gone fails with code stale_ref. BiDi also accepts text= and xpath= scope selectors.",
             "type": "string"
           },
           "session": {
