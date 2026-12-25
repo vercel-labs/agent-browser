@@ -20,6 +20,7 @@ pub struct RefEntry {
     pub selector: Option<String>,
     pub frame_id: Option<String>,
     allow_role_fallback: bool,
+    row_backend_id: Option<i64>,
     loader_id: Option<String>,
 }
 
@@ -92,6 +93,7 @@ impl RefMap {
                 selector: None,
                 frame_id: frame_id.map(str::to_string),
                 allow_role_fallback: true,
+                row_backend_id: None,
                 loader_id: None,
             },
         );
@@ -119,9 +121,18 @@ impl RefMap {
                 selector: None,
                 frame_id: frame_id.map(str::to_string),
                 allow_role_fallback: false,
+                row_backend_id: None,
                 loader_id: None,
             },
         );
+    }
+
+    /// A replacement must stay in the same row. Without a row id only the exact node is safe.
+    pub(super) fn bind_row(&mut self, ref_id: &str, row_backend_id: Option<i64>) {
+        if let Some(entry) = self.map.get_mut(ref_id) {
+            entry.row_backend_id = row_backend_id;
+            entry.allow_role_fallback &= row_backend_id.is_some();
+        }
     }
 
     /// Bind a ref to the document currently recorded for its page and frame.
@@ -864,16 +875,7 @@ async fn resolve_ref_center(
     }
 
     // Fallback: re-query the accessibility tree to find a fresh node by role/name
-    let fresh_id = find_node_id_by_role_name(
-        client,
-        session_id,
-        &entry.role,
-        &entry.name,
-        entry.nth,
-        entry.frame_id.as_deref(),
-        iframe_sessions,
-    )
-    .await?;
+    let fresh_id = find_node_id_by_role_name(client, session_id, entry, iframe_sessions).await?;
     let object_id = resolve_node_object_id(client, effective_session_id, fresh_id)
         .await
         .ok_or_else(|| format!("Element not found: {}", selector_or_ref))?;
@@ -1422,16 +1424,7 @@ async fn resolve_ref_object_id(
     }
 
     // Fallback: re-query the accessibility tree to find a fresh node by role/name
-    let fresh_id = find_node_id_by_role_name(
-        client,
-        session_id,
-        &entry.role,
-        &entry.name,
-        entry.nth,
-        entry.frame_id.as_deref(),
-        iframe_sessions,
-    )
-    .await?;
+    let fresh_id = find_node_id_by_role_name(client, session_id, entry, iframe_sessions).await?;
     let result: DomResolveNodeResult = client
         .send_command_typed(
             "DOM.resolveNode",
@@ -1580,13 +1573,12 @@ fn resolve_frame_session<'a>(
 async fn find_node_id_by_role_name(
     client: &CdpClient,
     session_id: &str,
-    role: &str,
-    name: &str,
-    nth: Option<usize>,
-    frame_id: Option<&str>,
+    entry: &RefEntry,
     iframe_sessions: &HashMap<String, String>,
 ) -> Result<i64, String> {
-    if nth.is_some() {
+    let (role, name) = (&entry.role, &entry.name);
+    let frame_id = entry.frame_id.as_deref();
+    if entry.nth.is_some() {
         return Err(format!(
             "Stale ref for role={} name={} cannot be recovered: the snapshot had several matching elements. Run snapshot again and use a fresh ref.",
             role, name
@@ -1606,7 +1598,15 @@ async fn find_node_id_by_role_name(
         )
         .await?;
 
-    select_unique_node_id(&ax_tree.nodes, role, name)
+    let id = select_unique_node_id(&ax_tree.nodes, role, name)?;
+    if let Some(row) = entry.row_backend_id {
+        if !super::snapshot::in_original_row(&ax_tree.nodes, id, row) {
+            return Err(format!(
+                "Stale ref for role={role} name={name} cannot be recovered in the original row. Run snapshot again and use a fresh ref."
+            ));
+        }
+    }
+    Ok(id)
 }
 
 /// Returns the backendDOMNodeId of the only non-ignored node matching role and name.
@@ -2356,6 +2356,16 @@ mod tests {
             backend_d_o_m_node_id: id,
             ignored: Some(ignored),
         }
+    }
+
+    #[test]
+    fn row_without_a_backend_id_disables_ref_recovery() {
+        let mut map = RefMap::new();
+        map.add("e1".into(), Some(7), "button", "Approve", None);
+        map.bind_row("e1", None);
+        let entry = map.get("e1").unwrap();
+        assert_eq!(entry.backend_node_id, Some(7));
+        assert!(!entry.allow_role_fallback);
     }
 
     #[test]

@@ -12315,6 +12315,86 @@ const REF_RECOVERY_REPLACE_REORDERED: &str = r#"(function(){
 
 #[tokio::test]
 #[ignore]
+async fn e2e_ref_recovery_keeps_replacements_in_the_original_row() {
+    let mut state = DaemonState::new();
+    let snapshot = ref_recovery_setup(
+        &mut state,
+        r#"<table><tr><th>City</th><th>Action</th></tr>
+        <tr><td>Lisbon</td><td id="first" aria-label="Action"><button onclick="window.clicks.a++">Approve</button></td></tr>
+        <tr><td>Seville</td><td id="second"></td></tr></table>"#,
+    )
+    .await;
+    let refs = ref_recovery_refs(&snapshot, "Approve");
+    assert_eq!(refs.len(), 1, "{snapshot}");
+
+    // The button can be redrawn without replacing its row.
+    ref_recovery_eval(&mut state, "first.innerHTML = first.innerHTML; true").await;
+    let resp = execute_command(
+        &json!({ "id": "same", "action": "click", "selector": refs[0] }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    // Approve is still unique, but now belongs to a different record.
+    ref_recovery_eval(
+        &mut state,
+        r#"first.replaceChildren(); second.innerHTML = '<button onclick="window.clicks.b++">Approve</button>'; true"#,
+    )
+    .await;
+    let resp = execute_command(
+        &json!({ "id": "other", "action": "click", "selector": refs[0] }),
+        &mut state,
+    )
+    .await;
+    let clicks = ref_recovery_eval(&mut state, "window.clicks.a + ',' + window.clicks.b").await;
+    assert_eq!(clicks, "1,0", "{resp}");
+    assert_eq!(resp["success"], false, "{resp}");
+    assert!(resp["error"]
+        .as_str()
+        .unwrap()
+        .contains("Run snapshot again"));
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_ref_recovery_does_not_fill_a_replacement_row() {
+    let mut state = DaemonState::new();
+    let snapshot = ref_recovery_setup(
+        &mut state,
+        r#"<div role="grid"><div role="row" id="record"><div role="gridcell" aria-label="Contact"><input aria-label="Email"></div></div></div>"#,
+    )
+    .await;
+    let refs = ref_recovery_refs(&snapshot, "Email");
+    assert_eq!(refs.len(), 1, "{snapshot}");
+    ref_recovery_eval(
+        &mut state,
+        "record.replaceWith(record.cloneNode(true)); true",
+    )
+    .await;
+
+    let resp = execute_command(
+        &json!({ "id": "fill", "action": "fill", "selector": refs[0], "value": "a@b.co" }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(resp["success"], false, "{resp}");
+    assert!(
+        resp["error"].as_str().unwrap().contains("original row"),
+        "{resp}"
+    );
+    let value = ref_recovery_eval(&mut state, "document.querySelector('input').value").await;
+    assert_eq!(value, "");
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_ref_recovery_duplicates_replaced_and_reordered_is_rejected() {
     let mut state = DaemonState::new();
     let snapshot = ref_recovery_setup(&mut state, REF_RECOVERY_TWO_BUTTONS).await;

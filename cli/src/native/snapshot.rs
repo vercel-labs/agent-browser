@@ -519,7 +519,7 @@ struct TreeNode {
     value_text: Option<String>,
     backend_node_id: Option<i64>,
     children: Vec<usize>,
-    parent_idx: Option<usize>,
+    row_idx: Option<usize>,
     has_ref: bool,
     ref_id: Option<String>,
     depth: usize,
@@ -545,7 +545,7 @@ impl TreeNode {
             value_text: None,
             backend_node_id: None,
             children: Vec::new(),
-            parent_idx: None,
+            row_idx: None,
             has_ref: false,
             ref_id: None,
             depth: 0,
@@ -569,7 +569,7 @@ impl TreeNode {
         self.value_text = None;
         self.backend_node_id = None;
         self.children.clear();
-        self.parent_idx = None;
+        self.row_idx = None;
         self.has_ref = false;
         self.url = None;
         self.ref_id = None;
@@ -1077,6 +1077,7 @@ async fn take_snapshot_inner(
     // When a selector is given, only the matched scope roots keep their own inline
     // `StaticText` boundary, exactly like the scoped BiDi and WebDriver capture. Text
     // inside their subtrees still merges and deduplicates as in an unscoped snapshot.
+    let node_index = ax_node_index_by_id(&ax_tree.nodes);
     let scope: Option<(HashSet<usize>, HashSet<usize>)> = selector_backend_ids.map(|id_set| {
         let in_subtree: HashSet<usize> = ax_tree
             .nodes
@@ -1098,11 +1099,10 @@ async fn take_snapshot_inner(
         // The scope roots are the outermost matched nodes. The parent links come from
         // the capture's own child ids, so a wrapper between two matched nodes cannot
         // turn every descendant into an extra root and render it twice.
-        let id_to_idx = ax_node_index_by_id(&ax_tree.nodes);
         let mut parent_of = vec![None; ax_tree.nodes.len()];
         for (idx, node) in ax_tree.nodes.iter().enumerate() {
             for child_id in node.child_ids.iter().flatten() {
-                if let Some(&child_idx) = id_to_idx.get(child_id.as_str()) {
+                if let Some(&child_idx) = node_index.get(child_id.as_str()) {
                     parent_of[child_idx] = Some(idx);
                 }
             }
@@ -1128,10 +1128,13 @@ async fn take_snapshot_inner(
             .collect();
         (in_subtree, matched_roots)
     });
-    let (mut tree_nodes, root_indices) = build_tree_scoped(
+    let (mut tree_nodes, root_indices) = build_tree_with_index(
         &ax_tree.nodes,
         scope.as_ref().map(|(_, matched_roots)| matched_roots),
+        &node_index,
     );
+
+    drop(node_index);
 
     // Chrome prunes the page for a native `<dialog>.showModal()` but not for `aria-modal="true"`
     // on another element, so an open modal dialog scopes the snapshot itself. An explicit
@@ -1439,6 +1442,9 @@ fn assign_refs(
             node_frame,
         );
 
+        if let Some(row) = node.row_idx {
+            ref_map.bind_row(&ref_id, tree_nodes[row].backend_node_id);
+        }
         if document_is_known {
             ref_map.bind_recorded_document(&ref_id, session_id, frame_id);
         }
@@ -2251,16 +2257,45 @@ fn promote_hidden_inputs(
     }
 }
 
+#[cfg(test)]
 fn build_tree(nodes: &[AXNode]) -> (Vec<TreeNode>, Vec<usize>) {
-    build_tree_scoped(nodes, None)
+    build_tree_with_index(nodes, None, &ax_node_index_by_id(nodes))
 }
 
-fn build_tree_scoped(
-    nodes: &[AXNode],
-    protected: Option<&HashSet<usize>>,
-) -> (Vec<TreeNode>, Vec<usize>) {
-    let id_to_idx = ax_node_index_by_id(nodes);
-    build_tree_with_index(nodes, protected, &id_to_idx)
+/// Search just the original row. A nested row owns its own controls.
+pub(super) fn in_original_row(nodes: &[AXNode], id: i64, original_row: i64) -> bool {
+    let is_row = |node: &AXNode| {
+        !node.ignored.unwrap_or(false)
+            && node
+                .role
+                .as_ref()
+                .and_then(|r| r.value.as_ref())
+                .and_then(Value::as_str)
+                == Some("row")
+    };
+    let Some(row) = nodes
+        .iter()
+        .find(|n| n.backend_d_o_m_node_id == Some(original_row) && is_row(n))
+    else {
+        return false;
+    };
+    let index = ax_node_index_by_id(nodes);
+    let mut seen = HashSet::new();
+    let mut stack: Vec<_> = row.child_ids.iter().flatten().collect();
+    while let Some(child) = stack.pop() {
+        let Some(&idx) = index.get(child.as_str()) else {
+            continue;
+        };
+        let node = &nodes[idx];
+        if is_row(node) || !seen.insert(idx) {
+            continue;
+        }
+        if node.backend_d_o_m_node_id == Some(id) {
+            return true;
+        }
+        stack.extend(node.child_ids.iter().flatten());
+    }
+    false
 }
 
 /// Position of every accessibility node by `node_id`, in one pass over the capture.
@@ -2307,7 +2342,7 @@ fn build_tree_with_index(
             value_text,
             backend_node_id: node.backend_d_o_m_node_id,
             children: Vec::new(),
-            parent_idx: None,
+            row_idx: None,
             has_ref: false,
             ref_id: None,
             depth: 0,
@@ -2324,7 +2359,6 @@ fn build_tree_with_index(
             for cid in child_ids {
                 if let Some(&child_idx) = id_to_idx.get(cid.as_str()) {
                     tree_nodes[i].children.push(child_idx);
-                    tree_nodes[child_idx].parent_idx = Some(i);
                 }
             }
         }
@@ -2407,15 +2441,22 @@ fn build_tree_with_index(
     }
 
     let mut visited = vec![false; tree_nodes.len()];
-    let mut stack: Vec<(usize, usize)> = root_indices.iter().rev().map(|&r| (r, 0)).collect();
-    while let Some((idx, depth)) = stack.pop() {
-        if idx >= tree_nodes.len() || visited[idx] || depth > MAX_SNAPSHOT_TREE_DEPTH {
+    let mut stack: Vec<_> = root_indices.iter().rev().map(|&r| (r, 0, None)).collect();
+    while let Some((idx, depth, row)) = stack.pop() {
+        // A scoped snapshot can start below the rendering limit. Its refs still need a row.
+        if idx >= tree_nodes.len() || visited[idx] {
             continue;
         }
         visited[idx] = true;
         tree_nodes[idx].depth = depth;
+        tree_nodes[idx].row_idx = row;
+        let row = if tree_nodes[idx].role == "row" {
+            Some(idx)
+        } else {
+            row
+        };
         for &child_idx in tree_nodes[idx].children.iter().rev() {
-            stack.push((child_idx, depth + 1));
+            stack.push((child_idx, depth + 1, row));
         }
     }
 
@@ -4003,6 +4044,50 @@ mod cdp_scope_regressions {
             "childIds": children,
             "backendDOMNodeId": backend,
         })
+    }
+
+    #[test]
+    fn row_scope_survives_beyond_the_render_depth_limit() {
+        let mut nodes = vec![ax("row", "row", "", &["0"], 1)];
+        for i in 0..MAX_SNAPSHOT_TREE_DEPTH {
+            nodes.push(ax(
+                &i.to_string(),
+                "generic",
+                "",
+                &[&(i + 1).to_string()],
+                2 + i as i64,
+            ));
+        }
+        nodes.push(ax(
+            &MAX_SNAPSHOT_TREE_DEPTH.to_string(),
+            "button",
+            "Approve",
+            &[],
+            9999,
+        ));
+        let nodes: Vec<AXNode> = serde_json::from_value(json!(nodes)).unwrap();
+        let (tree, _) = build_tree(&nodes);
+        assert_eq!(tree.last().unwrap().row_idx, Some(0));
+    }
+
+    #[test]
+    fn row_members_use_the_innermost_row() {
+        let mut nodes: Vec<AXNode> = serde_json::from_value(json!([
+            ax("outer", "row", "", &["cell"], 1),
+            ax("cell", "cell", "", &["inner", "cell"], 2),
+            ax("inner", "row", "", &["approve"], 3),
+            ax("approve", "button", "Approve", &[], 4),
+        ]))
+        .unwrap();
+        let (tree, _) = build_tree(&nodes);
+        assert_eq!(tree[1].row_idx, Some(0));
+        assert_eq!(tree[3].row_idx, Some(2));
+        assert!(in_original_row(&nodes, 2, 1));
+        assert!(in_original_row(&nodes, 4, 3));
+        assert!(!in_original_row(&nodes, 4, 1));
+        nodes[2].backend_d_o_m_node_id = None;
+        assert!(!in_original_row(&nodes, 4, 3));
+        assert!(!in_original_row(&nodes, 4, 1));
     }
 
     // 0 RootWebArea > 1 generic > [2 StaticText "Hello ", 3 StaticText "World", 4 Iframe]

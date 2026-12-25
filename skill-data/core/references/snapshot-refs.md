@@ -107,7 +107,7 @@ Same-document updates preserve refs for surviving DOM elements. Replaced element
 
 Refs belong to the tab they were snapshotted on. When the active tab changes, by `tab t2` or by following a tab a click opened, the previous tab's refs stop working and the next action fails with `Unknown ref: e2` until you run `snapshot` on the new active tab.
 
-A ref keeps pointing at its DOM node while that node exists. If the node was replaced, agent-browser falls back to the one element with the same role and name, but only when the ref was unique in its snapshot. When duplicates make the match ambiguous, the action fails without acting. Run `snapshot` again and use a fresh ref.
+A ref keeps pointing at its DOM node while that node exists. If the node was replaced, agent-browser falls back to the one element with the same role and name, but only when the ref was unique in its snapshot. In Chrome over CDP, if the snapshot placed the original element inside an accessible table or grid row, the replacement must belong to that same row. If the page replaces the whole row or multiple elements match, the action fails. Run `snapshot` again and use a fresh ref.
 
 If a snapshot fails because its scope matches nothing, you can still use refs from the last successful snapshot as long as the document has not changed.
 
