@@ -127,7 +127,7 @@ Firefox cancels an HTTP auth challenge that the session has no credentials for, 
 
 Pointer commands inside an iframe that has a CSS transform can miss their target.
 
-`type` focuses the element without clearing its current value. Printable characters are inserted as text, or sent as key events when the focus does not take inserted text (a canvas app, or the page body); Enter, Tab, and line breaks use key events. Use `fill` to replace the current value.
+`type` focuses the element without clearing its current value. With Chrome and Firefox, text typed into an input or textarea is added at the end of its value; if it already has focus, the text goes in at its caret. With Chrome, text that the page selects on focus is replaced. Email and number inputs and editable regions keep the caret where focus placed it. Printable characters are inserted as text, or sent as key events when the focus does not take inserted text (a canvas app, or the page body); Enter, Tab, and line breaks use key events. Use `fill` to replace the current value.
 
 On Firefox, `fill`, `type`, `check`, `uncheck`, and `select` run the same prechecks, refusal codes, and warnings as Chrome, and `select --by value|label` restricts matching. `check` and `uncheck` target the checkbox control itself rather than its label or wrapper, refuse covered checkboxes, and use a DOM click for hidden native checkboxes. `fill` and `type` return `dialogOpened: true` when interrupted by a page dialog. `press`, `clipboard copy`, and `clipboard paste` do the same, and release the keys they still owe once the dialog closes. `keydown`, `keyup`, `keyboard type`, and `keyboard inserttext` do not wait for a dialog.
 

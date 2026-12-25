@@ -27346,6 +27346,110 @@ async fn e2e_firefox_role_selector_semantics() {
     firefox_close(&mut state).await;
 }
 
+/// On Firefox, `fill ''` clears a React-style tracked input through editing,
+/// and still clears the input a shadow host delegates focus to.
+#[tokio::test]
+#[ignore = "requires FIREFOX_BIN; run serially"]
+async fn e2e_firefox_fill_empty_clears_tracked_and_delegated_inputs() {
+    let html = r#"<!doctype html>
+<input id="field" value="old value">
+<x-input id="xin"></x-input>
+<script>
+  customElements.define('x-input', class extends HTMLElement {
+    constructor() {
+      super();
+      this.attachShadow({ mode: 'open', delegatesFocus: true }).innerHTML = '<input id="inner">';
+    }
+  });
+  const own = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+  let tracked = field.value;
+  field.state = field.value;
+  Object.defineProperty(field, 'value', {
+    configurable: true,
+    get() { return own.get.call(this); },
+    set(v) { tracked = String(v); own.set.call(this, v); },
+  });
+  field.addEventListener('input', () => {
+    if (field.value !== tracked) {
+      tracked = field.value;
+      field.state = field.value;
+    }
+  });
+</script>"#;
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let mut state = DaemonState::new();
+    launch_firefox(&mut state, json!({})).await;
+    firefox_open(&mut state, &url).await;
+
+    for (selector, value) in [("#field", ""), ("#xin", "old"), ("#xin", "")] {
+        let resp = firefox_command(
+            &mut state,
+            json!({ "id": "fill", "action": "fill", "selector": selector, "value": value }),
+        )
+        .await;
+        assert_success(&resp);
+    }
+    assert_eq!(
+        firefox_eval(
+            &mut state,
+            "[field.value, field.state, xin.shadowRoot.querySelector('input').value]"
+        )
+        .await,
+        json!(["", "", ""])
+    );
+
+    firefox_close(&mut state).await;
+}
+
+/// On Firefox, `type` appends to an input or textarea it focuses, also to the
+/// field a shadow host delegates focus to, and an email input, which exposes no
+/// selection, keeps its value.
+#[tokio::test]
+#[ignore = "requires FIREFOX_BIN; run serially"]
+async fn e2e_firefox_type_appends_to_focused_fields() {
+    let html = r#"<!doctype html>
+<input id="field" value="old value">
+<textarea id="area">old value</textarea>
+<x-deleg id="deleg"></x-deleg>
+<input id="mail" type="email" value="a@b.c">
+<script>
+  customElements.define('x-deleg', class extends HTMLElement {
+    constructor() {
+      super();
+      this.attachShadow({ mode: 'open', delegatesFocus: true }).innerHTML = '<input value="old value">';
+    }
+  });
+</script>"#;
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let mut state = DaemonState::new();
+    launch_firefox(&mut state, json!({})).await;
+    firefox_open(&mut state, &url).await;
+
+    for (selector, text) in [
+        ("#field", " more"),
+        ("#area", " more"),
+        ("#deleg", " more"),
+        ("#mail", "x"),
+    ] {
+        let resp = firefox_command(
+            &mut state,
+            json!({ "id": "type", "action": "type", "selector": selector, "text": text }),
+        )
+        .await;
+        assert_success(&resp);
+    }
+    assert_eq!(
+        firefox_eval(
+            &mut state,
+            "[field.value, area.value, deleg.shadowRoot.querySelector('input').value, mail.value.includes('a@b.c')]"
+        )
+        .await,
+        json!(["old value more", "old value more", "old value more", true])
+    );
+
+    firefox_close(&mut state).await;
+}
+
 async fn firefox_eval(state: &mut DaemonState, script: &str) -> Value {
     let resp = firefox_command(
         state,
@@ -40937,6 +41041,295 @@ async fn e2e_default_chrome_waits_for_a_raf_overflow_scroll_after_a_key() {
         json!(800),
         "a key press must wait for the overflow scroll it started in an animation frame: {resp}"
     );
+
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
+/// `type` appends to the current content of a field it focuses. A field that
+/// is already focused keeps the caret the agent left, and a selection made by
+/// the page's focus handler is replaced, also on email and number inputs,
+/// which expose no selection.
+#[tokio::test]
+#[ignore]
+async fn e2e_type_appends_unless_caret_or_selection_is_set() {
+    let html = r#"<!doctype html>
+<input id="field" value="old value">
+<textarea id="area">old value</textarea>
+<x-closed></x-closed>
+<input id="selects" value="old value" onfocus="this.select()">
+<input id="num" type="number" value="1" onfocus="this.select()">
+<input id="mail" type="email" value="a@b.c" onfocus="this.select()">
+<input id="focused" value="old value">
+<script>
+  customElements.define('x-closed', class extends HTMLElement {
+    constructor() {
+      super();
+      const root = this.attachShadow({ mode: 'closed' });
+      root.innerHTML = '<input aria-label="closed field" value="old value">';
+      window.closedField = root.querySelector('input');
+    }
+  });
+</script>"#;
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "launch", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "open", "action": "navigate", "url": url }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let closed = ref_named(&mut state, "closed field").await;
+    for (selector, text) in [
+        ("#field", " more"),
+        ("#area", " more"),
+        (closed.as_str(), " more"),
+        ("#selects", "new"),
+        ("#num", "3"),
+        ("#mail", "x@y.z"),
+    ] {
+        let resp = execute_command(
+            &json!({ "id": "type", "action": "type", "selector": selector, "text": text }),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+    }
+    assert_evaluate(
+        &mut state,
+        "caret",
+        "focused.focus(); focused.setSelectionRange(0, 0); true",
+        json!(true),
+    )
+    .await;
+    let resp = execute_command(
+        &json!({ "id": "type", "action": "type", "selector": "#focused", "text": "new " }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    assert_evaluate(
+        &mut state,
+        "read",
+        "[field.value, area.value, closedField.value, selects.value, num.value, mail.value, focused.value]",
+        json!([
+            "old value more",
+            "old value more",
+            "old value more",
+            "new",
+            "3",
+            "x@y.z",
+            "new old value"
+        ]),
+    )
+    .await;
+
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
+/// The ref of the element a fresh snapshot names `name`, so a test can reach
+/// an element inside a closed shadow root, which no selector can.
+async fn ref_named(state: &mut DaemonState, name: &str) -> String {
+    let resp = execute_command(&json!({ "id": "snap", "action": "snapshot" }), state).await;
+    assert_success(&resp);
+    let refs = get_data(&resp)["refs"].as_object().expect("snapshot refs");
+    let found = refs
+        .iter()
+        .find(|(_, meta)| meta["name"] == name)
+        .unwrap_or_else(|| panic!("no ref named {name}: {resp}"));
+    format!("@{}", found.0)
+}
+
+/// React keeps a field's last value in a tracker that the instance `value`
+/// setter updates, and reports a change only when an input event finds the DOM
+/// value different from it. Emptying a field by assignment therefore goes
+/// unseen, so `fill ''` and `type --clear ''` must clear through editing, also
+/// for a field inside a closed shadow root. A fill that inserts text needs no deletion event, which
+/// could let the page move focus before the insert, and an empty fill inserts
+/// nothing into a field the page focuses on deletion.
+#[tokio::test]
+#[ignore]
+async fn e2e_fill_empty_updates_tracked_value() {
+    let html = r#"<!doctype html>
+<input id="field" value="old value">
+<textarea id="area">old value</textarea>
+<x-closed></x-closed>
+<input id="cleared" value="old value">
+<input id="otp1" value="1" onfocus="this.select()"><input id="otp2" value="2" onblur="if (!this.value) this.value = '0'">
+<script>
+  customElements.define('x-closed', class extends HTMLElement {
+    constructor() {
+      super();
+      const root = this.attachShadow({ mode: 'closed' });
+      root.innerHTML = '<input aria-label="closed field" value="old value">';
+      window.closedField = root.querySelector('input');
+    }
+  });
+  for (const el of [field, area, closedField, cleared]) {
+    const own = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value');
+    let tracked = el.value;
+    el.state = el.value;
+    Object.defineProperty(el, 'value', {
+      configurable: true,
+      get() { return own.get.call(this); },
+      set(v) { tracked = String(v); own.set.call(this, v); },
+    });
+    el.addEventListener('input', () => {
+      if (el.value !== tracked) {
+        tracked = el.value;
+        el.state = el.value;
+      }
+    });
+  }
+  otp2.addEventListener('input', (e) => {
+    if (e.inputType && e.inputType.startsWith('delete')) otp1.focus();
+  });
+</script>"#;
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "launch", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "open", "action": "navigate", "url": url }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let closed = ref_named(&mut state, "closed field").await;
+    for (selector, value) in [
+        ("#field", ""),
+        ("#area", ""),
+        (closed.as_str(), ""),
+        ("#otp2", "7"),
+    ] {
+        let resp = execute_command(
+            &json!({ "id": "fill", "action": "fill", "selector": selector, "value": value }),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+    }
+    let resp = execute_command(
+        &json!({ "id": "type-clear", "action": "type", "selector": "#cleared", "text": "", "clear": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    assert_evaluate(
+        &mut state,
+        "read",
+        "[field, area, closedField, cleared].map((el) => [el.value, el.state]).concat([[otp1.value, otp2.value]])",
+        json!([["", ""], ["", ""], ["", ""], ["", ""], ["1", "7"]]),
+    )
+    .await;
+
+    // `type --clear` with text also clears without a deletion event, so the
+    // typed text stays in `#otp2`.
+    let resp = execute_command(
+        &json!({ "id": "type-otp", "action": "type", "selector": "#otp2", "text": "8", "clear": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_evaluate(
+        &mut state,
+        "read-type-otp",
+        "[otp1.value, otp2.value]",
+        json!(["1", "8"]),
+    )
+    .await;
+
+    // Clearing `#otp2` moves focus to `#otp1`, which selects its value on
+    // focus, and `#otp2` refills itself on blur; nothing may be inserted into
+    // `#otp1` afterwards.
+    let resp = execute_command(
+        &json!({ "id": "clear-otp", "action": "fill", "selector": "#otp2", "value": "" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_evaluate(
+        &mut state,
+        "read-otp",
+        "[otp1.value, otp2.value]",
+        json!(["1", ""]),
+    )
+    .await;
+
+    // The same without the refill: the deletion itself empties `#otp2`.
+    assert_evaluate(
+        &mut state,
+        "reset-otp",
+        "otp2.onblur = null; otp2.value = '2'; document.activeElement.blur(); true",
+        json!(true),
+    )
+    .await;
+    let resp = execute_command(
+        &json!({ "id": "clear-otp-again", "action": "fill", "selector": "#otp2", "value": "" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_evaluate(
+        &mut state,
+        "read-otp-again",
+        "[otp1.value, otp2.value]",
+        json!(["1", ""]),
+    )
+    .await;
+
+    // Without `execCommand`, the clear falls back to assignment.
+    let bare = r#"<!doctype html><input id="a" value="old"><input id="b" value="old">
+<script>document.execCommand = undefined;</script>"#;
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "bare",
+                "action": "navigate",
+                "url": format!("data:text/html;base64,{}", STANDARD.encode(bare))
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "fill-bare", "action": "fill", "selector": "#a", "value": "" }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "type-bare", "action": "type", "selector": "#b", "text": "", "clear": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "read-bare",
+        "[a.value, b.value]",
+        json!(["", ""]),
+    )
+    .await;
 
     let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
 }
