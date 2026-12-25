@@ -180,6 +180,18 @@ fn normalize_snapshot_name(name: &str) -> String {
         .collect()
 }
 
+/// Whether two accessibility strings show the same non-whitespace text.
+fn same_snapshot_text(left: &str, right: &str) -> bool {
+    let compact = |text: &str| {
+        normalize_snapshot_name(text)
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect::<String>()
+    };
+    let left = compact(left);
+    !left.is_empty() && left == compact(right)
+}
+
 /// Longest displayed length of one hint component, in Unicode scalars.
 const HINT_COMPONENT_MAX: usize = 48;
 /// How much of a control's row text the hint keeps for collision resolution.
@@ -2734,8 +2746,152 @@ fn visible_ref_ids(lines: &[RenderedLine]) -> Vec<String> {
         .collect()
 }
 
+/// Decodes the JSON-quoted accessible name a rendered line prints after its role.
+fn rendered_line_name(text: &str) -> Option<String> {
+    let rest = text.strip_prefix("- ")?;
+    let (role, rest) = rest.split_once(' ')?;
+    if role.is_empty() || !rest.starts_with('"') {
+        return None;
+    }
+    let mut escaped = false;
+    let mut end = None;
+    for (offset, ch) in rest.char_indices().skip(1) {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            end = Some(offset + 1);
+            break;
+        }
+    }
+    serde_json::from_str::<String>(&rest[..end?]).ok()
+}
+
+/// Role token of a rendered line.
+fn rendered_line_role(text: &str) -> &str {
+    text.strip_prefix("- ")
+        .map(|rest| rest.split_once(' ').map_or(rest, |(role, _)| role))
+        .unwrap_or("")
+}
+
+/// Removes rendered `StaticText` lines that only repeat the accessible name already printed on
+/// their parent line, then collapses single-child `generic` wrappers left with one visible child.
+fn elide_duplicate_text(lines: &mut Vec<RenderedLine>) {
+    if lines.is_empty() {
+        return;
+    }
+    let mut parent: Vec<Option<usize>> = vec![None; lines.len()];
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); lines.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        while stack
+            .last()
+            .is_some_and(|&top| lines[top].indent >= line.indent)
+        {
+            stack.pop();
+        }
+        parent[idx] = stack.last().copied();
+        if let Some(&owner) = stack.last() {
+            children[owner].push(idx);
+        }
+        stack.push(idx);
+    }
+
+    let mut removed = vec![false; lines.len()];
+    let names: Vec<Option<String>> = lines
+        .iter()
+        .map(|line| rendered_line_name(&line.text))
+        .collect();
+    for owner in 0..lines.len() {
+        if rendered_line_role(&lines[owner].text) == "StaticText" {
+            continue;
+        }
+        let Some(owner_name) = names[owner].as_deref() else {
+            continue;
+        };
+        if normalize_snapshot_name(owner_name).trim().is_empty() {
+            continue;
+        }
+        let text_children: Vec<usize> = children[owner]
+            .iter()
+            .copied()
+            .filter(|&child| {
+                rendered_line_role(&lines[child].text) == "StaticText"
+                    && children[child].is_empty()
+                    && !removed[child]
+            })
+            .collect();
+        if text_children.is_empty() {
+            continue;
+        }
+        let joined: String = text_children
+            .iter()
+            .map(|&child| names[child].as_deref().unwrap_or_default())
+            .collect();
+        if same_snapshot_text(&joined, owner_name) {
+            for child in text_children {
+                removed[child] = true;
+            }
+        } else {
+            for child in text_children {
+                if same_snapshot_text(names[child].as_deref().unwrap_or_default(), owner_name) {
+                    removed[child] = true;
+                }
+            }
+        }
+    }
+
+    fn emit(
+        idx: usize,
+        indent: usize,
+        lines: &[RenderedLine],
+        children: &[Vec<usize>],
+        removed: &[bool],
+        out: &mut Vec<RenderedLine>,
+    ) {
+        if removed[idx] {
+            return;
+        }
+        let line = &lines[idx];
+        let kids: Vec<usize> = children[idx]
+            .iter()
+            .copied()
+            .filter(|&child| !removed[child])
+            .collect();
+        if rendered_line_role(&line.text) == "generic"
+            && !line.text.contains("[ref=")
+            && kids.len() <= 1
+        {
+            for child in kids {
+                emit(child, indent, lines, children, removed, out);
+            }
+            return;
+        }
+        out.push(RenderedLine {
+            indent,
+            text: line.text.clone(),
+            ref_id: line.ref_id.clone(),
+            iframe_ref: line.iframe_ref.clone(),
+            iframe_parent: line.iframe_parent.clone(),
+        });
+        for child in kids {
+            emit(child, indent + 1, lines, children, removed, out);
+        }
+    }
+
+    let mut kept = Vec::with_capacity(lines.len());
+    for (idx, owner) in parent.iter().enumerate() {
+        if owner.is_none() {
+            emit(idx, 0, lines, &children, &removed, &mut kept);
+        }
+    }
+    *lines = kept;
+}
+
 /// Compacts the rendered lines when asked and substitutes the empty-page messages.
-fn finish_snapshot(lines: Vec<RenderedLine>, options: &SnapshotOptions) -> SnapshotOutput {
+fn finish_snapshot(mut lines: Vec<RenderedLine>, options: &SnapshotOptions) -> SnapshotOutput {
+    elide_duplicate_text(&mut lines);
     let lines = if options.compact {
         compact_lines(lines, options.interactive)
     } else {
@@ -3795,6 +3951,90 @@ mod tests {
         )
         .await;
         assert_eq!(again.refs, full.refs, "ref ids stay stable across scopes");
+    }
+
+    #[tokio::test]
+    async fn duplicate_static_text_is_elided_through_ignored_ax_wrappers() {
+        let node =
+            |id: &str, role: &str, name: &str, children: Vec<&str>, backend: i64, ignored: bool| {
+                AXNode {
+                    node_id: id.to_string(),
+                    role: Some(AXValue {
+                        value_type: "role".to_string(),
+                        value: Some(Value::String(role.to_string())),
+                    }),
+                    name: Some(AXValue {
+                        value_type: "computedString".to_string(),
+                        value: Some(Value::String(name.to_string())),
+                    }),
+                    description: None,
+                    value: None,
+                    properties: None,
+                    child_ids: Some(children.into_iter().map(String::from).collect()),
+                    backend_d_o_m_node_id: Some(backend),
+                    ignored: Some(ignored),
+                }
+            };
+        let nodes = vec![
+            node("0", "RootWebArea", "", vec!["1", "5", "8", "10"], 0, false),
+            node("1", "link", "agent-browser", vec!["2"], 10, false),
+            node("2", "none", "", vec!["3", "4"], 11, true),
+            node("3", "StaticText", "agent-", vec!["6"], 12, false),
+            node("6", "InlineTextBox", "agent-", vec![], 13, false),
+            node("4", "StaticText", "browser", vec![], 14, false),
+            node("5", "button", "Save", vec!["7"], 20, false),
+            node("7", "StaticText", "Save", vec![], 21, false),
+            node("8", "paragraph", "", vec!["9"], 30, false),
+            node("9", "StaticText", "Hello world", vec![], 31, false),
+            node(
+                "10",
+                "heading",
+                "Ship faster with AI agents",
+                vec!["11"],
+                40,
+                false,
+            ),
+            node("11", "none", "", vec!["12", "13"], 41, true),
+            node("12", "StaticText", "Ship faster with ", vec![], 42, false),
+            node("13", "StaticText", "AI agents", vec![], 43, false),
+        ];
+        let urls = HashMap::new();
+        let cursors = HashMap::new();
+        let node_contexts: HashMap<i64, String> = HashMap::new();
+        let context = SnapshotRefContext {
+            node_contexts: &node_contexts,
+            session_id: "s",
+            frame_id: None,
+            document_is_known: true,
+        };
+        let mut ref_map = RefMap::new();
+        ref_map.observe_document("s", None, Some("loader-1"));
+        let output = snapshot_from_ax_nodes(
+            &nodes,
+            &urls,
+            &cursors,
+            &SnapshotOptions::default(),
+            &mut ref_map,
+            context,
+            |_| async { Vec::new() },
+        )
+        .await;
+        let tree = &output.tree;
+        assert!(tree.contains("- link \"agent-browser\" [ref="), "{tree}");
+        assert!(tree.contains("- button \"Save\" [ref="), "{tree}");
+        assert!(
+            tree.contains("- heading \"Ship faster with AI agents\""),
+            "{tree}"
+        );
+        assert!(tree.contains("- StaticText \"Hello world\""), "{tree}");
+        for duplicate in [
+            "StaticText \"agent-\"",
+            "StaticText \"browser\"",
+            "StaticText \"Save\"",
+            "StaticText \"Ship faster with \"",
+        ] {
+            assert!(!tree.contains(duplicate), "{duplicate} kept in {tree}");
+        }
     }
 
     #[tokio::test]
