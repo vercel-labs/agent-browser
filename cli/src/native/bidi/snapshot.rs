@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use super::client::SANDBOX;
 use super::session::BidiSession;
-use super::target::current_document_id;
+use super::target::{current_document_id, resolve_ref};
 use crate::native::actions::{self as chrome, DaemonState};
 use crate::native::cdp::types::AXNode;
 use crate::native::dom_walk::{
@@ -15,7 +15,8 @@ use crate::native::dom_walk::{
     validate_walked_graph, WalkedFrame, WalkedNode, DOM_ACCESS_JS, MAX_WALKED_NODES,
 };
 use crate::native::element::{
-    build_find_element_js, split_text_selector, text_matcher_js, text_selector_needle, RefMap,
+    build_find_element_js, parse_ref, split_text_selector, text_matcher_js, text_selector_needle,
+    unrendered_ref, RefMap,
 };
 use crate::native::snapshot::{
     snapshot_from_ax_nodes_scoped, SnapshotOptions, SnapshotOutput, SnapshotRefContext,
@@ -473,18 +474,32 @@ fn recover_failed_capture(ff: &mut BidiSession, checkpoint: SnapshotCheckpoint) 
 }
 
 /// Renders the active tab as a Chrome-format snapshot, including iframes and shadow roots.
+/// A `-s @ref` scope is looked up in `issued` and walks from the context whose snapshot issued it,
+/// so the refs outside it stay issued.
 pub async fn take_snapshot(
     ff: &mut BidiSession,
     options: &SnapshotOptions,
+    issued: &RefMap,
     ref_map: &mut RefMap,
 ) -> Result<SnapshotOutput, String> {
-    let context = ff.contexts.active().to_string();
+    let scope_ref = options.selector.as_deref().and_then(parse_ref);
+    let scope_target = match &scope_ref {
+        Some(ref_id) => Some(resolve_ref(ff, issued, ref_id).await?),
+        None => None,
+    };
+    let context = scope_ref
+        .and_then(|ref_id| issued.issuing_page(&ref_id))
+        .unwrap_or(ff.contexts.active())
+        .to_string();
     let checkpoint = SnapshotCheckpoint::capture(ff);
     let result = async {
         let capture = capture_frame_tree(
             ff,
             &context,
-            options.selector.as_deref(),
+            options
+                .selector
+                .as_deref()
+                .filter(|_| scope_target.is_none()),
             options.urls,
             false,
             options.selector.is_none(),
@@ -494,10 +509,19 @@ pub async fn take_snapshot(
             "The page changed during the snapshot. Run snapshot again.".to_string()
         })?;
         let scoped = if let Some(selector) = options.selector.as_deref() {
-            let scoped = capture
-                .root_scoped
-                .as_ref()
-                .ok_or_else(|| format!("Selector '{selector}' did not match any element"))?;
+            let scoped = match &scope_target {
+                Some(target) => (0..capture.nodes.len())
+                    .find(|&index| {
+                        capture.node_contexts[index] == target.context
+                            && capture.shared_ids[index].as_ref() == Some(&target.shared_id)
+                    })
+                    .map(|index| vec![index]),
+                None => capture.root_scoped.clone(),
+            }
+            .ok_or_else(|| match &scope_target {
+                Some(_) => unrendered_ref(selector),
+                None => format!("Selector '{selector}' did not match any element"),
+            })?;
             if scoped.is_empty() {
                 return Err(format!("Selector '{selector}' did not match any element"));
             }
@@ -612,7 +636,7 @@ pub(crate) async fn stage_snapshot(
     mut staged: RefMap,
 ) -> Result<(SnapshotOutput, RefMap), String> {
     let ff = state.bidi.as_mut().ok_or("Browser not launched")?;
-    let tree = Box::pin(take_snapshot(ff, options, &mut staged)).await?;
+    let tree = Box::pin(take_snapshot(ff, options, &state.ref_map, &mut staged)).await?;
     Ok((tree, staged))
 }
 
@@ -623,7 +647,14 @@ pub async fn snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
     let previous_refs = state.ref_map.ref_ids();
     let mut staged_ref_map = state.ref_map.for_snapshot();
     let checkpoint = SnapshotCheckpoint::capture(ff);
-    let tree = match Box::pin(take_snapshot(ff, &options, &mut staged_ref_map)).await {
+    let tree = match Box::pin(take_snapshot(
+        ff,
+        &options,
+        &state.ref_map,
+        &mut staged_ref_map,
+    ))
+    .await
+    {
         Ok(tree) => tree,
         Err(error) => {
             recover_failed_capture(ff, checkpoint);
@@ -650,7 +681,14 @@ pub async fn diff_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
     let ff = state.bidi.as_mut().ok_or("Browser not launched")?;
     let checkpoint = SnapshotCheckpoint::capture(ff);
     let mut current_ref_map = state.ref_map.for_snapshot();
-    let current = match Box::pin(take_snapshot(ff, &options, &mut current_ref_map)).await {
+    let current = match Box::pin(take_snapshot(
+        ff,
+        &options,
+        &state.ref_map,
+        &mut current_ref_map,
+    ))
+    .await
+    {
         Ok(current) => current,
         Err(error) => {
             recover_failed_capture(ff, checkpoint);
@@ -854,9 +892,14 @@ mod tests {
         let (mut ff, walkers) = landmark_session().await;
         let mut ref_map = RefMap::new();
 
-        take_snapshot(&mut ff, &SnapshotOptions::default(), &mut ref_map)
-            .await
-            .unwrap();
+        take_snapshot(
+            &mut ff,
+            &SnapshotOptions::default(),
+            &RefMap::new(),
+            &mut ref_map,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             walkers.lock().unwrap()[0]["arguments"][7],

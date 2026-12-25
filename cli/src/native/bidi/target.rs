@@ -6,7 +6,7 @@ use super::client::{Script, SANDBOX};
 use super::daemon::session;
 use super::session::BidiSession;
 use crate::native::actions::DaemonState;
-use crate::native::element::{build_find_element_js, parse_ref, RefEntry};
+use crate::native::element::{build_find_element_js, parse_ref, RefEntry, RefMap};
 
 /// A node handle: the BiDi browsing context that owns it and its `sharedId`.
 #[derive(Debug, Clone, PartialEq)]
@@ -102,16 +102,24 @@ pub async fn resolve_target(
         };
         return Ok(Target { context, shared_id });
     };
-    let entry = state
-        .ref_map
-        .get(&ref_id)
+    let ff = state.bidi.as_mut().ok_or("Browser not launched")?;
+    resolve_ref(ff, &state.ref_map, &ref_id).await
+}
+
+/// Resolves a ref issued in `ref_map` to a live node, recovering it as [`resolve_target`] does.
+pub(crate) async fn resolve_ref(
+    ff: &mut BidiSession,
+    ref_map: &RefMap,
+    ref_id: &str,
+) -> Result<Target, String> {
+    let entry = ref_map
+        .get(ref_id)
         .ok_or_else(|| format!("Unknown ref: {ref_id}"))?
         .clone();
     let (role, name) = (&entry.role, &entry.name);
     let id = entry.backend_node_id.ok_or_else(|| {
         format!("stale_ref: Stale ref for role={role} name={name}: no node was recorded. Run snapshot again and use a fresh ref.")
     })?;
-    let ff = session(state)?;
     let target = ff
         .refs
         .iter()
