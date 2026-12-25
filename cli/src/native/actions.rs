@@ -8682,8 +8682,10 @@ pub(crate) async fn auto_save_restore_state(
 
     let session_id = state.session_id.clone();
     bidi::network::drain(state).await;
-    if let Some(ff) = state.bidi.as_mut() {
-        return match bidi::storage::save_auto_state(ff, &session_name, &session_id).await {
+    if state.bidi.is_some() {
+        return match bidi::storage::save_auto_state_for_state(state, &session_name, &session_id)
+            .await
+        {
             Ok(path) => {
                 state.restore_save_status = "saved".to_string();
                 state.restore_saved_path = Some(path.clone());
