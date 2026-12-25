@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use tokio::sync::Notify;
 
 use super::client::{remote_to_json, unserializable, BidiClient, BidiError, Events, SANDBOX};
-use super::contexts::{Contexts, Removed};
+use super::contexts::{Contexts, PinSnapshot, Removed};
 use super::emulation::{self, Emulation, Settings as EmulationSettings};
 use super::firefox::{check_firefox_capabilities, find_firefox, FirefoxProcess};
 use super::interact::closed_prompt_owns_hold;
@@ -401,6 +401,7 @@ impl BidiSession {
             auto_dialog,
             emulation_settings,
             true,
+            None,
         )
         .await
     }
@@ -408,6 +409,7 @@ impl BidiSession {
     /// Opens a session over an already-connected BiDi socket, so a probe's connection is reused
     /// instead of dialed again. `require_firefox` rejects a browser whose capabilities do not
     /// describe a supported Firefox; a pre-bound link has no capabilities to check.
+    #[allow(clippy::too_many_arguments)]
     pub async fn open(
         link: BidiLink,
         process: Option<FirefoxProcess>,
@@ -416,6 +418,7 @@ impl BidiSession {
         auto_dialog: bool,
         emulation_settings: EmulationSettings,
         require_firefox: bool,
+        carried_pin: Option<PinSnapshot>,
     ) -> Result<Self, String> {
         match Self::try_open(
             link,
@@ -425,6 +428,7 @@ impl BidiSession {
             auto_dialog,
             emulation_settings,
             require_firefox,
+            carried_pin,
         )
         .await
         {
@@ -445,6 +449,7 @@ impl BidiSession {
         auto_dialog: bool,
         emulation_settings: EmulationSettings,
         require_firefox: bool,
+        carried_pin: Option<PinSnapshot>,
     ) -> Result<Self, OpenFallbackError> {
         match Self::try_open(
             link,
@@ -454,6 +459,7 @@ impl BidiSession {
             auto_dialog,
             emulation_settings,
             require_firefox,
+            carried_pin,
         )
         .await
         {
@@ -471,6 +477,7 @@ impl BidiSession {
 
     /// Opens the session and applies its settings, returning the half-built session with the error
     /// so the caller decides whether to close it or hand back what the link owns.
+    #[allow(clippy::too_many_arguments)]
     async fn try_open(
         link: BidiLink,
         process: Option<FirefoxProcess>,
@@ -479,6 +486,7 @@ impl BidiSession {
         auto_dialog: bool,
         emulation_settings: EmulationSettings,
         require_firefox: bool,
+        carried_pin: Option<PinSnapshot>,
     ) -> Result<Self, Box<(Self, String)>> {
         let BidiLink { client, end, bound } = link;
         let attached = process.is_none() && !end.owns_browser();
@@ -519,7 +527,7 @@ impl BidiSession {
             owned_for_test: false,
         };
         if let Err(error) = session
-            .start(bound, options, require_firefox, deadline)
+            .start(bound, options, require_firefox, deadline, carried_pin)
             .await
         {
             return Err(Box::new((session, error)));
@@ -581,6 +589,7 @@ impl BidiSession {
         options: &LaunchOptions,
         require_firefox: bool,
         deadline: Option<tokio::time::Instant>,
+        carried_pin: Option<PinSnapshot>,
     ) -> Result<(), String> {
         let pre_bound = match &self.end {
             SessionEnd::HttpDelete(session, _) => Some(session.negotiated_capabilities().clone()),
@@ -670,7 +679,13 @@ impl BidiSession {
         } else {
             Contexts::from_tree(&tree)?
         };
-        if self.is_attached() {
+        // A reattach keeps the pin on its own tab before the browser's focused tab is chosen
+        // and configured, so no tab-scoped setup lands on a neighbour (#3011).
+        if let Some(pin) = carried_pin.clone() {
+            self.contexts.restore_pin(pin);
+        }
+        let pinned = self.contexts.pinned_context().is_some();
+        if self.is_attached() && !pinned && self.contexts.pinned_gone().is_none() {
             let selected = within_attach_deadline(deadline, async {
                 Ok(selected_tab(&self.bidi, &tree).await)
             })
@@ -779,12 +794,18 @@ impl BidiSession {
         options: &LaunchOptions,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<(), String> {
+        // A pinned tab the browser lost leaves the session with no tab to configure, and the
+        // next command reports `tab_gone` until a `tab` command binds another one. Only that
+        // tab-scoped setup is skipped: the settings that reach the whole browser, such as the
+        // download folder, still apply (#3011).
+        if self.contexts.pinned_gone().is_none() {
+            within_attach_deadline(
+                deadline,
+                emulation::apply_to_context(self, self.contexts.active()),
+            )
+            .await?;
+        }
         let in_place = [Key::UserAgent, Key::DownloadPath];
-        within_attach_deadline(
-            deadline,
-            emulation::apply_to_context(self, self.contexts.active()),
-        )
-        .await?;
         within_attach_deadline(deadline, self.apply_attached_settings(options, &in_place)).await
     }
 
@@ -1447,6 +1468,11 @@ impl BidiSession {
         self.contexts.set_pin(pin);
     }
 
+    /// The pin this session holds, for the session that replaces it after a reconnect.
+    pub fn pin_snapshot(&self) -> Option<PinSnapshot> {
+        self.contexts.pin_snapshot()
+    }
+
     /// URL of `context`, read from the browsing context tree.
     pub async fn url_in_context(&self, context: &str) -> Result<String, String> {
         let tree = self
@@ -1710,6 +1736,141 @@ pub(crate) mod tests {
         let events = bidi.subscribe_matching(lifecycle_event);
         let network_events = bidi.subscribe_buffered();
         test_session(bidi, events, network_events)
+    }
+
+    /// One connection of [`fake_bidi_reconnecting`]: the browser's tabs, the tab it reports as
+    /// focused (the one an attach makes active), and whether it accepts `session.new`.
+    pub(crate) struct ReconnectRound {
+        tabs: Vec<&'static str>,
+        focused: &'static str,
+        accepts_session: bool,
+    }
+
+    /// A connection reporting `tabs` with `focused` in front.
+    pub(crate) fn reconnect_round(
+        tabs: Vec<&'static str>,
+        focused: &'static str,
+    ) -> ReconnectRound {
+        ReconnectRound {
+            tabs,
+            focused,
+            accepts_session: true,
+        }
+    }
+
+    impl ReconnectRound {
+        /// The same browser refusing to open a new session, as one already bound elsewhere does.
+        pub(crate) fn refusing_session(mut self) -> Self {
+            self.accepts_session = false;
+            self
+        }
+    }
+
+    /// A fake BiDi endpoint on one URL that serves `rounds.len()` connections in order, so a test
+    /// can watch the daemon reconnect to the same browser. Each connection is served on its own,
+    /// because a browser the daemon does not own keeps the socket of the session it ended alive
+    /// until it closes it. Returns the methods the endpoint was sent and the whole messages, so a
+    /// test can assert which context a command addressed.
+    pub(crate) async fn fake_bidi_reconnecting(
+        rounds: Vec<ReconnectRound>,
+    ) -> (String, Calls, Messages) {
+        use std::sync::Arc;
+
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", l.local_addr().unwrap());
+        let calls = Calls::default();
+        let messages = Messages::default();
+        let log = calls.clone();
+        let message_log = messages.clone();
+        tokio::spawn(async move {
+            for round in rounds {
+                let Ok((socket, _)) = l.accept().await else {
+                    break;
+                };
+                let log = Arc::clone(&log);
+                let message_log = Arc::clone(&message_log);
+                tokio::spawn(async move {
+                    serve_reconnect_round(socket, round, log, message_log).await
+                });
+            }
+        });
+        (url, calls, messages)
+    }
+
+    /// Answers one connection of [`fake_bidi_reconnecting`] until the socket closes.
+    async fn serve_reconnect_round(
+        socket: tokio::net::TcpStream,
+        ReconnectRound {
+            tabs,
+            focused,
+            accepts_session,
+        }: ReconnectRound,
+        log: Calls,
+        message_log: Messages,
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let Ok(mut ws) = tokio_tungstenite::accept_async(socket).await else {
+            return;
+        };
+        let negotiated = AtomicBool::new(false);
+        loop {
+            let Ok(Some(Ok(Message::Text(text)))) =
+                tokio::time::timeout(Duration::from_secs(20), ws.next()).await
+            else {
+                break;
+            };
+            let Ok(request) = serde_json::from_str::<Value>(&text) else {
+                break;
+            };
+            log.lock()
+                .unwrap()
+                .push(request["method"].as_str().unwrap_or_default().to_string());
+            message_log.lock().unwrap().push(request.clone());
+            let reply = match request["method"].as_str() {
+                Some("session.status") => {
+                    json!({ "type": "success", "id": request["id"], "result": { "ready": true, "message": "" } })
+                }
+                Some("session.new") if !accepts_session => {
+                    json!({ "type": "error", "id": request["id"], "error": "session not created", "message": "a session is already open" })
+                }
+                Some("session.new") => {
+                    negotiated.store(true, Ordering::SeqCst);
+                    json!({ "type": "success", "id": request["id"], "result": { "capabilities": {
+                        "browserName": "firefox",
+                        "browserVersion": "162.0",
+                        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:162.0) Gecko/20100101 Firefox/162.0"
+                    } } })
+                }
+                Some("browsingContext.getTree") if !negotiated.load(Ordering::SeqCst) => {
+                    json!({ "type": "error", "id": request["id"], "error": "invalid session id", "message": "no session" })
+                }
+                Some("browsingContext.getTree") => {
+                    let contexts: Vec<Value> = tabs
+                        .iter()
+                        .map(|tab| json!({ "context": tab, "userContext": "default" }))
+                        .collect();
+                    json!({ "type": "success", "id": request["id"], "result": { "contexts": contexts } })
+                }
+                Some("browsingContext.create") => {
+                    json!({ "type": "success", "id": request["id"], "result": { "context": "ctx-created" } })
+                }
+                Some("script.callFunction") => {
+                    let context = request["params"]["target"]["context"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let score = if context == focused { 5 } else { 1 };
+                    json!({ "type": "success", "id": request["id"], "result": {
+                        "type": "success",
+                        "result": { "type": "number", "value": score }
+                    } })
+                }
+                _ => json!({ "type": "success", "id": request["id"], "result": {} }),
+            };
+            if ws.send(Message::Text(reply.to_string())).await.is_err() {
+                break;
+            }
+        }
     }
 
     pub(crate) async fn fake_bidi_with(
@@ -2530,6 +2691,7 @@ pub(crate) mod tests {
             false,
             EmulationSettings::default(),
             require_firefox,
+            None,
         )
         .await;
         (opened, calls)
@@ -2587,6 +2749,7 @@ pub(crate) mod tests {
             false,
             EmulationSettings::default(),
             false,
+            None,
         )
         .await;
         assert!(opened.is_err());
@@ -2640,6 +2803,7 @@ pub(crate) mod tests {
             false,
             EmulationSettings::default(),
             true,
+            None,
         )
         .await
         .unwrap();
@@ -2786,6 +2950,7 @@ pub(crate) mod tests {
                 false,
                 EmulationSettings::default(),
                 require_firefox,
+                None,
             )
             .await;
             assert_eq!(
@@ -2939,6 +3104,7 @@ pub(crate) mod tests {
             false,
             EmulationSettings::default(),
             require_firefox,
+            None,
         )
         .await;
         (opened, requests)
@@ -3018,6 +3184,7 @@ pub(crate) mod tests {
             false,
             EmulationSettings::default(),
             false,
+            None,
         )
         .await;
 
@@ -3052,6 +3219,7 @@ pub(crate) mod tests {
             false,
             EmulationSettings::default(),
             true,
+            None,
         )
         .await
         .err()

@@ -641,7 +641,7 @@ agent-browser --no-webmcp ...         # Disable default experimental WebMCP Chro
 agent-browser --cdp <port|url> ...    # CDP, WebDriver BiDi, or WebDriver Classic
 agent-browser --cdp <url> --cdp-headers '{"Authorization":"Bearer <token>"}' ...  # Auth headers for CDP discovery, BiDi handshake, and WebDriver requests
 agent-browser --cdp <url> --capabilities '{"browserName":"firefox"}' ...  # W3C capabilities for a WebDriver server
-agent-browser --pin-tab ...           # Pin the bound tab (CDP, owned Firefox BiDi, owned local Safari/Ladybird/iOS; attached BiDi/WebDriver reject it)
+agent-browser --pin-tab ...           # Pin the bound tab (CDP, Firefox BiDi whether attached or launched, owned local Safari/Ladybird/iOS; attached WebDriver Classic rejects it)
 agent-browser --no-pin-tab ...        # Disable a sticky pin previously enabled with --pin-tab
 agent-browser -p <provider> ...       # Browser provider or configured provider plugin
 agent-browser --proxy <url> ...       # Use proxy server
@@ -674,7 +674,7 @@ agent-browser <command> --help        # Show detailed help for a command
 
 Owned Firefox launches work on macOS, Linux, and Windows. Attaching to an externally managed Firefox needs no companion DevTools port or `?devtools=` parameter, but you must secure its debugging endpoint.
 
-A Firefox agent-browser launches rejects `--auto-connect`, `--provider`, profiles, extensions, `--args`, `--allow-file-access`, `--webgpu`, `--ca-cert`, `--enable`, `--init-script`, and `--capture flow`. An attached Firefox ignores the options that describe a browser agent-browser launches, including extensions and `--webgpu`, and rejects `--pin-tab`, `--allowed-domains`, `--ca-cert`, `--enable`, `--init-script`, and `--capture flow`. Authenticated proxies work through `--proxy` with credentials. Firefox takes `http://`, `socks4://`, and `socks5://` proxies and rejects `https://` proxies instead of connecting to them without TLS. Zen Browser, a Gecko fork, is a fallback for `--engine firefox`: agent-browser finds it on `PATH` and in its standard install locations, and an installed Firefox always wins.
+A Firefox agent-browser launches rejects `--auto-connect`, `--provider`, profiles, extensions, `--args`, `--allow-file-access`, `--webgpu`, `--ca-cert`, `--enable`, `--init-script`, and `--capture flow`. An attached Firefox ignores the options that describe a browser agent-browser launches, including extensions and `--webgpu`, and rejects `--allowed-domains`, `--ca-cert`, `--enable`, `--init-script`, and `--capture flow`. Authenticated proxies work through `--proxy` with credentials. Firefox takes `http://`, `socks4://`, and `socks5://` proxies and rejects `https://` proxies instead of connecting to them without TLS. Zen Browser, a Gecko fork, is a fallback for `--engine firefox`: agent-browser finds it on `PATH` and in its standard install locations, and an installed Firefox always wins.
 
 ## Debugging
 

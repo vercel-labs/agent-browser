@@ -73,7 +73,7 @@ agent-browser connect 9222
 
 agent-browser detects the protocol on the wire, so you do not name it. A `ws://` or `wss://` URL is probed as CDP or BiDi. A port, or an `http://` URL with an explicit port, probes CDP discovery, then WebDriver `/status`, then a direct BiDi `/session` WebSocket. A root `http://` URL without an explicit port tries the root as a WebSocket first, then the same sequence. The session starts on the tab selected in Firefox, or on the first tab when none reports itself visible. `close` ends the BiDi session but leaves Firefox running. Firefox allows one BiDi client at a time, and `--auto-connect` does not support Firefox.
 
-The BiDi connection is unencrypted. For remote Firefox, forward its port through an encrypted tunnel and connect to `127.0.0.1`. Firefox attach rejects `--allowed-domains`, `--pin-tab`, and `--ca-cert`, and ignores the options that describe a browser agent-browser launches (`--profile`, `--args`, `--extension`, `--allow-file-access`, `--webgpu`, `--headed`, `--executable-path`, `--no-xvfb`). `--user-agent` and `--download-path` apply to the attached Firefox in place, and `close` puts Firefox's own user agent and download location back.
+The BiDi connection is unencrypted. For remote Firefox, forward its port through an encrypted tunnel and connect to `127.0.0.1`. Firefox attach rejects `--allowed-domains` and `--ca-cert`, and ignores the options that describe a browser agent-browser launches (`--profile`, `--args`, `--extension`, `--allow-file-access`, `--webgpu`, `--headed`, `--executable-path`, `--no-xvfb`). `--user-agent`, `--download-path`, and `--pin-tab` apply to the attached Firefox, and `close` puts Firefox's own user agent and download location back.
 
 ## Auto-Connect
 
@@ -178,7 +178,7 @@ This enables control of:
     <tr><td><code>--capabilities &lt;json&gt;</code></td><td>W3C WebDriver capabilities for a WebDriver server, such as Selenium Grid or Appium</td></tr>
     <tr><td><code>--auto-connect</code></td><td>Auto-discover and connect to running Chrome</td></tr>
     <tr><td><code>--no-auto-connect</code></td><td>Return a session attached with <code>--auto-connect</code> to a local launch; also <code>--auto-connect false</code>. Overrides <code>AGENT_BROWSER_AUTO_CONNECT</code> and config <code>autoConnect</code></td></tr>
-    <tr><td><code>--pin-tab</code></td><td>Pin the session to its bound tab (CDP, owned Firefox/BiDi and local Classic launches; rejected on attached external BiDi or WebDriver sessions)</td></tr>
+    <tr><td><code>--pin-tab</code></td><td>Pin the session to its bound tab (CDP, Firefox BiDi whether attached or launched, and local Classic launches; rejected on attached WebDriver Classic sessions)</td></tr>
     <tr><td><code>--no-pin-tab</code></td><td>Disable a sticky pin previously enabled with <code>--pin-tab</code></td></tr>
     <tr><td><code>--color-scheme &lt;scheme&gt;</code></td><td>Persistent color scheme (<code>dark</code>, <code>light</code>, <code>no-preference</code>)</td></tr>
     <tr><td><code>--debug</code></td><td>Debug output</td></tr>

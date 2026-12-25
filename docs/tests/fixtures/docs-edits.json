@@ -461,7 +461,7 @@
       },
       {
         "from": "Pin the session to its bound tab (strict tab binding)",
-        "to": "Pin the session to its bound tab (CDP, owned Firefox/BiDi and local Classic launches; rejected on attached external BiDi or WebDriver sessions)"
+        "to": "Pin the session to its bound tab (CDP, Firefox BiDi whether attached or launched, and local Classic launches; rejected on attached WebDriver Classic sessions)"
       },
       {
         "from": "The `--cdp` flag accepts either:",

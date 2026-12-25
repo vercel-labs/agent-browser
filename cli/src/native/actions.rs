@@ -21,6 +21,7 @@ use super::a11y;
 use super::attach_record;
 use super::auth;
 use super::bidi;
+use super::bidi::contexts::PinSnapshot;
 use super::bidi::session::{BidiLink, BidiSession, OpenFallbackError};
 use super::browser::{should_track_target, BrowserManager, TabKeep, WaitUntil, WedgeReport};
 use super::browser_process;
@@ -933,6 +934,15 @@ pub struct DaemonState {
     cdp_headers: Option<(String, Vec<(String, String)>)>,
     /// External browser this session attached to; target-less launches resolve to it.
     attached_target: Option<AttachedTarget>,
+    /// The pin of the attached BiDi browser whose backend was closed for a relaunch. The
+    /// replacement starts after the old backend is gone, so the pin waits here until a launch
+    /// commits: a launch that reaches the same browser restores it, any committed launch drops
+    /// it, and a launch that fails leaves it for the rollback and the retry (#3011).
+    bidi_pin_carry: Option<BidiPinCarry>,
+    /// The route of the BiDi browser a provider handed this session: the provider, the endpoint
+    /// and the connect headers it returned. A pin is remembered under it, so the same provider
+    /// handing a reconnect another browser does not restore it (#3011).
+    provider_bidi_route: Option<PinRoute>,
     effective_ca_cert: Option<EffectiveCaCert>,
     /// Resolved TLS trust options for provider API, cleanup, and CDP connections.
     pub trust: crate::tls::TrustOptions,
@@ -1420,6 +1430,8 @@ impl DaemonState {
             launch_identity: None,
             cdp_headers: None,
             attached_target: None,
+            bidi_pin_carry: None,
+            provider_bidi_route: None,
             effective_ca_cert: None,
             trust: crate::tls::process_options(),
             network_auto_attach_installed: false,
@@ -4171,7 +4183,15 @@ async fn attach_probed_provider(
             .await
             .map(ProviderAttach::Cdp),
         Probe::Bidi { client, bound, .. } => {
-            adopt_provider_bidi(state, BidiLink::probed(client, bound), engine, provider).await?;
+            let route = PinRoute::provider(provider, &conn.ws_url, conn.headers.as_deref());
+            adopt_provider_bidi(
+                state,
+                BidiLink::probed(client, bound),
+                engine,
+                provider,
+                Some(route),
+            )
+            .await?;
             Ok(ProviderAttach::Session)
         }
         Probe::WebDriver => {
@@ -4426,6 +4446,9 @@ pub(super) async fn resolve_poppy_quarantine(state: &mut DaemonState) -> Result<
 /// because Safari and iOS sessions live outside `state.browser`. A WebDriver
 /// session that already exited is released without error.
 pub(crate) async fn close_all_browser_backends(state: &mut DaemonState) -> Result<(), String> {
+    // Read the pin before the session that holds it goes, so the launch that replaces this
+    // backend can keep it (#3011).
+    remember_bidi_pin(state);
     let webdriver_result = match state.webdriver.take() {
         Some(mut webdriver) => {
             let exited = webdriver.has_exited();
@@ -5402,13 +5425,16 @@ async fn execute_command_inner(
         if let Err(e) = check_capture_setting(&patch) {
             return error_response(&id, &e);
         }
-        let outcome = match Box::pin(apply_settings_patch(
-            state,
-            &patch,
-            SettingsPass::BeforeGates,
-        ))
-        .await
-        {
+        let pass = if launches {
+            // A new restore key closes the running browser after this pass, so a pin change
+            // must wait for that relaunch too (#3011).
+            let replaces_browser =
+                state.settings.plan(&restore_patch).relaunch && has_active_browser_session(state);
+            SettingsPass::BeforeLaunch { replaces_browser }
+        } else {
+            SettingsPass::BeforeGates
+        };
+        let outcome = match Box::pin(apply_settings_patch(state, &patch, pass)).await {
             Ok(outcome) => outcome,
             Err(e) => return error_response(&id, &e),
         };
@@ -7456,6 +7482,10 @@ async fn auto_launch_with(
     ))
     .await;
     if result.is_ok() {
+        // The replacement backend committed: a BiDi pin a replaced browser left either was
+        // restored by that launch or has no destination now (#3011). A failed launch keeps it,
+        // so the rollback and a retry still find it.
+        forget_bidi_pin(state);
         let connection = state.settings.connection();
         let active_key = capabilities_key(state, None);
         if state
@@ -8975,9 +9005,6 @@ async fn prepare_transition(
         || state.domain_filter.read().await.is_some();
     let require_bidi = provisional.next.engine().as_deref() == Some("firefox");
     if let Connection::Cdp(target) = &connection {
-        if provisional.next.pin_tab() && (require_bidi || connect::is_bidi_session_url(target)) {
-            return Err(ATTACH_PIN_TAB_ERROR.to_string());
-        }
         ensure_allowed_domains_supported_for_launch(AllowedDomainsLaunchSupport {
             contained,
             cdp_url: Some(target.as_str()),
@@ -9055,9 +9082,6 @@ async fn prepare_transition(
             .and_then(|value| serde_json::from_value(value.clone()).ok())
             .unwrap_or_else(|| plugins_from_command_or_env(cmd));
         check_firefox_launch_flags(&plan.next, &options, &plugins, &connection)?;
-        if matches!(&connection, Connection::Cdp(_)) && plan.next.pin_tab() {
-            return Err(ATTACH_PIN_TAB_ERROR.to_string());
-        }
         let cdp = match &connection {
             Connection::Cdp(target) => Some(target.as_str()),
             _ => None,
@@ -9086,24 +9110,21 @@ async fn prepare_transition(
     Ok((prepared, engine))
 }
 
-/// Why `--pin-tab` is refused on an attached WebDriver session or an attached BiDi browser: the
-/// binding cannot be enforced there, so a closed tab would hand later commands to another tab.
+/// Why `--pin-tab` is refused on a WebDriver session this daemon did not start: the binding
+/// cannot be enforced there, so a closed tab would hand later commands to another tab.
 const ATTACH_PIN_TAB_ERROR: &str =
-    "--pin-tab is not supported on a WebDriver session or an attached BiDi browser; pass --no-pin-tab to disable it";
+    "--pin-tab is not supported on a WebDriver session agent-browser did not start; pass --no-pin-tab to disable it";
 
 /// Whether the running backend cannot enforce `--pin-tab`: a WebDriver session this daemon did
-/// not start, or a BiDi browser the session attached to.
+/// not start. A BiDi browser enforces the pin in its own context registry, whether the daemon
+/// launched it or attached to it.
 fn pin_tab_unenforceable(state: &DaemonState) -> bool {
     match state.protocol() {
         Some(Protocol::WebDriver) => !state
             .webdriver
             .as_ref()
             .is_some_and(WebDriverSession::is_owned_session),
-        Some(Protocol::Bidi) => state
-            .bidi
-            .as_ref()
-            .is_some_and(bidi::session::BidiSession::is_attached),
-        Some(Protocol::Cdp) | None => false,
+        Some(Protocol::Bidi) | Some(Protocol::Cdp) | None => false,
     }
 }
 
@@ -9143,9 +9164,9 @@ fn check_firefox_launch_flags(
     )
 }
 
-/// Rejects the launch Firefox cannot start or attach with: its flags, a pinned tab it cannot
-/// enforce on an attached browser, and an allowlist it cannot enforce. It runs before a relaunch
-/// closes the running browser, so a rejected option leaves that browser and its pages alone.
+/// Rejects the launch Firefox cannot start or attach with: its flags and an allowlist it cannot
+/// enforce. It runs before a relaunch closes the running browser, so a rejected option leaves
+/// that browser and its pages alone.
 async fn validate_firefox_launch(
     state: &DaemonState,
     options: &LaunchOptions,
@@ -9157,9 +9178,6 @@ async fn validate_firefox_launch(
         Connection::Cdp(cdp) => Some(cdp.as_str()),
         _ => None,
     };
-    if cdp.is_some() && state.pin_tab {
-        return Err(ATTACH_PIN_TAB_ERROR.to_string());
-    }
     let contained = state.domain_filter.read().await.is_some();
     ensure_allowed_domains_supported_for_launch(AllowedDomainsLaunchSupport {
         contained,
@@ -9228,6 +9246,10 @@ async fn launch_bidi_session(
         Connection::Cdp(cdp) => Some(cdp),
         _ => None,
     };
+    // A reattach to the browser whose pin was remembered restores it inside the session startup,
+    // before any tab is chosen or configured; a carry for another endpoint retires on commit.
+    let carried_pin = carried_bidi_pin(state, cdp.as_deref());
+    let carried = carried_pin.is_some();
     let attached = cdp.is_some();
     options.restrict_webrtc = contained;
     if attached {
@@ -9253,8 +9275,15 @@ async fn launch_bidi_session(
     let require_firefox = state.settings.engine().as_deref() == Some("firefox");
     let mut session = match attach {
         Some(BidiAttach { link }) => {
-            match open_attached_bidi(link, &options, net, state.auto_dialog, require_firefox)
-                .await?
+            match open_attached_bidi(
+                link,
+                &options,
+                net,
+                state.auto_dialog,
+                require_firefox,
+                carried_pin,
+            )
+            .await?
             {
                 AttachedWebDriver::Bidi(session) => *session,
                 AttachedWebDriver::Classic(classic) => {
@@ -9291,12 +9320,7 @@ async fn launch_bidi_session(
     write_engine_file(&state.session_id, &state.engine);
     state.launch_identity = Some(state.settings.launch_identity());
     state.bidi = Some(session);
-    if let Err(error) = set_session_pin(state, state.pin_tab) {
-        if let Some(session) = state.bidi.take() {
-            session.close().await;
-        }
-        return Err(error);
-    }
+    pin_replacement_bidi(state, carried, state.pin_tab).await?;
     state.start_dialog_handler();
     state.update_stream_client().await;
     try_auto_restore_state(state).await;
@@ -9573,6 +9597,7 @@ async fn open_attached_bidi(
     net: bidi::network::NetContext,
     auto_dialog: bool,
     require_firefox: bool,
+    carried_pin: Option<PinSnapshot>,
 ) -> Result<AttachedWebDriver, String> {
     let needs_interception = net.needs_request_intercept().await;
     match BidiSession::open_with_fallback(
@@ -9582,6 +9607,7 @@ async fn open_attached_bidi(
         auto_dialog,
         bidi::emulation::Settings::default(),
         require_firefox,
+        carried_pin,
     )
     .await
     {
@@ -9646,7 +9672,8 @@ async fn adopt_provider_webdriver(
     provider: &str,
 ) -> Result<&'static str, String> {
     match opened {
-        Opened::Bidi { link, .. } => adopt_provider_bidi(state, link, engine, provider).await,
+        // A driver the daemon started for this session owns its browser: nothing to reattach to.
+        Opened::Bidi { link, .. } => adopt_provider_bidi(state, link, engine, provider, None).await,
         Opened::Classic(session) => {
             if state.settings.engine().as_deref() == Some("firefox") {
                 return Err(reject_webdriver_session(
@@ -9661,20 +9688,17 @@ async fn adopt_provider_webdriver(
     }
 }
 
-/// Adopts the BiDi session a driver provider's endpoint negotiated. A pinned
-/// tab cannot be enforced on a session the daemon did not start, so that link
-/// is closed and the attach refused.
+/// Adopts the BiDi session a driver provider's endpoint negotiated. The BiDi context registry
+/// enforces a pinned tab on that session like any other, so the pin applies here too. `route`
+/// names the provider's browser, so a pin remembered for that same browser is restored; a
+/// driver the daemon started passes `None` and starts its pin afresh.
 async fn adopt_provider_bidi(
     state: &mut DaemonState,
     link: BidiLink,
     engine: &str,
     provider: &str,
+    route: Option<PinRoute>,
 ) -> Result<&'static str, String> {
-    if (state.pin_tab || state.settings.pin_tab())
-        && !matches!(link.end, bidi::session::SessionEnd::HttpDelete(_, Some(_)))
-    {
-        return Err(reject_bidi_link(link, ATTACH_PIN_TAB_ERROR.to_string()).await);
-    }
     let options = state.settings.launch_options();
     let headers = state
         .session_setup
@@ -9683,14 +9707,35 @@ async fn adopt_provider_bidi(
         .unwrap_or_default();
     let net = bidi::network::NetContext::from_state(state, headers);
     let require_firefox = state.settings.engine().as_deref() == Some("firefox");
-    let mut session =
-        match open_attached_bidi(link, &options, net, state.auto_dialog, require_firefox).await? {
-            AttachedWebDriver::Bidi(session) => *session,
-            AttachedWebDriver::Classic(classic) => {
-                adopt_webdriver_session(state, *classic, engine, Some(provider)).await?;
-                return Ok("webdriver");
-            }
-        };
+    // A provider can hand a reconnect the browser it served before, so a pin remembered for this
+    // provider is restored inside the session startup, as for an endpoint (#3011). Its context id
+    // decides: a browser that no longer has that tab reports `tab_gone`.
+    let pin = state.pin_tab || state.settings.pin_tab();
+    let carried_pin = match route.as_ref() {
+        Some(route) if pin => state
+            .bidi_pin_carry
+            .as_ref()
+            .filter(|carry| carry.route == *route)
+            .map(|carry| carry.pin.clone()),
+        _ => None,
+    };
+    let carried = carried_pin.is_some();
+    let mut session = match open_attached_bidi(
+        link,
+        &options,
+        net,
+        state.auto_dialog,
+        require_firefox,
+        carried_pin,
+    )
+    .await?
+    {
+        AttachedWebDriver::Bidi(session) => *session,
+        AttachedWebDriver::Classic(classic) => {
+            adopt_webdriver_session(state, *classic, engine, Some(provider)).await?;
+            return Ok("webdriver");
+        }
+    };
     if state.proxy_credentials.read().await.is_some()
         || !state.routes.read().await.is_empty()
         || !state.origin_headers.read().await.is_empty()
@@ -9706,12 +9751,8 @@ async fn adopt_provider_bidi(
     write_provider_file(&state.session_id, provider);
     state.launch_identity = Some(state.settings.launch_identity());
     state.bidi = Some(session);
-    if let Err(error) = set_session_pin(state, state.pin_tab || state.settings.pin_tab()) {
-        if let Some(session) = state.bidi.take() {
-            session.close().await;
-        }
-        return Err(error);
-    }
+    state.provider_bidi_route = route;
+    pin_replacement_bidi(state, carried, pin).await?;
     state.start_dialog_handler();
     state.update_stream_client().await;
     Ok("bidi")
@@ -10213,6 +10254,11 @@ enum AttachGate<'a> {
 enum SettingsPass {
     /// Session-level settings, applied before the policy and confirmation gates so they govern the command.
     BeforeGates,
+    /// `BeforeGates` for a command that can launch or reattach a browser. A pin change it would
+    /// stage for that launch waits for it instead of applying live. `replaces_browser` says the
+    /// command replaces the running browser for a reason outside this patch, such as a new
+    /// restore key, which the restore unit applies after this pass.
+    BeforeLaunch { replaces_browser: bool },
     /// Changes an attached browser takes in place, applied only once the gates have passed.
     InPlace,
     /// The whole plan, applied by a command that launches or attaches.
@@ -10228,6 +10274,19 @@ async fn apply_settings_patch(
     pass: SettingsPass,
 ) -> Result<SettingsOutcome, String> {
     apply_settings_patch_with_engine(state, patch, pass, None, AttachGate::Enforce, false).await
+}
+
+/// Whether the backend the session drives is still running and connected.
+fn browser_is_live(state: &mut DaemonState) -> bool {
+    state.bidi.as_mut().is_some_and(|ff| !ff.has_exited())
+        || state
+            .browser
+            .as_mut()
+            .is_some_and(|mgr| !mgr.has_process_exited() && mgr.client.is_transport_open())
+        || state
+            .webdriver
+            .as_mut()
+            .is_some_and(|webdriver| !webdriver.has_exited())
 }
 
 async fn apply_settings_patch_with_engine(
@@ -10273,12 +10332,34 @@ async fn apply_settings_patch_with_engine(
     }
     let changes_destination = full.next.connection() != state.settings.connection()
         || full.next.engine() != state.settings.engine();
-    let stages_pin = changes_destination
-        && (has_active_browser_session(state) || matches!(pass, SettingsPass::Launch))
+    // A pin change rides the launch, and is put back if that launch fails, whenever the launch
+    // replaces what holds the pin: another destination, a forced relaunch or a reconnect after the
+    // socket died (the old session must still hold the pin when it is torn down, so its tab is
+    // remembered), or a reattach while a remembered pin waits for one. Only a command that can
+    // launch stages it; any other command applies the pin live (#3011).
+    let live = browser_is_live(state);
+    let active = has_active_browser_session(state);
+    let replaced_from_outside = matches!(
+        pass,
+        SettingsPass::BeforeLaunch {
+            replaces_browser: true
+        }
+    );
+    let replaces_browser =
+        active && (changes_destination || full.relaunch || !live || replaced_from_outside);
+    let resumes_remembered_pin = state.bidi_pin_carry.is_some() && !live;
+    let can_launch = matches!(
+        pass,
+        SettingsPass::Launch | SettingsPass::BeforeLaunch { .. }
+    );
+    let stages_pin = can_launch
+        && (replaces_browser
+            || resumes_remembered_pin
+            || (changes_destination && matches!(pass, SettingsPass::Launch)))
         && full.changes.iter().any(|change| change.key == Key::PinTab);
     let (plan, deferred) = match pass {
         SettingsPass::Launch => (full, Vec::new()),
-        SettingsPass::BeforeGates => {
+        SettingsPass::BeforeGates | SettingsPass::BeforeLaunch { .. } => {
             let deferred: Vec<Value> = full
                 .changes
                 .iter()
@@ -10314,15 +10395,7 @@ async fn apply_settings_patch_with_engine(
     let changed = |key: Key| plan.changes.iter().any(|change| change.key == key);
 
     let had_browser = has_active_browser_session(state);
-    let browser_is_live = state.bidi.as_mut().is_some_and(|ff| !ff.has_exited())
-        || state
-            .browser
-            .as_mut()
-            .is_some_and(|mgr| !mgr.has_process_exited() && mgr.client.is_transport_open())
-        || state
-            .webdriver
-            .as_mut()
-            .is_some_and(|webdriver| !webdriver.has_exited());
+    let browser_is_live = browser_is_live(state);
     // `needs_launch` is the dispatcher's decision, which also counts a closed
     // CDP socket as needing a reconnect. Capture must not be stopped before
     // that reconnect succeeds.
@@ -10513,11 +10586,22 @@ async fn apply_settings_patch_with_engine(
         if stages_pin && matches!(pass, SettingsPass::Launch) {
             state.pin_tab = pin;
         } else {
+            // A remembered BiDi pin is left alone: it changes only when a launch commits (or
+            // the session closes). While the session is unpinned it restores nothing (#3011).
             set_session_pin(state, pin)?;
         }
         // Force a re-persist from the snapshot next time.
         state.last_persisted_binding = None;
     }
+    // A relaunch closes the backend below, after the connect headers were rewritten and the
+    // attachment cleared or retagged here, so its pin is read now, while both still name the
+    // destination it belongs to. It is stored only once the close is reached, so a refusal in
+    // between leaves no stale pin behind.
+    let pin_carry = if relaunch && had_browser {
+        bidi_pin_to_carry(state)
+    } else {
+        None
+    };
     if was(Key::Cdp) || was(Key::CdpHeaders) {
         state.cdp_headers = match (
             next.get(Key::Cdp).and_then(Value::as_str),
@@ -10598,6 +10682,11 @@ async fn apply_settings_patch_with_engine(
 
     if relaunch && had_browser {
         let _ = auto_save_restore_state(state).await;
+        // The pin stays until a replacement commits: a launch for the same endpoint restores it,
+        // and a launch that fails leaves it for the retry once the rollback names the endpoint again.
+        if let Some(carry) = pin_carry {
+            state.bidi_pin_carry = Some(carry);
+        }
         if let Err(e) = close_all_browser_backends(state).await {
             // The old browser may still run under its key: the restore rows
             // keep their old values.
@@ -11228,6 +11317,8 @@ async fn close_session(state: &mut DaemonState, forget_settings: bool) -> Result
     close_all_browser_backends(state).await?;
     *state.poppy_guard.write().await = None;
     state.attached_target = None;
+    // A closed session starts fresh: nothing carries its pin into the next attach.
+    forget_bidi_pin(state);
     state.active_capabilities = None;
 
     // Stop background Fetch handler
@@ -22222,6 +22313,8 @@ fn set_session_pin(state: &mut DaemonState, pin: bool) -> Result<(), String> {
     if pin && pin_tab_unenforceable(state) {
         return Err(ATTACH_PIN_TAB_ERROR.to_string());
     }
+    // A remembered BiDi pin is not dropped here: it changes only when a launch commits or the
+    // session closes, so a launch that unpins and fails still finds it (#3011).
     state.pin_tab = pin;
     if let Some(ref mut mgr) = state.browser {
         mgr.set_pin_tab(pin);
@@ -22240,6 +22333,8 @@ fn set_session_pin(state: &mut DaemonState, pin: bool) -> Result<(), String> {
 /// backend that is pinned is left alone: re-pinning a `tab_gone` attach would
 /// bind the neighbouring tab it refused to adopt (#2620).
 fn pin_new_backend(state: &mut DaemonState) {
+    // The BiDi pin a replaced browser left is dropped when the launch commits, in
+    // `auto_launch_with`, so a setup step below that fails still leaves it for the rollback.
     if !state.pin_tab {
         return;
     }
@@ -22248,6 +22343,142 @@ fn pin_new_backend(state: &mut DaemonState) {
             mgr.set_pin_tab(true);
         }
     }
+}
+
+/// Where a remembered BiDi pin's browser is reached. Context ids belong to one browser, so a pin
+/// is restored only by a launch that reaches the same one: the same endpoint URL with the same
+/// routing `Host` header, or the same provider, whose reconnect can hand back the browser it
+/// served before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PinRoute {
+    Endpoint {
+        url: String,
+        host: Option<String>,
+    },
+    Provider {
+        name: String,
+        url: String,
+        /// A digest of every connect header the provider returned: a provider can route one URL
+        /// to different browsers with any header, not only `Host`.
+        headers: u64,
+    },
+}
+
+impl PinRoute {
+    /// The route of a BiDi endpoint, with the `Host` header the connection to it sends now.
+    fn endpoint(state: &DaemonState, url: &str) -> Self {
+        PinRoute::Endpoint {
+            url: url.to_string(),
+            host: bidi_route_host(state, url),
+        }
+    }
+
+    /// The route of a provider's BiDi browser: the provider and the endpoint and connect headers
+    /// it returned for this attach. Header names compare without case and in any order.
+    fn provider(name: &str, url: &str, headers: Option<&[(String, String)]>) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut normalized: Vec<(String, &str)> = headers
+            .unwrap_or_default()
+            .iter()
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.trim()))
+            .collect();
+        normalized.sort();
+        let mut digest = std::collections::hash_map::DefaultHasher::new();
+        normalized.hash(&mut digest);
+        PinRoute::Provider {
+            name: name.to_ascii_lowercase(),
+            url: url.to_string(),
+            headers: digest.finish(),
+        }
+    }
+}
+
+/// The pin of an attached BiDi browser, kept after its backend was closed and until a replacement
+/// backend commits. A launch that reaches another browser has its own tabs, so that pin starts
+/// there afresh.
+struct BidiPinCarry {
+    route: PinRoute,
+    pin: PinSnapshot,
+}
+
+/// The `Host` override a BiDi connection to `endpoint` sends, which can route one URL to different
+/// browsers behind a proxy. Read from the same headers the attach dials with.
+fn bidi_route_host(state: &DaemonState, endpoint: &str) -> Option<String> {
+    cdp_headers_for(state, endpoint)
+        .or_else(|| cdp_headers_from_settings(&state.settings))
+        .as_deref()
+        .and_then(host_header_value)
+}
+
+/// Remembers the pin of the attached BiDi browser before its backend is closed, so a reattach to
+/// the same browser keeps the session on its own tab (#3011). Every teardown path calls this
+/// first: the implicit relaunch, a settings relaunch, and an explicit close (which forgets it).
+fn remember_bidi_pin(state: &mut DaemonState) {
+    if let Some(carry) = bidi_pin_to_carry(state) {
+        state.bidi_pin_carry = Some(carry);
+    }
+}
+
+/// The pin of the running BiDi backend and the route it was reached by, read without changing
+/// anything. A settings transition takes it before it rewrites the connect headers or retags or
+/// clears the attachment, because afterwards the pin can no longer be tied to the browser it came
+/// from (#3011).
+fn bidi_pin_to_carry(state: &DaemonState) -> Option<BidiPinCarry> {
+    let route = match state.attached_target.as_ref()? {
+        AttachedTarget::BiDi(endpoint) => PinRoute::endpoint(state, endpoint),
+        AttachedTarget::Provider(_) => state.provider_bidi_route.clone()?,
+        _ => return None,
+    };
+    let pin = state.bidi.as_ref().and_then(|ff| ff.pin_snapshot())?;
+    Some(BidiPinCarry { route, pin })
+}
+
+/// Drops a remembered pin. Only two things do: a launch committed a replacement backend (whether
+/// or not it restored the pin), or the session closed. A launch that fails keeps it, so the
+/// rollback and a later retry still find it, and an unpin leaves it in place, where it restores
+/// nothing while the session is unpinned.
+fn forget_bidi_pin(state: &mut DaemonState) {
+    state.bidi_pin_carry = None;
+}
+
+/// The pin a launch reaching `route` must restore, when one was remembered for that same route
+/// and the session is still pinned. `None` starts the pin afresh.
+fn carried_pin_for(state: &DaemonState, route: &PinRoute) -> Option<PinSnapshot> {
+    if !state.pin_tab {
+        return None;
+    }
+    let carry = state.bidi_pin_carry.as_ref()?;
+    (carry.route == *route).then(|| carry.pin.clone())
+}
+
+/// The pin a launch for the BiDi `endpoint` must restore, under the `Host` it dials with now.
+fn carried_bidi_pin(state: &DaemonState, endpoint: Option<&str>) -> Option<PinSnapshot> {
+    carried_pin_for(state, &PinRoute::endpoint(state, endpoint?))
+}
+
+/// Applies the session's `--pin-tab` to the Firefox session that has just replaced the previous
+/// one. A session that carried the earlier pin already restored it before choosing and
+/// configuring a tab; `set_session_pin` here would bind whichever tab the browser reports as
+/// focused, moving the pin to a neighbour (#3011). A session that carried none takes the
+/// session's pin afresh. The remembered pin itself is dropped only once the whole launch
+/// commits, in `auto_launch_with`.
+async fn pin_replacement_bidi(
+    state: &mut DaemonState,
+    carried: bool,
+    pin: bool,
+) -> Result<(), String> {
+    if carried {
+        state.pin_tab = true;
+        state.set_follow_opened_tabs(false);
+        return Ok(());
+    }
+    if let Err(error) = set_session_pin(state, pin) {
+        if let Some(session) = state.bidi.take() {
+            session.close().await;
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn attach_tab_gone_data(resp: &mut Value, state: &DaemonState) {
@@ -40397,26 +40628,32 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
     }
 
     #[tokio::test]
-    async fn test_pin_tab_is_refused_on_a_firefox_that_is_already_attached() {
+    async fn test_pin_tab_applies_to_a_firefox_that_is_already_attached() {
         let (_env, mut state, calls) = attached_firefox_state().await;
-        for _ in 0..2 {
-            let resp = execute_command(
-                &json!({ "id": "1", "action": "url", "settings": { "pin-tab": true } }),
-                &mut state,
-            )
-            .await;
-            assert_eq!(resp["success"], false, "{resp}");
-            assert!(
-                resp["error"]
-                    .as_str()
-                    .is_some_and(|error| error.contains("--pin-tab is not supported")),
-                "{resp}"
-            );
-            assert!(!state.pin_tab, "a refused pin must not be recorded");
-        }
+        assert!(state.bidi.as_ref().unwrap().is_attached());
+        let resp = execute_command(
+            &json!({ "id": "1", "action": "state_list", "settings": { "pin-tab": true } }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert!(state.pin_tab, "an attached Firefox must take the pin");
+        assert!(
+            state.settings.pin_tab(),
+            "the pin must be recorded in settings"
+        );
+        assert_eq!(
+            state.bidi.as_ref().unwrap().contexts.pinned_context(),
+            Some("ctx-active"),
+            "the pinned tab must be bound to the attached browser's active tab"
+        );
+        assert!(
+            !state.bidi.as_ref().unwrap().contexts.follow_opened_tabs(),
+            "a pinned session never follows a tab it discovered"
+        );
         assert!(
             calls.lock().unwrap().is_empty(),
-            "a refused command must not reach the browser"
+            "applying the pin must not touch the browser"
         );
     }
 
@@ -43325,7 +43562,13 @@ mod firefox_routing_tests {
     }
 
     fn clean_env() -> RoutingEnv {
-        let guard = EnvGuard::new(ENV);
+        clean_env_with(&[])
+    }
+
+    /// [`clean_env`], also guarding `extra` variables so a test can set them.
+    fn clean_env_with(extra: &[&str]) -> RoutingEnv {
+        let names: Vec<&str> = ENV.iter().chain(extra).copied().collect();
+        let guard = EnvGuard::new(&names);
         for name in ENV {
             guard.remove(name);
         }
@@ -43475,22 +43718,1689 @@ mod firefox_routing_tests {
     }
 
     #[tokio::test]
-    async fn pin_tab_is_refused_for_an_attached_firefox_before_anything_changes() {
+    async fn pin_tab_patch_applies_to_an_attached_firefox() {
         let _guard = clean_env();
         let (mut state, _calls) = firefox_state().await;
         assert!(state.bidi.as_ref().unwrap().is_attached());
-        let before = state.settings.clone();
         let patch = Patch::from_entries(vec![(Key::PinTab, Requested::Set(json!(true)))]);
 
-        let error = match apply_settings_patch(&mut state, &patch, SettingsPass::BeforeGates).await
-        {
-            Ok(_) => panic!("the pin was accepted"),
-            Err(error) => error,
-        };
+        apply_settings_patch(&mut state, &patch, SettingsPass::BeforeGates)
+            .await
+            .expect("an attached Firefox must accept the pin");
 
-        assert_eq!(error, ATTACH_PIN_TAB_ERROR);
+        assert!(state.pin_tab);
+        assert!(state.settings.pin_tab());
+        assert_eq!(
+            state.bidi.as_ref().unwrap().contexts.pinned_context(),
+            Some("ctx-active")
+        );
+    }
+
+    /// The end-to-end `tab_gone` path on a browser the daemon attached to, with no owned
+    /// session to fall back on.
+    #[tokio::test]
+    async fn attached_firefox_reports_tab_gone_once_its_pinned_tab_closes() {
+        let _guard = clean_env();
+        let (mut state, _calls) = firefox_state().await;
+        assert!(state.bidi.as_ref().unwrap().is_attached());
+        let patch = Patch::from_entries(vec![(Key::PinTab, Requested::Set(json!(true)))]);
+        apply_settings_patch(&mut state, &patch, SettingsPass::BeforeGates)
+            .await
+            .expect("an attached Firefox must accept the pin");
+        assert_eq!(
+            state.bidi.as_ref().unwrap().contexts.pinned_context(),
+            Some("ctx-active")
+        );
+
+        {
+            let ff = state.bidi.as_mut().unwrap();
+            ff.contexts
+                .set_url("ctx-active", "https://u:p@app.test/timeout?secret=1");
+            ff.contexts.remove("ctx-active");
+        }
+
+        let resp = execute_command(
+            &json!({"id":"1","action":"evaluate","script":"document.cookie"}),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], false, "{resp}");
+        assert_eq!(resp["code"], "tab_gone", "{resp}");
+        assert_eq!(resp["data"]["targetId"], "ctx-active", "{resp}");
+        assert_eq!(
+            resp["data"]["lastUrl"], "https://app.test/timeout",
+            "the sanitized last URL travels with the error: {resp}"
+        );
+        assert_eq!(
+            state.bidi.as_ref().unwrap().contexts.pinned_context(),
+            None,
+            "a gone pinned tab is no longer bound"
+        );
+    }
+
+    /// A context command's target: `target.context` for scripts, `context` or `contexts` for the
+    /// emulation overrides.
+    fn addressed_contexts(message: &Value) -> Vec<String> {
+        let params = &message["params"];
+        let mut contexts = Vec::new();
+        if let Some(context) = params["target"]["context"].as_str() {
+            contexts.push(context.to_string());
+        }
+        if let Some(context) = params["context"].as_str() {
+            contexts.push(context.to_string());
+        }
+        for context in params["contexts"].as_array().into_iter().flatten() {
+            if let Some(context) = context.as_str() {
+                contexts.push(context.to_string());
+            }
+        }
+        contexts
+    }
+
+    /// The messages a fake endpoint received after `from`, so a test can look only at what one
+    /// launch sent.
+    fn messages_after(messages: &bidi::session::tests::Messages, from: usize) -> Vec<Value> {
+        messages.lock().unwrap()[from..].to_vec()
+    }
+
+    fn addressed_after(messages: &[Value]) -> Vec<String> {
+        messages
+            .iter()
+            .flat_map(addressed_contexts)
+            .collect::<Vec<_>>()
+    }
+
+    /// The daemon reattach to a Firefox it already drives keeps `--pin-tab` on the tab it was
+    /// bound to. The reattached session makes the tab the browser now reports as focused active,
+    /// and taking the pin afresh there would hand later commands, and the setup that follows an
+    /// attach, to a neighbour (#3011).
+    #[tokio::test]
+    async fn firefox_reconnect_keeps_the_pin_tab_and_its_setup() {
+        let guard = clean_env();
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        let (bidi_url, calls, messages) = bidi::session::tests::fake_bidi_reconnecting(vec![
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-b"),
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-a"),
+        ])
+        .await;
+        let target = format!("{bidi_url}/session");
+        let mut state = DaemonState::new();
+
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "settings": { "pin-tab": true, "color-scheme": "dark" },
+                "cdpUrl": &target
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(
+            state.bidi.as_ref().unwrap().contexts.pinned_context(),
+            Some("ctx-b"),
+            "the first attach pins the tab the browser reports as focused"
+        );
+
+        // The socket drops, as it does when the browser restarts its BiDi endpoint, and the tab
+        // the browser reports as focused is now a neighbour.
+        state.bidi.as_ref().unwrap().bidi.close().await;
+        assert!(state.bidi.as_mut().unwrap().has_exited());
+        let after_first_launch = messages.lock().unwrap().len();
+        let resp = execute_command(
+            &json!({ "id": "2", "action": "launch", "cdpUrl": &target }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|method| *method == "session.new")
+                .count(),
+            2,
+            "the second launch must reattach, not reuse the dead session"
+        );
+
+        let ff = state.bidi.as_ref().unwrap();
+        assert_eq!(
+            ff.contexts.pinned_context(),
+            Some("ctx-b"),
+            "the pin must stay on the tab it was bound to"
+        );
+        assert_eq!(
+            ff.contexts.active(),
+            "ctx-b",
+            "commands must act on the pinned tab, not the browser's focused one"
+        );
+        let reattached = messages_after(&messages, after_first_launch);
+        assert!(
+            !addressed_after(&reattached).contains(&"ctx-a".to_string()),
+            "the reattach must not address the newly focused tab: {reattached:#?}"
+        );
+        let media: Vec<&Value> = reattached
+            .iter()
+            .filter(|message| message["method"] == "emulation.setMediaFeaturesOverride")
+            .collect();
+        assert!(
+            !media.is_empty(),
+            "the reattach replays the color scheme: {reattached:#?}"
+        );
+        for command in media {
+            assert_eq!(
+                command["params"]["contexts"],
+                json!(["ctx-b"]),
+                "tab-scoped setup must land on the pinned tab: {command}"
+            );
+        }
+    }
+
+    /// A `tab_gone` the session reported before the socket dropped stays in force after the
+    /// reattach: binding the browser's focused tab instead would resume on a neighbour (#3011).
+    #[tokio::test]
+    async fn firefox_reconnect_keeps_a_gone_pin_gone() {
+        let guard = clean_env();
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        let (bidi_url, _calls, messages) = bidi::session::tests::fake_bidi_reconnecting(vec![
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-b"),
+            bidi::session::tests::reconnect_round(vec!["ctx-a"], "ctx-a"),
+        ])
+        .await;
+        let target = format!("{bidi_url}/session");
+        let mut state = DaemonState::new();
+
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "settings": { "pin-tab": true, "color-scheme": "dark" },
+                "cdpUrl": &target
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        {
+            let ff = state.bidi.as_mut().unwrap();
+            assert_eq!(ff.contexts.pinned_context(), Some("ctx-b"));
+            ff.contexts
+                .set_url("ctx-b", "https://u:p@app.test/timeout?secret=1");
+            ff.contexts.remove("ctx-b");
+        }
+        let resp = execute_command(
+            &json!({"id":"2","action":"evaluate","script":"document.cookie"}),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["code"], "tab_gone", "{resp}");
+
+        // The pinned tab is closed while the socket is down, so the reattach finds only the
+        // neighbour.
+        state.bidi.as_ref().unwrap().bidi.close().await;
+        let after_first_launch = messages.lock().unwrap().len();
+        let resp = execute_command(
+            &json!({ "id": "3", "action": "launch", "cdpUrl": &target }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+
+        let ff = state.bidi.as_ref().unwrap();
+        assert_eq!(
+            ff.contexts.pinned_context(),
+            None,
+            "the gone pinned tab is still not bound"
+        );
+        assert_eq!(
+            ff.contexts.pinned_gone(),
+            Some(("ctx-b", "https://app.test/timeout"))
+        );
+        let reattached = messages_after(&messages, after_first_launch);
+        assert!(
+            addressed_after(&reattached).is_empty(),
+            "a gone pin leaves no tab to configure: {reattached:#?}"
+        );
+        let resp = execute_command(
+            &json!({"id":"4","action":"evaluate","script":"document.cookie"}),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], false, "{resp}");
+        assert_eq!(resp["code"], "tab_gone", "{resp}");
+        assert_eq!(resp["data"]["targetId"], "ctx-b", "{resp}");
+        assert_eq!(
+            resp["data"]["lastUrl"], "https://app.test/timeout",
+            "the sanitized last URL survives the reattach: {resp}"
+        );
+    }
+
+    /// A reattach whose startup fails after the probe leaves the pin in daemon state, so the
+    /// retry still lands on the tab it was bound to instead of the browser's focused one (#3011).
+    #[tokio::test]
+    async fn a_reattach_that_fails_after_the_probe_keeps_the_pin_for_the_retry() {
+        let guard = clean_env();
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        let (bidi_url, _calls, _messages) = bidi::session::tests::fake_bidi_reconnecting(vec![
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-b"),
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-a")
+                .refusing_session(),
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-a"),
+        ])
+        .await;
+        let target = format!("{bidi_url}/session");
+        let mut state = DaemonState::new();
+
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "settings": { "pin-tab": true },
+                "cdpUrl": &target
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(
+            state.bidi.as_ref().unwrap().contexts.pinned_context(),
+            Some("ctx-b")
+        );
+
+        state.bidi.as_ref().unwrap().bidi.close().await;
+        let resp = execute_command(
+            &json!({ "id": "2", "action": "launch", "cdpUrl": &target }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], false, "the startup must fail: {resp}");
+        assert!(
+            state.bidi_pin_carry.is_some(),
+            "a failed startup must keep the pin for the retry"
+        );
+
+        let resp = execute_command(
+            &json!({ "id": "3", "action": "launch", "cdpUrl": &target }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        let ff = state.bidi.as_ref().unwrap();
+        assert_eq!(
+            ff.contexts.pinned_context(),
+            Some("ctx-b"),
+            "the retry must still land on the tab the pin was bound to"
+        );
+        assert_eq!(ff.contexts.active(), "ctx-b");
+        assert!(state.bidi_pin_carry.is_none(), "the retry consumed the pin");
+    }
+
+    /// `--relaunch` on the endpoint the session is already attached to closes the backend before
+    /// the replacement starts, which must not lose the pin (#3011).
+    #[tokio::test]
+    async fn a_forced_relaunch_on_the_same_endpoint_keeps_the_pin_tab() {
+        let guard = clean_env();
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        let (bidi_url, _calls, _messages) = bidi::session::tests::fake_bidi_reconnecting(vec![
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-b"),
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-a"),
+        ])
+        .await;
+        let target = format!("{bidi_url}/session");
+        let mut state = DaemonState::new();
+
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "settings": { "pin-tab": true },
+                "cdpUrl": &target
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(
+            state.bidi.as_ref().unwrap().contexts.pinned_context(),
+            Some("ctx-b")
+        );
+
+        let resp = execute_command(
+            &json!({
+                "id": "2",
+                "action": "launch",
+                "settings": { "relaunch": true },
+                "cdpUrl": &target
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(
+            resp["data"]["relaunchedBrowser"], true,
+            "the launch must reload the attached browser: {resp}"
+        );
+        let ff = state.bidi.as_ref().unwrap();
+        assert_eq!(
+            ff.contexts.pinned_context(),
+            Some("ctx-b"),
+            "a forced relaunch must keep the pin on its tab"
+        );
+        assert_eq!(ff.contexts.active(), "ctx-b");
+    }
+
+    /// Context ids belong to one browser, so a launch for another endpoint starts the pin afresh
+    /// even when its tabs reuse the ids the pin was bound to, and even while a failed reconnect
+    /// left that pin armed for the endpoint it came from (#3011).
+    #[tokio::test]
+    async fn another_endpoint_with_the_same_context_ids_starts_the_pin_afresh() {
+        let guard = clean_env();
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        let (first_url, _calls, _messages) = bidi::session::tests::fake_bidi_reconnecting(vec![
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-b"),
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-a")
+                .refusing_session(),
+        ])
+        .await;
+        let (second_url, _calls, _messages) = bidi::session::tests::fake_bidi_reconnecting(vec![
+            bidi::session::tests::reconnect_round(vec!["ctx-b", "ctx-c"], "ctx-c"),
+        ])
+        .await;
+        let mut state = DaemonState::new();
+
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "settings": { "pin-tab": true },
+                "cdpUrl": format!("{first_url}/session")
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(
+            state.bidi.as_ref().unwrap().contexts.pinned_context(),
+            Some("ctx-b")
+        );
+
+        // A reconnect to the first endpoint fails after the probe, which arms its carry.
+        let first = format!("{first_url}/session");
+        state.bidi.as_ref().unwrap().bidi.close().await;
+        let resp = execute_command(
+            &json!({ "id": "2", "action": "launch", "cdpUrl": &first }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], false, "the reconnect must fail: {resp}");
+        assert_eq!(
+            state.bidi_pin_carry.as_ref().map(|carry| &carry.route),
+            Some(&PinRoute::Endpoint {
+                url: first.clone(),
+                host: None
+            }),
+            "the failed reconnect must arm the first endpoint's carry"
+        );
+        assert!(carried_bidi_pin(&state, Some(&first)).is_some());
+
+        let resp = execute_command(
+            &json!({
+                "id": "3",
+                "action": "launch",
+                "cdpUrl": format!("{second_url}/session")
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        let ff = state.bidi.as_ref().unwrap();
+        assert_eq!(
+            ff.contexts.active(),
+            "ctx-c",
+            "another browser's focused tab becomes the session's tab"
+        );
+        assert_eq!(
+            ff.contexts.pinned_context(),
+            Some("ctx-c"),
+            "the other browser's ctx-b must not inherit the pin"
+        );
+        assert!(
+            state.bidi_pin_carry.is_none(),
+            "a commit retires the pin from the endpoint it left"
+        );
+    }
+
+    /// A forced relaunch of the same endpoint with a changed header counts as a connection change,
+    /// which clears the attachment before the backend closes. The pin is read before that, so the
+    /// replacement stays on the pinned tab instead of the browser's focused one (#3011).
+    #[tokio::test]
+    async fn a_forced_relaunch_with_changed_headers_keeps_the_pin_tab() {
+        let guard = clean_env();
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        let (bidi_url, _calls, messages) = bidi::session::tests::fake_bidi_reconnecting(vec![
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-b"),
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-a"),
+        ])
+        .await;
+        let target = format!("{bidi_url}/session");
+        let mut state = DaemonState::new();
+
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "settings": { "pin-tab": true, "color-scheme": "dark" },
+                "cdpUrl": &target,
+                "cdpHeaders": { "X-Trace": "one" }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(
+            state.bidi.as_ref().unwrap().contexts.pinned_context(),
+            Some("ctx-b")
+        );
+
+        let after_first_launch = messages.lock().unwrap().len();
+        let resp = execute_command(
+            &json!({
+                "id": "2",
+                "action": "launch",
+                "settings": { "relaunch": true },
+                "cdpUrl": &target,
+                "cdpHeaders": { "X-Trace": "two" }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(
+            resp["data"]["relaunchedBrowser"], true,
+            "the launch must reload the attached browser: {resp}"
+        );
+        let ff = state.bidi.as_ref().unwrap();
+        assert_eq!(
+            ff.contexts.pinned_context(),
+            Some("ctx-b"),
+            "a header change must not move the pin to the focused tab"
+        );
+        assert_eq!(ff.contexts.active(), "ctx-b");
+        let reattached = messages_after(&messages, after_first_launch);
+        assert!(
+            !addressed_after(&reattached).contains(&"ctx-a".to_string()),
+            "the relaunch must not configure the newly focused tab: {reattached:#?}"
+        );
+        assert!(
+            state.bidi_pin_carry.is_none(),
+            "the relaunch consumed the pin"
+        );
+    }
+
+    /// Switching from endpoint A to endpoint B closes A before B starts. When B passes the probe
+    /// but fails its startup, the rollback names A again, and A's pin must still be there for the
+    /// return to A (#3011).
+    #[tokio::test]
+    async fn a_failed_switch_to_another_endpoint_keeps_the_pin_for_the_return() {
+        let guard = clean_env();
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        let (first_url, _calls, _messages) = bidi::session::tests::fake_bidi_reconnecting(vec![
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-b"),
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-a"),
+        ])
+        .await;
+        let (second_url, _calls, _messages) = bidi::session::tests::fake_bidi_reconnecting(vec![
+            bidi::session::tests::reconnect_round(vec!["ctx-c"], "ctx-c").refusing_session(),
+        ])
+        .await;
+        let first = format!("{first_url}/session");
+        let second = format!("{second_url}/session");
+        let mut state = DaemonState::new();
+
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "settings": { "pin-tab": true },
+                "cdpUrl": &first
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(
+            state.bidi.as_ref().unwrap().contexts.pinned_context(),
+            Some("ctx-b")
+        );
+
+        let resp = execute_command(
+            &json!({ "id": "2", "action": "launch", "cdpUrl": &second }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], false, "B's startup must fail: {resp}");
+        assert!(state.bidi.is_none(), "A was closed for the switch");
+        assert_eq!(
+            state.attached_target,
+            Some(AttachedTarget::BiDi(first.clone())),
+            "the rollback names A again"
+        );
+        assert!(
+            carried_bidi_pin(&state, Some(&first)).is_some(),
+            "the rollback must keep A's pin with A's target"
+        );
+
+        let resp = execute_command(
+            &json!({ "id": "3", "action": "launch", "cdpUrl": &first }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        let ff = state.bidi.as_ref().unwrap();
+        assert_eq!(
+            ff.contexts.pinned_context(),
+            Some("ctx-b"),
+            "the return to A must land on the tab the pin was bound to"
+        );
+        assert_eq!(ff.contexts.active(), "ctx-b");
+        assert!(
+            state.bidi_pin_carry.is_none(),
+            "the return consumed the pin"
+        );
+    }
+
+    /// A reattach whose pinned tab is gone skips only the setup that targets a tab: the download
+    /// folder covers the whole browser, so it still applies (#3011).
+    #[tokio::test]
+    async fn a_gone_pin_reconnect_still_applies_browser_wide_setup() {
+        let guard = clean_env();
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        let downloads = tempfile::tempdir().unwrap();
+        let download_path = downloads.path().to_str().unwrap().to_string();
+        let (bidi_url, _calls, messages) = bidi::session::tests::fake_bidi_reconnecting(vec![
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-b"),
+            bidi::session::tests::reconnect_round(vec!["ctx-a"], "ctx-a"),
+        ])
+        .await;
+        let target = format!("{bidi_url}/session");
+        let mut state = DaemonState::new();
+
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "settings": {
+                    "pin-tab": true,
+                    "color-scheme": "dark",
+                    "download-path": &download_path
+                },
+                "cdpUrl": &target
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        {
+            let ff = state.bidi.as_mut().unwrap();
+            assert_eq!(ff.contexts.pinned_context(), Some("ctx-b"));
+            ff.contexts.remove("ctx-b");
+        }
+        state.bidi.as_ref().unwrap().bidi.close().await;
+        let after_first_launch = messages.lock().unwrap().len();
+        let resp = execute_command(
+            &json!({ "id": "2", "action": "launch", "cdpUrl": &target }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+
+        let ff = state.bidi.as_ref().unwrap();
+        assert!(ff.contexts.pinned_gone().is_some(), "the pin stays gone");
+        let reattached = messages_after(&messages, after_first_launch);
+        assert!(
+            addressed_after(&reattached).is_empty(),
+            "a gone pin leaves no tab to configure: {reattached:#?}"
+        );
+        let download: Vec<&Value> = reattached
+            .iter()
+            .filter(|message| message["method"] == "browser.setDownloadBehavior")
+            .collect();
+        assert_eq!(
+            download.len(),
+            1,
+            "the download folder is browser-wide and must apply: {reattached:#?}"
+        );
+        assert_eq!(
+            download[0]["params"]["downloadBehavior"]["destinationFolder"],
+            json!(download_path)
+        );
+    }
+
+    /// Pins a session on a fake Firefox at `target` (ctx-b, the tab it reports as focused), then
+    /// drops the socket and fails a reconnect after the probe, which leaves the pin remembered.
+    async fn arm_a_carry(state: &mut DaemonState, target: &str) {
+        let resp = execute_command(
+            &json!({
+                "id": "arm-1",
+                "action": "launch",
+                "settings": { "pin-tab": true },
+                "cdpUrl": target
+            }),
+            state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(
+            state.bidi.as_ref().unwrap().contexts.pinned_context(),
+            Some("ctx-b")
+        );
+        state.bidi.as_ref().unwrap().bidi.close().await;
+        let resp = execute_command(
+            &json!({ "id": "arm-2", "action": "launch", "cdpUrl": target }),
+            state,
+        )
+        .await;
+        assert_eq!(resp["success"], false, "the reconnect must fail: {resp}");
+        assert!(
+            carried_bidi_pin(state, Some(target)).is_some(),
+            "the failed reconnect must arm the carry"
+        );
+    }
+
+    /// A `Host` header routes one URL to different browsers behind a proxy, so the remembered pin
+    /// belongs to the URL and the `Host` together. The identity is read before the settings change
+    /// rewrites the headers: a relaunch to another `Host` that fails keeps the pin under the old
+    /// one, and the return to that `Host` lands on the pinned tab again (#3011).
+    #[tokio::test]
+    async fn a_carried_pin_follows_the_routing_host_header() {
+        let guard = clean_env();
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        let (bidi_url, _calls, _messages) = bidi::session::tests::fake_bidi_reconnecting(vec![
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-b"),
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-a")
+                .refusing_session(),
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-a"),
+        ])
+        .await;
+        let target = format!("{bidi_url}/session");
+        let mut state = DaemonState::new();
+
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "settings": { "pin-tab": true },
+                "cdpUrl": &target,
+                "cdpHeaders": { "Host": "one.test" }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(
+            state.bidi.as_ref().unwrap().contexts.pinned_context(),
+            Some("ctx-b")
+        );
+
+        // The same URL routed to another browser fails its startup.
+        let resp = execute_command(
+            &json!({
+                "id": "2",
+                "action": "launch",
+                "settings": { "relaunch": true },
+                "cdpUrl": &target,
+                "cdpHeaders": { "Host": "two.test" }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], false, "the startup must fail: {resp}");
+        let carry = state.bidi_pin_carry.as_ref().expect("the pin is kept");
+        assert_eq!(
+            carry.route,
+            PinRoute::Endpoint {
+                url: target.clone(),
+                host: Some("one.test".to_string())
+            },
+            "the pin keeps the routing identity it was taken under"
+        );
+        let rolled_back = state.cdp_headers.replace((
+            target.clone(),
+            vec![("Host".to_string(), "two.test".to_string())],
+        ));
+        assert_eq!(
+            carried_bidi_pin(&state, Some(&target)),
+            None,
+            "another Host reaches another browser, which must not inherit the pin"
+        );
+        state.cdp_headers = rolled_back;
+
+        let resp = execute_command(
+            &json!({
+                "id": "3",
+                "action": "launch",
+                "cdpUrl": &target,
+                "cdpHeaders": { "Host": "one.test" }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        let ff = state.bidi.as_ref().unwrap();
+        assert_eq!(
+            ff.contexts.pinned_context(),
+            Some("ctx-b"),
+            "the return to the first Host must land on the pinned tab"
+        );
+        assert_eq!(ff.contexts.active(), "ctx-b");
+        assert!(
+            state.bidi_pin_carry.is_none(),
+            "the return consumed the pin"
+        );
+    }
+
+    /// A relaunch to the same URL with another `Host` reaches another browser, so the pin starts
+    /// afresh there instead of restoring a context id from the first one (#3011).
+    #[tokio::test]
+    async fn a_relaunch_to_another_routing_host_starts_the_pin_afresh() {
+        let guard = clean_env();
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        let (bidi_url, _calls, _messages) = bidi::session::tests::fake_bidi_reconnecting(vec![
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-b"),
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-a"),
+        ])
+        .await;
+        let target = format!("{bidi_url}/session");
+        let mut state = DaemonState::new();
+
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "settings": { "pin-tab": true },
+                "cdpUrl": &target,
+                "cdpHeaders": { "Host": "one.test" }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        let resp = execute_command(
+            &json!({
+                "id": "2",
+                "action": "launch",
+                "settings": { "relaunch": true },
+                "cdpUrl": &target,
+                "cdpHeaders": { "Host": "two.test" }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        let ff = state.bidi.as_ref().unwrap();
+        assert_eq!(
+            ff.contexts.pinned_context(),
+            Some("ctx-a"),
+            "the other browser's focused tab takes the pin"
+        );
+        assert!(state.bidi_pin_carry.is_none());
+    }
+
+    /// Binding the pin on a replacement backend leaves the remembered pin alone: a setup step that
+    /// follows can still fail (a strict storage-state file, network controls), and the rollback
+    /// that names the old endpoint again needs it. Only a committed launch drops it (#3011).
+    #[tokio::test]
+    async fn pinning_a_replacement_backend_keeps_the_carry_until_the_launch_commits() {
+        let _guard = clean_env();
+        let (mut state, _calls) = firefox_state().await;
+        state.pin_tab = true;
+        state.bidi.as_mut().unwrap().set_pin(true);
+        state.attached_target = Some(AttachedTarget::BiDi("ws://a.test/session".into()));
+        remember_bidi_pin(&mut state);
+        assert!(state.bidi_pin_carry.is_some());
+
+        pin_new_backend(&mut state);
+        assert!(
+            state.bidi_pin_carry.is_some(),
+            "a local or CDP replacement keeps the pin until the launch commits"
+        );
+        pin_replacement_bidi(&mut state, true, true).await.unwrap();
+        assert!(
+            state.bidi_pin_carry.is_some(),
+            "a restored BiDi replacement keeps the pin until the launch commits"
+        );
+        pin_replacement_bidi(&mut state, false, true).await.unwrap();
+        assert!(
+            state.bidi_pin_carry.is_some(),
+            "a fresh BiDi replacement keeps the pin until the launch commits"
+        );
+        pin_replacement_bidi(&mut state, false, false)
+            .await
+            .unwrap();
         assert!(!state.pin_tab);
-        assert_eq!(state.settings, before);
+        assert!(
+            state.bidi_pin_carry.is_some(),
+            "a replacement launched with --no-pin-tab keeps the pin until the launch commits"
+        );
+    }
+
+    /// A direct CDP attach that replaces the BiDi browser commits only once its setup is done. One
+    /// that connects but fails its setup keeps the remembered pin for the rollback; the attach
+    /// that succeeds then retires it, because that pin has no destination there (#3011).
+    #[tokio::test]
+    async fn a_direct_cdp_replacement_retires_the_carry_only_when_it_commits() {
+        let guard = clean_env();
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        let (bidi_url, _calls, _messages) = bidi::session::tests::fake_bidi_reconnecting(vec![
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-b"),
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-a")
+                .refusing_session(),
+        ])
+        .await;
+        let target = format!("{bidi_url}/session");
+        let mut state = DaemonState::new();
+        arm_a_carry(&mut state, &target).await;
+
+        // A pinned CDP attach opens its own tab once connected; a browser that cannot fails the
+        // launch after the connection, before it commits.
+        let (refusing, refusing_server) = cdp_server(false).await;
+        let resp = execute_command(
+            &json!({ "id": "1", "action": "launch", "engine": "chrome", "cdpUrl": &refusing }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], false, "the tab setup must fail: {resp}");
+        assert!(
+            carried_bidi_pin(&state, Some(&target)).is_some(),
+            "a replacement that failed its setup must keep the pin"
+        );
+
+        let (cdp, server) = cdp_server(true).await;
+        let resp = execute_command(
+            &json!({ "id": "2", "action": "launch", "engine": "chrome", "cdpUrl": &cdp }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert!(state.browser.is_some(), "the CDP browser is attached");
+        assert!(
+            state.bidi_pin_carry.is_none(),
+            "a committed direct CDP replacement retires the pin"
+        );
+        server.abort();
+        refusing_server.abort();
+    }
+
+    /// A minimal CDP browser with one page. `creates_tabs` says whether it answers
+    /// `Target.createTarget`, which a pinned attach needs.
+    async fn cdp_server(creates_tabs: bool) -> (String, tokio::task::JoinHandle<()>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    continue;
+                };
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    let reply = match request["method"].as_str().unwrap_or("") {
+                        "Target.getTargets" => json!({ "id": request["id"], "result": {
+                            "targetInfos": [{
+                                "targetId": "page-1",
+                                "type": "page",
+                                "title": "",
+                                "url": "about:blank",
+                                "attached": false
+                            }]
+                        } }),
+                        "Target.attachToTarget" => {
+                            json!({ "id": request["id"], "result": { "sessionId": "session-1" } })
+                        }
+                        "Target.createTarget" if creates_tabs => {
+                            json!({ "id": request["id"], "result": { "targetId": "page-1" } })
+                        }
+                        "Target.createTarget" => json!({
+                            "id": request["id"],
+                            "error": { "code": -32000, "message": "tab creation refused" }
+                        }),
+                        _ => json!({ "id": request["id"], "result": {} }),
+                    };
+                    if ws.send(Message::Text(reply.to_string())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        (url, server)
+    }
+
+    /// Writes an executable script into `dir` and returns its path.
+    #[cfg(unix)]
+    fn script(dir: &std::path::Path, name: &str, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    /// A pinned attached Firefox switched to a local Firefox with `--no-pin-tab` and a strict
+    /// `--state` file that cannot load: the local browser starts and takes the unpin, then the
+    /// state load fails and the launch rolls back. The rollback puts the attachment and the pin
+    /// back, so the remembered pin must still be there for the return (#3011).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unpinning_switch_that_fails_its_state_load_keeps_the_pin_for_the_rollback() {
+        let guard = clean_env();
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        let (attached_url, _calls, _messages) = bidi::session::tests::fake_bidi_reconnecting(vec![
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-b"),
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-a"),
+        ])
+        .await;
+        let (local_url, local_calls, _messages) =
+            bidi::session::tests::fake_bidi_reconnecting(vec![
+                bidi::session::tests::reconnect_round(vec!["ctx-local"], "ctx-local"),
+            ])
+            .await;
+        let firefox = script(
+            dir.path(),
+            "fake-firefox",
+            &format!("echo 'WebDriver BiDi listening on {local_url}' >&2\nexec sleep 30"),
+        );
+        let malformed = dir.path().join("state.json");
+        std::fs::write(&malformed, "{not json").unwrap();
+        let target = format!("{attached_url}/session");
+        let mut state = DaemonState::new();
+
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "settings": { "pin-tab": true },
+                "cdpUrl": &target
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(
+            state.bidi.as_ref().unwrap().contexts.pinned_context(),
+            Some("ctx-b")
+        );
+
+        let resp = execute_command(
+            &json!({
+                "id": "2",
+                "action": "launch",
+                "settings": {
+                    "cdp": "",
+                    "engine": "firefox",
+                    "executable-path": &firefox,
+                    "pin-tab": false,
+                    "storage-state": malformed.to_str().unwrap()
+                }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], false, "the state load must fail: {resp}");
+        assert!(
+            local_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|method| method == "session.new"),
+            "the local Firefox must have started before the state load failed"
+        );
+        assert_eq!(
+            state.attached_target,
+            Some(AttachedTarget::BiDi(target.clone())),
+            "the rollback names the attached Firefox again"
+        );
+        assert!(state.pin_tab, "the rollback puts the pin back");
+        assert!(
+            carried_bidi_pin(&state, Some(&target)).is_some(),
+            "the unpin that rode the failed launch must not drop the remembered pin"
+        );
+
+        let resp = execute_command(
+            &json!({ "id": "3", "action": "launch", "cdpUrl": &target }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        let ff = state.bidi.as_ref().unwrap();
+        assert_eq!(
+            ff.contexts.pinned_context(),
+            Some("ctx-b"),
+            "the return must land on the tab the pin was bound to"
+        );
+        assert_eq!(ff.contexts.active(), "ctx-b");
+        assert!(
+            state.bidi_pin_carry.is_none(),
+            "the return consumed the pin"
+        );
+    }
+
+    /// An `--auto-connect` attach that replaces the BiDi browser retires the remembered pin once
+    /// it commits: that pin has no destination in the Chrome it found (#3011).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_auto_connect_replacement_retires_the_carry() {
+        let guard = clean_env_with(&["HOME"]);
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        let (bidi_url, _calls, _messages) = bidi::session::tests::fake_bidi_reconnecting(vec![
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-b"),
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-a")
+                .refusing_session(),
+        ])
+        .await;
+        let target = format!("{bidi_url}/session");
+        let mut state = DaemonState::new();
+        arm_a_carry(&mut state, &target).await;
+
+        // Auto-connect finds the Chrome whose DevToolsActivePort is in the user's profile.
+        let (cdp, server) = cdp_server(true).await;
+        let port = cdp.rsplit(':').next().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let profile = home.path().join(".config/google-chrome");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(
+            profile.join("DevToolsActivePort"),
+            format!("{port}\n/devtools/browser/test"),
+        )
+        .unwrap();
+        guard.set("HOME", home.path().to_str().unwrap());
+
+        let resp = execute_command(
+            &json!({ "id": "1", "action": "launch", "engine": "chrome", "autoConnect": true }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert!(state.browser.is_some(), "auto-connect attached the Chrome");
+        assert!(
+            state.bidi_pin_carry.is_none(),
+            "a committed auto-connect replacement retires the pin"
+        );
+        server.abort();
+    }
+
+    /// A sessionless plugin provider whose endpoint is `url`. It reads the endpoint from a file
+    /// on every call, so [`point_provider_at`] can make it hand out another browser.
+    #[cfg(unix)]
+    fn bidi_provider(dir: &std::path::Path, url: &str) -> Value {
+        point_provider_at(dir, url);
+        give_provider_headers(dir, json!({}));
+        let url_file = dir.join("provider-url");
+        let headers_file = dir.join("provider-headers");
+        let command = script(
+            dir,
+            "bidi-provider",
+            &format!(
+                "cat >/dev/null\nprintf '{{\"protocol\":\"agent-browser.plugin.v1\",\"success\":true,\"browser\":{{\"cdpUrl\":\"%s\",\"headers\":%s}}}}' \"$(cat '{}')\" \"$(cat '{}')\"",
+                url_file.display(),
+                headers_file.display()
+            ),
+        );
+        json!([{
+            "name": "bidiprov",
+            "command": command,
+            "capabilities": ["browser.provider"]
+        }])
+    }
+
+    #[cfg(unix)]
+    fn point_provider_at(dir: &std::path::Path, url: &str) {
+        std::fs::write(dir.join("provider-url"), url).unwrap();
+    }
+
+    /// Sets the connect headers [`bidi_provider`] returns with its endpoint.
+    #[cfg(unix)]
+    fn give_provider_headers(dir: &std::path::Path, headers: Value) {
+        std::fs::write(dir.join("provider-headers"), headers.to_string()).unwrap();
+    }
+
+    /// A sessionless provider hands a reconnect the browser it served before. The pin is
+    /// remembered under the provider and restored on that tab, instead of moving to the tab the
+    /// browser now reports as focused (#3011).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_provider_reconnect_to_the_same_browser_keeps_the_pin_tab() {
+        let guard = clean_env();
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        let (bidi_url, _calls, _messages) = bidi::session::tests::fake_bidi_reconnecting(vec![
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-b"),
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-a"),
+        ])
+        .await;
+        let plugins = bidi_provider(dir.path(), &format!("{bidi_url}/session"));
+        let mut state = DaemonState::new();
+
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "provider": "bidiprov",
+                "plugins": &plugins,
+                "settings": { "pin-tab": true }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(
+            state.attached_target,
+            Some(AttachedTarget::Provider("bidiprov".to_string()))
+        );
+        assert_eq!(
+            state.bidi.as_ref().unwrap().contexts.pinned_context(),
+            Some("ctx-b")
+        );
+
+        state.bidi.as_ref().unwrap().bidi.close().await;
+        let resp = execute_command(
+            &json!({
+                "id": "2",
+                "action": "launch",
+                "provider": "bidiprov",
+                "plugins": &plugins
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        let ff = state.bidi.as_ref().unwrap();
+        assert_eq!(
+            ff.contexts.pinned_context(),
+            Some("ctx-b"),
+            "the provider reconnect must keep the pin on its tab"
+        );
+        assert_eq!(ff.contexts.active(), "ctx-b");
+        assert!(
+            state.bidi_pin_carry.is_none(),
+            "the reconnect consumed the pin"
+        );
+    }
+
+    /// A provider that replaces an attached BiDi endpoint reaches another browser: the pin starts
+    /// afresh there, and the endpoint's remembered pin retires once the provider commits (#3011).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_provider_replacement_retires_the_carry() {
+        let guard = clean_env();
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        let (bidi_url, _calls, _messages) = bidi::session::tests::fake_bidi_reconnecting(vec![
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-b"),
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-a")
+                .refusing_session(),
+        ])
+        .await;
+        let target = format!("{bidi_url}/session");
+        let mut state = DaemonState::new();
+        arm_a_carry(&mut state, &target).await;
+
+        let (provider_url, _calls, _messages) = bidi::session::tests::fake_bidi_reconnecting(vec![
+            bidi::session::tests::reconnect_round(vec!["ctx-b", "ctx-p"], "ctx-p"),
+        ])
+        .await;
+        let plugins = bidi_provider(dir.path(), &format!("{provider_url}/session"));
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "provider": "bidiprov",
+                "plugins": &plugins
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(
+            state.bidi.as_ref().unwrap().contexts.pinned_context(),
+            Some("ctx-p"),
+            "the provider's browser takes the pin afresh, not the endpoint's ctx-b"
+        );
+        assert!(
+            state.bidi_pin_carry.is_none(),
+            "a committed provider replacement retires the pin"
+        );
+    }
+
+    /// The same provider can hand a reconnect another browser, whose tabs may reuse the context
+    /// ids of the first. The pin is remembered under the endpoint the provider returned, so the
+    /// other browser starts it afresh instead of restoring the old tab (#3011).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_provider_reconnect_to_another_browser_starts_the_pin_afresh() {
+        let guard = clean_env();
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        let (first_url, _calls, _messages) = bidi::session::tests::fake_bidi_reconnecting(vec![
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-b"),
+        ])
+        .await;
+        let (second_url, _calls, _messages) = bidi::session::tests::fake_bidi_reconnecting(vec![
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-a"),
+        ])
+        .await;
+        let plugins = bidi_provider(dir.path(), &format!("{first_url}/session"));
+        let mut state = DaemonState::new();
+
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "provider": "bidiprov",
+                "plugins": &plugins,
+                "settings": { "pin-tab": true }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(
+            state.bidi.as_ref().unwrap().contexts.pinned_context(),
+            Some("ctx-b")
+        );
+
+        state.bidi.as_ref().unwrap().bidi.close().await;
+        point_provider_at(dir.path(), &format!("{second_url}/session"));
+        let resp = execute_command(
+            &json!({
+                "id": "2",
+                "action": "launch",
+                "provider": "bidiprov",
+                "plugins": &plugins
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        let ff = state.bidi.as_ref().unwrap();
+        assert_eq!(
+            ff.contexts.pinned_context(),
+            Some("ctx-a"),
+            "another browser from the same provider must not inherit the old tab's id"
+        );
+        assert!(ff.contexts.pinned_gone().is_none());
+        assert!(state.bidi_pin_carry.is_none());
+    }
+
+    /// Asserts a failed `--no-pin-tab` reattach to `target` left the session as it was: pinned,
+    /// with the tab remembered, and a retry lands on ctx-b again.
+    async fn assert_the_failed_unpin_rolled_back(state: &mut DaemonState, target: &str) {
+        assert!(state.pin_tab, "the rollback puts the pin back");
+        assert!(state.settings.pin_tab(), "the pin setting is rolled back");
+        assert!(
+            carried_bidi_pin(state, Some(target)).is_some(),
+            "the unpin that rode the failed reattach must not drop the remembered pin"
+        );
+        let resp = execute_command(
+            &json!({ "id": "retry", "action": "launch", "cdpUrl": target }),
+            state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        let ff = state.bidi.as_ref().unwrap();
+        assert_eq!(
+            ff.contexts.pinned_context(),
+            Some("ctx-b"),
+            "the retry must land on the tab the pin was bound to"
+        );
+        assert_eq!(ff.contexts.active(), "ctx-b");
+        assert!(state.bidi_pin_carry.is_none(), "the retry consumed the pin");
+    }
+
+    /// A reconnect to the same endpoint after the socket died, asking for `--no-pin-tab`, waits to
+    /// apply the unpin until the reattach commits. When the reattach fails, the session is still
+    /// pinned and its tab still remembered (#3011).
+    #[tokio::test]
+    async fn a_failed_same_endpoint_reattach_with_no_pin_tab_keeps_the_pin() {
+        let guard = clean_env();
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        let (bidi_url, _calls, _messages) = bidi::session::tests::fake_bidi_reconnecting(vec![
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-b"),
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-a")
+                .refusing_session(),
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-a"),
+        ])
+        .await;
+        let target = format!("{bidi_url}/session");
+        let mut state = DaemonState::new();
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "settings": { "pin-tab": true },
+                "cdpUrl": &target
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+
+        state.bidi.as_ref().unwrap().bidi.close().await;
+        let resp = execute_command(
+            &json!({
+                "id": "2",
+                "action": "launch",
+                "settings": { "pin-tab": false },
+                "cdpUrl": &target
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], false, "the reattach must fail: {resp}");
+        assert_the_failed_unpin_rolled_back(&mut state, &target).await;
+    }
+
+    /// `--relaunch --no-pin-tab` on the endpoint the session is attached to tears the same browser
+    /// down, so the unpin waits for the reattach. One that fails leaves the pin in place (#3011).
+    #[tokio::test]
+    async fn a_failed_forced_relaunch_with_no_pin_tab_keeps_the_pin() {
+        let guard = clean_env();
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        let (bidi_url, _calls, _messages) = bidi::session::tests::fake_bidi_reconnecting(vec![
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-b"),
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-a")
+                .refusing_session(),
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-a"),
+        ])
+        .await;
+        let target = format!("{bidi_url}/session");
+        let mut state = DaemonState::new();
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "settings": { "pin-tab": true },
+                "cdpUrl": &target
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+
+        let resp = execute_command(
+            &json!({
+                "id": "2",
+                "action": "launch",
+                "settings": { "relaunch": true, "pin-tab": false },
+                "cdpUrl": &target
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], false, "the relaunch must fail: {resp}");
+        assert_the_failed_unpin_rolled_back(&mut state, &target).await;
+    }
+
+    /// A provider can route one URL to different browsers with any connect header, not only
+    /// `Host`. The same URL returned with another header reaches another browser, so the pin
+    /// starts afresh there even though its tabs reuse the old context ids (#3011).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_provider_reconnect_with_other_connect_headers_starts_the_pin_afresh() {
+        let guard = clean_env();
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        let (bidi_url, _calls, _messages) = bidi::session::tests::fake_bidi_reconnecting(vec![
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-b"),
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-a"),
+        ])
+        .await;
+        let plugins = bidi_provider(dir.path(), &format!("{bidi_url}/session"));
+        give_provider_headers(dir.path(), json!({ "X-Browser": "one" }));
+        let mut state = DaemonState::new();
+
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "provider": "bidiprov",
+                "plugins": &plugins,
+                "settings": { "pin-tab": true }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(
+            state.bidi.as_ref().unwrap().contexts.pinned_context(),
+            Some("ctx-b")
+        );
+
+        state.bidi.as_ref().unwrap().bidi.close().await;
+        give_provider_headers(dir.path(), json!({ "X-Browser": "two" }));
+        let resp = execute_command(
+            &json!({
+                "id": "2",
+                "action": "launch",
+                "provider": "bidiprov",
+                "plugins": &plugins
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        let ff = state.bidi.as_ref().unwrap();
+        assert_eq!(
+            ff.contexts.pinned_context(),
+            Some("ctx-a"),
+            "a browser behind other connect headers must not inherit the old tab"
+        );
+        assert!(ff.contexts.pinned_gone().is_none());
+        assert!(state.bidi_pin_carry.is_none());
+    }
+
+    /// After a failed reattach left the pin remembered and no browser running, a `--no-pin-tab`
+    /// retry stages its unpin for the launch. When that retry fails too, the pin and its tab are
+    /// still there, and a plain retry lands on the pinned tab (#3011).
+    #[tokio::test]
+    async fn a_failed_unpin_retry_after_a_failed_reattach_keeps_the_pin() {
+        let guard = clean_env();
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        let (bidi_url, _calls, _messages) = bidi::session::tests::fake_bidi_reconnecting(vec![
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-b"),
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-a")
+                .refusing_session(),
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-a")
+                .refusing_session(),
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-a"),
+        ])
+        .await;
+        let target = format!("{bidi_url}/session");
+        let mut state = DaemonState::new();
+        arm_a_carry(&mut state, &target).await;
+        assert!(
+            state.bidi.is_none(),
+            "the failed reattach leaves no browser"
+        );
+
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "settings": { "pin-tab": false },
+                "cdpUrl": &target
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], false, "the unpin retry must fail: {resp}");
+        assert_the_failed_unpin_rolled_back(&mut state, &target).await;
+    }
+
+    /// A relaunch that only changes the restore key replaces the running browser through the
+    /// restore unit, after the rest of the patch was planned. A `--no-pin-tab` on it waits for
+    /// that relaunch as well, so a reattach that fails leaves the pin and its tab in place (#3011).
+    #[tokio::test]
+    async fn a_failed_restore_key_relaunch_with_no_pin_tab_keeps_the_pin() {
+        let guard = clean_env();
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        let (bidi_url, _calls, _messages) = bidi::session::tests::fake_bidi_reconnecting(vec![
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-b"),
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-a")
+                .refusing_session(),
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-a"),
+        ])
+        .await;
+        let target = format!("{bidi_url}/session");
+        let mut state = DaemonState::new();
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "settings": { "pin-tab": true },
+                "cdpUrl": &target
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(
+            state.bidi.as_ref().unwrap().contexts.pinned_context(),
+            Some("ctx-b")
+        );
+
+        let resp = execute_command(
+            &json!({
+                "id": "2",
+                "action": "launch",
+                "settings": { "restore-key": "next-key", "pin-tab": false }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], false, "the reattach must fail: {resp}");
+        assert_ne!(
+            state.settings.get(Key::RestoreKey),
+            Some(&json!("next-key")),
+            "the restore key rolls back with the failed relaunch"
+        );
+        assert_the_failed_unpin_rolled_back(&mut state, &target).await;
+    }
+
+    /// A command that cannot launch applies `--no-pin-tab` live, even when the socket died: it
+    /// starts no reattach for the unpin to wait for (#3011).
+    #[tokio::test]
+    async fn a_non_launching_command_applies_the_unpin_live_on_a_dead_socket() {
+        let guard = clean_env();
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        let (bidi_url, calls, _messages) = bidi::session::tests::fake_bidi_reconnecting(vec![
+            bidi::session::tests::reconnect_round(vec!["ctx-a", "ctx-b"], "ctx-b"),
+        ])
+        .await;
+        let target = format!("{bidi_url}/session");
+        let mut state = DaemonState::new();
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "settings": { "pin-tab": true },
+                "cdpUrl": &target
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        state.bidi.as_ref().unwrap().bidi.close().await;
+        let sessions_before = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|method| *method == "session.new")
+            .count();
+
+        let resp = execute_command(
+            &json!({ "id": "2", "action": "state_list", "settings": { "pin-tab": false } }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert!(!state.pin_tab, "the unpin applies at once");
+        assert!(!state.settings.pin_tab(), "the unpin is recorded");
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|method| *method == "session.new")
+                .count(),
+            sessions_before,
+            "a command that cannot launch must not reattach"
+        );
+    }
+
+    /// A carried pin belongs to the endpoint it was taken from: another endpoint, a local
+    /// launch, or an unpinned session starts its pin afresh.
+    #[tokio::test]
+    async fn a_carried_pin_only_feeds_the_endpoint_it_was_taken_from() {
+        let _guard = clean_env();
+        let (mut state, _calls) = firefox_state().await;
+        state.pin_tab = true;
+        state.bidi.as_mut().unwrap().set_pin(true);
+        state.attached_target = Some(AttachedTarget::BiDi("ws://a.test/session".into()));
+        remember_bidi_pin(&mut state);
+        assert_eq!(
+            carried_bidi_pin(&state, Some("ws://a.test/session")),
+            state.bidi.as_ref().unwrap().pin_snapshot()
+        );
+        assert_eq!(carried_bidi_pin(&state, Some("ws://b.test/session")), None);
+        assert_eq!(carried_bidi_pin(&state, None), None);
+
+        state.pin_tab = false;
+        assert_eq!(carried_bidi_pin(&state, Some("ws://a.test/session")), None);
+
+        state.pin_tab = true;
+        forget_bidi_pin(&mut state);
+        assert_eq!(carried_bidi_pin(&state, Some("ws://a.test/session")), None);
+    }
+
+    /// The pin waits in daemon state until a replacement commits, and reading it does not consume
+    /// it, so a startup that fails after the probe leaves it for the retry (#3011).
+    #[tokio::test]
+    async fn reading_a_carried_pin_leaves_it_for_the_retry() {
+        let _guard = clean_env();
+        let (mut state, _calls) = firefox_state().await;
+        state.pin_tab = true;
+        state.bidi.as_mut().unwrap().set_pin(true);
+        state.attached_target = Some(AttachedTarget::BiDi("ws://a.test/session".into()));
+        remember_bidi_pin(&mut state);
+        let first = carried_bidi_pin(&state, Some("ws://a.test/session"));
+        assert!(first.is_some(), "the pin must be remembered");
+        assert_eq!(
+            carried_bidi_pin(&state, Some("ws://a.test/session")),
+            first,
+            "a read leaves the pin for the retry"
+        );
     }
 
     #[tokio::test]
@@ -43814,18 +45724,50 @@ mod firefox_routing_tests {
     }
 
     #[tokio::test]
-    async fn firefox_attach_rejects_pin_tab_and_keeps_domains() {
+    async fn firefox_attach_accepts_pin_tab() {
         let guard = clean_env();
         let dir = tempfile::tempdir().unwrap();
         guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
-        let mut state = DaemonState::new();
-        *state.domain_filter.write().await = Some(DomainFilter::new("blocked.test"));
+        let attached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let attached_in_mock = attached.clone();
         let (bidi_url, _tx, _calls, _messages) =
-            bidi::session::tests::fake_bidi_with(|v: &Value| match v["method"].as_str() {
-                Some("browsingContext.getTree") => json!({ "contexts": [] }),
-                _ => json!({}),
+            bidi::session::tests::fake_bidi_with_replies(move |v: &Value| {
+                match v["method"].as_str() {
+                    Some("session.status") => bidi::session::tests::FakeReply::Result(
+                        json!({ "ready": true, "message": "" }),
+                    ),
+                    Some("session.new") => {
+                        attached_in_mock.store(true, std::sync::atomic::Ordering::SeqCst);
+                        bidi::session::tests::FakeReply::Result(json!({
+                            "capabilities": {
+                                "browserName": "zen",
+                                "browserVersion": "1.26",
+                                "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:162.0) Gecko/20100101 Firefox/162.0 Zen/1.26"
+                            }
+                        }))
+                    }
+                    Some("browsingContext.getTree") => {
+                        if attached_in_mock.load(std::sync::atomic::Ordering::SeqCst) {
+                            bidi::session::tests::FakeReply::Result(json!({ "contexts": [
+                                { "context": "ctx-a", "userContext": "default" },
+                                { "context": "ctx-b", "userContext": "default" },
+                            ] }))
+                        } else {
+                            bidi::session::tests::FakeReply::Error {
+                                error: "invalid session id",
+                                message: "no session",
+                            }
+                        }
+                    }
+                    Some("script.callFunction") => bidi::session::tests::FakeReply::Result(json!({
+                        "type": "success",
+                        "result": { "type": "number", "value": 7 }
+                    })),
+                    _ => bidi::session::tests::FakeReply::Result(json!({})),
+                }
             })
             .await;
+        let mut state = DaemonState::new();
 
         let resp = execute_command(
             &json!({
@@ -43838,22 +45780,19 @@ mod firefox_routing_tests {
         )
         .await;
 
-        let error = resp["error"].as_str().unwrap();
-        assert!(
-            error.contains("--pin-tab") && error.contains("--no-pin-tab"),
-            "{error}"
-        );
-        assert!(state.pin_tab);
+        assert_eq!(resp["success"], true, "{resp}");
+        assert!(state.pin_tab, "the pin must be recorded");
+        let ff = state
+            .bidi
+            .as_ref()
+            .expect("the attach must keep its session");
+        assert!(ff.is_attached());
         assert_eq!(
-            state
-                .domain_filter
-                .read()
-                .await
-                .as_ref()
-                .unwrap()
-                .allowed_domains,
-            vec!["blocked.test".to_string()]
+            ff.contexts.pinned_context(),
+            Some("ctx-a"),
+            "an attached BiDi browser must bind the pinned tab"
         );
+        assert_eq!(ff.contexts.active(), "ctx-a");
     }
 
     #[tokio::test]
