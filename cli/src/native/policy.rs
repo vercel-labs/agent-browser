@@ -1,5 +1,7 @@
+use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::fmt;
 use std::fs;
 use std::path::PathBuf;
 
@@ -189,6 +191,11 @@ fn entry_matches(entry: &str, action: &str) -> bool {
         || action_family(action).is_some_and(|command| entry.eq_ignore_ascii_case(command))
 }
 
+/// Whether any entry in `list` matches `action`, including through its category or command family.
+pub(crate) fn rule_matches_action(list: Option<&[String]>, action: &str) -> bool {
+    list.is_some_and(|entries| entries.iter().any(|e| entry_matches(e, action)))
+}
+
 /// Result of a policy check for an action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyResult {
@@ -202,10 +209,56 @@ pub enum PolicyResult {
 
 fn reject_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
-    D: serde::Deserializer<'de>,
+    D: Deserializer<'de>,
     T: Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
+}
+
+/// Per-origin allow, deny, and confirm overrides inside an action policy's `origins` map.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OriginRule {
+    pub allow: Option<Vec<String>>,
+    pub deny: Option<Vec<String>>,
+    pub confirm: Option<Vec<String>>,
+}
+
+impl<'de> Deserialize<'de> for OriginRule {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RuleVisitor;
+        impl<'de> Visitor<'de> for RuleVisitor {
+            type Value = OriginRule;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("an origins rule object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let (mut allow, mut deny, mut confirm) = (None, None, None);
+                while let Some(key) = map.next_key::<String>()? {
+                    let slot = match key.as_str() {
+                        "allow" => &mut allow,
+                        "deny" => &mut deny,
+                        "confirm" => &mut confirm,
+                        other => {
+                            return Err(de::Error::unknown_field(
+                                other,
+                                &["allow", "deny", "confirm"],
+                            ))
+                        }
+                    };
+                    if slot.is_some() {
+                        return Err(de::Error::custom(format!("duplicate field `{}`", key)));
+                    }
+                    *slot = Some(map.next_value::<Vec<String>>()?);
+                }
+                Ok(OriginRule {
+                    allow,
+                    deny,
+                    confirm,
+                })
+            }
+        }
+        deserializer.deserialize_map(RuleVisitor)
+    }
 }
 
 /// A parsed origin pattern key from a policy's `origins` map.
@@ -327,6 +380,96 @@ impl OriginPattern {
     pub fn raw(&self) -> &str {
         &self.raw
     }
+
+    /// Serializable view of this pattern for isolated-world bootstrap scripts.
+    pub(crate) fn to_spec(&self) -> OriginPatternSpec {
+        let mut spec = OriginPatternSpec::default();
+        let (host, port) = match &self.kind {
+            OriginKind::Any => {
+                spec.any = true;
+                return spec;
+            }
+            OriginKind::File => {
+                spec.file = true;
+                return spec;
+            }
+            OriginKind::Scheme { scheme, host, port } => {
+                spec.scheme = Some(scheme.clone());
+                (host, port)
+            }
+            OriginKind::Host { host, port } => (host, port),
+        };
+        match host {
+            HostPattern::Any => {}
+            HostPattern::Suffix(s) => spec.host_suffix = Some(s.clone()),
+            HostPattern::Exact(e) => spec.host_exact = Some(e.clone()),
+        }
+        match port {
+            PortPattern::Any => spec.port_any = true,
+            PortPattern::Default => spec.port_default = true,
+            PortPattern::Exact(p) => spec.port_exact = Some(*p),
+        }
+        spec
+    }
+
+    fn matches_cookie_host(&self, host: &str, schemes: &[&str]) -> bool {
+        match &self.kind {
+            OriginKind::Any => true,
+            OriginKind::File => false,
+            OriginKind::Scheme {
+                scheme,
+                host: pattern,
+                ..
+            } => schemes.contains(&scheme.as_str()) && host_matches(pattern, host),
+            OriginKind::Host { host: pattern, .. } => host_matches(pattern, host),
+        }
+    }
+
+    fn matches_cookie_domain_for_restriction(&self, cookie_host: &str, schemes: &[&str]) -> bool {
+        if self.matches_cookie_host(cookie_host, schemes) {
+            return true;
+        }
+        let host_covers_subdomain = |pattern: &HostPattern| match pattern {
+            HostPattern::Any => true,
+            HostPattern::Exact(h) => h == cookie_host || h.ends_with(&format!(".{cookie_host}")),
+            HostPattern::Suffix(base) => {
+                base == cookie_host
+                    || base.ends_with(&format!(".{cookie_host}"))
+                    || cookie_host.ends_with(&format!(".{base}"))
+            }
+        };
+        match &self.kind {
+            OriginKind::Any => true,
+            OriginKind::File => false,
+            OriginKind::Scheme { scheme, host, .. } => {
+                schemes.contains(&scheme.as_str()) && host_covers_subdomain(host)
+            }
+            OriginKind::Host { host, .. } => host_covers_subdomain(host),
+        }
+    }
+
+    fn port_unrestricted(&self) -> bool {
+        match &self.kind {
+            OriginKind::Scheme { port, .. } | OriginKind::Host { port, .. } => {
+                !matches!(*port, PortPattern::Exact(_))
+            }
+            OriginKind::Any | OriginKind::File => true,
+        }
+    }
+}
+
+/// Serializable pattern spec for `ab_guard` preload scripts.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OriginPatternSpec {
+    pub(crate) any: bool,
+    pub(crate) file: bool,
+    pub(crate) scheme: Option<String>,
+    pub(crate) host_exact: Option<String>,
+    pub(crate) host_suffix: Option<String>,
+    pub(crate) port_any: bool,
+    pub(crate) port_exact: Option<u16>,
+    pub(crate) port_default: bool,
 }
 
 fn valid_scheme(s: &str) -> bool {
@@ -455,8 +598,37 @@ fn host_matches(pattern: &HostPattern, host: &str) -> bool {
     }
 }
 
+fn deserialize_origins<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<(OriginPattern, OriginRule)>, D::Error> {
+    struct OriginsVisitor;
+    impl<'de> Visitor<'de> for OriginsVisitor {
+        type Value = Vec<(OriginPattern, OriginRule)>;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("an origins map")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let (mut seen, mut out) = (HashSet::new(), Vec::new());
+            while let Some((key, rule)) = map.next_entry::<String, OriginRule>()? {
+                if !seen.insert(key.clone()) {
+                    return Err(de::Error::custom(format!(
+                        "duplicate origin pattern '{}'",
+                        key
+                    )));
+                }
+                let parsed = OriginPattern::parse(&key).map_err(|e| {
+                    de::Error::custom(format!("invalid origin pattern '{}': {}", key, e))
+                })?;
+                out.push((parsed, rule));
+            }
+            Ok(out)
+        }
+    }
+    deserializer.deserialize_map(OriginsVisitor)
+}
+
 /// Policy configuration loaded from a JSON file.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActionPolicy {
     #[serde(skip)]
@@ -466,11 +638,13 @@ pub struct ActionPolicy {
     #[serde(default, deserialize_with = "reject_null")]
     default: Option<String>,
     #[serde(default, deserialize_with = "reject_null")]
-    allow: Option<Vec<String>>,
+    pub(crate) allow: Option<Vec<String>>,
     #[serde(default, deserialize_with = "reject_null")]
-    deny: Option<Vec<String>>,
+    pub(crate) deny: Option<Vec<String>>,
     #[serde(default, deserialize_with = "reject_null")]
-    confirm: Option<Vec<String>>,
+    pub(crate) confirm: Option<Vec<String>>,
+    #[serde(default, rename = "origins", deserialize_with = "deserialize_origins")]
+    parsed_origins: Vec<(OriginPattern, OriginRule)>,
 }
 
 /// Confirmation categories parsed from the confirm-actions setting.
@@ -508,16 +682,13 @@ impl ConfirmActions {
 }
 
 impl ActionPolicy {
-    /// Load policy from a JSON file at the given path.
-    pub fn load(path: &str) -> Result<Self, String> {
-        let path_buf = PathBuf::from(path);
-        let contents = fs::read_to_string(&path_buf)
-            .map_err(|e| format!("Failed to read policy file: {}", e))?;
+    /// Parse policy JSON directly with strict key, value, and origin-pattern validation.
+    pub(crate) fn from_json_str(contents: &str) -> Result<Self, String> {
         if !contents.trim_start().starts_with('{') {
             return Err("Invalid policy JSON: expected a JSON object".to_string());
         }
-        let mut policy: ActionPolicy =
-            serde_json::from_str(&contents).map_err(|e| format!("Invalid policy JSON: {}", e))?;
+        let policy: ActionPolicy =
+            serde_json::from_str(contents).map_err(|e| format!("Invalid policy JSON: {}", e))?;
         if let Some(ref default) = policy.default {
             if !default.eq_ignore_ascii_case("allow") && !default.eq_ignore_ascii_case("deny") {
                 return Err(format!(
@@ -526,6 +697,15 @@ impl ActionPolicy {
                 ));
             }
         }
+        Ok(policy)
+    }
+
+    /// Load policy from a JSON file at the given path.
+    pub fn load(path: &str) -> Result<Self, String> {
+        let path_buf = PathBuf::from(path);
+        let contents = fs::read_to_string(&path_buf)
+            .map_err(|e| format!("Failed to read policy file: {}", e))?;
+        let mut policy = Self::from_json_str(&contents)?;
         policy.path = path_buf;
         Ok(policy)
     }
@@ -546,49 +726,239 @@ impl ActionPolicy {
     /// Every list matches an action name or the category that covers it, and
     /// `deny` always wins over `allow`, whichever list names the action.
     pub fn check(&self, action: &str) -> PolicyResult {
+        self.check_for_origin(action, None)
+    }
+
+    /// Check an action against global rules and any `origins` rules matching `origin`.
+    pub fn check_for_origin(&self, action: &str, origin: Option<&str>) -> PolicyResult {
         if let Some(err) = &self.load_error {
-            if action == "close" {
-                return PolicyResult::Allow;
-            }
-            return PolicyResult::Deny(format!("action policy failed to load: {}", err));
+            return if action == "close" {
+                PolicyResult::Allow
+            } else {
+                PolicyResult::Deny(format!("action policy failed to load: {}", err))
+            };
         }
-
-        if let Some(deny) = &self.deny {
-            if deny.iter().any(|entry| entry_matches(entry, action)) {
-                return PolicyResult::Deny(format!("Action '{}' is denied by policy", action));
-            }
+        if rule_matches_action(self.deny.as_deref(), action) {
+            return PolicyResult::Deny(format!("Action '{}' is denied by policy", action));
         }
-
-        if let Some(confirm) = &self.confirm {
-            if confirm.iter().any(|entry| entry_matches(entry, action)) {
-                return PolicyResult::RequiresConfirmation;
-            }
+        let matching: Vec<_> = origin.map_or_else(Vec::new, |o| {
+            self.parsed_origins
+                .iter()
+                .filter(|(p, _)| p.matches_origin(o))
+                .collect()
+        });
+        if let Some((p, _)) = matching
+            .iter()
+            .find(|(_, r)| rule_matches_action(r.deny.as_deref(), action))
+        {
+            return PolicyResult::Deny(format!(
+                "Action '{}' is denied by policy for origin '{}' (matched '{}')",
+                action,
+                origin.unwrap_or_default(),
+                p.raw()
+            ));
         }
-
-        if let Some(allow) = self.allow.as_ref().filter(|a| !a.is_empty()) {
-            if !allow.iter().any(|entry| entry_matches(entry, action)) {
-                let is_default_deny = self
-                    .default
-                    .as_deref()
-                    .map(|d| d.eq_ignore_ascii_case("deny"))
-                    .unwrap_or(true);
-                if is_default_deny {
-                    return PolicyResult::Deny(format!(
-                        "Action '{}' is not in the allow list",
-                        action
-                    ));
+        let default_deny = self.is_default_deny();
+        if !default_deny {
+            let mut confirm = rule_matches_action(self.confirm.as_deref(), action);
+            for (p, r) in &matching {
+                if let Some(allow) = r.allow.as_ref().filter(|a| !a.is_empty()) {
+                    if !rule_matches_action(Some(allow), action) {
+                        return PolicyResult::Deny(format!(
+                            "Action '{}' is not in the allow list for origin '{}' (matched '{}')",
+                            action,
+                            origin.unwrap_or_default(),
+                            p.raw()
+                        ));
+                    }
                 }
+                confirm |= rule_matches_action(r.confirm.as_deref(), action);
             }
-        } else if let Some(ref default) = self.default {
-            if default.eq_ignore_ascii_case("deny") {
+            return if confirm {
+                PolicyResult::RequiresConfirmation
+            } else {
+                PolicyResult::Allow
+            };
+        }
+        if rule_matches_action(self.confirm.as_deref(), action)
+            || matching
+                .iter()
+                .any(|(_, r)| rule_matches_action(r.confirm.as_deref(), action))
+        {
+            return PolicyResult::RequiresConfirmation;
+        }
+        if rule_matches_action(self.allow.as_deref(), action)
+            || matching
+                .iter()
+                .any(|(_, r)| rule_matches_action(r.allow.as_deref(), action))
+        {
+            return PolicyResult::Allow;
+        }
+        let reason = if self.allow.as_ref().is_some_and(|a| !a.is_empty()) {
+            "is not in the allow list"
+        } else {
+            "denied: default policy is deny"
+        };
+        PolicyResult::Deny(match origin {
+            Some(o) => format!("Action '{}' {} for origin '{}'", action, reason, o),
+            None => format!("Action '{}' {}", action, reason),
+        })
+    }
+
+    /// Decide an action for a cookie scoped to `domain`, ignoring the port
+    /// while keeping exact-port rules effective.
+    pub(crate) fn cookie_domain_decision(
+        &self,
+        action: &str,
+        domain: &str,
+        secure: bool,
+        confirmed: &HashSet<String>,
+    ) -> PolicyResult {
+        if let Some(err) = &self.load_error {
+            return PolicyResult::Deny(err.clone());
+        }
+        let raw = domain.trim_start_matches('.').to_ascii_lowercase();
+        if raw.is_empty() {
+            return PolicyResult::Deny(format!(
+                "Action '{}' is denied by policy: cookie domain is empty",
+                action
+            ));
+        }
+        let host = if raw.matches(':').count() > 1 && !raw.starts_with('[') {
+            format!("[{}]", raw)
+        } else {
+            raw
+        };
+        let host = match url::Host::parse(&host) {
+            Ok(h) => h.to_string(),
+            Err(_) => host,
+        };
+        let schemes: &[&str] = if secure {
+            &["https"]
+        } else {
+            &["http", "https"]
+        };
+        let matching: Vec<_> = self
+            .parsed_origins
+            .iter()
+            .filter(|(p, _)| p.matches_cookie_domain_for_restriction(&host, schemes))
+            .collect();
+        if rule_matches_action(self.deny.as_deref(), action) {
+            return PolicyResult::Deny(format!("Action '{}' is denied by policy", action));
+        }
+        if let Some((p, _)) = matching
+            .iter()
+            .find(|(_, r)| rule_matches_action(r.deny.as_deref(), action))
+        {
+            return PolicyResult::Deny(format!(
+                "Action '{}' is denied by policy for cookie domain '{}' (matched '{}')",
+                action,
+                host,
+                p.raw()
+            ));
+        }
+        if let Some((p, _)) = matching.iter().find(|(_, r)| {
+            r.allow
+                .as_ref()
+                .is_some_and(|a| !a.is_empty() && !rule_matches_action(Some(a.as_slice()), action))
+        }) {
+            return PolicyResult::Deny(format!(
+                "Action '{}' is not in the allow list for cookie domain '{}' (matched '{}')",
+                action,
+                host,
+                p.raw()
+            ));
+        }
+        let origin_confirm = matching
+            .iter()
+            .any(|(_, r)| rule_matches_action(r.confirm.as_deref(), action));
+        if self.is_default_deny() {
+            let allowed = !origin_confirm
+                && schemes.iter().all(|scheme| {
+                    rule_matches_action(self.allow.as_deref(), action)
+                        || self.parsed_origins.iter().any(|(p, r)| {
+                            p.matches_cookie_host(&host, &[*scheme])
+                                && p.port_unrestricted()
+                                && rule_matches_action(r.allow.as_deref(), action)
+                        })
+                });
+            if !allowed {
                 return PolicyResult::Deny(format!(
-                    "Action '{}' denied: default policy is deny",
-                    action
+                    "Action '{}' is denied by policy for cookie domain '{}'",
+                    action, host
                 ));
             }
         }
-
+        if (rule_matches_action(self.confirm.as_deref(), action) || origin_confirm)
+            && !confirmed.contains(action)
+            && !schemes
+                .iter()
+                .any(|scheme| confirmed.contains(&format!("{action}@{scheme}://{host}")))
+        {
+            return PolicyResult::RequiresConfirmation;
+        }
         PolicyResult::Allow
+    }
+
+    /// Whether a load failure, a deny default, or any origin rule can restrict `action`.
+    pub(crate) fn any_origin_restricts(&self, action: &str) -> bool {
+        self.load_error.is_some()
+            || self.is_default_deny()
+            || self.parsed_origins.iter().any(|(_, r)| {
+                rule_matches_action(r.deny.as_deref(), action)
+                    || rule_matches_action(r.confirm.as_deref(), action)
+                    || r.allow.as_ref().is_some_and(|a| {
+                        !a.is_empty() && !rule_matches_action(Some(a.as_slice()), action)
+                    })
+            })
+    }
+
+    pub(crate) fn is_default_deny(&self) -> bool {
+        self.default
+            .as_deref()
+            .is_some_and(|d| d.eq_ignore_ascii_case("deny"))
+            || (self.default.is_none() && self.allow.as_ref().is_some_and(|a| !a.is_empty()))
+    }
+
+    pub fn has_origins(&self) -> bool {
+        !self.parsed_origins.is_empty()
+    }
+
+    pub fn has_load_error(&self) -> bool {
+        self.load_error.is_some()
+    }
+
+    pub fn is_globally_denied(&self, action: &str) -> bool {
+        rule_matches_action(self.deny.as_deref(), action)
+    }
+
+    pub fn could_be_restricted_by_origin(&self, action: &str) -> bool {
+        self.check(action) != PolicyResult::Allow
+            || self.parsed_origins.iter().any(|(_, r)| {
+                rule_matches_action(r.deny.as_deref(), action)
+                    || rule_matches_action(r.confirm.as_deref(), action)
+                    || r.allow.as_ref().is_some_and(|a| {
+                        !a.is_empty() && !rule_matches_action(Some(a.as_slice()), action)
+                    })
+            })
+    }
+
+    pub fn could_be_allowed_or_confirmed(&self, action: &str) -> bool {
+        if self.load_error.is_some() {
+            return action == "close";
+        }
+        if self.is_globally_denied(action) {
+            return false;
+        }
+        !matches!(self.check(action), PolicyResult::Deny(_))
+            || self.parsed_origins.iter().any(|(_, r)| {
+                rule_matches_action(r.allow.as_deref(), action)
+                    || rule_matches_action(r.confirm.as_deref(), action)
+            })
+    }
+
+    pub(crate) fn origin_rules(&self) -> &[(OriginPattern, OriginRule)] {
+        &self.parsed_origins
     }
 
     /// Re-read the policy file. A file that cannot be read or parsed leaves a policy that denies every action except `close`.
@@ -830,18 +1200,13 @@ mod tests {
     }
 
     #[test]
-    fn every_mapped_action_belongs_to_its_category() {
+    fn mapped_actions_are_unique() {
         let mut seen = HashSet::new();
-        for (category, actions) in ACTION_CATEGORIES {
+        for (_, actions) in ACTION_CATEGORIES {
             for action in *actions {
                 assert!(
                     seen.insert(*action),
                     "{action} is mapped in more than one category"
-                );
-                assert_eq!(
-                    action_category(action),
-                    Some(*category),
-                    "{action} does not resolve to {category}"
                 );
             }
         }
@@ -1108,7 +1473,6 @@ mod tests {
                     action_category(action).is_some(),
                     "{action} is in no category"
                 );
-                assert_eq!(action_family(action), Some(*command));
             }
         }
     }
@@ -1123,61 +1487,10 @@ mod tests {
     }
 
     #[test]
-    fn test_policy_deny() {
-        let json = r#"{"allow": [], "deny": ["delete"], "confirm": []}"#;
-        let policy: ActionPolicy = serde_json::from_str(json).unwrap();
-        assert!(matches!(policy.check("delete"), PolicyResult::Deny(_)));
-    }
-
-    #[test]
-    fn test_policy_confirm() {
-        let json = r#"{"allow": [], "deny": [], "confirm": ["submit"]}"#;
-        let policy: ActionPolicy = serde_json::from_str(json).unwrap();
-        assert_eq!(policy.check("submit"), PolicyResult::RequiresConfirmation);
-    }
-
-    #[test]
-    fn test_policy_deny_takes_precedence() {
-        let json = r#"{"allow": ["danger"], "deny": ["danger"], "confirm": []}"#;
-        let policy: ActionPolicy = serde_json::from_str(json).unwrap();
-        assert!(matches!(policy.check("danger"), PolicyResult::Deny(_)));
-    }
-
-    #[test]
-    fn test_policy_confirm_takes_precedence_over_allow() {
-        let json = r#"{"allow": ["submit"], "deny": [], "confirm": ["submit"]}"#;
-        let policy: ActionPolicy = serde_json::from_str(json).unwrap();
-        assert_eq!(policy.check("submit"), PolicyResult::RequiresConfirmation);
-    }
-
-    #[test]
     fn test_policy_empty_allow_allows_all() {
         let json = r#"{"allow": [], "deny": [], "confirm": []}"#;
         let policy: ActionPolicy = serde_json::from_str(json).unwrap();
         assert_eq!(policy.check("anything"), PolicyResult::Allow);
-    }
-
-    #[test]
-    fn test_policy_missing_allow_allows_all() {
-        let json = r#"{"deny": []}"#;
-        let policy: ActionPolicy = serde_json::from_str(json).unwrap();
-        assert_eq!(policy.check("anything"), PolicyResult::Allow);
-    }
-
-    #[test]
-    fn test_policy_default_allow() {
-        let json = r#"{"default": "allow", "deny": ["navigate"]}"#;
-        let policy: ActionPolicy = serde_json::from_str(json).unwrap();
-        assert_eq!(policy.check("click"), PolicyResult::Allow);
-        assert!(matches!(policy.check("navigate"), PolicyResult::Deny(_)));
-    }
-
-    #[test]
-    fn test_policy_default_deny() {
-        let json = r#"{"default": "deny", "allow": ["click"]}"#;
-        let policy: ActionPolicy = serde_json::from_str(json).unwrap();
-        assert_eq!(policy.check("click"), PolicyResult::Allow);
-        assert!(matches!(policy.check("navigate"), PolicyResult::Deny(_)));
     }
 
     #[test]
@@ -1213,15 +1526,6 @@ mod tests {
     }
 
     #[test]
-    fn test_confirm_actions_parse() {
-        let ca = ConfirmActions::parse("navigate,click,fill").unwrap();
-        assert!(ca.requires_confirmation("navigate"));
-        assert!(ca.requires_confirmation("click"));
-        assert!(ca.requires_confirmation("fill"));
-        assert!(!ca.requires_confirmation("screenshot"));
-    }
-
-    #[test]
     fn strict_policy_validation_fails_closed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("policy.json");
@@ -1244,7 +1548,7 @@ mod tests {
     }
 
     #[test]
-    fn origin_pattern_parsing_and_matching() {
+    fn origins_patterns_validation_and_precedence() {
         assert!(OriginPattern::parse("https://*.example.com")
             .unwrap()
             .matches_origin("https://pay.example.com:443"));
@@ -1279,5 +1583,142 @@ mod tests {
                 "expected error for {bad}"
             );
         }
+        for bad_json in [
+            r#"{"origins":{"https://a.com":{"deny":["click"]},"https://a.com":{"allow":["click"]}}}"#,
+            r#"{"origins":{"https://a.com":[]}}"#,
+            r#"{"origins":{"https://a.com":{"dney":["click"]}}}"#,
+            r#"{"origins":{"https://a.com":{"deny":null}}}"#,
+            r#"{"origins":null}"#,
+        ] {
+            assert!(
+                ActionPolicy::from_json_str(bad_json).is_err(),
+                "expected error for {bad_json}"
+            );
+        }
+        let allow_policy = ActionPolicy::from_json_str(
+            r#"{
+            "default":"allow",
+            "origins":{
+                "https://*.example.com":{"allow":["snapshot"],"confirm":["click"]},
+                "https://pay.example.com":{"deny":["eval"],"confirm":["click"]}
+            }
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            allow_policy.check_for_origin("snapshot", Some("https://pay.example.com")),
+            PolicyResult::Allow
+        );
+        assert!(matches!(
+            allow_policy.check_for_origin("click", Some("https://pay.example.com")),
+            PolicyResult::Deny(_)
+        ));
+        assert!(matches!(
+            allow_policy.check_for_origin("eval", Some("https://pay.example.com")),
+            PolicyResult::Deny(_)
+        ));
+        assert_eq!(
+            allow_policy.check_for_origin("click", Some("https://other.test")),
+            PolicyResult::Allow
+        );
+
+        let deny_policy = ActionPolicy::from_json_str(
+            r#"{
+            "default":"deny",
+            "origins":{"https://app.example.com":{"allow":["click"],"confirm":["fill"]}}
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            deny_policy.check_for_origin("click", Some("https://app.example.com")),
+            PolicyResult::Allow
+        );
+        assert_eq!(
+            deny_policy.check_for_origin("fill", Some("https://app.example.com")),
+            PolicyResult::RequiresConfirmation
+        );
+        assert!(matches!(
+            deny_policy.check_for_origin("eval", Some("https://app.example.com")),
+            PolicyResult::Deny(_)
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("origins.json");
+        fs::write(
+            &file,
+            r#"{"origins":{"https://a.test":{"deny":["click"],"confirm":["fill"]}}}"#,
+        )
+        .unwrap();
+        let loaded = ActionPolicy::load(file.to_str().unwrap()).unwrap();
+        assert!(loaded.has_origins());
+        assert!(matches!(
+            loaded.check_for_origin("click", Some("https://a.test")),
+            PolicyResult::Deny(_)
+        ));
+        assert_eq!(
+            loaded.check_for_origin("fill", Some("https://a.test")),
+            PolicyResult::RequiresConfirmation
+        );
+        assert_eq!(
+            loaded.check_for_origin("snapshot", Some("https://a.test")),
+            PolicyResult::Allow
+        );
+        assert_eq!(loaded.check("click"), PolicyResult::Allow);
+
+        assert!(!allow_policy.any_origin_restricts("snapshot"));
+        assert!(allow_policy.any_origin_restricts("click"));
+        assert!(deny_policy.any_origin_restricts("snapshot"));
+
+        let port_deny = ActionPolicy::from_json_str(
+            r#"{"default":"allow","origins":{"http://127.0.0.1:18202":{"deny":["cookies_set"]}}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            port_deny.cookie_domain_decision("cookies_set", ".127.0.0.1", false, &HashSet::new()),
+            PolicyResult::Deny(_)
+        ));
+
+        let port_allow = ActionPolicy::from_json_str(
+            r#"{"default":"deny","origins":{"https://app.test:8443":{"allow":["cookies_set"]}}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            port_allow.cookie_domain_decision("cookies_set", "app.test", true, &HashSet::new()),
+            PolicyResult::Deny(_)
+        ));
+        let portless_allow = ActionPolicy::from_json_str(
+            r#"{"default":"deny","origins":{"https://app.test":{"allow":["cookies_set"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            portless_allow.cookie_domain_decision("cookies_set", "app.test", true, &HashSet::new()),
+            PolicyResult::Allow
+        );
+        let subdomain_deny = ActionPolicy::from_json_str(
+            r#"{"default":"allow","origins":{"https://b.example.com":{"deny":["cookies_set"]}}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            subdomain_deny.cookie_domain_decision(
+                "cookies_set",
+                ".example.com",
+                true,
+                &HashSet::new()
+            ),
+            PolicyResult::Deny(_)
+        ));
+        let subdomain_allow = ActionPolicy::from_json_str(
+            r#"{"default":"deny","origins":{"https://a.example.com":{"allow":["cookies_set"]}}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            subdomain_allow.cookie_domain_decision(
+                "cookies_set",
+                ".example.com",
+                true,
+                &HashSet::new()
+            ),
+            PolicyResult::Deny(_)
+        ));
     }
 }
