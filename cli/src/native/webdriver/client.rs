@@ -300,6 +300,24 @@ impl WebDriverClient {
         Ok(())
     }
 
+    /// Reports whether the top-level document currently has any child browsing context using driver-native frame switching.
+    pub async fn has_child_frame(&self) -> Result<bool, String> {
+        match self
+            .call(Method::POST, "/frame", Some(&json!({"id": 0})))
+            .await
+        {
+            Ok(_) => {
+                self.frames_dirty
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                self.call(Method::POST, "/frame", Some(&json!({"id": Value::Null})))
+                    .await?;
+                Ok(true)
+            }
+            Err(e) if e.to_ascii_lowercase().contains("no such frame") => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     pub async fn switch_to_parent_frame(&self) -> Result<(), String> {
         self.frames_dirty
             .store(true, std::sync::atomic::Ordering::Relaxed);

@@ -32,8 +32,11 @@ use crate::native::state as saved_state;
 const TAB_GONE: &str =
     "tab_gone: the pinned tab was closed; run tab_new or tab_switch to select another tab";
 
-/// Runs one action against the WebDriver session in `state`.
-pub async fn execute(action: &str, cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+/// Repairs the pinned window and caller frame chain before a policy check or action.
+pub(crate) async fn prepare_session_for_policy(
+    action: &str,
+    state: &mut DaemonState,
+) -> Result<(), String> {
     let skips_pin = matches!(
         action,
         "tab_list" | "tab_new" | "tab_switch" | "window_new" | "close"
@@ -50,6 +53,12 @@ pub async fn execute(action: &str, cmd: &Value, state: &mut DaemonState) -> Resu
             wb.ensure_active_frames().await?;
         }
     }
+    Ok(())
+}
+
+/// Runs one action against the WebDriver session in `state`.
+pub async fn execute(action: &str, cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    prepare_session_for_policy(action, state).await?;
     if let Some(command) = command_spec::shared(action) {
         return page_commands::run(command, cmd, state).await;
     }
@@ -248,11 +257,17 @@ async fn snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, String>
     let previous_refs = state.ref_map.ref_ids();
     let mut staged = state.ref_map.for_snapshot();
     let (output, url, session_id) = {
+        let policy_gate = state
+            .policy
+            .as_ref()
+            .map(|policy| (policy, &state.confirmed_policy_actions));
         let wb = state
             .webdriver
             .as_mut()
             .ok_or_else(|| "Browser not launched".to_string())?;
-        let (output, url) = wb.snapshot(&options, &mut staged).await?;
+        let (output, url) = wb
+            .snapshot_with_policy(&options, &mut staged, policy_gate)
+            .await?;
         let session_id = snapshot_tab_key(wb).await?;
         (output, url, session_id)
     };
@@ -1710,6 +1725,7 @@ async fn read_verified_origin_storage(
 
 async fn cookies_get(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let urls = cookie_url_filter(cmd)?;
+    let explicit_urls = urls.as_ref().is_some_and(|list| !list.is_empty());
     let wb = state
         .webdriver
         .as_mut()
@@ -1720,7 +1736,7 @@ async fn cookies_get(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         let live: Vec<Cookie> = list.iter().map(cookie_from_w3c).collect();
         wb.reconcile_cookies(current_url.as_ref(), &live, cookie_struct_matches_url);
     }
-    let filtered = match (urls, cookies.as_array()) {
+    let mut filtered = match (urls, cookies.as_array()) {
         (Some(urls), Some(list)) => Value::Array(
             list.iter()
                 .filter(|cookie| urls.iter().any(|url| cookie_matches_url(cookie, url)))
@@ -1729,6 +1745,29 @@ async fn cookies_get(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         ),
         _ => cookies,
     };
+    if !explicit_urls {
+        if let Some(policy) = state.policy.as_ref().filter(|policy| policy.has_origins()) {
+            if let Some(list) = filtered.as_array() {
+                filtered = Value::Array(
+                    list.iter()
+                        .filter(|cookie| {
+                            let cookie = cookie_from_w3c(cookie);
+                            matches!(
+                                policy.cookie_domain_decision(
+                                    "cookies_get",
+                                    &cookie.domain,
+                                    cookie.secure,
+                                    &state.confirmed_policy_actions,
+                                ),
+                                crate::native::policy::PolicyResult::Allow
+                            )
+                        })
+                        .cloned()
+                        .collect(),
+                );
+            }
+        }
+    }
     Ok(json!({ "cookies": filtered }))
 }
 
@@ -2093,11 +2132,17 @@ async fn diff_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
     let options = scope.options();
     let mut staged = state.ref_map.for_snapshot();
     let output = {
+        let policy_gate = state
+            .policy
+            .as_ref()
+            .map(|policy| (policy, &state.confirmed_policy_actions));
         let wb = state
             .webdriver
             .as_mut()
             .ok_or_else(|| "Browser not launched".to_string())?;
-        wb.snapshot(&options, &mut staged).await?.0
+        wb.snapshot_with_policy(&options, &mut staged, policy_gate)
+            .await?
+            .0
     };
     chrome::diff_snapshot_response(cmd, state, session_id, scope, output, staged)
 }
@@ -2167,11 +2212,18 @@ async fn take_staged_snapshot(
 ) -> Result<String, String> {
     let mut staged = state.ref_map.for_snapshot();
     let tree = {
+        let policy_gate = state
+            .policy
+            .as_ref()
+            .map(|policy| (policy, &state.confirmed_policy_actions));
         let wb = state
             .webdriver
             .as_mut()
             .ok_or_else(|| "Browser not launched".to_string())?;
-        wb.snapshot(options, &mut staged).await?.0.tree
+        wb.snapshot_with_policy(options, &mut staged, policy_gate)
+            .await?
+            .0
+            .tree
     };
     state.ref_map = staged;
     Ok(tree)
@@ -2441,7 +2493,8 @@ async fn state_save(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
     };
 
     let write_result = (|| -> Result<String, String> {
-        let storage_state = saved_state::StorageState { cookies, origins };
+        let mut storage_state = saved_state::StorageState { cookies, origins };
+        crate::native::origin_policy::filter_storage_state_for_save(state, &mut storage_state);
         let json = serde_json::to_string_pretty(&storage_state)
             .map_err(|error| format!("Failed to serialize state: {error}"))?;
 
@@ -2658,9 +2711,10 @@ async fn apply_saved_state(
 
 async fn state_load(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let path = arg(cmd, "path")?;
-    let state_json = saved_state::read_state_json(path)?;
-    let storage_state: saved_state::StorageState = serde_json::from_str(&state_json)
-        .map_err(|error| format!("Invalid state file: {error}"))?;
+    let storage_state = saved_state::read_storage_state(path)?;
+    if let Some(parked) = chrome::enforce_storage_state_for_load(cmd, state, &storage_state)? {
+        return Ok(parked);
+    }
     if let Some(wb) = state.webdriver.as_mut() {
         capture_current_document_bounded(wb).await;
     }

@@ -1,6 +1,6 @@
 //! Accessibility snapshots for WebDriver sessions, built by walking each frame's DOM in the page.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Value};
 
@@ -8,6 +8,7 @@ use super::backend::{ElementHandle, WebDriverSession, MAX_RETAINED_ELEMENTS};
 use super::client::ELEMENT_KEY;
 use crate::native::dom_walk::{self, WalkedNode, DOM_ACCESS_JS};
 use crate::native::element::RefMap;
+use crate::native::policy::ActionPolicy;
 use crate::native::snapshot::{
     snapshot_from_ax_nodes_scoped, SnapshotOptions, SnapshotOutput, SnapshotRefContext,
     CONTENT_ROLES, HINT_FUNCTION, INTERACTIVE_ROLES, MAX_IFRAME_SNAPSHOT_DEPTH, TABLE_CELL_ROLES,
@@ -20,6 +21,16 @@ impl WebDriverSession {
         &mut self,
         options: &SnapshotOptions,
         ref_map: &mut RefMap,
+    ) -> Result<(SnapshotOutput, String), String> {
+        self.snapshot_with_policy(options, ref_map, None).await
+    }
+
+    /// Renders a snapshot while skipping child frames the origin policy denies.
+    pub async fn snapshot_with_policy(
+        &mut self,
+        options: &SnapshotOptions,
+        ref_map: &mut RefMap,
+        policy_gate: Option<(&ActionPolicy, &HashSet<String>)>,
     ) -> Result<(SnapshotOutput, String), String> {
         self.restore_active_frames().await?;
         let start_frames = self.active_frames.clone();
@@ -34,7 +45,15 @@ impl WebDriverSession {
             .await?;
         let mut frames = 0;
         let result = self
-            .walk_child_frames(&mut walked, 0, 0, &mut frames, options, modal_scope)
+            .walk_child_frames(
+                &mut walked,
+                0,
+                0,
+                &mut frames,
+                options,
+                modal_scope,
+                policy_gate,
+            )
             .await;
         if frames > 0 {
             let _ = self.restore_active_frames().await;
@@ -206,6 +225,7 @@ impl WebDriverSession {
     /// Walks every iframe found from `start` on, at most `MAX_IFRAME_SNAPSHOT_DEPTH` levels down,
     /// and appends each frame's nodes under its Iframe node. The session ends in a child frame
     /// when `frames` was incremented, so the caller switches back to its own frame chain.
+    #[allow(clippy::too_many_arguments)]
     async fn walk_child_frames(
         &self,
         walked: &mut Vec<WalkedNode<ElementHandle>>,
@@ -214,6 +234,7 @@ impl WebDriverSession {
         frames: &mut usize,
         options: &SnapshotOptions,
         modal_scope: bool,
+        policy_gate: Option<(&ActionPolicy, &HashSet<String>)>,
     ) -> Result<(), String> {
         if depth >= MAX_IFRAME_SNAPSHOT_DEPTH {
             return Ok(());
@@ -230,6 +251,16 @@ impl WebDriverSession {
             *frames += 1;
             if self.client.switch_to_frame(Some(&frame.id)).await.is_err() {
                 continue;
+            }
+            if let Some((policy, confirmed)) = policy_gate {
+                if !crate::native::origin_policy::classic_current_frame_allowed(
+                    self, policy, confirmed, "snapshot",
+                )
+                .await
+                {
+                    self.client.switch_to_parent_frame().await?;
+                    continue;
+                }
             }
             let mut path = frame.frames.clone();
             path.push(frame.id.clone());
@@ -251,6 +282,7 @@ impl WebDriverSession {
                         frames,
                         options,
                         modal_scope,
+                        policy_gate,
                     ))
                     .await?;
                 }
