@@ -220,6 +220,30 @@ impl RefMap {
         *self = staged;
     }
 
+    /// Commit a frame-scoped snapshot without evicting refs issued outside
+    /// the frame. A scoped snapshot only contains the frame's elements, so
+    /// replacing the whole map would make main-document refs (and refs from
+    /// other frames) unresolvable after `frame main` returns. Staged entries
+    /// win on conflict (same durable refs are reused for the same nodes).
+    /// If the main document's loader changed, the old refs are dead and the
+    /// staged map replaces them, exactly like `commit_snapshot`.
+    pub fn merge_snapshot(&mut self, mut staged: Self, page_session: &str) {
+        let loader_changed = self.has_active_refs(page_session)
+            && self
+                .recorded_loader(page_session, None)
+                .is_some_and(|old| Some(old) != staged.recorded_loader(page_session, None));
+        if loader_changed {
+            self.archive_document_into(page_session, &mut staged.history.bfcache);
+        } else {
+            let mut merged = std::mem::take(&mut self.map);
+            merged.extend(staged.map);
+            staged.map = merged;
+        }
+        staged.next_ref = staged.next_ref.max(self.next_ref);
+        staged.history.active_page = Some(page_session.to_string());
+        *self = staged;
+    }
+
     /// Observe the loader behind a page and frame, discarding refs when it changes.
     pub fn observe_document(
         &mut self,
