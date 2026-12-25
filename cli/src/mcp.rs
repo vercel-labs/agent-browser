@@ -1125,7 +1125,7 @@ fn tools() -> Vec<Value> {
         tool(
             TOOL_CLOSE,
             "Close browser",
-            "Close the current browser session.",
+            "Close the current browser session. With KERNEL_BROWSER_NAME set for the Kernel provider, close disconnects and leaves the named browser available for reuse until it expires.",
             json!({
                 "all": { "type": "boolean", "default": false, "description": "Close all active sessions." }
             }),
@@ -7434,6 +7434,13 @@ mod tests {
             "{} is out of date. Run `pnpm mcp-tools:sync`.",
             path.display()
         );
+    }
+
+    #[test]
+    fn kernel_close_description_explains_reuse() {
+        let close = find_tool(TOOL_CLOSE).unwrap();
+        let description = close["description"].as_str().unwrap();
+        assert!(description.contains("KERNEL_BROWSER_NAME"));
     }
 
     /// The open description names every engine and driver code the daemon can

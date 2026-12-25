@@ -493,7 +493,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Close the current browser session.",
+      "description": "Close the current browser session. With KERNEL_BROWSER_NAME set for the Kernel provider, close disconnects and leaves the named browser available for reuse until it expires.",
       "inputSchema": {
         "properties": {
           "all": {

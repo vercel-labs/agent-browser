@@ -32966,6 +32966,82 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
     }
 
     #[tokio::test]
+    async fn test_named_kernel_survives_idle_cleanup() {
+        use crate::native::test_wire::{spawn_scripted_http, HttpReply};
+
+        let guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "KERNEL_API_KEY",
+            "KERNEL_ENDPOINT",
+            "KERNEL_BROWSER_NAME",
+            "KERNEL_TIMEOUT_SECONDS",
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        guard.set("KERNEL_API_KEY", "test-key");
+        guard.set("KERNEL_BROWSER_NAME", "review");
+        guard.set("KERNEL_TIMEOUT_SECONDS", "259200");
+
+        let browser = json!({
+            "name": "review",
+            "session_id": "s1",
+            "cdp_ws_url": spawn_attachable_cdp_server().await,
+        });
+        let rejected = spawn_scripted_http([HttpReply::status("403 Forbidden", "")]).await;
+        let mut denied = browser.clone();
+        denied["cdp_ws_url"] = json!(format!("ws://127.0.0.1:{}", rejected.port));
+        let api = spawn_scripted_http([
+            HttpReply::status("404 Not Found", r#"{"code":"not_found"}"#),
+            HttpReply::json(browser.to_string()),
+            HttpReply::json(browser.to_string()),
+            HttpReply::json(denied.to_string()),
+        ])
+        .await;
+        guard.set(
+            "KERNEL_ENDPOINT",
+            &format!("http://127.0.0.1:{}/", api.port),
+        );
+
+        let launch = json!({"id":"1","action":"launch","settings":{"provider":"kernel"}});
+        let mut state = DaemonState::new();
+        let result = execute_command(&launch, &mut state).await;
+        assert_eq!(result["success"], true, "{result}");
+        assert!(!state.blocks_default_idle_shutdown());
+        close_all_browser_backends(&mut state).await.unwrap();
+        assert!(state.browser.is_none());
+
+        let mut resumed = DaemonState::new();
+        let result = execute_command(&launch, &mut resumed).await;
+        assert_eq!(result["success"], true, "{result}");
+        handle_close(&mut resumed).await.unwrap();
+
+        let mut failed = DaemonState::new();
+        let result = execute_command(&launch, &mut failed).await;
+        assert_eq!(result["success"], false, "{result}");
+        assert_eq!(rejected.requests().len(), 1);
+
+        let requests = api.requests();
+        let calls: Vec<_> = requests
+            .iter()
+            .map(|r| (r.method.as_str(), r.path.as_str()))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("GET", "/browsers/review"),
+                ("POST", "/browsers"),
+                ("GET", "/browsers/review"),
+                ("GET", "/browsers/review"),
+            ]
+        );
+        assert_eq!(requests[1].body["name"], "review");
+        assert_eq!(requests[1].body["timeout_seconds"], 259200);
+        assert!(requests
+            .iter()
+            .all(|r| r.header("authorization") == Some("Bearer test-key")));
+    }
+
+    #[tokio::test]
     async fn test_daemon_launch_provider_honors_command_tls_for_api_cdp_and_cleanup() {
         use std::io::{Read, Write};
         use std::net::TcpListener as StdTcpListener;
@@ -33076,11 +33152,13 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         let guard = EnvGuard::new(&[
             "KERNEL_ENDPOINT",
             "KERNEL_API_KEY",
+            "KERNEL_BROWSER_NAME",
             "AGENT_BROWSER_SOCKET_DIR",
             "XDG_RUNTIME_DIR",
             "AGENT_BROWSER_NAMESPACE",
         ]);
         guard.set("KERNEL_ENDPOINT", &format!("https://127.0.0.1:{api_port}"));
+        guard.remove("KERNEL_BROWSER_NAME");
         guard.set("KERNEL_API_KEY", "test-key");
         // The provider launch records how it attached: a scratch socket
         // directory keeps the record out of the user's sessions.
