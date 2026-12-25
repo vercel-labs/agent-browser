@@ -3695,8 +3695,11 @@ Relative paths resolve against the current directory and ~ expands to the home
 directory. A missing path fails with `file_not_found`, and a target that is not
 a file input fails with `not_file_input`. A directory is accepted for
 webkitdirectory inputs. When the browser runs on another machine (provider or
-remote --cdp host), it reads the path on its own host, so a path missing
-locally only warns.
+remote --cdp host) or reports a different OS than the daemon, such as a WSL
+CLI driving Windows Chrome through a loopback CDP port, files readable on the
+daemon host are transferred as bytes and attached in the page. A path missing
+on the daemon host is passed through for the browser to read on its own host,
+so it only warns.
 
 Global Options:
   --json               Output as JSON
