@@ -4964,15 +4964,20 @@ pub(crate) fn observation_skip_reason(state: &DaemonState) -> Option<&'static st
     let confirmed = state.confirmed_policy_actions.contains("snapshot");
     if let Some(policy) = state.policy.as_ref() {
         if policy.has_origins() {
-            return Some("policy");
-        }
-        match policy.check("snapshot") {
-            PolicyResult::Allow => {}
-            PolicyResult::Deny(_) => return Some("policy"),
-            PolicyResult::RequiresConfirmation if !confirmed => {
-                return Some("confirmation_required");
+            if super::origin_policy::global_denial(policy, "snapshot", &["snapshot".to_string()])
+                .is_some()
+            {
+                return Some("policy");
             }
-            PolicyResult::RequiresConfirmation => {}
+        } else {
+            match policy.check("snapshot") {
+                PolicyResult::Allow => {}
+                PolicyResult::Deny(_) => return Some("policy"),
+                PolicyResult::RequiresConfirmation if !confirmed => {
+                    return Some("confirmation_required");
+                }
+                PolicyResult::RequiresConfirmation => {}
+            }
         }
     }
     if state
@@ -5019,7 +5024,7 @@ impl DaemonState {
     fn observation_allows(&self, action: &str) -> bool {
         let confirmed = self.confirmed_policy_actions.contains(action);
         if let Some(policy) = self.policy.as_ref() {
-            if policy.has_origins() {
+            if policy.has_origins() && policy.could_be_restricted_by_origin(action) {
                 return false;
             }
             match policy.check(action) {
@@ -11354,6 +11359,7 @@ pub(crate) fn snapshot_options(cmd: &Value) -> SnapshotOptions {
             .and_then(|v| v.as_u64())
             .map(|d| d as usize),
         urls: cmd.get("urls").and_then(|v| v.as_bool()).unwrap_or(false),
+        allowed_frames: None,
     }
 }
 
@@ -13400,6 +13406,7 @@ impl SnapshotScope {
             compact: self.compact,
             depth: self.depth,
             urls: self.urls,
+            allowed_frames: None,
         }
     }
 }

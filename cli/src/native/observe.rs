@@ -243,11 +243,46 @@ async fn attach_with(
     // replace the tab's implicit `diff snapshot` baseline.
     let framed = state.active_frame_id.is_some();
     let snapshot = observation_command(state, framed);
+    let deadline = tokio::time::Instant::now() + timeout;
+    let decision = match tokio::time::timeout_at(
+        deadline,
+        super::origin_policy::check_at_dispatch(
+            state,
+            "snapshot",
+            &snapshot,
+            &["snapshot".to_string()],
+        ),
+    )
+    .await
+    {
+        Ok(decision) => decision,
+        Err(_) => {
+            data_slot(resp).insert(
+                "observation".to_string(),
+                json!({ "error": OBSERVATION_TIMED_OUT }),
+            );
+            return;
+        }
+    };
+    match decision {
+        super::origin_policy::OriginPolicyDecision::Allow => {}
+        super::origin_policy::OriginPolicyDecision::Deny(_) => {
+            data_slot(resp).insert("observation".to_string(), json!({ "skipped": "policy" }));
+            return;
+        }
+        super::origin_policy::OriginPolicyDecision::RequiresConfirmation { .. } => {
+            data_slot(resp).insert(
+                "observation".to_string(),
+                json!({ "skipped": "confirmation_required" }),
+            );
+            return;
+        }
+    }
     let checkpoint = state.checkpoint_observation();
     // The primary reply already carries its own warning and no staged failure
     // data, so anything the snapshot queues belongs to the observation.
     let queued = state.take_action_warning();
-    let result = match tokio::time::timeout(timeout, run(&snapshot, state)).await {
+    let result = match tokio::time::timeout_at(deadline, run(&snapshot, state)).await {
         Ok(result) => result,
         Err(_) => Err(OBSERVATION_TIMED_OUT.to_string()),
     };
@@ -2830,6 +2865,29 @@ mod tests {
         assert_eq!(network["requests"], 1, "{resp}");
         assert_eq!(network["pageErrors"], json!([]), "{resp}");
         assert!(!resp.to_string().contains("s3cr3t"), "{resp}");
+    }
+
+    #[tokio::test]
+    async fn an_origin_policy_hides_restricted_signals() {
+        tokio::time::pause();
+        let mut state = DaemonState::new();
+        state.policy = Some(policy(json!({
+            "origins": { "https://app.example": { "deny": ["requests", "errors"] } }
+        })));
+        let resp = attach_with_tap_state(
+            &mut state,
+            vec![
+                request_started("POST", "Fetch", "https://app.example/api/comment", "1"),
+                loading_finished("1"),
+                exception_thrown("Error: boom"),
+            ],
+        )
+        .await;
+        assert!(
+            resp["data"]["observation"].get("network").is_none(),
+            "{resp}"
+        );
+        assert!(resp["data"]["observation"]["error"].is_string(), "{resp}");
     }
 
     #[tokio::test]
