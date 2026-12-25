@@ -278,6 +278,8 @@ agent-browser set media dark                  # Emulate color scheme
 agent-browser set media light reduced-motion  # Light mode + reduced motion
 ```
 
+After `set device`, `set viewport` restores the user agent that was active before the device preset. It restores an explicit `set useragent` or launch `--user-agent` value, or the browser default when neither was set. An explicit `set useragent` after `set device` remains active when you later set the viewport.
+
 Firefox does not support mobile viewport mode or `set device`. Use `set viewport` plus the `--user-agent` launch flag (or `AGENT_BROWSER_USER_AGENT`) instead of `set device`. Over BiDi, `set media` supports color scheme and reduced motion, but not print media; Firefox supports color scheme and rejects `reduced-motion`.
 
 Viewport scales and geolocation coordinates must be finite numbers.
