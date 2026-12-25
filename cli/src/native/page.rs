@@ -11,11 +11,14 @@ use super::actions::{
 };
 use super::bidi::client::SANDBOX;
 use super::bidi::daemon::session;
+use super::bidi::frame_transform;
 use super::bidi::network;
 use super::bidi::target::resolve_target;
 use super::browser::{load_state_timeout_error, WaitUntil};
+use super::cdp::client::CdpClient;
 use super::cdp::types::{CallArgument, CallFunctionOnParams, EvaluateResult};
 use super::element::{self, RefMap};
+use super::screenshot::{self, Rect};
 use super::webdriver::actions as classic;
 use super::webdriver::backend::WebDriverSession;
 
@@ -238,6 +241,83 @@ impl<'a> Page<'a> {
             Self::Classic { wb, refs } => classic::call_on(wb, refs, target, function, args)
                 .await
                 .map(Some),
+        }
+    }
+
+    /// Measures `target`'s bounding box in top-level viewport CSS coordinates, lifting boxes
+    /// out of nested, scaled, or cross-origin iframes.
+    pub(crate) async fn bounding_box(&mut self, target: &str) -> Result<Value, String> {
+        match self {
+            Self::Cdp { state, session } => {
+                let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+                let (object_id, host) = element::resolve_element_object_id(
+                    &mgr.client,
+                    session,
+                    &state.ref_map,
+                    target,
+                    &state.iframe_sessions,
+                )
+                .await?;
+                let result = measure_cdp_bounding_box(
+                    &mgr.client,
+                    session,
+                    &host,
+                    &object_id,
+                    &state.iframe_sessions,
+                    target,
+                )
+                .await;
+                let _ = mgr
+                    .client
+                    .send_command(
+                        "Runtime.releaseObject",
+                        Some(json!({ "objectId": object_id })),
+                        Some(&host),
+                    )
+                    .await;
+                result
+            }
+            Self::Bidi(state) => {
+                let node = resolve_target(state, target).await?;
+                let ff = session(state)?;
+                let probe_js = element::element_bounding_box_probe_js();
+                let value = ff
+                    .bidi
+                    .call_function_in_sandbox_with_this(
+                        &node.context,
+                        SANDBOX,
+                        &probe_js,
+                        Some(node.node_ref()),
+                        Vec::new(),
+                    )
+                    .await?;
+                let probe = parse_bounding_box_probe(&value, target)?;
+                let top = ff.contexts.active_tab().to_string();
+                if node.context == top || !probe.has_box {
+                    return Ok(rect_to_json(&probe.rect));
+                }
+                let tree = frame_transform::tree(ff).await?;
+                let hops = frame_transform::chain(&tree, &node.context, &top)
+                    .ok_or_else(|| "Firefox could not locate the element's frame".to_string())?;
+                let (x, y, width, height) = frame_transform::lift_rect(
+                    ff,
+                    &hops,
+                    (
+                        probe.rect.x,
+                        probe.rect.y,
+                        probe.rect.width,
+                        probe.rect.height,
+                    ),
+                )
+                .await?;
+                Ok(rect_to_json(&Rect {
+                    x,
+                    y,
+                    width,
+                    height,
+                }))
+            }
+            Self::Classic { wb, refs } => wb.bounding_box(refs, target).await,
         }
     }
 
@@ -516,6 +596,93 @@ pub(crate) fn is_bidi_ref_gone(error: &str) -> bool {
         || error.contains("no such node")
 }
 
+struct BoundingBoxProbe {
+    rect: Rect,
+    in_frame: bool,
+    has_box: bool,
+}
+
+fn parse_bounding_box_probe(value: &Value, target: &str) -> Result<BoundingBoxProbe, String> {
+    if value.is_null() {
+        return Err(format!("Could not get bounding box for: {target}"));
+    }
+    let rect = screenshot::parse_rect(value)
+        .ok_or_else(|| format!("Could not get bounding box for: {target}"))?;
+    let in_frame = value
+        .get("inFrame")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let has_box = value
+        .get("hasBox")
+        .and_then(Value::as_bool)
+        .unwrap_or(rect.width > 0.0 || rect.height > 0.0);
+    Ok(BoundingBoxProbe {
+        rect,
+        in_frame,
+        has_box,
+    })
+}
+
+fn rect_to_json(rect: &Rect) -> Value {
+    json!({
+        "x": rect.x,
+        "y": rect.y,
+        "width": rect.width,
+        "height": rect.height,
+    })
+}
+
+async fn measure_cdp_bounding_box(
+    client: &CdpClient,
+    page_session: &str,
+    host_session: &str,
+    object_id: &str,
+    iframe_sessions: &std::collections::HashMap<String, String>,
+    target: &str,
+) -> Result<Value, String> {
+    let result: EvaluateResult = client
+        .send_command_typed(
+            "Runtime.callFunctionOn",
+            &CallFunctionOnParams {
+                function_declaration: element::element_bounding_box_probe_js(),
+                object_id: Some(object_id.to_string()),
+                arguments: None,
+                return_by_value: Some(true),
+                await_promise: Some(false),
+            },
+            Some(host_session),
+        )
+        .await?;
+    if let Some(ref details) = result.exception_details {
+        let message = details
+            .exception
+            .as_ref()
+            .and_then(|e| e.description.as_deref())
+            .unwrap_or(&details.text);
+        return Err(format!("Evaluation error: {message}"));
+    }
+    let value = result.result.value.unwrap_or(Value::Null);
+    let probe = parse_bounding_box_probe(&value, target)?;
+    if (!probe.in_frame && host_session == page_session) || !probe.has_box {
+        return Ok(rect_to_json(&probe.rect));
+    }
+
+    let mut rect = screenshot::get_box_model_rect_for_object(client, host_session, object_id)
+        .await?
+        .ok_or_else(|| format!("Could not map bounding box out of frame for: {target}"))?;
+    if host_session != page_session {
+        let transform = screenshot::session_viewport_transform(
+            client,
+            page_session,
+            host_session,
+            iframe_sessions,
+        )
+        .await?;
+        rect = transform.map_rect(&rect);
+    }
+    Ok(rect_to_json(&rect))
+}
+
 /// Wraps `expression` so a poll reads only `{matched: boolean}` without serializing cyclic values.
 fn probe_bool_js(expression: &str) -> String {
     format!(
@@ -734,5 +901,344 @@ mod tests {
         assert!(super::is_permanent_classic_wait_error(
             "invalid session id: closed"
         ));
+    }
+
+    #[tokio::test]
+    async fn cdp_bounding_box_lifts_same_process_and_oopif_frames_and_keeps_hidden_boxes_zero() {
+        use std::sync::Mutex;
+
+        let calls = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+        let recorded = calls.clone();
+        let (client, _) = mock_cdp(move |request| {
+            let method = request["method"].as_str().unwrap_or_default().to_string();
+            let session = request
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(String::from);
+            recorded.lock().unwrap().push((method.clone(), session.clone()));
+            match method.as_str() {
+                "Runtime.evaluate" => {
+                    if session.as_deref() == Some("oopif-session") {
+                        Ok(json!({"result": {"type": "object", "value": {"w": 200.0, "h": 80.0}}}))
+                    } else {
+                        Ok(json!({"result": {"type": "object", "objectId": "obj-main"}}))
+                    }
+                }
+                "DOM.resolveNode" => {
+                    let bid = request["params"]["backendNodeId"].as_i64().unwrap_or(0);
+                    let oid = match bid {
+                        10 => "obj-same",
+                        20 => "obj-oopif",
+                        30 => "obj-hidden",
+                        40 => "obj-no-box",
+                        _ => "obj-main",
+                    };
+                    Ok(json!({"object": {"type": "object", "objectId": oid}}))
+                }
+                "Runtime.callFunctionOn" => {
+                    let decl = request["params"]["functionDeclaration"]
+                        .as_str()
+                        .unwrap_or_default();
+                    if decl == element::IS_CONNECTED_JS {
+                        return Ok(json!({"result": {"type": "boolean", "value": true}}));
+                    }
+                    let oid = request["params"]["objectId"].as_str().unwrap_or_default();
+                    let val = match oid {
+                        "obj-main" => json!({"x": 30.0, "y": 20.0, "width": 80.0, "height": 30.0, "inFrame": false, "hasBox": true}),
+                        "obj-same" => json!({"x": 40.0, "y": 10.0, "width": 100.0, "height": 30.0, "inFrame": true, "hasBox": true}),
+                        "obj-oopif" => json!({"x": 15.0, "y": 10.0, "width": 50.0, "height": 20.0, "inFrame": true, "hasBox": true}),
+                        "obj-hidden" => json!({"x": 0.0, "y": 0.0, "width": 0.0, "height": 0.0, "inFrame": true, "hasBox": false}),
+                        "obj-no-box" => json!({"x": 40.0, "y": 10.0, "width": 100.0, "height": 30.0, "inFrame": true, "hasBox": true}),
+                        _ => Value::Null,
+                    };
+                    Ok(json!({"result": {"type": "object", "value": val}}))
+                }
+                "DOM.getBoxModel" => {
+                    if request["params"].get("backendNodeId").and_then(Value::as_i64) == Some(999) {
+                        // Scaled 2x OOPIF content box at (520, 410), rendered size 400x160 for 200x80 viewport
+                        Ok(json!({"model": {"content": [520.0, 410.0, 920.0, 410.0, 920.0, 570.0, 520.0, 570.0]}}))
+                    } else {
+                        match request["params"]["objectId"].as_str() {
+                            Some("obj-same") => Ok(json!({"model": {"border": [143.0, 263.0, 243.0, 263.0, 243.0, 293.0, 143.0, 293.0]}})),
+                            Some("obj-oopif") => Ok(json!({"model": {"border": [15.0, 10.0, 65.0, 10.0, 65.0, 30.0, 15.0, 30.0]}})),
+                            _ => Err("Could not compute box model.".to_string()),
+                        }
+                    }
+                }
+                "DOM.getFrameOwner" => Ok(json!({"backendNodeId": 999})),
+                "Page.getFrameTree" => {
+                    if session.as_deref() == Some("oopif-session") {
+                        Ok(json!({"frameTree": {"frame": {"id": "oopif-frame"}, "childFrames": []}}))
+                    } else {
+                        Ok(json!({"frameTree": {
+                            "frame": {"id": "page"},
+                            "childFrames": [
+                                {"frame": {"id": "child", "parentId": "page"}},
+                                {"frame": {"id": "oopif-frame", "parentId": "page"}}
+                            ]
+                        }}))
+                    }
+                }
+                "Runtime.releaseObject" => Ok(json!({})),
+                _ => Ok(json!({})),
+            }
+        })
+        .await;
+
+        let mut state = cdp_state(client);
+        state.active_frame_id = None;
+        state
+            .iframe_sessions
+            .insert("oopif-frame".to_string(), "oopif-session".to_string());
+        state.ref_map.add_with_frame(
+            "e1".to_string(),
+            Some(10),
+            "button",
+            "Same",
+            None,
+            Some("child"),
+        );
+        state.ref_map.add_with_frame(
+            "e2".to_string(),
+            Some(20),
+            "button",
+            "Oopif",
+            None,
+            Some("oopif-frame"),
+        );
+        state.ref_map.add_with_frame(
+            "e3".to_string(),
+            Some(30),
+            "button",
+            "Hidden",
+            None,
+            Some("oopif-frame"),
+        );
+        state.ref_map.add_with_frame(
+            "e4".to_string(),
+            Some(40),
+            "button",
+            "NoBoxModel",
+            None,
+            Some("child"),
+        );
+
+        let mut page = Page::Cdp {
+            state: &mut state,
+            session: "session".into(),
+        };
+
+        // 1. Main-frame element takes fast path without DOM.getBoxModel.
+        let main_box = page.bounding_box("#main").await.unwrap();
+        assert_eq!(
+            main_box,
+            json!({"x": 30.0, "y": 20.0, "width": 80.0, "height": 30.0})
+        );
+        assert!(
+            !calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, _)| m == "DOM.getBoxModel"),
+            "main-frame boundingbox should not call DOM.getBoxModel"
+        );
+
+        // 2. Same-process iframe element lifts to top-level viewport via DOM.getBoxModel.
+        let same_box = page.bounding_box("@e1").await.unwrap();
+        assert_eq!(
+            same_box,
+            json!({"x": 143.0, "y": 263.0, "width": 100.0, "height": 30.0})
+        );
+
+        // 3. Scaled cross-site OOPIF element lifts via DOM.getBoxModel + Affine2D transform.
+        let oopif_box = page.bounding_box("@e2").await.unwrap();
+        assert_eq!(
+            oopif_box,
+            json!({"x": 550.0, "y": 430.0, "width": 100.0, "height": 40.0})
+        );
+
+        // 4. display: none element inside OOPIF keeps zero rect instead of shifting to OOPIF origin.
+        let hidden_box = page.bounding_box("@e3").await.unwrap();
+        assert_eq!(
+            hidden_box,
+            json!({"x": 0.0, "y": 0.0, "width": 0.0, "height": 0.0})
+        );
+
+        // 5. DOM.getBoxModel failure on a laid-out iframe element fails closed instead of returning local coords.
+        let no_box_err = page.bounding_box("@e4").await.unwrap_err();
+        assert!(
+            no_box_err.contains("Could not compute box model"),
+            "{no_box_err}"
+        );
+
+        let release_count = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == "Runtime.releaseObject")
+            .count();
+        assert_eq!(
+            release_count, 5,
+            "every resolved object handle must be released"
+        );
+    }
+
+    #[tokio::test]
+    async fn bidi_bounding_box_lifts_nested_frames_and_skips_lifting_for_top_and_hidden() {
+        use crate::native::bidi::session::tests::fake_session_with;
+
+        let (mut ff, _tx, calls) = fake_session_with(|request| {
+            let method = request["method"].as_str().unwrap_or_default();
+            match method {
+                "browsingContext.locateNodes" => {
+                    let ctx = request["params"]["locator"]["value"]["context"].as_str();
+                    match ctx {
+                        Some("inner-frame") => json!({"nodes": [{"sharedId": "frame-inner"}]}),
+                        Some("outer-frame") => json!({"nodes": [{"sharedId": "frame-outer"}]}),
+                        _ => json!({"nodes": []}),
+                    }
+                }
+                "browsingContext.getTree" => json!({"contexts": [{
+                    "context": "tab-1",
+                    "url": "https://example.com/",
+                    "children": [{
+                        "context": "outer-frame",
+                        "url": "https://example.com/outer",
+                        "children": [{"context": "inner-frame", "url": "https://example.com/inner"}]
+                    }]
+                }]}),
+                "script.callFunction" => {
+                    let target = request["params"]["this"]["sharedId"].as_str();
+                    match target {
+                        Some("node-top") => json!({"type": "success", "result": {"type": "object", "value": [
+                            ["x", {"type": "number", "value": 30.0}],
+                            ["y", {"type": "number", "value": 20.0}],
+                            ["width", {"type": "number", "value": 80.0}],
+                            ["height", {"type": "number", "value": 30.0}],
+                            ["inFrame", {"type": "boolean", "value": false}],
+                            ["hasBox", {"type": "boolean", "value": true}],
+                        ]}}),
+                        Some("node-btn") => json!({"type": "success", "result": {"type": "object", "value": [
+                            ["x", {"type": "number", "value": 12.0}],
+                            ["y", {"type": "number", "value": 8.0}],
+                            ["width", {"type": "number", "value": 90.0}],
+                            ["height", {"type": "number", "value": 24.0}],
+                            ["inFrame", {"type": "boolean", "value": true}],
+                            ["hasBox", {"type": "boolean", "value": true}],
+                        ]}}),
+                        Some("node-hidden") => json!({"type": "success", "result": {"type": "object", "value": [
+                            ["x", {"type": "number", "value": 0.0}],
+                            ["y", {"type": "number", "value": 0.0}],
+                            ["width", {"type": "number", "value": 0.0}],
+                            ["height", {"type": "number", "value": 0.0}],
+                            ["inFrame", {"type": "boolean", "value": true}],
+                            ["hasBox", {"type": "boolean", "value": false}],
+                        ]}}),
+                        Some("frame-inner") => json!({"type": "success", "result": {"type": "object", "value": [
+                            ["originX", {"type": "number", "value": 32.0}],
+                            ["originY", {"type": "number", "value": 22.0}],
+                            ["scaleX", {"type": "number", "value": 1.0}],
+                            ["scaleY", {"type": "number", "value": 1.0}],
+                            ["viewport", {"type": "object", "value": [
+                                ["width", {"type": "number", "value": 320.0}],
+                                ["height", {"type": "number", "value": 140.0}],
+                            ]}],
+                        ]}}),
+                        Some("frame-outer") => json!({"type": "success", "result": {"type": "object", "value": [
+                            ["originX", {"type": "number", "value": 105.0}],
+                            ["originY", {"type": "number", "value": 655.0}],
+                            ["scaleX", {"type": "number", "value": 2.0}],
+                            ["scaleY", {"type": "number", "value": 2.0}],
+                            ["viewport", {"type": "object", "value": [
+                                ["width", {"type": "number", "value": 1280.0}],
+                                ["height", {"type": "number", "value": 720.0}],
+                            ]}],
+                        ]}}),
+                        None => {
+                            let decl = request["params"]["functionDeclaration"]
+                                .as_str()
+                                .unwrap_or_default();
+                            if decl.contains("#top") {
+                                json!({"type": "success", "result": {"type": "node", "sharedId": "node-top"}})
+                            } else if decl.contains("#hidden") {
+                                json!({"type": "success", "result": {"type": "node", "sharedId": "node-hidden"}})
+                            } else if decl.contains("#btn") {
+                                json!({"type": "success", "result": {"type": "node", "sharedId": "node-btn"}})
+                            } else {
+                                json!({"type": "success", "result": {"type": "object", "value": [
+                                    ["width", {"type": "number", "value": 250.0}],
+                                    ["height", {"type": "number", "value": 80.0}],
+                                ]}})
+                            }
+                        }
+                        _ => json!({"type": "success", "result": {"type": "null"}}),
+                    }
+                }
+                _ => json!({}),
+            }
+        })
+        .await;
+        let tree = json!({"contexts": [{
+            "context": "tab-1",
+            "url": "https://example.com/",
+            "children": [{
+                "context": "outer-frame",
+                "url": "https://example.com/outer",
+                "children": [{"context": "inner-frame", "url": "https://example.com/inner"}]
+            }]
+        }]});
+        ff.contexts.sync(&tree);
+        let mut state = DaemonState::new();
+        state.bidi = Some(ff);
+
+        // 1. Top-level element returns directly without browsingContext.getTree or locateNodes.
+        {
+            let mut page = Page::Bidi(&mut state);
+            let top_box = page.bounding_box("#top").await.unwrap();
+            assert_eq!(
+                top_box,
+                json!({"x": 30.0, "y": 20.0, "width": 80.0, "height": 30.0})
+            );
+        }
+        assert!(
+            !calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m == "browsingContext.getTree" || m == "browsingContext.locateNodes"),
+            "top-level BiDi boundingbox must skip frame tree queries"
+        );
+
+        // 2. Hidden element inside a nested frame skips frame tree queries and stays zero.
+        state
+            .bidi
+            .as_mut()
+            .unwrap()
+            .contexts
+            .activate("inner-frame");
+        {
+            let mut page = Page::Bidi(&mut state);
+            let hidden = page.bounding_box("#hidden").await.unwrap();
+            assert_eq!(
+                hidden,
+                json!({"x": 0.0, "y": 0.0, "width": 0.0, "height": 0.0})
+            );
+        }
+        assert!(
+            !calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m == "browsingContext.getTree" || m == "browsingContext.locateNodes"),
+            "hidden BiDi boundingbox must skip frame lifting"
+        );
+
+        // 3. Laid-out element inside a 2-level nested scaled frame lifts through both hops.
+        let mut page = Page::Bidi(&mut state);
+        let lifted = page.bounding_box("#btn").await.unwrap();
+        assert_eq!(
+            lifted,
+            json!({"x": 193.0, "y": 715.0, "width": 180.0, "height": 48.0})
+        );
     }
 }

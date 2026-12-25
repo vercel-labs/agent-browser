@@ -627,7 +627,7 @@ async fn get_box_model_rect(
     Ok(parse_box_model_border(&value))
 }
 
-async fn get_box_model_rect_for_object(
+pub(crate) async fn get_box_model_rect_for_object(
     client: &CdpClient,
     session_id: &str,
     object_id: &str,
@@ -643,7 +643,7 @@ async fn get_box_model_rect_for_object(
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Affine2D {
+pub(crate) struct Affine2D {
     ox: f64,
     oy: f64,
     ax: f64,
@@ -704,7 +704,7 @@ impl Affine2D {
         )
     }
 
-    fn map_rect(&self, rect: &Rect) -> Rect {
+    pub(crate) fn map_rect(&self, rect: &Rect) -> Rect {
         let (x0, y0) = self.map_point(rect.x, rect.y);
         let (x1, y1) = self.map_point(rect.x + rect.width, rect.y);
         let (x2, y2) = self.map_point(rect.x + rect.width, rect.y + rect.height);
@@ -716,7 +716,7 @@ impl Affine2D {
 /// Affine map from an OOPIF session's local viewport to the top-level page
 /// viewport, preserving translation, CSS scale, and rotation across nested
 /// OOPIF boundaries.
-async fn session_viewport_transform(
+pub(crate) async fn session_viewport_transform(
     client: &CdpClient,
     page_session: &str,
     target_session: &str,

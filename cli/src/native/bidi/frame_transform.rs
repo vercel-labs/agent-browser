@@ -59,7 +59,7 @@ fn sane_viewport(viewport: (f64, f64)) -> bool {
     finite(viewport) && viewport.0 > 0.0 && viewport.1 > 0.0
 }
 
-pub(super) const TRANSFORM_JS: &str = r#"function frameTransform(frame, viewport) {
+pub(crate) const TRANSFORM_JS: &str = r#"function frameTransform(frame, viewport) {
     const connected = frameConnected(frame);
     const refused = frameAxes(frame);
     if (refused) return { error: refused, connected: connected };
@@ -260,7 +260,7 @@ pub(super) fn hop_error(label: &str, error: &str) -> String {
 }
 
 /// The frame tree the browser reports for the active tab.
-pub(super) async fn tree(ff: &BidiSession) -> Result<Value, String> {
+pub(crate) async fn tree(ff: &BidiSession) -> Result<Value, String> {
     ff.bidi
         .send(
             "browsingContext.getTree",
@@ -299,7 +299,7 @@ fn descend(node: &Value, context: &str, hops: &mut Vec<(String, String)>) -> boo
 }
 
 /// The hops from `to` down to `from`, or None when `to` does not hold `from`.
-pub(super) fn chain(tree: &Value, from: &str, to: &str) -> Option<Vec<(String, String)>> {
+pub(crate) fn chain(tree: &Value, from: &str, to: &str) -> Option<Vec<(String, String)>> {
     let hops = path(tree, from)?;
     let start = hops.iter().position(|(parent, _)| parent == to)?;
     Some(hops[start..].to_vec())
@@ -418,7 +418,7 @@ pub(super) async fn to_context(
 
 /// Maps a box out of a frame's viewport into an ancestor's, position and size alike. A frame the
 /// browser cannot measure exactly, a rotated one for instance, is an error rather than a guess.
-pub(super) async fn lift_rect(
+pub(crate) async fn lift_rect(
     ff: &BidiSession,
     hops: &[(String, String)],
     rect: (f64, f64, f64, f64),
