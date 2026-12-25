@@ -627,11 +627,23 @@ async fn get_box_model_rect(
     Ok(parse_box_model_border(&value))
 }
 
-pub(crate) async fn get_box_model_rect_for_object(
+async fn get_box_model_rect_for_object(
     client: &CdpClient,
     session_id: &str,
     object_id: &str,
 ) -> Result<Option<Rect>, String> {
+    Ok(
+        get_box_model_border_quad_for_object(client, session_id, object_id)
+            .await?
+            .map(|quad| quad_bounding_rect(&quad)),
+    )
+}
+
+pub(crate) async fn get_box_model_border_quad_for_object(
+    client: &CdpClient,
+    session_id: &str,
+    object_id: &str,
+) -> Result<Option<[f64; 8]>, String> {
     let value: Value = client
         .send_command(
             "DOM.getBoxModel",
@@ -639,7 +651,7 @@ pub(crate) async fn get_box_model_rect_for_object(
             Some(session_id),
         )
         .await?;
-    Ok(parse_box_model_border(&value))
+    Ok(parse_quad(value.pointer("/model/border")))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -704,12 +716,25 @@ impl Affine2D {
         )
     }
 
-    pub(crate) fn map_rect(&self, rect: &Rect) -> Rect {
-        let (x0, y0) = self.map_point(rect.x, rect.y);
-        let (x1, y1) = self.map_point(rect.x + rect.width, rect.y);
-        let (x2, y2) = self.map_point(rect.x + rect.width, rect.y + rect.height);
-        let (x3, y3) = self.map_point(rect.x, rect.y + rect.height);
-        quad_bounding_rect(&[x0, y0, x1, y1, x2, y2, x3, y3])
+    pub(crate) fn map_quad(&self, quad: &[f64; 8]) -> [f64; 8] {
+        let (x0, y0) = self.map_point(quad[0], quad[1]);
+        let (x1, y1) = self.map_point(quad[2], quad[3]);
+        let (x2, y2) = self.map_point(quad[4], quad[5]);
+        let (x3, y3) = self.map_point(quad[6], quad[7]);
+        [x0, y0, x1, y1, x2, y2, x3, y3]
+    }
+
+    fn map_rect(&self, rect: &Rect) -> Rect {
+        quad_bounding_rect(&self.map_quad(&[
+            rect.x,
+            rect.y,
+            rect.x + rect.width,
+            rect.y,
+            rect.x + rect.width,
+            rect.y + rect.height,
+            rect.x,
+            rect.y + rect.height,
+        ]))
     }
 }
 
@@ -835,7 +860,7 @@ fn parse_box_model_border(value: &Value) -> Option<Rect> {
     Some(quad_bounding_rect(&coords))
 }
 
-fn quad_bounding_rect(quad: &[f64; 8]) -> Rect {
+pub(crate) fn quad_bounding_rect(quad: &[f64; 8]) -> Rect {
     let min_x = quad[0].min(quad[2]).min(quad[4]).min(quad[6]);
     let max_x = quad[0].max(quad[2]).max(quad[4]).max(quad[6]);
     let min_y = quad[1].min(quad[3]).min(quad[5]).min(quad[7]);

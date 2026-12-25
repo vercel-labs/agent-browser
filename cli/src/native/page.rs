@@ -667,9 +667,10 @@ async fn measure_cdp_bounding_box(
         return Ok(rect_to_json(&probe.rect));
     }
 
-    let mut rect = screenshot::get_box_model_rect_for_object(client, host_session, object_id)
-        .await?
-        .ok_or_else(|| format!("Could not map bounding box out of frame for: {target}"))?;
+    let mut quad =
+        screenshot::get_box_model_border_quad_for_object(client, host_session, object_id)
+            .await?
+            .ok_or_else(|| format!("Could not map bounding box out of frame for: {target}"))?;
     if host_session != page_session {
         let transform = screenshot::session_viewport_transform(
             client,
@@ -678,8 +679,9 @@ async fn measure_cdp_bounding_box(
             iframe_sessions,
         )
         .await?;
-        rect = transform.map_rect(&rect);
+        quad = transform.map_quad(&quad);
     }
+    let rect = screenshot::quad_bounding_rect(&quad);
     Ok(rect_to_json(&rect))
 }
 
@@ -1080,6 +1082,102 @@ mod tests {
         assert_eq!(
             release_count, 5,
             "every resolved object handle must be released"
+        );
+    }
+
+    #[tokio::test]
+    async fn cdp_bounding_box_lifts_rotated_element_quad_in_rotated_oopif_without_aabb_inflation() {
+        let (client, _handle) = mock_cdp(|request| {
+            let method = request["method"].as_str().unwrap_or_default();
+            let session = request["sessionId"].as_str().map(str::to_string);
+            match method {
+                "Runtime.evaluate" => {
+                    if session.as_deref() == Some("rot-oopif-session") {
+                        Ok(json!({"result": {"type": "object", "value": {"w": 100.0, "h": 100.0}}}))
+                    } else {
+                        Ok(json!({"result": {"type": "object", "value": null}}))
+                    }
+                }
+                "DOM.resolveNode" => {
+                    Ok(json!({"object": {"type": "object", "objectId": "obj-rot"}}))
+                }
+                "Runtime.callFunctionOn" => {
+                    let decl = request["params"]["functionDeclaration"]
+                        .as_str()
+                        .unwrap_or_default();
+                    if decl == element::IS_CONNECTED_JS {
+                        return Ok(json!({"result": {"type": "boolean", "value": true}}));
+                    }
+                    Ok(json!({"result": {"type": "object", "value": {
+                        "x": 40.0, "y": -10.0, "width": 46.0, "height": 52.0,
+                        "inFrame": true, "hasBox": true
+                    }}}))
+                }
+                "DOM.getBoxModel" => {
+                    if request["params"].get("backendNodeId").and_then(Value::as_i64) == Some(888) {
+                        // 100x100 OOPIF rotated by +theta (cos=0.6, sin=0.8) anchored at (200, 100).
+                        Ok(json!({"model": {"content": [
+                            200.0, 100.0, 260.0, 180.0, 180.0, 240.0, 120.0, 160.0
+                        ]}}))
+                    } else {
+                        // 50x20 element rotated by -theta inside the OOPIF so both rotations cancel
+                        // out in the top-level viewport, yielding an axis-aligned 50x20 box at (200, 150).
+                        Ok(json!({"model": {"border": [
+                            40.0, 30.0, 70.0, -10.0, 86.0, 2.0, 56.0, 42.0
+                        ]}}))
+                    }
+                }
+                "DOM.getFrameOwner" => Ok(json!({"backendNodeId": 888})),
+                "Page.getFrameTree" => {
+                    if session.as_deref() == Some("rot-oopif-session") {
+                        Ok(json!({"frameTree": {"frame": {"id": "rot-oopif-frame"}, "childFrames": []}}))
+                    } else {
+                        Ok(json!({"frameTree": {
+                            "frame": {"id": "page"},
+                            "childFrames": [{"frame": {"id": "rot-oopif-frame", "parentId": "page"}}]
+                        }}))
+                    }
+                }
+                "Runtime.releaseObject" => Ok(json!({})),
+                _ => Ok(json!({})),
+            }
+        })
+        .await;
+
+        let mut state = cdp_state(client);
+        state.active_frame_id = None;
+        state.iframe_sessions.insert(
+            "rot-oopif-frame".to_string(),
+            "rot-oopif-session".to_string(),
+        );
+        state.ref_map.add_with_frame(
+            "e1".to_string(),
+            Some(50),
+            "button",
+            "Rotated",
+            None,
+            Some("rot-oopif-frame"),
+        );
+
+        let mut page = Page::Cdp {
+            state: &mut state,
+            session: "session".into(),
+        };
+
+        let lifted = page.bounding_box("@e1").await.unwrap();
+        let actual = (
+            lifted["x"].as_f64().unwrap(),
+            lifted["y"].as_f64().unwrap(),
+            lifted["width"].as_f64().unwrap(),
+            lifted["height"].as_f64().unwrap(),
+        );
+        // Converting to an AABB before lifting would inflate this to ~69.2x68.0.
+        assert!(
+            (actual.0 - 200.0).abs() < 1e-9
+                && (actual.1 - 150.0).abs() < 1e-9
+                && (actual.2 - 50.0).abs() < 1e-9
+                && (actual.3 - 20.0).abs() < 1e-9,
+            "expected exact lifted box (200, 150, 50, 20), got {actual:?}"
         );
     }
 
