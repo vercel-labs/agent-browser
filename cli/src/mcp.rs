@@ -8215,6 +8215,30 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn javascript_navigation_in_vitals_follows_the_cli_policy() {
+        use crate::native::actions::{execute_command, DaemonState};
+        use crate::native::policy::{ActionPolicy, ConfirmActions};
+
+        let arguments = json!({ "url": "  JaVaScRiPt:void(0)" });
+        let (args, start) = vitals_args(&arguments).unwrap();
+        let (_, cmd) = parse_mcp_cli(&arguments, args, start);
+        assert_eq!(cmd["action"], "vitals");
+        assert_eq!(cmd["url"], arguments["url"]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+        std::fs::write(&path, r#"{"deny":["eval"]}"#).unwrap();
+        let mut state = DaemonState::new();
+        state.policy = Some(ActionPolicy::load(path.to_str().unwrap()).unwrap());
+        state.confirm_actions = ConfirmActions::parse("navigate");
+        let resp = execute_command(&cmd, &mut state).await;
+        assert!(
+            resp["error"].as_str().unwrap().contains("'evaluate'"),
+            "{resp}"
+        );
+    }
+
     #[test]
     fn navigation_literal_dash_url_is_not_read_as_a_global_flag() {
         let guard = crate::test_utils::EnvGuard::new(&[
