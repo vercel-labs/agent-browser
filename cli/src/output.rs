@@ -6296,7 +6296,7 @@ Environment:
   AGENT_BROWSER_MAX_OUTPUT       Max characters for page output
   AGENT_BROWSER_MAX_SESSIONS     Max live session daemons per socket directory (default: unlimited; 0 = unlimited)
   AGENT_BROWSER_ALLOWED_DOMAINS  Comma-separated allowed domain patterns; an empty value is rejected; requires a fresh controllable browser context without profile/session startup args, restore/state replay, or direct-page provider plugins
-  AGENT_BROWSER_FLOW_AUTO        Passive flow recording: unset records a local anonymous session and saves a flow on close, 1 also records a session with a profile, state, restore key, or credentials, read saves no flow that writes, 0 turns it off
+  AGENT_BROWSER_FLOW_AUTO        Passive flow recording: unset records a local anonymous session and saves a flow on close, 1 also records a session with a profile, state, restore key, or credentials, read saves no flow that writes, 0 turns it off; read on every command, so a running session can be turned off
   AGENT_BROWSER_ACTION_POLICY    Path to action policy JSON file
   AGENT_BROWSER_CONFIRM_ACTIONS  Action categories requiring confirmation
   AGENT_BROWSER_CONFIRM_INTERACTIVE Enable interactive confirmation prompts

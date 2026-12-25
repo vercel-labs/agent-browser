@@ -134,7 +134,7 @@ A local Chrome session also records on its own, without `--capture flow`, and sa
 
 On `close`, a session that recorded a task writes a flow named after the page and the request it answers, such as `table-rows`, with `provenance: "auto"`. The response reports it as `autoSavedFlow`. A later `open` announces the flow, and `flow run` uses it like any other saved flow. Auto flows keep at most 20 per origin, and a flow you saved by hand is never overwritten: the automatic save moves to `<name>-auto`.
 
-Nothing is saved from a session that typed a secret, met a password field, ran a login, cookie, storage, credential, header, or `state load` command, saved a flow by hand, or outgrew the passive budget. A flow with no params is skipped, as is one whose typed value reached no saved request or whose answer reports a failure.
+Nothing is saved from a session that typed a secret, met a password field, ran a login, cookie, storage, credential, header, or `state load` command, saved a flow by hand, or outgrew the passive budget. A recording also ends at the first response that sets a cookie, the first request that sends one, and any request that carries a credential header such as `Authorization`, because the browser may hold a session from then on. A site that sets an anonymous session cookie on its first page therefore leaves nothing to save. A flow with no params is skipped, as is one whose typed value reached no saved request or whose answer reports a failure.
 
 The saved flow keeps the reach of its start host: a `localhost` or `*.localhost` session saves a `loopback` flow, and one whose host the browser reached directly at local addresses saves a `local` flow, so `flow run` sends it only to local addresses. A session whose start host the recording cannot confirm as local is not saved.
 
@@ -153,6 +153,8 @@ The saved flow keeps the reach of its start host: a `localhost` or `*.localhost`
 </table>
 
 A flow that writes lists each write, so `flow run` asks for `--allow-write` before a run sends it, whether the write is a saved API request or a form a recorded step submits again.
+
+The variable is read on every command, not only when a session starts, so a running session can be turned off or narrowed to `read` without closing it.
 
 ```bash
 agent-browser open "https://shop.example.com/search?q=kettle"

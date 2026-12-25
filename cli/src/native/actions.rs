@@ -220,12 +220,12 @@ pub(crate) enum FlowAutoMode {
 }
 
 impl FlowAutoMode {
-    /// The mode the environment asks for, or nothing when it opts out. An
-    /// unset or blank variable asks for the default. A value this build does
-    /// not know is not a value to guess at: it may be a typo for `off`, so it
-    /// records nothing, the same as an explicit opt-out.
-    fn from_env() -> Option<FlowAutoMode> {
-        let Ok(value) = std::env::var(FLOW_AUTO_ENV) else {
+    /// The mode a setting or the environment asks for, or nothing when it opts
+    /// out. An unset or blank value asks for the default. A value this build
+    /// does not know is not a value to guess at: it may be a typo for `off`, so
+    /// it records nothing, the same as an explicit opt-out.
+    fn from_value(value: Option<&str>) -> Option<FlowAutoMode> {
+        let Some(value) = value else {
             return Some(FlowAutoMode::Default);
         };
         match value.trim().to_ascii_lowercase().as_str() {
@@ -237,8 +237,26 @@ impl FlowAutoMode {
         }
     }
 
+    /// The mode this process's own environment asks for. The daemon seeds the
+    /// session's setting from it when it starts; from then on the setting the
+    /// last command carried wins, so a running session follows the environment
+    /// it is used from.
+    fn from_env() -> Option<FlowAutoMode> {
+        FlowAutoMode::from_value(std::env::var(FLOW_AUTO_ENV).ok().as_deref())
+    }
+
     fn read_only(self) -> bool {
         self == FlowAutoMode::Read
+    }
+}
+
+/// The mode this session's setting asks for. A session the daemon started
+/// without a setting (one started before the CLI sent one) falls back to the
+/// environment it was launched with.
+fn flow_auto_mode(state: &DaemonState) -> Option<FlowAutoMode> {
+    match state.settings.flow_auto() {
+        Some(value) => FlowAutoMode::from_value(Some(&value)),
+        None => FlowAutoMode::from_env(),
     }
 }
 
@@ -3180,6 +3198,9 @@ impl DaemonState {
         &mut self,
         suppress_runtime_console_session: Option<&str>,
     ) -> DrainedEvents {
+        // The mode a command carried stands for the whole drain: nothing in it
+        // applies a new setting.
+        let flow_auto = flow_auto_mode(self);
         let rx = match self.event_rx.as_mut() {
             Some(rx) => rx,
             None => return DrainedEvents::default(),
@@ -3502,9 +3523,7 @@ impl DaemonState {
                         && network_event_touches_auth(&event.method, &event.params)
                     {
                         self.session_touched_auth = true;
-                        if self.flow_passive
-                            && FlowAutoMode::from_env() != Some(FlowAutoMode::Always)
-                        {
+                        if self.flow_passive && flow_auto != Some(FlowAutoMode::Always) {
                             self.flow_passive = false;
                             self.passive_entries.clear();
                             self.passive_body_bytes = 0;
@@ -9015,7 +9034,7 @@ pub(crate) fn should_enable_passive_flow(state: &DaemonState) -> Option<FlowAuto
     if state.session_ran_script {
         return None;
     }
-    let mode = FlowAutoMode::from_env()?;
+    let mode = flow_auto_mode(state)?;
     let (policy_allows, confirmation_free) = passive_clearances(state);
     let facts = PassiveFacts {
         cdp_session: state.browser.is_some() && state.protocol() == Some(Protocol::Cdp),
@@ -9251,7 +9270,7 @@ pub(crate) fn network_event_touches_auth(method: &str, params: &Value) -> bool {
 /// to record anyway.
 fn note_session_auth(state: &mut DaemonState) {
     state.session_touched_auth = true;
-    if state.flow_passive && FlowAutoMode::from_env() != Some(FlowAutoMode::Always) {
+    if state.flow_passive && flow_auto_mode(state) != Some(FlowAutoMode::Always) {
         disable_passive_flow(state);
     }
 }
@@ -19118,7 +19137,7 @@ async fn probe_login_wall(state: &DaemonState) -> bool {
 /// typed a secret, met a login wall, already saved a flow by hand, or has
 /// nothing a replay could use.
 async fn auto_compile_flow(state: &mut DaemonState) -> Option<String> {
-    let mode = FlowAutoMode::from_env()?;
+    let mode = flow_auto_mode(state)?;
     if !state.flow_passive {
         return None;
     }
@@ -45271,6 +45290,32 @@ mod passive_flow_tests {
             0,
         );
         flow
+    }
+
+    #[test]
+    fn the_session_setting_decides_the_mode_before_the_environment() {
+        // A session the last command told to stop stays stopped even though
+        // the daemon's own environment still asks for the default: the setting
+        // is what a running session follows.
+        let guard = crate::test_utils::EnvGuard::new(&[FLOW_AUTO_ENV]);
+        guard.remove(FLOW_AUTO_ENV);
+        let mut state = ready_passive_session();
+        let setting = crate::session_settings::Key::FlowAuto;
+        state.settings.set(setting, json!("0"));
+        assert_eq!(flow_auto_mode(&state), None);
+        assert_eq!(should_enable_passive_flow(&state), None);
+
+        state.settings.set(setting, json!("read"));
+        assert_eq!(flow_auto_mode(&state), Some(FlowAutoMode::Read));
+        assert!(FlowAutoMode::Read.read_only());
+
+        // The daemon's own environment decides only for a session it started
+        // without a setting.
+        guard.set(FLOW_AUTO_ENV, "1");
+        state.settings = crate::session_settings::Running::defaults();
+        assert_eq!(flow_auto_mode(&state), Some(FlowAutoMode::Always));
+        state.settings.set(setting, json!("off"));
+        assert_eq!(flow_auto_mode(&state), None);
     }
 
     #[test]
