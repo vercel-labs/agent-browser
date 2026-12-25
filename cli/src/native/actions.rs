@@ -8738,26 +8738,6 @@ async fn handle_download(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     result
 }
 
-/// Chrome's Browser.setDownloadBehavior rejects verbatim (`\\?\`) paths on
-/// Windows and silently cancels every download afterwards, so hand CDP a
-/// plain path (upstream #1659).
-#[cfg(windows)]
-fn strip_verbatim_prefix(p: PathBuf) -> PathBuf {
-    let s = p.to_string_lossy().into_owned();
-    if let Some(rest) = s.strip_prefix("\\\\?\\UNC\\") {
-        return PathBuf::from(format!("\\\\{}", rest));
-    }
-    if let Some(rest) = s.strip_prefix("\\\\?\\") {
-        return PathBuf::from(rest);
-    }
-    p
-}
-
-#[cfg(not(windows))]
-fn strip_verbatim_prefix(p: PathBuf) -> PathBuf {
-    p
-}
-
 async fn download_to_path(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let selector = cmd
         .get("selector")
@@ -8791,7 +8771,6 @@ async fn download_to_path(cmd: &Value, state: &mut DaemonState) -> Result<Value,
     let download_dir = download_dir
         .canonicalize()
         .map_err(|e| format!("Failed to resolve download directory: {}", e))?;
-    let download_dir = strip_verbatim_prefix(download_dir);
     let dest = download_dir.join(
         raw_dest
             .file_name()
@@ -8800,12 +8779,13 @@ async fn download_to_path(cmd: &Value, state: &mut DaemonState) -> Result<Value,
     let download_dir_str = download_dir
         .to_str()
         .ok_or("Download directory path is not valid UTF-8")?;
+    let download_dir_for_cdp = strip_verbatim_prefix_for_cdp(download_dir_str);
 
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
 
     // Set download behavior to save to the parent directory
-    mgr.set_download_behavior(download_dir_str).await?;
+    mgr.set_download_behavior(&download_dir_for_cdp).await?;
 
     // Subscribe to CDP events before clicking so we don't miss the download event
     let mut rx = mgr.client.subscribe();
@@ -24334,32 +24314,50 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
     }
 }
 
+/// Chrome's Browser.setDownloadBehavior rejects verbatim (`\\?\`) paths on
+/// Windows and silently cancels every download afterwards, so hand CDP a
+/// plain path (upstream #1659).
+#[cfg(windows)]
+fn strip_verbatim_prefix_for_cdp(download_path: &str) -> String {
+    if let Some(rest) = download_path.strip_prefix("\\\\?\\UNC\\") {
+        return format!("\\\\{rest}");
+    }
+    if let Some(rest) = download_path.strip_prefix("\\\\?\\") {
+        return rest.to_string();
+    }
+    download_path.to_string()
+}
+
+#[cfg(not(windows))]
+fn strip_verbatim_prefix_for_cdp(download_path: &str) -> String {
+    download_path.to_string()
+}
+
 #[cfg(all(test, windows))]
 mod download_path_tests {
-    use super::strip_verbatim_prefix;
-    use std::path::PathBuf;
+    use super::strip_verbatim_prefix_for_cdp;
 
     #[test]
     fn strips_verbatim_drive_prefix() {
         assert_eq!(
-            strip_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\me\dl")),
-            PathBuf::from(r"C:\Users\me\dl")
+            strip_verbatim_prefix_for_cdp(r"\\?\C:\Users\me\dl"),
+            r"C:\Users\me\dl"
         );
     }
 
     #[test]
     fn strips_verbatim_unc_prefix() {
         assert_eq!(
-            strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\dl")),
-            PathBuf::from(r"\\server\share\dl")
+            strip_verbatim_prefix_for_cdp(r"\\?\UNC\server\share\dl"),
+            r"\\server\share\dl"
         );
     }
 
     #[test]
     fn leaves_plain_path_untouched() {
         assert_eq!(
-            strip_verbatim_prefix(PathBuf::from(r"C:\Users\me\dl")),
-            PathBuf::from(r"C:\Users\me\dl")
+            strip_verbatim_prefix_for_cdp(r"C:\Users\me\dl"),
+            r"C:\Users\me\dl"
         );
     }
 }
