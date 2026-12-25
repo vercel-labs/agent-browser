@@ -8899,7 +8899,7 @@ async fn download_to_path(cmd: &Value, state: &mut DaemonState) -> Result<Value,
         }
     }
 
-    let dest_str = dest.to_string_lossy().to_string();
+    let dest_str = strip_verbatim_prefix_for_cdp(&dest.to_string_lossy());
     Ok(json!({ "path": dest_str }))
 }
 
