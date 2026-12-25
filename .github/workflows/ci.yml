@@ -487,6 +487,25 @@ jobs:
         run: agent-browser skills list | grep -qE '^[[:space:]]*core[[:space:]]'
         shell: bash
 
+      - name: Set up uv for the MCP client
+        if: runner.os == 'Linux'
+        uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+        with:
+          enable-cache: false
+
+      - name: Read the full catalog from the linked executable
+        if: runner.os == 'Linux'
+        run: |
+          uvx --python 3.12 mcp-statecheck@0.2.0 check \
+            --output "$RUNNER_TEMP/browser.json" --stdio -- agent-browser mcp --tools all
+          jq -e '
+            [.normalized_events[].payload.tools | arrays] as $pages |
+            [$pages[][].name] as $names |
+            ($pages | length) > 1 and
+            ($names | length) == ($names | unique | length) and
+            ($names | index("agent_browser_open")) != null
+          ' "$RUNNER_TEMP/browser.json"
+
       - name: Verify uninstall removes the linked bin entry
         run: |
           npm uninstall -g agent-browser @agent-browser/${{ matrix.package }}
