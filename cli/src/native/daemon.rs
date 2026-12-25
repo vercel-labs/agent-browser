@@ -139,6 +139,14 @@ pub async fn run_daemon(session: &str) {
         }
     }
 
+    // Windows reaches the same place without `dup2`, by moving the standard
+    // error handle the daemon inherits from the launching CLI. It belongs
+    // here rather than in the socket server for the reason above: every
+    // warning printed after this point must outlive the CLI instead of
+    // panicking on the closed pipe it left behind (#1993).
+    #[cfg(windows)]
+    redirect_windows_daemon_stderr(&socket_dir, session);
+
     let pid_path = SessionFile::Pid.path_in(&socket_dir, session);
     let _ = fs::write(&pid_path, process::id().to_string());
 
@@ -278,6 +286,63 @@ async fn bind_listener(
 fn publish_listener(socket_path: &std::path::Path) -> Result<(), String> {
     fs::rename(pending_socket_path(socket_path), socket_path)
         .map_err(|e| format!("Failed to publish socket: {}", e))
+}
+
+/// Gives the daemon its own stderr on Windows, the way the Unix branch in
+/// `run_daemon` moves file descriptor 2: the session log when
+/// `AGENT_BROWSER_DEBUG` is set, `NUL` otherwise. Without it the daemon keeps
+/// the pipe of the CLI that started it, and a warning printed after that CLI
+/// exits writes to a closed pipe and panics the daemon mid-session (#1993).
+///
+/// Windows has no `dup2`, and Rust asks the process for its standard error
+/// handle on every write, so replacing that handle moves all later writes with
+/// it. `SetStdHandle` lives in `Win32_System_Console`, a `windows-sys` feature
+/// this crate does not enable, so the one function is bound here instead. A
+/// failure leaves stderr as it was: the daemon runs, and only the panic this
+/// avoids stays possible.
+#[cfg(windows)]
+fn redirect_windows_daemon_stderr(socket_dir: &std::path::Path, session: &str) {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetStdHandle(std_handle: u32, handle: *mut c_void) -> i32;
+    }
+    // STD_ERROR_HANDLE is (DWORD)-12, as processthreadsapi.h defines it.
+    const STD_ERROR_HANDLE: u32 = -12_i32 as u32;
+
+    let debug = env::var("AGENT_BROWSER_DEBUG").is_ok();
+    // A debug session whose log cannot be created still needs a stderr that
+    // outlives the launching CLI, so it falls back to NUL rather than keeping
+    // the pipe.
+    let log_path = debug.then(|| SessionFile::Log.path_in(socket_dir, session));
+    let opened = log_path
+        .as_deref()
+        .and_then(|path| fs::File::create(path).ok())
+        .or_else(|| fs::OpenOptions::new().write(true).open("NUL").ok());
+    let Some(file) = opened else {
+        return;
+    };
+
+    let handle: *mut c_void = file.as_raw_handle();
+    // SAFETY: `handle` belongs to the file opened above and the call only
+    // records it in the process table.
+    if unsafe { SetStdHandle(STD_ERROR_HANDLE, handle) } == 0 {
+        return;
+    }
+    // SetStdHandle neither duplicates the handle nor takes ownership of it, so
+    // the file must not close it when it leaves this scope. The handle stays
+    // open until the process exits, which is what the Unix `dup2` leaves
+    // behind too.
+    std::mem::forget(file);
+    if debug {
+        let _ = writeln!(
+            std::io::stderr(),
+            "[daemon] Debug logging started for session: {}",
+            session
+        );
+    }
 }
 
 /// Binds the listening endpoint without touching a live daemon's files. A port
@@ -925,6 +990,143 @@ mod tests {
             .expect("second bind must lose to the live daemon");
         assert!(err.contains("Address already in use"));
         assert!(std::os::unix::net::UnixStream::connect(&socket_path).is_ok());
+    }
+
+    /// The daemon side of the tests below, run as its own process: a standard
+    /// handle belongs to the whole process, so replacing it here cannot reach
+    /// the stderr of the test that started it.
+    #[test]
+    #[ignore = "internal subprocess helper"]
+    #[cfg(windows)]
+    fn windows_stderr_redirect_helper() {
+        let dir = env::var("AGENT_BROWSER_STDERR_TEST_DIR").expect("the parent sets the dir");
+        redirect_windows_daemon_stderr(std::path::Path::new(&dir), "probe");
+        println!("stderr-probe-redirected");
+        // The parent drops the read end of this stderr pipe while the helper
+        // waits here, which is what the launching CLI does when it exits.
+        let mut released = String::new();
+        std::io::stdin().read_line(&mut released).unwrap();
+        eprintln!("stderr-probe-warning-after-parent-exit");
+        println!("stderr-probe-survived");
+    }
+
+    /// Starts the helper with a piped stderr, closes that pipe, and checks that
+    /// its next warning does not kill it. With `debug`, the warning has to land
+    /// in the session log, or in NUL when `log_dir_exists` is false.
+    #[cfg(windows)]
+    fn assert_stderr_survives_closed_startup_pipe(debug: bool, log_dir_exists: bool) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Child, Command, Stdio};
+        use std::sync::mpsc;
+
+        struct Probe(Child);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = if log_dir_exists {
+            tmp.path().to_path_buf()
+        } else {
+            tmp.path().join("missing")
+        };
+        let mut command = Command::new(env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "native::daemon::tests::windows_stderr_redirect_helper",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("AGENT_BROWSER_STDERR_TEST_DIR", &dir)
+            .env_remove("AGENT_BROWSER_DEBUG")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if debug {
+            command.env("AGENT_BROWSER_DEBUG", "1");
+        }
+        let mut probe = Probe(command.spawn().unwrap());
+
+        let stdout = probe.0.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                match line {
+                    Ok(line) => {
+                        if tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        loop {
+            let line = rx
+                .recv_timeout(Duration::from_secs(20))
+                .expect("the helper must redirect stderr before it waits for the parent");
+            // The harness prints its own progress without a line break, so the
+            // marker can share a line with it.
+            if line.contains("stderr-probe-redirected") {
+                break;
+            }
+        }
+
+        drop(probe.0.stderr.take());
+        writeln!(probe.0.stdin.take().unwrap(), "released").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = probe.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the helper did not exit after its stderr pipe closed"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            status.success(),
+            "a warning after the stderr pipe closed killed the daemon: {status}"
+        );
+        assert!(
+            rx.iter().any(|line| line.contains("stderr-probe-survived")),
+            "the helper did not report that it survived the closed pipe"
+        );
+
+        let log_path = dir.join("probe.log");
+        if debug && log_dir_exists {
+            let log = fs::read_to_string(&log_path).unwrap();
+            assert!(log.contains("[daemon] Debug logging started for session: probe"));
+            assert!(log.contains("stderr-probe-warning-after-parent-exit"));
+        } else {
+            assert!(
+                !log_path.exists(),
+                "a session without a debug log must not write one"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_daemon_stderr_survives_closed_startup_pipe() {
+        assert_stderr_survives_closed_startup_pipe(false, true);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_daemon_stderr_debug_log_survives_closed_startup_pipe() {
+        assert_stderr_survives_closed_startup_pipe(true, true);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_daemon_stderr_falls_back_to_nul_without_a_log() {
+        assert_stderr_survives_closed_startup_pipe(true, false);
     }
 
     #[test]
