@@ -8047,6 +8047,7 @@ async fn launch_browser_from_settings(
     }
     let launch_setup = SessionSetup::from_launch_options(&options);
     let mgr = BrowserManager::launch(options, engine.as_deref()).await?;
+    let chrome_outlives_daemon = mgr.chrome_outlives_daemon();
     let rollback_setup = state.session_setup.clone();
     let previous_setup = std::mem::take(&mut state.session_setup);
     state.session_setup = previous_setup.carried_into_relaunch(launch_setup);
@@ -8073,6 +8074,11 @@ async fn launch_browser_from_settings(
         apply_launch_init_scripts(state, &enable_features, &init_script_paths).await;
         try_auto_restore_state(state).await;
         load_storage_state_for_launch(state, &storage_state_path, strict_state).await?;
+        if chrome_outlives_daemon {
+            state.push_action_warning(
+                "Chrome launched without an idle CDP lifetime pipe because the executable closed file descriptors 3 and 4; Chrome may outlive the daemon if the daemon is killed unexpectedly.",
+            );
+        }
         Ok(with_session_setup_warning(state, json!({}), replay_warning))
     }
     .await;

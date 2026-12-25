@@ -573,7 +573,7 @@ agent-browser doctor --json              # Structured output
 agent-browser doctor --webgpu            # Check the WebGPU pipeline
 ```
 
-`doctor` cleans stale socket, pid, and version sidecar files on every run. Destructive actions require `--fix`. The exit code is `0` when all checks pass (warnings allowed) and `1` when any fail.
+`doctor` cleans stale socket, pid, and version sidecar files on every run. Destructive actions require `--fix`. The exit code is `0` when all checks pass (warnings allowed) and `1` when any fail. `doctor` also reports the browser lifetime binding as `chrome.lifetime` (idle CDP pipe on Linux and macOS, Job Object on Windows), and the live launch probe surfaces any launch fallback warning.
 
 ## MCP Server
 

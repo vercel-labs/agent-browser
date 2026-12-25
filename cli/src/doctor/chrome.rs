@@ -88,6 +88,10 @@ pub(super) fn check(checks: &mut Vec<Check>) {
         }
     }
 
+    if let Some(check) = chrome_lifetime_check(env::var("AGENT_BROWSER_ENGINE").ok().as_deref()) {
+        checks.push(check);
+    }
+
     if let Ok(engine) = env::var("AGENT_BROWSER_ENGINE") {
         if engine == "lightpanda" {
             // Best-effort PATH lookup; absence is FAIL only when the user
@@ -151,6 +155,27 @@ pub(super) fn check(checks: &mut Vec<Check>) {
             }
         }
     }
+}
+
+/// Returns the informational check describing how daemon-launched Chrome's
+/// lifetime is tied to its daemon, omitted for non-Chrome engines.
+fn chrome_lifetime_check(engine: Option<&str>) -> Option<Check> {
+    if engine.is_some_and(|e| !e.is_empty() && e != "chrome") {
+        return None;
+    }
+    let message = if cfg!(unix) {
+        "Daemon-launched Chrome is tied to the daemon by default (idle CDP pipe)"
+    } else if cfg!(windows) {
+        "Daemon-launched Chrome is tied to the daemon (Job Object)"
+    } else {
+        return None;
+    };
+    Some(Check::new(
+        "chrome.lifetime",
+        "Chrome",
+        Status::Info,
+        message,
+    ))
 }
 
 /// Longest we wait for a browser to report its own version before giving up.
@@ -333,5 +358,12 @@ mod tests {
             run_version_command(cmd, std::time::Duration::from_secs(5)).as_deref(),
             Some("Google Chrome 150.0.0.0")
         );
+    }
+
+    #[test]
+    fn lifetime_check_is_omitted_for_other_engines() {
+        for engine in ["lightpanda", "firefox", "obscura"] {
+            assert!(chrome_lifetime_check(Some(engine)).is_none(), "{engine}");
+        }
     }
 }
