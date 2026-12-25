@@ -42608,3 +42608,461 @@ async fn e2e_observe_frame_drops_tab_baseline_selector() {
 
     assert_success(&execute_command(&json!({ "id": "9", "action": "close" }), &mut state).await);
 }
+
+#[tokio::test]
+#[ignore]
+async fn e2e_boundingbox_iframe_viewport_coordinates() {
+    let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_a = listener_a.local_addr().unwrap().port();
+    let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_b = listener_b.local_addr().unwrap().port();
+
+    let server_a = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener_a.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = match path {
+                    "/same.html" => {
+                        "<!doctype html><body style='margin:0;height:600px'>\
+                        <button id='btn' onclick='window.__clicked=(window.__clicked||0)+1' style='display:block;width:100px;height:30px;margin:10px 0 0 40px;border:0'>SameBtn</button>\
+                        <button id='hidden' style='display:none'>HiddenBtn</button>\
+                        <form id='clobber' style='position:absolute;left:20px;top:50px;width:120px;height:25px;margin:0;padding:0;border:0'>\
+                        <input type='hidden' name='ownerDocument'>\
+                        <input type='hidden' name='getBoundingClientRect'>\
+                        <input type='hidden' name='getClientRects'>\
+                        </form>\
+                        </body>"
+                            .to_string()
+                    }
+                    "/scaled.html" => {
+                        "<!doctype html><body style='margin:0'>\
+                        <button style='display:block;width:50px;height:20px;margin:10px 0 0 15px;border:0'>ScaledBtn</button>\
+                        </body>"
+                            .to_string()
+                    }
+                    "/outer.html" => {
+                        "<!doctype html><body style='margin:0'>\
+                        <iframe id='inner' style='display:block;margin:20px 0 0 30px;width:250px;height:80px;border:2px solid black' src='/inner.html'></iframe>\
+                        </body>"
+                            .to_string()
+                    }
+                    "/inner.html" => {
+                        "<!doctype html><body style='margin:0'>\
+                        <button id='nested' style='display:block;width:90px;height:24px;margin:8px 0 0 12px;border:0'>NestedBtn</button>\
+                        </body>"
+                            .to_string()
+                    }
+                    _ => format!(
+                        "<!doctype html><body style='margin:0;height:2400px'>\
+                        <button style='position:absolute;left:30px;top:20px;width:80px;height:30px;border:0'>MainBtn</button>\
+                        <iframe id='same' style='position:absolute;left:100px;top:250px;width:300px;height:100px;border:3px solid black' src='/same.html'></iframe>\
+                        <iframe id='cross' style='position:absolute;left:450px;top:250px;width:300px;height:100px;border:4px solid black' src='http://127.0.0.1:{port_b}/cross.html'></iframe>\
+                        <iframe id='scaled' style='position:absolute;left:100px;top:400px;width:200px;height:80px;border:0;transform:translate(50px,30px) scale(2);transform-origin:0 0' src='/scaled.html'></iframe>\
+                        <iframe id='oopif_scaled' style='position:absolute;left:500px;top:400px;width:200px;height:80px;border:0;transform:translate(20px,10px) scale(2);transform-origin:0 0' src='http://localhost:{port_b}/oopif.html'></iframe>\
+                        <iframe id='outer' style='position:absolute;left:100px;top:650px;width:320px;height:140px;border:5px solid black' src='/outer.html'></iframe>\
+                        </body>"
+                    ),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let server_b = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener_b.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = match path {
+                    "/oopif.html" => {
+                        "<!doctype html><body style='margin:0;height:600px'>\
+                        <button id='oopif-btn' onclick='window.__clicked=(window.__clicked||0)+1' style='display:block;width:50px;height:20px;margin:10px 0 0 15px;border:0'>OopifScaledBtn</button>\
+                        <button id='oopif-hidden' style='display:none'>OopifHidden</button>\
+                        </body>"
+                    }
+                    _ => {
+                        "<!doctype html><body style='margin:0'>\
+                        <button style='display:block;width:110px;height:28px;margin:15px 0 0 25px;border:0'>CrossBtn</button>\
+                        </body>"
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "viewport", "width": 1200, "height": 900 }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "3", "action": "navigate", "url": format!("http://127.0.0.1:{port_a}/") }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "wait",
+        "new Promise(resolve => { const ready = () => { const same = document.getElementById('same')?.contentDocument?.querySelector('button'); const scaled = document.getElementById('scaled')?.contentDocument?.querySelector('button'); const nested = document.getElementById('outer')?.contentDocument?.getElementById('inner')?.contentDocument?.querySelector('button'); if (same && scaled && nested) resolve(true); else requestAnimationFrame(ready); }; ready(); })",
+        json!(true),
+    )
+    .await;
+
+    let snap = execute_command(
+        &json!({ "id": "4", "action": "snapshot", "interactive": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&snap);
+    let refs = get_data(&snap)["refs"].as_object().unwrap().clone();
+    let ref_of = |name: &str| -> String {
+        refs.iter()
+            .find(|(_, node)| node["name"] == name)
+            .map(|(ref_id, _)| format!("@{ref_id}"))
+            .unwrap_or_else(|| panic!("missing ref for {name}: {refs:?}"))
+    };
+
+    let assert_box = |resp: &Value, expected: (f64, f64, f64, f64), label: &str| {
+        assert_success(resp);
+        let b = get_data(resp);
+        let actual = (
+            b["x"].as_f64().unwrap(),
+            b["y"].as_f64().unwrap(),
+            b["width"].as_f64().unwrap(),
+            b["height"].as_f64().unwrap(),
+        );
+        assert!(
+            (actual.0 - expected.0).abs() <= 1.0
+                && (actual.1 - expected.1).abs() <= 1.0
+                && (actual.2 - expected.2).abs() <= 1.0
+                && (actual.3 - expected.3).abs() <= 1.0,
+            "{label}: expected {expected:?}, got {actual:?} ({resp})"
+        );
+    };
+
+    let cases = [
+        ("MainBtn", (30.0, 20.0, 80.0, 30.0)),
+        ("SameBtn", (143.0, 263.0, 100.0, 30.0)),
+        ("CrossBtn", (479.0, 269.0, 110.0, 28.0)),
+        ("ScaledBtn", (180.0, 450.0, 100.0, 40.0)),
+        ("OopifScaledBtn", (550.0, 430.0, 100.0, 40.0)),
+    ];
+    for (i, (name, expected)) in cases.iter().enumerate() {
+        let resp = execute_command(
+            &json!({ "id": format!("b-{i}"), "action": "boundingbox", "selector": ref_of(name) }),
+            &mut state,
+        )
+        .await;
+        assert_box(&resp, *expected, name);
+    }
+
+    // Driving mouse input to the center of SameBtn's boundingbox must hit the button inside the iframe.
+    let same_resp = execute_command(
+        &json!({ "id": "same-box", "action": "boundingbox", "selector": ref_of("SameBtn") }),
+        &mut state,
+    )
+    .await;
+    assert_success(&same_resp);
+    let sb = get_data(&same_resp);
+    let cx = sb["x"].as_f64().unwrap() + sb["width"].as_f64().unwrap() / 2.0;
+    let cy = sb["y"].as_f64().unwrap() + sb["height"].as_f64().unwrap() / 2.0;
+    assert_success(
+        &execute_command(
+            &json!({ "id": "mm", "action": "mousemove", "x": cx, "y": cy }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(&json!({ "id": "md", "action": "mousedown" }), &mut state).await,
+    );
+    assert_success(&execute_command(&json!({ "id": "mu", "action": "mouseup" }), &mut state).await);
+    assert_evaluate(
+        &mut state,
+        "clicked",
+        "document.getElementById('same').contentWindow.__clicked",
+        json!(1),
+    )
+    .await;
+
+    // Driving mouse input to the center of OopifScaledBtn's boundingbox must hit the button inside the 2x scaled OOPIF.
+    let oopif_resp = execute_command(
+        &json!({ "id": "oopif-box", "action": "boundingbox", "selector": ref_of("OopifScaledBtn") }),
+        &mut state,
+    )
+    .await;
+    assert_success(&oopif_resp);
+    let ob = get_data(&oopif_resp);
+    let ox = ob["x"].as_f64().unwrap() + ob["width"].as_f64().unwrap() / 2.0;
+    let oy = ob["y"].as_f64().unwrap() + ob["height"].as_f64().unwrap() / 2.0;
+    assert_success(
+        &execute_command(
+            &json!({ "id": "omm", "action": "mousemove", "x": ox, "y": oy }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(&json!({ "id": "omd", "action": "mousedown" }), &mut state).await,
+    );
+    assert_success(
+        &execute_command(&json!({ "id": "omu", "action": "mouseup" }), &mut state).await,
+    );
+
+    // Parent scroll shifts all viewport-relative bounding boxes by -120.
+    assert_evaluate(
+        &mut state,
+        "scroll",
+        "window.scrollTo(0, 120); window.scrollY",
+        json!(120),
+    )
+    .await;
+    for (i, (name, expected)) in cases.iter().enumerate() {
+        let resp = execute_command(
+            &json!({ "id": format!("s-{i}"), "action": "boundingbox", "selector": ref_of(name) }),
+            &mut state,
+        )
+        .await;
+        assert_box(
+            &resp,
+            (expected.0, expected.1 - 120.0, expected.2, expected.3),
+            &format!("{name} scrolled"),
+        );
+    }
+    assert_evaluate(
+        &mut state,
+        "scroll0",
+        "window.scrollTo(0, 0); window.scrollY",
+        json!(0),
+    )
+    .await;
+
+    // Scrolling inside the same-origin iframe shifts SameBtn's y coordinate accordingly.
+    assert_evaluate(
+        &mut state,
+        "iframe-scroll",
+        "(() => { const w = document.getElementById('same').contentWindow; w.scrollTo(0, 40); return w.scrollY; })()",
+        json!(40),
+    )
+    .await;
+    let scrolled_same = execute_command(
+        &json!({ "id": "same-scrolled", "action": "boundingbox", "selector": ref_of("SameBtn") }),
+        &mut state,
+    )
+    .await;
+    assert_box(
+        &scrolled_same,
+        (143.0, 223.0, 100.0, 30.0),
+        "SameBtn iframe scrolled",
+    );
+
+    // Selected frame + CSS selector (including clobbered <form>, nested iframes, and display:none elements).
+    assert_success(
+        &execute_command(
+            &json!({ "id": "f-same", "action": "frame", "selector": "#same" }),
+            &mut state,
+        )
+        .await,
+    );
+    let clobber_same = execute_command(
+        &json!({ "id": "same-clobber", "action": "boundingbox", "selector": "#clobber" }),
+        &mut state,
+    )
+    .await;
+    // #same content origin (103, 253) + #clobber (20, 50) - iframe scrollY (40) = (123, 263)
+    assert_box(
+        &clobber_same,
+        (123.0, 263.0, 120.0, 25.0),
+        "DOM-clobbered <form> in same-origin iframe",
+    );
+    // Execute Classic's probe JS inside the real browser runtime against the clobbered <form>.
+    let classic_probe_src =
+        serde_json::to_string(&crate::native::webdriver::backend::classic_bounding_box_probe_js())
+            .unwrap();
+    let classic_probe_eval = execute_command(
+        &json!({
+            "id": "classic-probe-js",
+            "action": "evaluate",
+            "script": format!("(() => new Function({classic_probe_src})(document.getElementById('clobber')))()")
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&classic_probe_eval);
+    let probe_res = &get_data(&classic_probe_eval)["result"];
+    assert_eq!(probe_res["x"], json!(20));
+    assert_eq!(probe_res["y"], json!(10));
+    assert_eq!(probe_res["width"], json!(120));
+    assert_eq!(probe_res["height"], json!(25));
+    assert_eq!(probe_res["hasBox"], json!(true));
+    let hidden_same = execute_command(
+        &json!({ "id": "same-hidden", "action": "boundingbox", "selector": "#hidden" }),
+        &mut state,
+    )
+    .await;
+    assert_box(
+        &hidden_same,
+        (0.0, 0.0, 0.0, 0.0),
+        "display:none in same-origin iframe",
+    );
+
+    assert_success(
+        &execute_command(&json!({ "id": "mf1", "action": "mainframe" }), &mut state).await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "f-oopif", "action": "frame", "selector": "#oopif_scaled" }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(&mut state, "oopif-clicked", "window.__clicked", json!(1)).await;
+    let oopif_by_sel = execute_command(
+        &json!({ "id": "oopif-sel", "action": "boundingbox", "selector": "#oopif-btn" }),
+        &mut state,
+    )
+    .await;
+    assert_box(
+        &oopif_by_sel,
+        (550.0, 430.0, 100.0, 40.0),
+        "OopifScaledBtn via frame selector",
+    );
+    assert_evaluate(
+        &mut state,
+        "oopif-scroll",
+        "window.scrollTo(0, 20); window.scrollY",
+        json!(20),
+    )
+    .await;
+    let oopif_scrolled = execute_command(
+        &json!({ "id": "oopif-scrolled", "action": "boundingbox", "selector": "#oopif-btn" }),
+        &mut state,
+    )
+    .await;
+    assert_box(
+        &oopif_scrolled,
+        (550.0, 390.0, 100.0, 40.0),
+        "OopifScaledBtn after OOPIF inner scroll (20px * 2x scale = -40px)",
+    );
+    let oopif_hidden = execute_command(
+        &json!({ "id": "oopif-hidden", "action": "boundingbox", "selector": "#oopif-hidden" }),
+        &mut state,
+    )
+    .await;
+    assert_box(&oopif_hidden, (0.0, 0.0, 0.0, 0.0), "display:none in OOPIF");
+
+    assert_success(
+        &execute_command(&json!({ "id": "mf2", "action": "mainframe" }), &mut state).await,
+    );
+    // Execute Classic's ancestor-lifting JS in the real browser runtime on scaled, rotated, and mirrored frames.
+    let ancestor_src =
+        serde_json::to_string(&crate::native::webdriver::backend::ancestor_bounding_box_js())
+            .unwrap();
+    let ancestor_eval = execute_command(
+        &json!({
+            "id": "classic-ancestor-js",
+            "action": "evaluate",
+            "script": format!(r#"(() => {{
+                const lift = new Function({ancestor_src});
+                const scaled = lift(document.getElementById('scaled'), 15, 10, 50, 20, 200, 80);
+                const same = lift(document.getElementById('same'), 20, 10, 120, 25, 300, 100);
+                const rotatedFrame = document.createElement('iframe');
+                rotatedFrame.style.cssText = 'position:absolute;left:0;top:0;width:200px;height:80px;border:0;transform:rotate(90deg)';
+                document.body.appendChild(rotatedFrame);
+                const rotated = lift(rotatedFrame, 10, 10, 40, 20, 200, 80);
+                rotatedFrame.remove();
+                const mirroredFrame = document.createElement('iframe');
+                mirroredFrame.style.cssText = 'position:absolute;left:0;top:0;width:200px;height:80px;border:0;transform:scaleX(-1)';
+                document.body.appendChild(mirroredFrame);
+                const mirrored = lift(mirroredFrame, 10, 10, 40, 20, 200, 80);
+                mirroredFrame.remove();
+                return {{ scaled, same, rotated, mirrored }};
+            }})()"#)
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&ancestor_eval);
+    let anc = &get_data(&ancestor_eval)["result"];
+    assert_eq!(anc["scaled"]["x"], json!(180));
+    assert_eq!(anc["scaled"]["y"], json!(450));
+    assert_eq!(anc["scaled"]["width"], json!(100));
+    assert_eq!(anc["scaled"]["height"], json!(40));
+    assert_eq!(anc["same"]["x"], json!(123));
+    assert_eq!(anc["same"]["y"], json!(263));
+    assert_eq!(anc["same"]["width"], json!(120));
+    assert_eq!(anc["same"]["height"], json!(25));
+    assert_eq!(
+        anc["rotated"]["error"],
+        json!("the frame is rotated, skewed or mirrored")
+    );
+    assert_eq!(
+        anc["mirrored"]["error"],
+        json!("the frame is rotated, skewed or mirrored")
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "f-outer", "action": "frame", "selector": "#outer" }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "f-inner", "action": "frame", "selector": "#inner" }),
+            &mut state,
+        )
+        .await,
+    );
+    let nested_by_sel = execute_command(
+        &json!({ "id": "nested-sel", "action": "boundingbox", "selector": "#nested" }),
+        &mut state,
+    )
+    .await;
+    // outer (100, 650) + border 5 + inner (30, 20) + border 2 + button (12, 8) = (149, 685)
+    assert_box(
+        &nested_by_sel,
+        (149.0, 685.0, 90.0, 24.0),
+        "NestedBtn via nested frame selector",
+    );
+
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+    server_a.abort();
+    server_b.abort();
+}

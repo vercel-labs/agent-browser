@@ -1119,6 +1119,119 @@ impl WebDriverSession {
         Self::enter(&self.client, frames).await
     }
 
+    /// Measures the element's bounding box in top-level viewport CSS coordinates, lifting boxes
+    /// out of nested or scaled iframes and restoring the caller's frame chain afterwards.
+    pub(crate) async fn bounding_box(
+        &mut self,
+        ref_map: &RefMap,
+        selector: &str,
+    ) -> Result<Value, String> {
+        let handle = self.resolve(ref_map, selector).await?;
+        let mut left_active_frames = false;
+        let measured = self
+            .measure_top_level_bounding_box(&handle, selector, &mut left_active_frames)
+            .await
+            .map_err(|error| match parse_ref(selector) {
+                Some(ref_id) if is_stale(&error) => stale_ref(&ref_id),
+                _ => error,
+            });
+        let restore = if left_active_frames {
+            self.restore_active_frames().await
+        } else {
+            Ok(())
+        };
+        match (measured, restore) {
+            (result, Ok(())) => result,
+            (Ok(_), Err(restore)) => Err(restore),
+            (Err(error), Err(restore)) => Err(format!(
+                "{error} (also failed to restore browser context: {restore})"
+            )),
+        }
+    }
+
+    async fn measure_top_level_bounding_box(
+        &mut self,
+        handle: &ElementHandle,
+        target: &str,
+        left_active_frames: &mut bool,
+    ) -> Result<Value, String> {
+        let different_frame = handle.frames != self.active_frames;
+        if different_frame || self.client.frames_dirty() {
+            if different_frame {
+                *left_active_frames = true;
+            }
+            self.enter_frame(&handle.frames).await?;
+        }
+        let probe_script = classic_bounding_box_probe_js();
+        let local = self
+            .client
+            .execute_script(&probe_script, vec![json!({ ELEMENT_KEY: handle.id })])
+            .await?;
+        let (Some(mut x), Some(mut y), Some(mut width), Some(mut height)) = (
+            local["x"].as_f64(),
+            local["y"].as_f64(),
+            local["width"].as_f64(),
+            local["height"].as_f64(),
+        ) else {
+            return Err(format!("Could not get bounding box for: {target}"));
+        };
+        let has_box = local["hasBox"]
+            .as_bool()
+            .unwrap_or(width > 0.0 || height > 0.0);
+        if handle.frames.is_empty() || !has_box {
+            return Ok(json!({ "x": x, "y": y, "width": width, "height": height }));
+        }
+        let (Some(mut vw), Some(mut vh)) = (local["vw"].as_f64(), local["vh"].as_f64()) else {
+            return Err(format!(
+                "Could not map bounding box out of frame for: {target}"
+            ));
+        };
+        let ancestor_script = ancestor_bounding_box_js();
+        *left_active_frames = true;
+        for frame_id in handle.frames.iter().rev() {
+            self.client.switch_to_parent_frame().await?;
+            let mapped = self
+                .client
+                .execute_script(
+                    &ancestor_script,
+                    vec![
+                        json!({ ELEMENT_KEY: frame_id }),
+                        json!(x),
+                        json!(y),
+                        json!(width),
+                        json!(height),
+                        json!(vw),
+                        json!(vh),
+                    ],
+                )
+                .await?;
+            if let Some(reason) = mapped["error"].as_str() {
+                return Err(format!(
+                    "Could not map bounding box out of frame for {target}: {reason}"
+                ));
+            }
+            let (Some(px), Some(py), Some(pw), Some(ph), Some(pvw), Some(pvh)) = (
+                mapped["x"].as_f64(),
+                mapped["y"].as_f64(),
+                mapped["width"].as_f64(),
+                mapped["height"].as_f64(),
+                mapped["vw"].as_f64(),
+                mapped["vh"].as_f64(),
+            ) else {
+                return Err(format!(
+                    "Could not map bounding box out of frame for: {target}"
+                ));
+            };
+            x = px;
+            y = py;
+            width = pw;
+            height = ph;
+            vw = pvw;
+            vh = pvh;
+        }
+        Ok(json!({ "x": x, "y": y, "width": width, "height": height }))
+    }
+
     /// Scrolls the element into view and measures its point in the top-level viewport.
     pub(super) async fn top_level_point(
         &self,
@@ -1484,6 +1597,54 @@ const root = call(el, 'getRootNode');
 const blocker = blockerAt(document, el, x, y, false)
     || (root && root !== document && get(root, 'elementFromPoint') ? blockerAt(root, el, x, y, false) : null);
 return {{ blocker, x, y, vw, vh }};
+"#
+    )
+}
+
+/// Probes an element's frame-local bounding box and its frame viewport using prototype-safe DOM
+/// accessors so form controls named after DOM properties cannot clobber the measurement.
+pub(crate) fn classic_bounding_box_probe_js() -> String {
+    format!(
+        r#"
+{DOM_ACCESS_JS}
+const el = arguments[0];
+const r = call(el, 'getBoundingClientRect');
+if (!r) return null;
+const rects = call(el, 'getClientRects');
+const hasBox = rects ? rects.length > 0 : (r.width > 0 || r.height > 0);
+const docEl = get(document, 'documentElement');
+const vw = window.innerWidth || (docEl ? get(docEl, 'clientWidth') : 0);
+const vh = window.innerHeight || (docEl ? get(docEl, 'clientHeight') : 0);
+return {{ x: r.x, y: r.y, width: r.width, height: r.height, hasBox, vw, vh }};
+"#
+    )
+}
+
+/// Maps a bounding box from a child frame into the parent frame containing `arguments[0]`,
+/// rejecting rotated, skewed, mirrored, 3D-transformed, or detached frames using the shared
+/// BiDi frame transform math.
+pub(crate) fn ancestor_bounding_box_js() -> String {
+    let transform = crate::native::bidi::frame_transform::TRANSFORM_JS;
+    format!(
+        r#"
+{DOM_ACCESS_JS}
+{transform}
+const [fe, x, y, width, height, vw, vh] = arguments;
+const mapped = frameTransform(fe, {{ width: vw, height: vh }});
+if (!mapped || mapped.error) {{
+    return {{ error: (mapped && mapped.error) || 'the frame cannot be mapped' }};
+}}
+const docEl = get(document, 'documentElement');
+const pvw = (mapped.viewport && mapped.viewport.width) || (docEl ? get(docEl, 'clientWidth') : 0);
+const pvh = (mapped.viewport && mapped.viewport.height) || (docEl ? get(docEl, 'clientHeight') : 0);
+return {{
+    x: mapped.originX + x * mapped.scaleX,
+    y: mapped.originY + y * mapped.scaleY,
+    width: width * mapped.scaleX,
+    height: height * mapped.scaleY,
+    vw: pvw,
+    vh: pvh,
+}};
 "#
     )
 }
@@ -2612,5 +2773,200 @@ mod tests {
 
         assert!(session_creation_error(error.clone(), true).contains("remote_automation_disabled"));
         assert!(!session_creation_error(error, false).contains("remote_automation_disabled"));
+    }
+
+    #[tokio::test]
+    async fn bounding_box_lifts_nested_iframe_rect_and_skips_redundant_frame_switches() {
+        let ancestor_js = ancestor_bounding_box_js();
+        let server = spawn_http(move |request| match request.path.as_str() {
+            "/session/s1/element" => {
+                let value = request.body["value"].as_str().unwrap_or_default();
+                let id = match value {
+                    "#top" => "el-top",
+                    "#hidden" => "el-hidden",
+                    _ => "el-btn",
+                };
+                HttpReply::json(json!({ "value": { ELEMENT_KEY: id } }).to_string())
+            }
+            "/session/s1/frame" | "/session/s1/frame/parent" => {
+                HttpReply::json(json!({ "value": null }).to_string())
+            }
+            "/session/s1/execute/sync" => {
+                let script = request.body["script"].as_str().unwrap_or_default();
+                let target_id = request.body["args"][0][ELEMENT_KEY]
+                    .as_str()
+                    .unwrap_or_default();
+                let value = if script == ancestor_js {
+                    let x = request.body["args"][1].as_f64().unwrap();
+                    let y = request.body["args"][2].as_f64().unwrap();
+                    let w = request.body["args"][3].as_f64().unwrap();
+                    let h = request.body["args"][4].as_f64().unwrap();
+                    match target_id {
+                        // Inner frame at (32, 22) in outer, scale 1x
+                        "frame-inner" => json!({
+                            "x": 32.0 + x,
+                            "y": 22.0 + y,
+                            "width": w,
+                            "height": h,
+                            "vw": 320.0,
+                            "vh": 140.0
+                        }),
+                        // Outer frame at (105, 655) in top, scale 2x
+                        "frame-outer" => json!({
+                            "x": 105.0 + x * 2.0,
+                            "y": 655.0 + y * 2.0,
+                            "width": w * 2.0,
+                            "height": h * 2.0,
+                            "vw": 1280.0,
+                            "vh": 720.0
+                        }),
+                        _ => Value::Null,
+                    }
+                } else if target_id == "el-top" {
+                    json!({ "x": 30.0, "y": 20.0, "width": 80.0, "height": 30.0, "hasBox": true, "vw": 1280.0, "vh": 720.0 })
+                } else if target_id == "el-hidden" {
+                    json!({ "x": 0.0, "y": 0.0, "width": 0.0, "height": 0.0, "hasBox": false, "vw": 250.0, "vh": 80.0 })
+                } else {
+                    json!({ "x": 12.0, "y": 8.0, "width": 90.0, "height": 24.0, "hasBox": true, "vw": 250.0, "vh": 80.0 })
+                };
+                HttpReply::json(json!({ "value": value }).to_string())
+            }
+            _ => HttpReply::json(json!({ "value": null }).to_string()),
+        })
+        .await;
+
+        let mut session = WebDriverSession::new(WebDriverClient::new_stub_with_session(
+            server.port,
+            "s1".to_string(),
+        ));
+        let ref_map = RefMap::new();
+
+        // 1. Top-level element with no active frames performs zero /frame or /frame/parent calls.
+        let top = session.bounding_box(&ref_map, "#top").await.unwrap();
+        assert_eq!(
+            top,
+            json!({ "x": 30.0, "y": 20.0, "width": 80.0, "height": 30.0 })
+        );
+        assert_eq!(
+            server
+                .requests()
+                .iter()
+                .filter(|r| r.path == "/session/s1/frame" || r.path == "/session/s1/frame/parent")
+                .count(),
+            0,
+            "top-level bounding_box with clean empty active_frames must not switch frames"
+        );
+
+        // 2. Hidden element inside the already-active frame chain performs zero /frame/parent or extra restore switches.
+        session.active_frames = vec!["frame-outer".to_string(), "frame-inner".to_string()];
+        let before_hidden = server.requests().len();
+        let hidden = session.bounding_box(&ref_map, "#hidden").await.unwrap();
+        assert_eq!(
+            hidden,
+            json!({ "x": 0.0, "y": 0.0, "width": 0.0, "height": 0.0 })
+        );
+        let hidden_reqs = &server.requests()[before_hidden..];
+        assert_eq!(
+            hidden_reqs
+                .iter()
+                .filter(|r| r.path == "/session/s1/frame/parent")
+                .count(),
+            0
+        );
+        // resolve() restores active_frames once (null + outer + inner = 3); measure + post-measure add 0.
+        assert_eq!(
+            hidden_reqs
+                .iter()
+                .filter(|r| r.path == "/session/s1/frame")
+                .count(),
+            3,
+            "hidden element in active frame must not re-enter or re-restore frames"
+        );
+
+        // 3. Laid-out element inside nested frames walks up two parents and restores active_frames.
+        let before_lifted = server.requests().len();
+        let lifted = session.bounding_box(&ref_map, "#btn").await.unwrap();
+        assert_eq!(
+            lifted,
+            json!({ "x": 193.0, "y": 715.0, "width": 180.0, "height": 48.0 })
+        );
+        let lifted_reqs = &server.requests()[before_lifted..];
+        assert_eq!(
+            lifted_reqs
+                .iter()
+                .filter(|r| r.path == "/session/s1/frame/parent")
+                .count(),
+            2
+        );
+        assert_eq!(
+            session.active_frames,
+            vec!["frame-outer".to_string(), "frame-inner".to_string()]
+        );
+        let last_frame_enter = lifted_reqs
+            .iter()
+            .rfind(|r| r.path == "/session/s1/frame")
+            .expect("must restore active frame chain");
+        assert_eq!(
+            last_frame_enter.body["id"][ELEMENT_KEY],
+            json!("frame-inner")
+        );
+    }
+
+    #[tokio::test]
+    async fn bounding_box_preserves_both_measure_and_restore_errors() {
+        let ancestor_js = ancestor_bounding_box_js();
+        let frame_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let frame_calls_srv = std::sync::Arc::clone(&frame_calls);
+        let server = spawn_http(move |request| match request.path.as_str() {
+            "/session/s1/element" => {
+                HttpReply::json(json!({ "value": { ELEMENT_KEY: "el-btn" } }).to_string())
+            }
+            "/session/s1/frame" => {
+                let n = frame_calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // First two /frame calls are resolve()'s restore (null, frame-outer).
+                // Subsequent calls happen during post-error restore_active_frames().
+                if n >= 2 && request.body["id"] != Value::Null {
+                    HttpReply::status(
+                        "400 Bad Request",
+                        r#"{"value":{"error":"no such frame","message":"frame detached during restore"}}"#,
+                    )
+                } else {
+                    HttpReply::json(json!({ "value": null }).to_string())
+                }
+            }
+            "/session/s1/frame/parent" => HttpReply::json(json!({ "value": null }).to_string()),
+            "/session/s1/execute/sync" => {
+                let script = request.body["script"].as_str().unwrap_or_default();
+                let value = if script == ancestor_js {
+                    json!({ "error": "the frame is rotated, skewed or mirrored" })
+                } else {
+                    json!({ "x": 12.0, "y": 8.0, "width": 90.0, "height": 24.0, "hasBox": true, "vw": 250.0, "vh": 80.0 })
+                };
+                HttpReply::json(json!({ "value": value }).to_string())
+            }
+            _ => HttpReply::json(json!({ "value": null }).to_string()),
+        })
+        .await;
+
+        let mut session = WebDriverSession::new(WebDriverClient::new_stub_with_session(
+            server.port,
+            "s1".to_string(),
+        ));
+        session.active_frames = vec!["frame-outer".to_string()];
+        let ref_map = RefMap::new();
+
+        let err = session.bounding_box(&ref_map, "#btn").await.unwrap_err();
+        assert!(
+            err.contains("the frame is rotated, skewed or mirrored"),
+            "must preserve primary transform refusal: {err}"
+        );
+        assert!(
+            err.contains("also failed to restore browser context"),
+            "must also preserve restore failure: {err}"
+        );
+        assert!(
+            err.contains("frame detached during restore"),
+            "must include restore error details: {err}"
+        );
     }
 }

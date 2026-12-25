@@ -69,11 +69,7 @@ pub(crate) async fn run(
         }
         PageCommand::BoundingBox => {
             let target = arg(cmd, "selector")?;
-            let bbox = read(page, target, element::ELEMENT_BOUNDING_BOX_JS).await?;
-            if bbox.is_null() {
-                return Err(format!("Could not get bounding box for: {target}"));
-            }
-            Ok(bbox)
+            page.bounding_box(target).await
         }
         PageCommand::Styles => {
             let target = arg(cmd, "selector")?;
