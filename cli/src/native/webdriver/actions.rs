@@ -252,7 +252,7 @@ async fn snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, String>
             .webdriver
             .as_mut()
             .ok_or_else(|| "Browser not launched".to_string())?;
-        let (output, url) = wb.snapshot(&options, &mut staged).await?;
+        let (output, url) = wb.snapshot(&options, &state.ref_map, &mut staged).await?;
         let session_id = snapshot_tab_key(wb).await?;
         (output, url, session_id)
     };
@@ -2097,7 +2097,7 @@ async fn diff_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
             .webdriver
             .as_mut()
             .ok_or_else(|| "Browser not launched".to_string())?;
-        wb.snapshot(&options, &mut staged).await?.0
+        wb.snapshot(&options, &state.ref_map, &mut staged).await?.0
     };
     chrome::diff_snapshot_response(cmd, state, session_id, scope, output, staged)
 }
@@ -2171,7 +2171,10 @@ async fn take_staged_snapshot(
             .webdriver
             .as_mut()
             .ok_or_else(|| "Browser not launched".to_string())?;
-        wb.snapshot(options, &mut staged).await?.0.tree
+        wb.snapshot(options, &state.ref_map, &mut staged)
+            .await?
+            .0
+            .tree
     };
     state.ref_map = staged;
     Ok(tree)
