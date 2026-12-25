@@ -4058,7 +4058,7 @@ nothing, leaves the previous refs in place while the document is unchanged.
 Options:
   -i, --interactive    Only include interactive elements
   -u, --urls           Include href URLs for link elements
-  -c, --compact        Remove empty structural elements
+  -c, --compact        Drop container-only lines and repeated text
   -d, --depth <n>      Limit tree depth
   -s, --selector <sel> Scope snapshot to a CSS selector (BiDi also accepts text= and xpath=)
       --delta          Return full state once, then unchanged or structural deltas
@@ -5445,7 +5445,7 @@ Snapshot Diff:
     -b, --baseline <file>    Compare against a saved snapshot file
     -s, --selector <sel>     Scope snapshot to a CSS selector or @ref
     -i, --interactive        Interactive elements only
-    -c, --compact            Use compact snapshot format
+    -c, --compact            Drop container-only lines and repeated text
     -d, --depth <n>          Limit snapshot tree depth
     -u, --urls               Include link URLs
 
@@ -5475,7 +5475,7 @@ URL Diff:
     --full                   Full page screenshots (requires --screenshot; not supported over WebDriver Classic)
     --wait-until <strategy>  Navigation wait strategy: load, domcontentloaded, networkidle (default: load)
     -s, --selector <sel>     Scope snapshots to a CSS selector or @ref
-    -c, --compact            Use compact snapshot format
+    -c, --compact            Drop container-only lines and repeated text
     -d, --depth <n>          Limit snapshot tree depth
 
 Global Options:
@@ -6107,7 +6107,7 @@ Setup:
 
 Snapshot Options:
   -i, --interactive          Only interactive elements
-  -c, --compact              Remove empty structural elements
+  -c, --compact              Drop container-only lines and repeated text
   -d, --depth <n>            Limit tree depth
   -s, --selector <sel>       Scope to CSS selector
 

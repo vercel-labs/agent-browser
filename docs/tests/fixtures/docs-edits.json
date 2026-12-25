@@ -712,6 +712,10 @@
       {
         "from": "Only one level of iframe nesting is expanded. Cross-origin iframes that block accessibility tree access and empty iframes are silently omitted.",
         "to": "Nested iframes are expanded up to 4 levels deep. Cross-origin iframes that block accessibility tree access and empty iframes are silently omitted."
+      },
+      {
+        "from": "Remove empty structural elements",
+        "to": "Drop container lines with no name, ref, text, or state, and remove a text line that repeats its parent's name"
       }
     ],
     "/diffing": [
@@ -722,6 +726,10 @@
       {
         "from": "Without --baseline, the command automatically compares against the most recent snapshot taken in the current session.",
         "to": "Without --baseline, the command automatically compares against the most recent snapshot taken on this tab."
+      },
+      {
+        "from": "Use compact snapshot format",
+        "to": "Drop container-only lines and repeated text"
       }
     ],
     "/recording": [
