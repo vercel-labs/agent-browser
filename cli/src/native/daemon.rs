@@ -947,7 +947,10 @@ fn tears_down(cmd: &Value, state: &DaemonState) -> bool {
 /// Cancellation safety: dropping the command's future is what frees the session,
 /// and it leaves behind only work that was already sent. The state lock is
 /// released with its guard, after `CommandSession` has undone the command's
-/// own grants (a `confirm` replay's approvals); a CDP command whose answer
+/// own grants (a `confirm` replay's approvals, a flow run's suspended
+/// recording) and marked a cut launch transition so the next command closes the
+/// browser it left behind; a flow replay's HAR changes are undone when its
+/// wiring drops; a CDP command whose answer
 /// never came removes its pending entry (the guard #1528 added); and the fields
 /// a command sets before the cut are either recomputed by the next command
 /// (`follow_opened_tabs`, `error_data`) or are the true record of what reached

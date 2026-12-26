@@ -1114,6 +1114,18 @@ pub struct DaemonState {
     /// command deadline never returns, so `settle_interrupted_command` restores
     /// the outermost entry before the session lock is released.
     confirm_replays: Vec<HashSet<String>>,
+    /// How many `execute_command` calls are running, nested ones included. A
+    /// command cut at its deadline never unwinds this, so a nonzero count when
+    /// the session lock is released means the command did not return.
+    command_depth: usize,
+    /// Launch settings were committed while the session still held a browser
+    /// started under the previous ones, and the launch that replaces it has not
+    /// finished yet. Cleared when the outermost command returns.
+    launch_transition_open: bool,
+    /// A launch transition was cut before the replacement browser was up with
+    /// its controls installed. Whatever browser the session still holds may run
+    /// without them, so the next command closes it before anything reuses it.
+    launch_transition_cut: bool,
     /// Strict session-to-tab binding (`--pin-tab` / AGENT_BROWSER_PIN_TAB).
     /// Sticky per session: persisted in the binding file so later commands
     /// and daemon restarts keep the strict semantics.
@@ -1588,6 +1600,9 @@ impl DaemonState {
             browser_product: None,
             confirmed_policy_actions: HashSet::new(),
             confirm_replays: Vec::new(),
+            command_depth: 0,
+            launch_transition_open: false,
+            launch_transition_cut: false,
             pin_tab,
             last_persisted_binding: None,
             active_capabilities: None,
@@ -5580,6 +5595,9 @@ pub(crate) const ENVELOPE_KEYS: &[&str] = &[
 ];
 
 pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
+    if state.command_depth == 0 {
+        close_browser_left_by_cut_launch(state).await;
+    }
     // A failed join whose browser could not be confirmed dead quarantines the
     // session: no command reaches the browser until the kill succeeds.
     if let Err(error) = resolve_poppy_quarantine(state).await {
@@ -5588,7 +5606,36 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
         resp["code"] = json!("browser_quarantine");
         return resp;
     }
-    execute_command_flow(cmd, state).await
+    state.command_depth += 1;
+    let resp = execute_command_flow(cmd, state).await;
+    state.command_depth = state.command_depth.saturating_sub(1);
+    if state.command_depth == 0 {
+        // The command returned, so any launch it began either finished with
+        // the replacement browser in place or rolled back.
+        state.launch_transition_open = false;
+    }
+    resp
+}
+
+/// Closes the browser a cut launch transition left behind. The settings it
+/// committed may restrict what the browser may reach, but a browser started
+/// before them has none of the controls that enforce that, so it is closed
+/// before any command can reuse it. The next command that needs a browser
+/// launches one under the committed settings.
+async fn close_browser_left_by_cut_launch(state: &mut DaemonState) {
+    if !state.launch_transition_cut {
+        return;
+    }
+    // A close that fails still takes every backend out of the session, and a
+    // browser this daemon launched is killed when its handle drops. A close
+    // that is itself cut leaves the mark set, so the next command tries again.
+    if let Err(error) = close_all_browser_backends(state).await {
+        state.push_action_warning(&format!(
+            "the browser an interrupted launch left running did not close cleanly: {error}"
+        ));
+    }
+    state.ref_map.invalidate_all_documents();
+    state.launch_transition_cut = false;
 }
 
 async fn execute_command_flow(cmd: &Value, state: &mut DaemonState) -> Value {
@@ -5666,6 +5713,10 @@ pub(crate) struct CutEvidence {
 /// active tab, and nothing is probed or replaced. It holds the state lock for a
 /// bounded time, and the caller bounds it again.
 pub(crate) async fn recover_after_a_cut(state: &mut DaemonState, evidence: &CutEvidence) {
+    if state.launch_transition_cut {
+        // The next command closes this browser; it is not worth healing.
+        return;
+    }
     let same_target = state.browser.as_ref().is_some_and(|mgr| {
         Arc::ptr_eq(&mgr.client, &evidence.client)
             && mgr.active_session_id().ok() == Some(evidence.session_id.as_str())
@@ -8284,7 +8335,14 @@ async fn auto_launch_inner(
             std::mem::take(&mut state.touch_sessions),
         )
     });
+    // The browser joins the session before its network controls are
+    // installed; a cut in between must not leave it for the next command.
+    state.launch_transition_open = true;
     let result = launch_browser_from_settings(state, plugins, cmd, strict_state, prepared).await;
+    if result.is_ok() {
+        // The browser now runs with the controls the settings call for.
+        state.launch_transition_open = false;
+    }
     if let (Err(_), Some((setup, touch))) = (&result, saved) {
         state.session_setup = setup;
         state.touch_sessions = touch;
@@ -11702,6 +11760,12 @@ async fn apply_settings_patch_with_engine(
             }
             return Err(message);
         }
+    }
+    if will_launch && has_active_browser_session(state) {
+        // From here the session holds settings for a browser it has not
+        // launched yet, next to one started without them. Until the launch
+        // below replaces it, a cut must not leave that browser for reuse.
+        state.launch_transition_open = true;
     }
 
     let relaunched_browser = plan.relaunch && had_browser;
@@ -20289,6 +20353,8 @@ struct FlowWiring<'a> {
     /// needed bodies the mode would not keep.
     restore_content: Option<HarContentMode>,
     mark: usize,
+    /// A capture began and its HAR changes are not undone yet.
+    capturing: bool,
     /// This run launched the browser it is sending from.
     launched: bool,
 }
@@ -20301,8 +20367,57 @@ impl<'a> FlowWiring<'a> {
             started_har: false,
             restore_content: None,
             mark: 0,
+            capturing: false,
             launched: false,
         }
+    }
+
+    /// Undoes what a capture changed in the session's HAR: the content mode
+    /// goes back, bodies kept only for the replay are dropped from the entries
+    /// that predate it, entries the replay added are removed, and a recording
+    /// the capture started itself is stopped and cleared. It does not wait on
+    /// anything, so a run dropped at its deadline undoes it the same way.
+    fn release_capture(&mut self) {
+        if !std::mem::take(&mut self.capturing) {
+            return;
+        }
+        let state = &mut *self.state;
+        if let Some(mode) = self.restore_content.take() {
+            // Entries from before the replay keep the no-body mode they had.
+            let keep = self.mark.min(state.har_entries.len());
+            for e in &mut state.har_entries[..keep] {
+                let size = e.response_body.take().map_or(0, |b| b.len());
+                e.response_body_base64 = false;
+                state.har_body_total_bytes = state.har_body_total_bytes.saturating_sub(size);
+            }
+            state.har_content_mode = mode;
+        }
+        if self.started_har {
+            state.har_recording = false;
+            state.har_entries.clear();
+            state.har_progress.clear();
+            state.har_body_total_bytes = 0;
+        } else {
+            // The session's own capture keeps only what it held before the run.
+            let keep = self.mark.min(state.har_entries.len());
+            let dropped: usize = state.har_entries[keep..]
+                .iter()
+                .map(|e| {
+                    e.response_body.as_ref().map_or(0, |b| b.len())
+                        + e.post_data.as_ref().map_or(0, |b| b.len())
+                })
+                .sum();
+            state.har_entries.truncate(keep);
+            state.har_body_total_bytes = state.har_body_total_bytes.saturating_sub(dropped);
+        }
+    }
+}
+
+impl Drop for FlowWiring<'_> {
+    /// A run cut at its deadline never reaches `end_capture`, so the HAR
+    /// changes it made are undone here, before the session lock is released.
+    fn drop(&mut self) {
+        self.release_capture();
     }
 }
 
@@ -20345,6 +20460,10 @@ impl super::flow::Browser for FlowWiring<'_> {
     }
 
     async fn begin_capture(&mut self) -> Result<usize, String> {
+        // Set before the first await: a cut anywhere from here is undone on
+        // drop. Until the mark below is taken, every entry is the session's.
+        self.capturing = true;
+        self.mark = usize::MAX;
         self.started_har = !self.state.har_recording;
         if self.started_har {
             handle_har_start(&json!({}), self.state).await?;
@@ -20373,36 +20492,12 @@ impl super::flow::Browser for FlowWiring<'_> {
     }
 
     async fn end_capture(&mut self) {
-        let _ = self.state.drain_cdp_events_background().await;
-        if let Some(mode) = self.restore_content.take() {
-            // Entries from before the replay keep the no-body mode they had.
-            let keep = self.mark.min(self.state.har_entries.len());
-            for e in &mut self.state.har_entries[..keep] {
-                let size = e.response_body.take().map_or(0, |b| b.len());
-                e.response_body_base64 = false;
-                self.state.har_body_total_bytes =
-                    self.state.har_body_total_bytes.saturating_sub(size);
-            }
-            self.state.har_content_mode = mode;
+        if self.capturing {
+            // Responses still queued land before the capture is undone. A cut
+            // during this drain leaves the undo to `Drop`.
+            let _ = self.state.drain_cdp_events_background().await;
         }
-        if self.started_har {
-            self.state.har_recording = false;
-            self.state.har_entries.clear();
-            self.state.har_body_total_bytes = 0;
-        } else {
-            // The session's own capture keeps only what it held before the run.
-            let keep = self.mark.min(self.state.har_entries.len());
-            let dropped: usize = self.state.har_entries[keep..]
-                .iter()
-                .map(|e| {
-                    e.response_body.as_ref().map_or(0, |b| b.len())
-                        + e.post_data.as_ref().map_or(0, |b| b.len())
-                })
-                .sum();
-            self.state.har_entries.truncate(keep);
-            self.state.har_body_total_bytes =
-                self.state.har_body_total_bytes.saturating_sub(dropped);
-        }
+        self.release_capture();
     }
 
     fn write_approved(&self, write: &super::flow::Write) -> Result<(), String> {
@@ -22913,10 +23008,25 @@ pub(crate) async fn handle_confirm(_cmd: &Value, state: &mut DaemonState) -> Res
 
 /// Undoes what a top-level command lent to itself for its own duration when it
 /// stopped without returning, because the daemon cut it at its deadline: the
-/// approvals and the preloaded flow of a `confirm` replay. The daemon calls this
+/// approvals and the preloaded flow of a `confirm` replay, and the recording a
+/// flow run suspended. A launch transition it cut is marked so the next command
+/// closes the browser it left behind. The daemon calls this
 /// while it still holds the session lock, before any other command can run, and
 /// after every command; it does nothing when the command returned normally.
 pub(crate) fn settle_interrupted_command(state: &mut DaemonState) {
+    if state.command_depth > 0 {
+        // The command was cut: nothing after its last await ran.
+        state.command_depth = 0;
+        if std::mem::take(&mut state.launch_transition_open) {
+            // Settings for a new browser are committed, but the old browser
+            // may still be running without the controls they call for. Fail
+            // closed: the next command closes it before anything can use it.
+            state.launch_transition_cut = true;
+        }
+        // A flow run suspends recording for the commands it sends itself;
+        // later commands are the user's again.
+        state.flow.set_suspended(false);
+    }
     if state.confirm_replays.is_empty() {
         return;
     }
@@ -24865,6 +24975,7 @@ pub(crate) mod tests {
             "the replay needs bodies to read its answers"
         );
         wiring.end_capture().await;
+        drop(wiring);
         assert_eq!(state.har_content_mode, HarContentMode::None);
         assert!(state.har_recording, "the user's HAR keeps running");
     }
@@ -24910,9 +25021,219 @@ pub(crate) mod tests {
         wiring.state.har_entries.push(entry("during", Some("{}")));
         assert_eq!(mark, 1);
         wiring.end_capture().await;
+        drop(wiring);
         assert_eq!(state.har_entries.len(), 1);
         assert_eq!(state.har_entries[0].response_body, None);
         assert_eq!(state.har_body_total_bytes, 0);
+    }
+
+    fn replay_har_entry(id: &str, body: Option<&str>) -> HarEntry {
+        HarEntry {
+            request_id: id.to_string(),
+            wall_time: 0.0,
+            method: "GET".to_string(),
+            url: "https://example.com/".to_string(),
+            request_headers: Vec::new(),
+            post_data: None,
+            request_body_size: 0,
+            resource_type: "Fetch".to_string(),
+            status: Some(200),
+            status_text: "OK".to_string(),
+            error: None,
+            http_version: "HTTP/2.0".to_string(),
+            response_headers: Vec::new(),
+            mime_type: "application/json".to_string(),
+            redirect_url: String::new(),
+            response_body_size: 2,
+            cdp_timing: None,
+            response_started_timestamp: None,
+            response_completed_timestamp: None,
+            loading_finished_timestamp: Some(1.0),
+            response_body: body.map(String::from),
+            response_body_base64: false,
+            remote_addr: None,
+        }
+    }
+
+    /// A replay dropped at the command deadline never reaches `end_capture`.
+    /// The user's content-none HAR must still get its mode back and lose what
+    /// the replay put in it, or later responses would land with bodies.
+    #[tokio::test]
+    async fn a_replay_cut_before_end_capture_restores_a_content_none_har() {
+        use crate::native::flow::Browser;
+        let mut state = DaemonState::new();
+        state.har_recording = true;
+        state.har_content_mode = HarContentMode::None;
+        state.har_entries.push(replay_har_entry("before", None));
+        let allow = crate::native::flow::AllowWrite::default();
+        let mut wiring = FlowWiring::new(&mut state, &allow);
+        wiring.begin_capture().await.unwrap();
+        wiring.state.har_entries[0].response_body = Some("{}".to_string());
+        wiring
+            .state
+            .har_entries
+            .push(replay_har_entry("during", Some("{}")));
+        wiring.state.har_body_total_bytes = 4;
+        // The cut: the run's future, and the wiring in it, is dropped.
+        drop(wiring);
+        assert_eq!(state.har_content_mode, HarContentMode::None);
+        assert!(state.har_recording, "the user's HAR keeps running");
+        assert_eq!(state.har_entries.len(), 1, "the replay's entry is gone");
+        assert_eq!(state.har_entries[0].response_body, None);
+        assert_eq!(state.har_body_total_bytes, 0);
+    }
+
+    /// A cut that lands while `end_capture` drains pending responses drops
+    /// that call before it undoes anything; the drop undoes it instead.
+    #[tokio::test]
+    async fn a_replay_cut_inside_end_capture_still_restores_the_har() {
+        use crate::native::flow::Browser;
+        let mut state = DaemonState::new();
+        state.har_recording = true;
+        state.har_content_mode = HarContentMode::None;
+        let allow = crate::native::flow::AllowWrite::default();
+        let mut wiring = FlowWiring::new(&mut state, &allow);
+        wiring.begin_capture().await.unwrap();
+        wiring
+            .state
+            .har_entries
+            .push(replay_har_entry("during", Some("{}")));
+        wiring.state.har_body_total_bytes = 2;
+        drop(wiring.end_capture());
+        drop(wiring);
+        assert_eq!(state.har_content_mode, HarContentMode::None);
+        assert!(state.har_entries.is_empty());
+        assert_eq!(state.har_body_total_bytes, 0);
+    }
+
+    /// A recording the replay started for itself does not outlive a cut run.
+    #[tokio::test]
+    async fn a_replay_cut_stops_the_har_recording_it_started() {
+        use crate::native::flow::Browser;
+        let mut state = state_with_working_screenshot().await;
+        assert!(!state.har_recording);
+        let allow = crate::native::flow::AllowWrite::default();
+        let mut wiring = FlowWiring::new(&mut state, &allow);
+        wiring.begin_capture().await.unwrap();
+        assert!(
+            wiring.state.har_recording,
+            "the replay records its requests"
+        );
+        wiring
+            .state
+            .har_entries
+            .push(replay_har_entry("during", Some("{}")));
+        wiring.state.har_body_total_bytes = 2;
+        drop(wiring);
+        assert!(!state.har_recording, "the replay's own recording stopped");
+        assert!(state.har_entries.is_empty());
+        assert_eq!(state.har_body_total_bytes, 0);
+    }
+
+    /// A flow run suspends recording for the commands it sends; a run cut at
+    /// its deadline must hand recording back to the user's commands.
+    #[test]
+    fn a_cut_command_resumes_a_suspended_flow_recording() {
+        let mut state = DaemonState::new();
+        state.flow.set_suspended(true);
+        state.command_depth = 1;
+        settle_interrupted_command(&mut state);
+        assert_eq!(state.command_depth, 0);
+        assert!(!state.flow.suspended());
+    }
+
+    /// A browser on a CDP endpoint that accepts commands and never answers
+    /// them, like a page that stopped responding.
+    async fn unanswering_browser() -> BrowserManager {
+        use futures_util::StreamExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut browser = BrowserManager::for_test(client, url);
+        browser.add_page(super::super::browser::PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "page".to_string(),
+            session_id: "session".to_string(),
+            url: "about:blank".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        browser
+    }
+
+    /// A launch that adds an allowlist commits it, then saves the old
+    /// browser's restore state before closing it. A cut during that save
+    /// leaves the old browser, which has no interception for the allowlist,
+    /// in the session: the next command must close it rather than reuse it.
+    #[tokio::test]
+    async fn a_launch_transition_cut_while_saving_state_never_reuses_the_old_browser() {
+        let (_env, mut state) = isolated_state();
+        state.settings = Running::defaults();
+        state.browser = Some(unanswering_browser().await);
+        state.session_name = Some("cut-transition".to_string());
+        state.restore_save = "auto".to_string();
+        assert!(state.domain_filter.read().await.is_none());
+
+        // What `execute_command` holds while the command runs.
+        state.command_depth = 1;
+        let cut = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            apply_settings_patch(
+                &mut state,
+                &patch_with(vec![set_to(Key::AllowedDomains, json!(["a.test"]))]),
+                SettingsPass::Launch,
+            ),
+        )
+        .await;
+        assert!(cut.is_err(), "the restore-state save never finishes");
+        assert!(
+            state.domain_filter.read().await.is_some(),
+            "the allowlist was committed before the cut"
+        );
+        assert!(state.browser.is_some(), "the old browser is still held");
+
+        // The daemon settles the session as it releases it.
+        settle_interrupted_command(&mut state);
+        assert!(state.launch_transition_cut);
+
+        // The next command finds no browser to reuse.
+        let resp = execute_command(&json!({ "id": "next", "action": "cdp_url" }), &mut state).await;
+        assert_eq!(resp["success"], false, "{resp}");
+        assert_eq!(resp["error"], "Browser not launched", "{resp}");
+        assert!(state.browser.is_none());
+        assert!(!state.launch_transition_cut);
+    }
+
+    /// The browser joins the session before its network controls are
+    /// installed; a launch cut in between leaves it marked the same way.
+    #[test]
+    fn a_launch_cut_before_its_controls_are_installed_is_marked_for_closing() {
+        let mut state = DaemonState::new();
+        state.command_depth = 2;
+        state.launch_transition_open = true;
+        settle_interrupted_command(&mut state);
+        assert!(state.launch_transition_cut);
+        assert!(!state.launch_transition_open);
+    }
+
+    /// A command that returns leaves nothing marked, so a later cut command
+    /// does not close a browser whose launch had finished.
+    #[tokio::test]
+    async fn a_command_that_returns_closes_its_launch_transition() {
+        let mut state = DaemonState::new();
+        state.launch_transition_open = true;
+        let _ = execute_command(&json!({ "id": "1", "action": "cdp_url" }), &mut state).await;
+        assert_eq!(state.command_depth, 0);
+        assert!(!state.launch_transition_open);
+        settle_interrupted_command(&mut state);
+        assert!(!state.launch_transition_cut);
     }
 
     #[test]
