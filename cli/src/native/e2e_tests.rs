@@ -8279,6 +8279,66 @@ async fn e2e_press_chord_dispatches_modifier_key_events() {
     assert_success(&resp);
 }
 
+#[tokio::test]
+#[ignore]
+async fn e2e_clipboard_copy_and_paste_selection() {
+    let html = r#"<!doctype html>
+        <textarea id="src">before selected after</textarea><textarea id="dst"></textarea>
+        <script>
+            const src = document.getElementById('src'), dst = document.getElementById('dst');
+            window.edits = [];
+            src.oncopy = e => edits.push(e.type);
+            dst.onpaste = e => edits.push(e.type);
+            dst.oninput = e => edits.push(e.inputType);
+            dst.onkeydown = e => {
+                if (e.code === 'KeyV' && dst.value) {
+                    e.preventDefault();
+                    edits.push('cancelled');
+                }
+            };
+            src.focus();
+            src.setSelectionRange(7, 15);
+        </script>"#;
+    let mut state = DaemonState::new();
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    campaign_open(&mut state, &url).await;
+
+    // Only headless Chrome uses an in-memory clipboard independent of the host.
+    assert_evaluate(
+        &mut state,
+        "headless",
+        "navigator.userAgent.includes('HeadlessChrome/')",
+        json!(true),
+    )
+    .await;
+    for (id, operation) in [("copy", "copy"), ("paste", "paste"), ("cancel", "paste")] {
+        let resp = execute_command(
+            &json!({ "id": id, "action": "clipboard", "operation": operation }),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+        if operation == "copy" {
+            assert_evaluate(
+                &mut state,
+                "focus",
+                "dst.focus(); document.activeElement === dst",
+                json!(true),
+            )
+            .await;
+        }
+    }
+    assert_evaluate(
+        &mut state,
+        "result",
+        "({ value: dst.value, edits })",
+        json!({ "value": "selected", "edits": ["copy", "paste", "insertFromPaste", "cancelled"] }),
+    )
+    .await;
+    let resp = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
 // ---------------------------------------------------------------------------
 // Raw mouse regressions
 // ---------------------------------------------------------------------------
