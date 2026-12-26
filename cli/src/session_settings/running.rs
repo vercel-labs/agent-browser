@@ -330,6 +330,13 @@ impl Running {
             .is_some_and(|modes| modes.iter().any(|m| m == "flow"))
     }
 
+    /// The raw `AGENT_BROWSER_FLOW_AUTO` value the last command carried, if it
+    /// carried one, so a running session follows the environment it is used
+    /// from rather than the one it was launched with.
+    pub fn flow_auto(&self) -> Option<String> {
+        self.str(Key::FlowAuto)
+    }
+
     /// User-provided init script paths.
     pub fn init_scripts(&self) -> Vec<String> {
         self.list(Key::InitScripts).unwrap_or_default()

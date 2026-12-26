@@ -779,6 +779,10 @@ pub struct Flags {
     pub max_sessions: Option<usize>,
     pub allowed_domains: Option<Vec<String>>,
     pub capture: Option<Vec<String>>,
+    /// AGENT_BROWSER_FLOW_AUTO, kept as typed: resolved flags are rebuilt for
+    /// every command, so a running session can be opted out or narrowed
+    /// without closing it.
+    pub flow_auto: Option<String>,
     pub action_policy: Option<String>,
     pub confirm_actions: Option<String>,
     pub confirm_interactive: bool,
@@ -1154,6 +1158,7 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
             .ok()
             .map(|s| split_list(&s))
             .or(config.capture),
+        flow_auto: env::var("AGENT_BROWSER_FLOW_AUTO").ok(),
         action_policy: env::var("AGENT_BROWSER_ACTION_POLICY")
             .ok()
             .or(config.action_policy),

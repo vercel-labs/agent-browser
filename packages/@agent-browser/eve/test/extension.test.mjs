@@ -40,7 +40,11 @@ function fakeSandbox({ respond } = {}) {
     async run({ command }) {
       commands.push(command);
       if (command.endsWith(" --version 2>/dev/null")) {
-        return { exitCode: 0, stdout: `agent-browser ${AGENT_BROWSER_SANDBOX_VERSION}\n`, stderr: "" };
+        return {
+        exitCode: 0,
+        stdout: `agent-browser ${AGENT_BROWSER_SANDBOX_VERSION}\n`,
+        stderr: "",
+      };
       }
       const result = respond?.(command);
       return { exitCode: 0, stdout: OK({}), stderr: "", ...result };
@@ -183,6 +187,375 @@ test("skips the install probe when autoInstall is false", async () => {
   await tools.close.execute({}, fakeCtx(sandbox));
   assert.ok(!sandbox.commands.some((command) => command.endsWith(" --version 2>/dev/null")));
   resetConfig();
+});
+
+/** A context for one eve session. eve builds a fresh sandbox proxy per `getSandbox()` call. */
+function sessionCtx(sandbox, id) {
+  return { getSandbox: async () => ({ run: sandbox.run }), session: { id } };
+}
+
+const probes = (sandbox) =>
+  sandbox.commands.filter((command) => command.endsWith(" --version 2>/dev/null"));
+const calls = (sandbox) => sandbox.commands.filter((command) => command.includes(" mcp call "));
+
+test("probes the install once per eve session", async () => {
+  resetConfig();
+  const sandbox = fakeSandbox();
+  const ctx = sessionCtx(sandbox, "cache-probe-once");
+  await tools.close.execute({}, ctx);
+  await tools.open.execute({ url: "https://example.com" }, ctx);
+  assert.equal(probes(sandbox).length, 1);
+  assert.equal(calls(sandbox).length, 2);
+});
+
+test("probes the install again in another eve session", async () => {
+  resetConfig();
+  const sandbox = fakeSandbox();
+  await tools.close.execute({}, sessionCtx(sandbox, "cache-session-a"));
+  await tools.close.execute({}, sessionCtx(sandbox, "cache-session-b"));
+  assert.equal(probes(sandbox).length, 2);
+});
+
+test("probes the install on every call when the context has no session", async () => {
+  resetConfig();
+  const sandbox = fakeSandbox();
+  await tools.close.execute({}, fakeCtx(sandbox));
+  await tools.close.execute({}, fakeCtx(sandbox));
+  assert.equal(probes(sandbox).length, 2);
+});
+
+test("still checks the version of every result after a cached probe", async () => {
+  resetConfig();
+  let results = 0;
+  const sandbox = fakeSandbox({
+    respond: () => {
+      results += 1;
+      return { stdout: results === 2 ? OK({}, "9.9.0") : OK({}) };
+    },
+  });
+  const ctx = sessionCtx(sandbox, "cache-version-check");
+  await tools.close.execute({}, ctx);
+  await assert.rejects(
+    () => tools.close.execute({}, ctx),
+    /agent-browser 9\.9\.0 in the sandbox does not match @agent-browser\/eve/,
+  );
+  await tools.close.execute({}, ctx);
+  // The mismatch dropped the cached check, so the third call probed again.
+  assert.equal(probes(sandbox).length, 2);
+  // The failed call was not replayed.
+  assert.equal(calls(sandbox).length, 3);
+});
+
+test("re-probes when a cached call reports no version", async () => {
+  resetConfig();
+  let results = 0;
+  const sandbox = fakeSandbox({
+    respond: () => {
+      results += 1;
+      if (results !== 2) return { stdout: OK({}) };
+      const { _meta: _unused, ...withoutVersion } = JSON.parse(OK({}));
+      return { stdout: JSON.stringify(withoutVersion) };
+    },
+  });
+  const ctx = sessionCtx(sandbox, "cache-missing-version");
+  await tools.close.execute({}, ctx);
+  await assert.rejects(() => tools.close.execute({}, ctx), /without a usable version/);
+  await tools.close.execute({}, ctx);
+  assert.equal(probes(sandbox).length, 2);
+});
+
+test("re-probes when a cached call reports a malformed version", async () => {
+  resetConfig();
+  let results = 0;
+  const sandbox = fakeSandbox({
+    respond: () => {
+      results += 1;
+      if (results !== 2) return { stdout: OK({}) };
+      const malformed = JSON.parse(OK({}));
+      malformed._meta.agentBrowserVersion = 45;
+      return { stdout: JSON.stringify(malformed) };
+    },
+  });
+  const ctx = sessionCtx(sandbox, "cache-malformed-version");
+  await tools.close.execute({}, ctx);
+  await assert.rejects(() => tools.close.execute({}, ctx), /without a usable version/);
+  await tools.close.execute({}, ctx);
+  assert.equal(probes(sandbox).length, 2);
+});
+
+test("re-probes after the sandbox is lost", async () => {
+  resetConfig();
+  const sandbox = fakeSandbox();
+  let lost = false;
+  const ctx = {
+    getSandbox: async () => (lost ? null : { run: sandbox.run }),
+    session: { id: "cache-sandbox-lost" },
+  };
+  await tools.close.execute({}, ctx);
+  lost = true;
+  await assert.rejects(() => tools.close.execute({}, ctx), /require an eve sandbox/);
+  lost = false;
+  await tools.close.execute({}, ctx);
+  assert.equal(probes(sandbox).length, 2);
+});
+
+test("accepts a result without a version when this call probed the install", async () => {
+  resetConfig();
+  const sandbox = fakeSandbox({
+    respond: () => ({
+      stdout: JSON.stringify({ content: [{ type: "text", text: "ok" }], structuredContent: { response: { data: {} } } }),
+    }),
+  });
+  const result = await tools.close.execute({}, sessionCtx(sandbox, "cache-probed-no-version"));
+  assert.deepEqual(result, {});
+  assert.equal(probes(sandbox).length, 1);
+});
+
+test("coalesces concurrent cold probes in one session", async () => {
+  resetConfig();
+  const sandbox = fakeSandbox();
+  const ctx = sessionCtx(sandbox, "cache-concurrent");
+  await Promise.all([
+    tools.close.execute({}, ctx),
+    tools.open.execute({ url: "https://example.com" }, ctx),
+  ]);
+  assert.equal(probes(sandbox).length, 1);
+  assert.equal(calls(sandbox).length, 2);
+});
+
+test("re-probes and reinstalls after the sandbox drops the CLI", async () => {
+  resetConfig({ installSystemDependencies: false });
+  const commands = [];
+  let version = AGENT_BROWSER_SANDBOX_VERSION;
+  const run = async ({ command }) => {
+    commands.push(command);
+    if (command.endsWith(" --version 2>/dev/null")) {
+      return version === undefined
+        ? { exitCode: 127, stdout: "", stderr: "" }
+        : { exitCode: 0, stdout: `agent-browser ${version}\n`, stderr: "" };
+    }
+    if (command.includes("npm install -g ")) {
+      version = AGENT_BROWSER_SANDBOX_VERSION;
+      return { exitCode: 0, stdout: "", stderr: "" };
+    }
+    if (command.includes(" mcp call ")) {
+      return version === undefined
+        ? { exitCode: 127, stdout: "", stderr: "agent-browser: command not found" }
+        : { exitCode: 0, stdout: OK({}), stderr: "" };
+    }
+    return { exitCode: 0, stdout: "", stderr: "" };
+  };
+  const ctx = { getSandbox: async () => ({ run }), session: { id: "cache-rebuilt-sandbox" } };
+  await tools.close.execute({}, ctx);
+  version = undefined;
+  await assert.rejects(() => tools.close.execute({}, ctx), /does not support `mcp call`/);
+  await tools.close.execute({}, ctx);
+  assert.ok(commands.some((command) => command.includes("npm install -g agent-browser@")));
+  resetConfig();
+});
+
+/** A sandbox whose `run` can be told to reject with an error that is not a version mismatch. */
+function failingSandbox() {
+  const commands = [];
+  let failure;
+  const run = async ({ command }) => {
+    commands.push(command);
+    if (command.endsWith(" --version 2>/dev/null")) {
+      return {
+        exitCode: 0,
+        stdout: `agent-browser ${AGENT_BROWSER_SANDBOX_VERSION}\n`,
+        stderr: "",
+      };
+    }
+    if (failure !== undefined) throw failure;
+    return { exitCode: 0, stdout: OK({}), stderr: "" };
+  };
+  return {
+    commands,
+    sandbox: { run },
+    failWith(error) {
+      failure = error;
+    },
+  };
+}
+
+test("re-probes after a cached call rejects with an unrelated error", async () => {
+  resetConfig();
+  const sandbox = failingSandbox();
+  const ctx = { getSandbox: async () => sandbox.sandbox, session: { id: "cache-unrelated-error" } };
+  await tools.close.execute({}, ctx);
+  sandbox.failWith(new Error("sandbox transport closed"));
+  await assert.rejects(() => tools.close.execute({}, ctx), /sandbox transport closed/);
+  sandbox.failWith(undefined);
+  await tools.close.execute({}, ctx);
+  // A rejection that was not a version mismatch still left the install unconfirmed.
+  assert.equal(probes(sandbox).length, 2);
+});
+
+test("re-probes after the sandbox session cannot be opened", async () => {
+  resetConfig();
+  const sandbox = failingSandbox();
+  let failure;
+  const ctx = {
+    getSandbox: async () => {
+      if (failure !== undefined) throw failure;
+      return sandbox.sandbox;
+    },
+    session: { id: "cache-session-open-fails" },
+  };
+  await tools.close.execute({}, ctx);
+  failure = new Error("eve session expired");
+  await assert.rejects(() => tools.close.execute({}, ctx), /eve session expired/);
+  failure = undefined;
+  await tools.close.execute({}, ctx);
+  assert.equal(probes(sandbox).length, 2);
+});
+
+test("keeps the cached check when the tool itself reports an error", async () => {
+  resetConfig();
+  let results = 0;
+  const sandbox = fakeSandbox({
+    respond: () => {
+      results += 1;
+      return results === 2
+        ? { exitCode: 1, stdout: FAILED("Element not found") }
+        : { stdout: OK({}) };
+    },
+  });
+  const ctx = sessionCtx(sandbox, "cache-tool-error");
+  await tools.close.execute({}, ctx);
+  await assert.rejects(() => tools.close.execute({}, ctx), /Element not found/);
+  await tools.close.execute({}, ctx);
+  // The failed tool still proved which CLI ran, so the check still holds.
+  assert.equal(probes(sandbox).length, 1);
+});
+
+test("tells the caller the next call probes instead of asking for a replay", async () => {
+  resetConfig();
+  let results = 0;
+  const sandbox = fakeSandbox({
+    respond: () => {
+      results += 1;
+      if (results !== 2) return { stdout: OK({}) };
+      const { _meta: _unused, ...withoutVersion } = JSON.parse(OK({}));
+      return { stdout: JSON.stringify(withoutVersion) };
+    },
+  });
+  const ctx = sessionCtx(sandbox, "cache-no-replay-hint");
+  await tools.close.execute({}, ctx);
+  await assert.rejects(
+    () => tools.close.execute({}, ctx),
+    (error) => {
+      assert.match(error.message, /the next call probes the sandbox install again/);
+      assert.doesNotMatch(error.message, /retry/i);
+      return true;
+    },
+  );
+  // The call that already ran is never repeated.
+  assert.equal(calls(sandbox).length, 2);
+});
+
+/** A sandbox whose `--version` prints `stdout` and whose installs succeed. */
+function printingSandbox(stdout) {
+  const commands = [];
+  const run = async ({ command }) => {
+    commands.push(command);
+    if (command.endsWith(" --version 2>/dev/null")) {
+      return { exitCode: 0, stdout, stderr: "" };
+    }
+    if (command.includes("npm install -g ")) {
+      return { exitCode: 0, stdout: "", stderr: "" };
+    }
+    return { exitCode: 0, stdout: OK({}), stderr: "" };
+  };
+  return { commands, sandbox: { run } };
+}
+
+const unreadableVersion = (error) => {
+  assert.match(error.message, /not a version this package can read/);
+  assert.ok(!error.message.includes("missing"), error.message);
+  return true;
+};
+
+test("reports a custom install it cannot read instead of reinstalling on every call", async () => {
+  resetConfig({ installSpec: "agent-browser@0.45.1", installSystemDependencies: false });
+  const { commands, sandbox } = printingSandbox(
+    `agent-browser v${AGENT_BROWSER_SANDBOX_VERSION}\n`,
+  );
+  const ctx = { getSandbox: async () => sandbox, session: { id: "cache-unreadable-install-spec" } };
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    await assert.rejects(
+      () => tools.close.execute({}, ctx),
+      (error) => {
+        unreadableVersion(error);
+        assert.ok(
+          error.message.includes(`printed "agent-browser v${AGENT_BROWSER_SANDBOX_VERSION}"`),
+          error.message,
+        );
+        return true;
+      },
+    );
+  }
+  // One probe per call, no install and no tool call.
+  assert.equal(probes({ commands }).length, 2);
+  assert.ok(!commands.some((command) => command.includes("npm install -g")));
+  assert.equal(calls({ commands }).length, 0);
+  resetConfig();
+});
+
+test("reports a custom binary it cannot read", async () => {
+  resetConfig({ binary: "/opt/agent-browser", installSystemDependencies: false });
+  const { commands, sandbox } = printingSandbox(
+    `agent-browser v${AGENT_BROWSER_SANDBOX_VERSION}\n`,
+  );
+  const ctx = { getSandbox: async () => sandbox, session: { id: "cache-unreadable-binary" } };
+  await assert.rejects(
+    () => tools.close.execute({}, ctx),
+    (error) => {
+      unreadableVersion(error);
+      assert.match(error.message, /\/opt\/agent-browser --version in the sandbox printed/);
+      return true;
+    },
+  );
+  assert.ok(!commands.some((command) => command.includes("npm install -g")));
+  resetConfig();
+});
+
+test("does not call an unreadable version missing after a reinstall", async () => {
+  resetConfig({ installSystemDependencies: false });
+  const { commands, sandbox } = printingSandbox(
+    `agent-browser v${AGENT_BROWSER_SANDBOX_VERSION}\n`,
+  );
+  const ctx = { getSandbox: async () => sandbox, session: { id: "cache-unreadable-reinstalled" } };
+  await assert.rejects(() => tools.close.execute({}, ctx), unreadableVersion);
+  // The default install is repaired once, then probed again: still unreadable.
+  assert.equal(probes({ commands }).length, 2);
+  assert.ok(commands.some((command) => command.includes("npm install -g agent-browser@")));
+  resetConfig();
+});
+
+test("evicts the least recently verified session", async () => {
+  resetConfig();
+  const sandbox = fakeSandbox();
+  const run = (id) => tools.close.execute({}, sessionCtx(sandbox, id));
+  for (let index = 0; index < 256; index += 1) await run(`cache-evict-${index}`);
+  assert.equal(probes(sandbox).length, 256);
+  // A 257th session evicts the least recently verified one, session 0.
+  await run("cache-evict-extra");
+  assert.equal(probes(sandbox).length, 257);
+  // The most recently verified session is still cached.
+  await run("cache-evict-255");
+  assert.equal(probes(sandbox).length, 257);
+  // The evicted session probes again, and that re-insert makes it the newest.
+  await run("cache-evict-0");
+  assert.equal(probes(sandbox).length, 258);
+  await run("cache-evict-0");
+  assert.equal(probes(sandbox).length, 258);
+  // So the next eviction takes session 1, not the session just revisited.
+  await run("cache-evict-1");
+  assert.equal(probes(sandbox).length, 259);
+  await run("cache-evict-0");
+  assert.equal(probes(sandbox).length, 259);
 });
 
 test("passes access config as arguments and server settings as environment", async () => {

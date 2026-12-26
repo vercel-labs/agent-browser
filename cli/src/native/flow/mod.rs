@@ -10,6 +10,7 @@ use serde_json::{json, Map, Value};
 use super::actions::HarEntry;
 use slots::Field;
 
+mod auto;
 mod hint;
 mod hosts;
 pub mod http;
@@ -28,11 +29,12 @@ mod send;
 mod slots;
 mod template;
 
+pub use auto::{auto_candidate_starts, auto_save, AutoInput};
 pub use hint::*;
 pub use hosts::*;
 pub use http::*;
 pub use model::*;
-pub use net::{recorded_local_host, RecordedReach};
+pub use net::{is_local_by_name, is_non_public_ip, recorded_local_host, Reach, RecordedReach};
 pub use outcome::*;
 pub use recorder::*;
 pub use replay::*;
@@ -42,6 +44,13 @@ pub use template::{Body, Parts, Slot};
 // ---------------------------------------------------------------------------
 // Request selection
 // ---------------------------------------------------------------------------
+
+/// Shortest typed value that is templated into a request. A shorter one is not
+/// distinctive enough to replace safely (a bare digit turns up in paths, ids,
+/// and unrelated fields), so it is no param at all: it stays literal in the
+/// requests, and the recorded command keeps the value instead of its
+/// placeholder.
+const MIN_TEMPLATED_VALUE_CHARS: usize = 3;
 
 const TELEMETRY_PATH_MARKERS: &[&str] = &[
     "/collect",
@@ -57,7 +66,7 @@ const TELEMETRY_PATH_MARKERS: &[&str] = &[
 ];
 
 /// How a recorded request header is treated.
-#[derive(PartialEq)]
+#[derive(Debug, PartialEq)]
 enum HeaderClass {
     /// Carries a credential the session supplies at run time. Never saved; a
     /// request recorded with one may get a 401 or 403 over HTTP.
@@ -79,11 +88,27 @@ fn header_slot(lower: &str) -> Slot {
     }
 }
 
+/// API-key headers a site hands every visitor, so a flow sends them as
+/// recorded: Algolia's searchable key rides in a header the same way it rides
+/// in a query, which is why `is_credential_param` leaves the name alone too.
+/// Any other API-key header is treated as a credential, because a key a page
+/// sends can be a secret and dropping it fails a run where leaking it does not.
+pub(crate) const PUBLISHABLE_KEY_HEADERS: &[&str] = &["x-algolia-api-key"];
+
 fn classify_header(name: &str) -> HeaderClass {
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
         "authorization" | "proxy-authorization" => HeaderClass::Credential,
+        // Kept in step with `is_credential_header` in `actions.rs`, which asks
+        // the same question of the headers a command sets: a page that sends an
+        // `X-Api-Key` on a first-party call carries a credential there too, and
+        // a saved flow must not keep it.
         _ if lower.contains("token") || lower.contains("csrf") => HeaderClass::Credential,
+        _ if (lower.contains("api-key") || lower.contains("apikey"))
+            && !PUBLISHABLE_KEY_HEADERS.contains(&lower.as_str()) =>
+        {
+            HeaderClass::Credential
+        }
         "cookie" | "host" | "content-length" | "connection" | "accept-encoding" => {
             HeaderClass::Dropped
         }
@@ -755,7 +780,10 @@ fn unreached_param(
         });
     }
     for (name, value) in typed {
-        if value.chars().count() < 3 {
+        // A value shorter than [`MIN_TEMPLATED_VALUE_CHARS`] is never a param:
+        // it is too common to replace inside a request, so its requests keep it
+        // literal and the step keeps the recorded value. Nothing to check.
+        if value.chars().count() < MIN_TEMPLATED_VALUE_CHARS {
             continue;
         }
         let placeholder = format!("{{{{{}}}}}", name);
@@ -825,8 +853,15 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
     // placeholder, and a `--param` with the same value names it. `all_typed`
     // keeps every typed value in the saved range (even when `--param` also
     // names it) so residual-literal checks cover every typed input.
+    //
+    // A value shorter than [`MIN_TEMPLATED_VALUE_CHARS`] is not a param: it is
+    // too common to replace inside a request, so the requests keep it literal,
+    // and a param that fills nothing would let a run name a value the flow
+    // keeps sending the recorded one for. Such a step keeps the recorded value
+    // instead, which is what the request carries.
     let mut typed: Vec<(String, String)> = Vec::new();
     let mut all_typed: Vec<(String, String)> = Vec::new();
+    let mut literal_typed: Vec<(String, String)> = Vec::new();
     let mut renames: Vec<(String, String)> = Vec::new();
     for (name, value, seq) in &input.recorder.typed {
         if !input.commands.iter().any(|(s, _)| s == seq) {
@@ -847,7 +882,11 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
             renames.push((name, renamed.clone()));
             name = renamed;
         }
-        if !typed.iter().any(|(n, _)| *n == name) {
+        if value.chars().count() < MIN_TEMPLATED_VALUE_CHARS {
+            if !literal_typed.iter().any(|(n, _)| *n == name) {
+                literal_typed.push((name.clone(), value.clone()));
+            }
+        } else if !typed.iter().any(|(n, _)| *n == name) {
             typed.push((name.clone(), value.clone()));
         }
         if !all_typed.iter().any(|(n, v)| *n == name && v == value) {
@@ -861,6 +900,9 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
             let mut cmd = cmd.clone();
             let _ = map_strings(&mut cmd, &|text| {
                 let mut text = text.to_string();
+                for (name, value) in &literal_typed {
+                    text = text.replace(&format!("{{{{{}}}}}", name), value);
+                }
                 for (from, to) in &renames {
                     text = text.replace(&format!("{{{{{}}}}}", from), &format!("{{{{{}}}}}", to));
                 }
@@ -870,12 +912,17 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
         })
         .collect();
     let mut explicit_and_typed = input.params.to_vec();
-    explicit_and_typed.extend(
-        typed
-            .iter()
-            .filter(|(_, v)| v.chars().count() >= 3)
-            .cloned(),
-    );
+    explicit_and_typed.extend(typed.iter().cloned());
+    // The names the agent passed or typed itself, which name what a run is
+    // asked for: a request that carries one of them is the flow's default
+    // answer, ahead of a request that only carries a value read from a
+    // response.
+    let mut user_params: Vec<String> = input.params.iter().map(|(n, _)| n.clone()).collect();
+    for (name, _) in &typed {
+        if !user_params.contains(name) {
+            user_params.push(name.clone());
+        }
+    }
     let mut given = with_page_query_params(&start, &policy, &explicit_and_typed, input.entries);
 
     let mut steps: Vec<Step> = Vec::new();
@@ -1182,7 +1229,7 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
                 ));
             }
         },
-        None => default_output(&steps),
+        None => default_output(&steps, &user_params),
     };
 
     let item_fields = steps
@@ -1202,6 +1249,7 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
     } else {
         FLOW_VERSION
     };
+    let (writes, pinning_writes) = collect_writes(&input, &policy, &given, &har_ids);
     let flow = Flow {
         version,
         name: input.name.to_string(),
@@ -1226,7 +1274,7 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
         item_fields,
         provenance: "observed".to_string(),
         verified_at: None,
-        writes: collect_writes(&input, &policy, &given, &har_ids),
+        writes,
         steps,
     };
     let mut flow = flow;
@@ -1241,8 +1289,11 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
     // A write the flow does not keep as a request (a form post, a non-JSON
     // mutation) cannot be repeated over HTTP: its effect stays in the site's
     // session, so every request a run sends starts on the replay tier, which
-    // repeats the recorded steps, and the report says why. A write to another
-    // site changes nothing the flow reads back, so it pins nothing.
+    // repeats the recorded steps, and the report says why. Only a write the
+    // site answered can change that session: a beacon still loading at save
+    // (a `keepalive` fetch) or a one-way `navigator.sendBeacon` set no state a
+    // later response reads. A write to another site changes nothing the flow
+    // reads back, so it pins nothing.
     let output_step = flow
         .steps
         .iter()
@@ -1251,6 +1302,7 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
         .writes
         .iter()
         .filter(|w| flow.request(&w.id).is_none() && policy.allows_url(&w.url))
+        .filter(|w| pinning_writes.contains(&w.id))
         .filter(|w| output_step.is_some_and(|at| w.step <= at + 1))
         .map(|w| (w.step, w.method.clone(), w.url.clone()))
         .collect();
@@ -1619,9 +1671,11 @@ pub fn dependencies(flow: &Flow, id: &str) -> Vec<String> {
     let mut needed = vec![id.to_string()];
     // A site keeps what a write changed in its session, not only in a value a
     // later request reads back, so every kept write before the output request
-    // is a prerequisite the run sends first. When a request the output needs
-    // starts at replay, the replay repeats every recorded step on its own, so
-    // an unpinned earlier kept write must not be sent over HTTP first.
+    // is a prerequisite the run sends first. When a request this run needs,
+    // the output's own dependencies included, already starts at replay, the
+    // replay repeats the recorded steps and sends those writes itself: sending
+    // an earlier unpinned write over HTTP first makes that replay refuse to
+    // repeat it.
     if let Some(at) = flow.requests().position(|r| r.id == id) {
         let mut prereqs: Vec<String> = flow
             .requests()
@@ -1686,19 +1740,33 @@ fn item_fields(body: &Value) -> Vec<String> {
     out
 }
 
-/// The request the flow answers with when the agent does not pick one: the
-/// largest response among requests that use a param, else the largest.
-fn default_output(steps: &[Step]) -> String {
+/// The request the flow answers with when the agent does not pick one: a
+/// request that carries a param the agent passed or typed, else one that uses
+/// any param, else the largest response. A value read from a response is not
+/// what the run was asked for, so a step that only repeats them never wins
+/// over a step that carries the agent's own.
+fn default_output(steps: &[Step], user_params: &[String]) -> String {
     let requests: Vec<&Request> = steps.iter().flat_map(|s| s.requests.iter()).collect();
+    let uses = |r: &Request, name: &str| {
+        let slot = format!("{{{{{}}}}}", name);
+        r.url.contains(&slot) || r.body.as_deref().is_some_and(|b| b.contains(&slot))
+    };
+    let own_params = |r: &Request| user_params.iter().filter(|n| uses(r, n)).count();
     let uses_param =
         |r: &&Request| r.url.contains("{{") || r.body.as_deref().is_some_and(|b| b.contains("{{"));
-    let pool: Vec<&Request> = if requests.iter().any(uses_param) {
+    let pool: Vec<&Request> = if requests.iter().any(|r| own_params(r) > 0) {
+        requests
+            .iter()
+            .copied()
+            .filter(|r| own_params(r) > 0)
+            .collect()
+    } else if requests.iter().any(uses_param) {
         requests.iter().copied().filter(uses_param).collect()
     } else {
         requests
     };
     pool.iter()
-        .max_by_key(|r| r.expect.bytes)
+        .max_by_key(|r| (own_params(r), r.expect.bytes))
         .map(|r| r.id.clone())
         .unwrap_or_default()
 }
@@ -2802,17 +2870,34 @@ fn has_mutating_segment(url: &str) -> bool {
     })
 }
 
+/// Whether a request is a write even though a passive recording keeps no
+/// entry for it. Passive recording keeps only the first-party JSON calls a
+/// flow replays, so a native form POST, a beacon, or a write to another
+/// origin leaves no entry and no request behind. A flow built from the
+/// session still has to list every non-telemetry mutating request regardless
+/// of destination domain or resource type: replaying the recorded step sends
+/// it again, and nothing else would ask for approval.
+pub(crate) fn is_unkept_write(method: &str, url: &str, post_data: Option<&str>) -> bool {
+    if is_telemetry(url) {
+        return false;
+    }
+    is_write(method, post_data) || (method == "GET" && has_mutating_segment(url))
+}
+
 /// The writes a recording caused, kept as requests or not: each one is
 /// sent again by a run (or by the command replay) and must be allowed.
-/// `suspected` marks a GET whose path has a whole mutating segment.
+/// `suspected` marks a GET whose path has a whole mutating segment. The ids
+/// beside them are the writes that changed the site's session: the recorded
+/// entry got a server response and is not a one-way beacon.
 fn collect_writes(
     input: &SaveInput<'_>,
     policy: &HostPolicy,
     given: &[(String, String)],
     har_ids: &HashMap<String, String>,
-) -> Vec<Write> {
+) -> (Vec<Write>, Vec<String>) {
     let mut writes: Vec<Write> = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
+    let mut pinning: Vec<String> = Vec::new();
+    let mut seen: Vec<(String, String)> = Vec::new();
     for (index, (seq, _)) in input.commands.iter().enumerate() {
         let mut extra = 0;
         for e in input
@@ -2843,16 +2928,38 @@ fn collect_writes(
                 e.url,
                 e.post_data.as_deref().unwrap_or("")
             );
+            // A run treats an unkept write as a session-changing prerequisite
+            // when the browser finished receiving a 2xx/3xx response from a
+            // non-Ping request, or when a 2xx/3xx response carried `Set-Cookie`
+            // (which arrives with headers via `Network.responseReceivedExtraInfo`
+            // even if a `keepalive` fetch never emits `loadingFinished`, and
+            // even for a one-way `Ping` beacon a site answers with a cookie).
+            let sets_cookie = input.recorder.set_cookie_requests.contains(&e.request_id)
+                || e.response_headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("set-cookie"));
+            let answered = e.status.is_some_and(|s| (200..400).contains(&s));
+            let pinning_entry = answered
+                && ((e.resource_type != "Ping" && e.loading_finished_timestamp.is_some())
+                    || sets_cookie);
             // A repeat that only the replay sends is listed once; a saved
             // request is always listed, or the flow would not load.
-            if kept.is_none() && seen.contains(&key) {
-                continue;
+            if let Some((_, listed)) = seen.iter().find(|(k, _)| *k == key) {
+                if kept.is_none() {
+                    if pinning_entry && !pinning.contains(listed) {
+                        pinning.push(listed.clone());
+                    }
+                    continue;
+                }
             }
-            seen.push(key);
             let id = kept.unwrap_or_else(|| {
                 extra += 1;
                 format!("s{}w{}", index + 1, extra)
             });
+            if pinning_entry && !pinning.contains(&id) {
+                pinning.push(id.clone());
+            }
+            seen.push((key, id.clone()));
             writes.push(Write {
                 id,
                 method: e.method.clone(),
@@ -2865,8 +2972,41 @@ fn collect_writes(
                 step: index + 1,
             });
         }
+        // A write the recording kept no request for has no entry of its own:
+        // a form the step submitted, a beacon, a request to another origin.
+        // Replaying the step sends it again, so the flow lists it too.
+        for (_, method, url) in input
+            .recorder
+            .unkept_writes
+            .iter()
+            .filter(|(s, _, _)| s == seq)
+        {
+            let explicit = is_write(method, None);
+            let suspected = !explicit && method == "GET" && has_mutating_segment(url);
+            if !explicit && !suspected {
+                continue;
+            }
+            let key = format!("{method} {url} ");
+            if seen.iter().any(|(k, _)| *k == key) {
+                continue;
+            }
+            extra += 1;
+            let id = format!("s{}w{}", index + 1, extra);
+            seen.push((key, id.clone()));
+            writes.push(Write {
+                id,
+                method: method.clone(),
+                url: template::templatize(url, given, Slot::Url),
+                kind: if explicit {
+                    WriteKind::Explicit
+                } else {
+                    WriteKind::Suspected
+                },
+                step: index + 1,
+            });
+        }
     }
-    writes
+    (writes, pinning)
 }
 
 impl Flow {
@@ -4983,13 +5123,13 @@ mod tests {
         );
         r.tag_now("order");
         let form_post = |id: &str| {
-            let mut e = entry(
+            let mut e = finished(entry(
                 id,
                 "https://www.example.com.ar/checkout",
                 "XHR",
                 "text/plain",
                 "accepted",
-            );
+            ));
             e.method = "POST".to_string();
             e.post_data = Some("card=abc".to_string());
             e
@@ -5170,13 +5310,13 @@ mod tests {
         );
         cart.method = "POST".to_string();
         cart.post_data = Some(r#"{"id":7}"#.to_string());
-        let mut form = entry(
+        let mut form = finished(entry(
             "form",
             "https://www.example.com.ar/checkout",
             "XHR",
             "text/plain",
             "accepted",
-        );
+        ));
         form.method = "POST".to_string();
         form.post_data = Some("card=abc".to_string());
         let order = entry(
@@ -5232,6 +5372,503 @@ mod tests {
             "no write goes out over HTTP before the replay"
         );
         assert_eq!(senders.times("s1r1"), 1);
+    }
+
+    /// A page that reports on load, then reads rows: step 1 tags `event` and
+    /// step 2 tags `rows`, so the report's recorded entry is the only thing
+    /// that decides whether the read starts on the replay tier.
+    fn save_with_a_report(event: HarEntry) -> (Value, Value) {
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "id": "1", "action": "navigate", "url": "https://www.example.com.ar/rows" }),
+            None,
+            None,
+        );
+        r.tag_now("event");
+        r.begin_command(
+            "click",
+            &json!({ "id": "2", "action": "click", "selector": "#rows" }),
+            None,
+            None,
+        );
+        r.tag_now("rows");
+        let mut event = event;
+        event.method = "POST".to_string();
+        event.post_data = Some(r#"{"app":"rows","type":"visit"}"#.to_string());
+        let rows = entry(
+            "rows",
+            "https://www.example.com.ar/api/rows?q=Kettle",
+            "Fetch",
+            "application/json",
+            r#"{"rows":[{"id":1,"name":"Kettle"}]}"#,
+        );
+        build_flow_value(SaveInput {
+            name: "rows",
+            recorder: &r,
+            commands: &r.commands,
+            description: None,
+            entries: &[event, rows],
+            params: &[],
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap()
+    }
+
+    /// A `keepalive` fetch that never got a response cannot have set anything
+    /// a later response reads, so it does not pin the read to the replay.
+    #[test]
+    fn an_unfinished_keepalive_beacon_does_not_pin_a_read_flow_to_replay() {
+        use memory::{MemorySenders, Scripted};
+        let mut event = entry(
+            "event",
+            "https://www.example.com.ar/__event",
+            "Fetch",
+            "application/json",
+            r#"{"ok":true}"#,
+        );
+        event.status = None;
+        event.response_body = None;
+        let (flow, report) = save_with_a_report(event);
+        // The report stays a listed write, so a replay would still ask for it.
+        assert_eq!(flow["writes"][0]["id"], "s1w1");
+        assert_eq!(
+            flow["writes"][0]["url"],
+            "https://www.example.com.ar/__event"
+        );
+        // It pins nothing: the read keeps its own tier.
+        assert_eq!(flow["steps"][1]["requests"][0]["tier"], Value::Null);
+        assert!(
+            !report["gaps"].to_string().contains("replay tier"),
+            "{report}"
+        );
+        let flow = flow_of(flow);
+        assert!(flow.run_writes().is_empty(), "no --allow-write needed");
+        let requests = prepare(&flow, &[]).unwrap();
+        assert_eq!(
+            requests.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["s2r1"]
+        );
+        let mut senders = MemorySenders::default().answer(
+            Tier::Http,
+            "s2r1",
+            Scripted::json(200, r#"{"rows":[{"id":1,"name":"Kettle"}]}"#),
+        );
+        let results = block_on(run_requests(&flow, &requests, &mut senders, &|_| Ok(()))).unwrap();
+        assert!(
+            results.iter().all(|r| r.ok),
+            "{:?}",
+            results
+                .iter()
+                .map(|r| (r.id.as_str(), r.status))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(senders.sent, vec![(Tier::Http, "s2r1".to_string())]);
+    }
+
+    /// The site answering the report with `200` is not enough: the browser
+    /// keeps a `keepalive` fetch loading and never reads the body, so nothing
+    /// in the session came from it and the read keeps running over HTTP.
+    #[test]
+    fn an_answered_keepalive_beacon_that_never_finishes_does_not_pin_a_read_flow_to_replay() {
+        let mut event = entry(
+            "event",
+            "https://www.example.com.ar/__event",
+            "Fetch",
+            "application/json",
+            r#"{"ok":true}"#,
+        );
+        event.status = Some(200);
+        event.response_body = None;
+        event.loading_finished_timestamp = None;
+        let (flow, report) = save_with_a_report(event);
+        assert_eq!(flow["writes"][0]["id"], "s1w1");
+        assert_eq!(flow["steps"][1]["requests"][0]["tier"], Value::Null);
+        assert!(
+            !report["gaps"].to_string().contains("replay tier"),
+            "{report}"
+        );
+        assert!(flow_of(flow).run_writes().is_empty(), "no --allow-write");
+    }
+
+    /// `navigator.sendBeacon` is one way: the site may answer it, and the
+    /// browser still reads nothing, so it cannot have set state a flow needs.
+    #[test]
+    fn a_ping_beacon_does_not_pin_a_read_flow_to_replay() {
+        let mut event = finished(entry(
+            "event",
+            "https://www.example.com.ar/__event",
+            "Ping",
+            "application/json",
+            r#"{"ok":true}"#,
+        ));
+        event.status = Some(204);
+        let (flow, report) = save_with_a_report(event);
+        assert_eq!(flow["writes"][0]["id"], "s1w1");
+        assert_eq!(flow["steps"][1]["requests"][0]["tier"], Value::Null);
+        assert!(
+            !report["gaps"].to_string().contains("replay tier"),
+            "{report}"
+        );
+    }
+
+    /// A write the site refused changed nothing, so it cannot pin the run.
+    #[test]
+    fn a_failed_write_does_not_pin_a_read_flow_to_replay() {
+        let mut event = finished(entry(
+            "event",
+            "https://www.example.com.ar/__event",
+            "Fetch",
+            "application/json",
+            r#"{"error":"nope"}"#,
+        ));
+        event.status = Some(500);
+        let (flow, report) = save_with_a_report(event);
+        assert_eq!(flow["writes"][0]["id"], "s1w1");
+        assert_eq!(flow["steps"][1]["requests"][0]["tier"], Value::Null);
+        assert!(
+            !report["gaps"].to_string().contains("replay tier"),
+            "{report}"
+        );
+    }
+
+    /// A `Set-Cookie` arrives via `Network.responseReceivedExtraInfo` with the
+    /// response headers before `loadingFinished`, so an unfinished write that
+    /// set a cookie still pins to the replay tier.
+    #[test]
+    fn an_unfinished_write_that_sets_a_cookie_still_pins_to_replay() {
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://www.example.com.ar/shop" }),
+            None,
+            None,
+        );
+        r.tag_now("cart");
+        r.note_set_cookie("cart", 5000);
+        r.begin_command(
+            "fill",
+            &json!({ "action": "fill", "selector": "#q", "value": "Kettle" }),
+            None,
+            Some(&traits("text", "", "q")),
+        );
+        r.tag_now("rows");
+        let mut cart = entry(
+            "cart",
+            "https://www.example.com.ar/api/cart/add",
+            "Fetch",
+            "text/plain",
+            "",
+        );
+        cart.method = "POST".to_string();
+        cart.post_data = Some("sku=kettle".to_string());
+        cart.status = Some(200);
+        cart.loading_finished_timestamp = None;
+        let rows = finished(entry(
+            "rows",
+            "https://www.example.com.ar/api/rows?q=Kettle",
+            "Fetch",
+            "application/json",
+            r#"{"rows":[{"id":1,"name":"Kettle"}]}"#,
+        ));
+        let (flow, report) = build_flow_value(SaveInput {
+            name: "rows",
+            recorder: &r,
+            commands: &r.commands,
+            description: None,
+            entries: &[cart, rows],
+            params: &[("q".to_string(), "Kettle".to_string())],
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap();
+        assert_eq!(flow["writes"][0]["id"], "s1w1");
+        assert_eq!(flow["steps"][1]["requests"][0]["tier"], "replay");
+        assert!(
+            report["gaps"].to_string().contains("replay tier"),
+            "{report}"
+        );
+
+        // The set_cookie_requests tracker is bounded by max_entries.
+        let mut bounded = FlowRecorder::default();
+        bounded.begin_capture(None);
+        bounded.note_set_cookie("r1", 2);
+        bounded.note_set_cookie("r2", 2);
+        bounded.note_set_cookie("r3", 2);
+        assert_eq!(bounded.set_cookie_requests.len(), 2);
+        assert!(!bounded.set_cookie_requests.contains("r3"));
+    }
+
+    /// A `sendBeacon` the site answers with `Set-Cookie` changes the session a
+    /// later request reads back, so it pins the read to the replay even though
+    /// the browser reads nothing from a `Ping` beacon and the response never
+    /// finishes loading.
+    #[test]
+    fn a_ping_beacon_that_sets_a_cookie_still_pins_to_replay() {
+        let save = |track_cookie: bool| {
+            let mut r = FlowRecorder::default();
+            r.begin_capture(None);
+            r.begin_command(
+                "navigate",
+                &json!({ "action": "navigate", "url": "https://www.example.com.ar/shop" }),
+                None,
+                None,
+            );
+            r.tag_now("beacon");
+            if track_cookie {
+                r.note_set_cookie("beacon", 5000);
+            }
+            r.begin_command(
+                "fill",
+                &json!({ "action": "fill", "selector": "#q", "value": "Kettle" }),
+                None,
+                Some(&traits("text", "", "q")),
+            );
+            r.tag_now("rows");
+            let mut beacon = entry(
+                "beacon",
+                "https://www.example.com.ar/__event",
+                "Ping",
+                "text/plain",
+                "",
+            );
+            beacon.method = "POST".to_string();
+            beacon.post_data = Some("app=rows".to_string());
+            beacon.status = Some(200);
+            beacon.loading_finished_timestamp = None;
+            if !track_cookie {
+                beacon
+                    .response_headers
+                    .push(("Set-Cookie".to_string(), "beacon=1; Path=/".to_string()));
+            }
+            let rows = finished(entry(
+                "rows",
+                "https://www.example.com.ar/api/rows?q=Kettle",
+                "Fetch",
+                "application/json",
+                r#"{"rows":[{"id":1,"name":"Kettle"}]}"#,
+            ));
+            build_flow_value(SaveInput {
+                name: "rows",
+                recorder: &r,
+                commands: &r.commands,
+                description: None,
+                entries: &[beacon, rows],
+                params: &[("q".to_string(), "Kettle".to_string())],
+                output: None,
+                created_at: String::new(),
+                login_wall: false,
+                local_names: &[],
+            })
+            .unwrap()
+        };
+
+        // The recorder saw the cookie in `responseReceivedExtraInfo`.
+        let (flow, report) = save(true);
+        assert_eq!(flow["writes"][0]["id"], "s1w1");
+        assert_eq!(flow["steps"][1]["requests"][0]["tier"], "replay");
+        assert!(
+            report["gaps"].to_string().contains("replay tier"),
+            "{report}"
+        );
+
+        // The recorded headers carry it even without that tracker.
+        let (flow, report) = save(false);
+        assert_eq!(flow["steps"][1]["requests"][0]["tier"], "replay");
+        assert!(
+            report["gaps"].to_string().contains("replay tier"),
+            "{report}"
+        );
+    }
+
+    /// A write the site answered is a real session change, so the flow still
+    /// answers its output from the replay tier and says why.
+    #[test]
+    fn a_completed_non_json_form_write_still_pins_to_replay() {
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "id": "1", "action": "navigate", "url": "https://www.example.com.ar/cart" }),
+            None,
+            None,
+        );
+        r.tag_now("add");
+        r.begin_command(
+            "click",
+            &json!({ "id": "2", "action": "click", "selector": "#order" }),
+            None,
+            None,
+        );
+        r.tag_now("order");
+        let mut add = finished(entry(
+            "add",
+            "https://www.example.com.ar/cart/add",
+            "Document",
+            "text/plain",
+            "accepted",
+        ));
+        add.method = "POST".to_string();
+        add.post_data = Some("id=7".to_string());
+        add.status = Some(302);
+        let order = entry(
+            "order",
+            "https://www.example.com.ar/api/order",
+            "Fetch",
+            "application/json",
+            r#"{"order":7}"#,
+        );
+        let (flow, report) = build_flow_value(SaveInput {
+            name: "buy",
+            recorder: &r,
+            commands: &r.commands,
+            description: None,
+            entries: &[add, order],
+            params: &[],
+            output: Some("s2r1"),
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap();
+        assert_eq!(flow["writes"][0]["id"], "s1w1");
+        assert_eq!(flow["steps"][1]["requests"][0]["tier"], "replay");
+        let reasons: Vec<String> = report["gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|g| Some(format!("{}: {}", g["step"], g["reason"].as_str()?)))
+            .collect();
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.starts_with("1: ") && r.contains("cannot repeat over HTTP")),
+            "{reasons:?}"
+        );
+    }
+
+    /// A step that carries the params the agent passed is what the run was
+    /// asked for, even when an earlier step answers with more bytes.
+    #[test]
+    fn default_output_prefers_explicit_params_over_auto_detected_response_params() {
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "id": "1", "action": "navigate", "url": "https://www.example.com.ar/buy" }),
+            None,
+            None,
+        );
+        r.tag_now("items");
+        r.begin_command(
+            "click",
+            &json!({ "id": "2", "action": "click", "selector": "@e2" }),
+            None,
+            None,
+        );
+        r.begin_command(
+            "click",
+            &json!({ "id": "3", "action": "click", "selector": "#add" }),
+            None,
+            None,
+        );
+        r.tag_now("cart");
+        for n in 4..15 {
+            r.begin_command(
+                "click",
+                &json!({ "id": n.to_string(), "action": "click", "selector": format!("@e{n}") }),
+                None,
+                None,
+            );
+        }
+        r.begin_command(
+            "click",
+            &json!({ "id": "15", "action": "click", "selector": "#order" }),
+            None,
+            None,
+        );
+        r.tag_now("order");
+        let items = entry(
+            "items",
+            "https://www.example.com.ar/api/items",
+            "Fetch",
+            "application/json",
+            r#"{"items":[{"sku":"kettle-7","name":"Kettle","price":3949}]}"#,
+        );
+        let mut cart = entry(
+            "cart",
+            "https://www.example.com.ar/api/cart/add",
+            "Fetch",
+            "application/json",
+            r#"{"cart":[{"sku":"kettle-7","name":"Kettle","qty":1,"price":3949}],"total":3949,"currency":"USD","freeShipping":false}"#,
+        );
+        cart.method = "POST".to_string();
+        cart.post_data = Some(r#"{"sku":"kettle-7"}"#.to_string());
+        let mut order = entry(
+            "order",
+            "https://www.example.com.ar/api/order",
+            "Fetch",
+            "application/json",
+            r#"{"orderId":1001,"total":3949}"#,
+        );
+        order.method = "POST".to_string();
+        order.post_data = Some(r#"{"name":"Ana","email":"ana@example.com"}"#.to_string());
+        let params = vec![
+            ("name".to_string(), "Ana".to_string()),
+            ("email".to_string(), "ana@example.com".to_string()),
+        ];
+        let saved = build_flow_value(SaveInput {
+            name: "buy",
+            recorder: &r,
+            commands: &r.commands,
+            description: None,
+            entries: &[items, cart, order],
+            params: &params,
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        });
+        assert!(saved.is_ok(), "save failed: {:?}", saved.err());
+        let (flow, report) = saved.unwrap();
+        // The cart step answers with more bytes and only repeats a value read
+        // from the items response; the order step carries the agent's params.
+        assert!(
+            report["detectedParams"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["name"] == "sku" && p["from"]["request"] == "s1r1"),
+            "the cart step repeats a value read from the items response: {report}"
+        );
+        assert_eq!(
+            flow["steps"][2]["requests"][0]["body"], r#"{"sku":"{{sku}}"}"#,
+            "{flow}"
+        );
+        assert!(
+            report["requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"] == "s3r1" && r["bytes"].as_u64().is_some_and(|b| b > 28)),
+            "the cart step answers with the most bytes: {report}"
+        );
+        assert!(
+            report["requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"] == "s15r1"),
+            "{report}"
+        );
+        assert_eq!(flow["output"], "s15r1");
     }
 
     #[test]
@@ -6227,6 +6864,190 @@ mod tests {
         }
     }
 
+    /// A write a passive recording keeps no request for. The entry list holds
+    /// only the JSON calls a flow replays, so a native form POST, a beacon, or a
+    /// write to another origin is in none of them, and replaying the recorded
+    /// step sends it again.
+    /// A first-party call that carries an API key keeps it out of the file,
+    /// the same as an authorization or token header: passive recording is on by
+    /// default, so the flow would otherwise hold the credential in plain text.
+    #[test]
+    fn an_api_key_header_is_never_saved_in_a_flow() {
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://www.example.com.ar/" }),
+            None,
+            None,
+        );
+        r.begin_command(
+            "fill",
+            &json!({ "action": "fill", "selector": "#q", "value": "kettle" }),
+            None,
+            None,
+        );
+        let mut call = entry(
+            "call",
+            "https://www.example.com.ar/api/rows?q=kettle",
+            "Fetch",
+            "application/json",
+            r#"{"rows":[]}"#,
+        );
+        call.request_headers = vec![
+            ("X-Api-Key".to_string(), "k-123".to_string()),
+            ("apikey".to_string(), "k-456".to_string()),
+            ("Accept".to_string(), "application/json".to_string()),
+        ];
+        r.tag_now("call");
+        let entries = vec![call];
+        let (flow, _) = build_flow_value(SaveInput {
+            name: "w",
+            recorder: &r,
+            commands: &r.commands,
+            description: None,
+            entries: &entries,
+            params: &[],
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap();
+        let text = flow.to_string();
+        assert!(!text.contains("k-123"), "{text}");
+        assert!(!text.contains("k-456"), "{text}");
+        let saved = &flow["steps"][1]["requests"][0]["headers"];
+        assert!(saved["X-Api-Key"].is_null(), "{saved}");
+        assert!(saved["apikey"].is_null(), "{saved}");
+        assert_eq!(saved["Accept"], "application/json");
+    }
+
+    /// The one API-key header a site ships to every visitor still rides along,
+    /// so a flow for a page that searches with a public key keeps working.
+    #[test]
+    fn a_publishable_api_key_header_is_sent_as_recorded() {
+        assert_eq!(classify_header("x-algolia-api-key"), HeaderClass::Kept);
+        for secret in ["X-Api-Key", "x-apikey", "X-Goog-Api-Key"] {
+            assert_eq!(classify_header(secret), HeaderClass::Credential, "{secret}");
+        }
+    }
+
+    #[test]
+    fn a_write_no_kept_request_stands_for_is_still_a_write() {
+        for (method, url, body) in [
+            // A native form POST is a document navigation, in this origin or
+            // another host.
+            ("POST", "https://www.example.com.ar/orders", None),
+            ("POST", "https://pay.example.net/charge", None),
+            // Cross-domain Fetch/XHR/beacon API writes must still be
+            // inventoried so replay approval and read-only mode cover them.
+            (
+                "POST",
+                "https://api.example.net/orders",
+                Some(r#"{"id":1}"#),
+            ),
+            (
+                "PUT",
+                "https://api.example.net/cart/1",
+                Some(r#"{"qty":2}"#),
+            ),
+            ("PATCH", "https://api.example.net/profile", Some(r#"{}"#)),
+            ("DELETE", "https://api.example.net/items/9", None),
+            ("POST", "https://www.example.com.ar/api/orders", None),
+            ("PUT", "https://api.example.com.ar/cart/1", None),
+            // A GET whose path names a state change, on this origin or another.
+            ("GET", "https://www.example.com.ar/account/logout", None),
+            ("GET", "https://www.example.com.ar/api/cart/remove", None),
+            ("GET", "https://api.example.net/account/delete", None),
+        ] {
+            assert!(is_unkept_write(method, url, body), "{method} {url}");
+        }
+        for (method, url, body) in [
+            // Telemetry is not the task the session ran.
+            (
+                "POST",
+                "https://www.example.com.ar/analytics/pageview",
+                None,
+            ),
+            ("POST", "https://stats.example.net/collect", None),
+            // GraphQL read queries over POST are not mutations.
+            (
+                "POST",
+                "https://api.example.net/graphql",
+                Some(r#"{"query":"query GetItems { items { id } }"}"#),
+            ),
+            // Reads, and a mutating segment that is only part of one.
+            ("GET", "https://www.example.com.ar/address/list", None),
+            (
+                "GET",
+                "https://www.example.com.ar/product/remove.html",
+                None,
+            ),
+            ("GET", "https://api.example.net/items", None),
+            ("OPTIONS", "https://www.example.com.ar/orders", None),
+            ("HEAD", "https://www.example.com.ar/orders", None),
+        ] {
+            assert!(!is_unkept_write(method, url, body), "{method} {url}");
+        }
+    }
+
+    #[test]
+    fn a_form_post_kept_as_no_request_is_listed_as_a_write() {
+        let mut r = FlowRecorder::default();
+        r.begin_passive(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://www.example.com.ar/checkout/" }),
+            None,
+            None,
+        );
+        r.begin_command(
+            "click",
+            &json!({ "action": "click", "selector": "#place-order" }),
+            None,
+            None,
+        );
+        // The click submits a native form: no entry is kept for it.
+        r.note_unkept_write(0.0, "POST", "https://www.example.com.ar/orders");
+        let entries = vec![entry(
+            "total",
+            "https://www.example.com.ar/api/cart/total",
+            "Fetch",
+            "application/json",
+            r#"{"total":42}"#,
+        )];
+        r.tag_now("total");
+        let (value, _) = build_flow_value(SaveInput {
+            name: "w",
+            recorder: &r,
+            commands: &r.commands,
+            description: None,
+            entries: &entries,
+            params: &[],
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap();
+        let writes = value["writes"].as_array().unwrap();
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert_eq!(writes[0]["id"], "s2w1");
+        assert_eq!(writes[0]["method"], "POST");
+        assert_eq!(writes[0]["url"], "https://www.example.com.ar/orders");
+        assert_eq!(writes[0]["kind"], "explicit");
+        assert_eq!(writes[0]["step"], 2);
+        // The flow sends it by replaying the click, and says so: a run has to
+        // be allowed to send it.
+        let flow = flow_of(value);
+        assert!(flow.run_writes().is_empty());
+        let replay_only = flow.replay_only_writes();
+        assert_eq!(replay_only.len(), 1);
+        assert_eq!(replay_only[0].id, "s2w1");
+        assert_eq!(replay_only[0].action(), "flow_write:s2w1");
+    }
+
     #[test]
     fn a_get_fired_by_navigation_is_a_read_unless_its_path_says_otherwise() {
         let mut r = FlowRecorder::default();
@@ -6539,6 +7360,45 @@ mod tests {
             ] }]
         }));
         assert_eq!(dependencies(&same_step, "s2r2"), vec!["s2r1", "s2r2"]);
+    }
+
+    /// A write the run sends over HTTP before a replay would make that replay
+    /// refuse to repeat it, so a dependency that already starts at replay
+    /// keeps the unreferenced earlier writes out of the run.
+    #[test]
+    fn an_earlier_write_is_not_sent_before_a_dependency_that_starts_at_replay() {
+        let flow = flow_of(json!({
+            "output": "s4r1",
+            "writes": [
+                { "id": "s2r1", "method": "POST", "kind": "explicit" },
+                { "id": "s4r1", "method": "POST", "kind": "explicit" }
+            ],
+            "steps": [
+                { "command": {}, "requests": [
+                    { "id": "s1r1", "method": "GET", "url": "https://a.test/api/page" }
+                ] },
+                { "command": {}, "requests": [
+                    { "id": "s2r1", "method": "POST", "url": "https://a.test/api/cart" }
+                ] },
+                { "command": {}, "requests": [
+                    { "id": "s3r1", "method": "GET", "url": "https://a.test/api/session",
+                      "tier": "replay" }
+                ] },
+                { "command": {}, "requests": [
+                    { "id": "s4r1", "method": "POST", "url": "https://a.test/api/order",
+                      "body": "{\"token\":\"{{@s3r1.token}}\"}" }
+                ] }
+            ]
+        }));
+        assert_eq!(dependencies(&flow, "s4r1"), vec!["s3r1", "s4r1"]);
+        // The same flow keeps the earlier write when nothing starts at replay.
+        let mut http = flow.clone();
+        for req in http.steps.iter_mut().flat_map(|s| s.requests.iter_mut()) {
+            if req.id == "s3r1" {
+                req.tier = None;
+            }
+        }
+        assert_eq!(dependencies(&http, "s4r1"), vec!["s2r1", "s3r1", "s4r1"]);
     }
 
     #[test]
@@ -6993,7 +7853,13 @@ mod tests {
             local_names: &[],
         })
         .unwrap();
-        assert_eq!(flow["steps"][1]["command"]["value"], "{{q}}");
+        assert_eq!(flow["steps"][1]["command"]["value"], "ab");
+        assert_eq!(
+            flow["params"].as_array().map(Vec::len),
+            Some(0),
+            "a short value is not a param: {}",
+            flow["params"]
+        );
         assert_eq!(
             flow["steps"][1]["requests"][0]["url"],
             "https://api.example.com.ar/s?q=ab"
@@ -9843,6 +10709,18 @@ mod tests {
                 Some("auth_expired"),
             ),
             (
+                vec![attempt_result(
+                    Tier::Http,
+                    Some(401),
+                    "HTTP 401: the session is signed out or lacks access; no browser session is open",
+                    false,
+                    Some(Stop::SessionRequired),
+                    None,
+                )],
+                "flow 'cart' step 1 (http): HTTP 401: the session is signed out or lacks access; no browser session is open. Open the site in a signed-in session (`agent-browser open <url>`, or `--profile`/`--state`), then rerun",
+                Some("session_required"),
+            ),
+            (
                 vec![
                     attempt_result(Tier::Http, Some(401), "soft", true, None, None),
                     attempt_result(Tier::Page, Some(403), "soft", true, None, None),
@@ -10004,6 +10882,528 @@ mod tests {
                 }
             ),
             "{outcome:?}"
+        );
+    }
+
+    /// A denial as the tier that sent the request reports it.
+    fn denied_by(tier: Tier, status: u16, req: &PreparedRequest) -> TierResult {
+        tier_result(req, tier, Instant::now(), Ok((status, "{}".to_string())))
+    }
+
+    #[test]
+    fn a_denial_with_no_session_open_asks_for_a_session() {
+        let req = prepared("s1r1");
+        let hints = [
+            (
+                SessionKind::None,
+                "; no browser session is open".to_string(),
+            ),
+            (
+                SessionKind::Other,
+                "; the open session is not a Chrome DevTools Protocol session, so its cookies are not sent".to_string(),
+            ),
+        ];
+        for status in [401, 403] {
+            for (kind, hint) in &hints {
+                let cold = denied_by(Tier::Http, status, &req);
+                assert_eq!(cold.stop, Some(Stop::AuthExpired), "{status}");
+                let r = require_session(cold, *kind, None, false);
+                assert_eq!(r.stop, Some(Stop::SessionRequired), "{status} {kind:?}");
+                assert_eq!(r.status, Some(status));
+                assert_eq!(r.soft_stop, None);
+                assert!(!r.drift, "{status} {kind:?}");
+                let reason = r.reason.unwrap_or_default();
+                assert!(reason.starts_with(&format!("HTTP {}", status)), "{reason}");
+                assert!(reason.ends_with(hint), "{kind:?}: {reason}");
+            }
+        }
+        // A CDP session was asked for its cookies, so the denial is about the session.
+        for status in [401, 403] {
+            let open = denied_by(Tier::Http, status, &req);
+            let before = open.reason.clone().unwrap_or_default();
+            let r = require_session(open, SessionKind::Cdp, None, false);
+            assert_eq!(r.stop, Some(Stop::AuthExpired), "{status}");
+            assert!(!r.drift);
+            assert_eq!(r.reason.as_deref(), Some(before.as_str()), "{status}");
+        }
+        // A configured identity is named, since loading it is what supplies
+        // the session and signing in again is not.
+        let cold = denied_by(Tier::Http, 401, &req);
+        let r = require_session(cold, SessionKind::None, Some("profile"), false);
+        assert_eq!(r.stop, Some(Stop::SessionRequired));
+        assert!(
+            r.reason
+                .as_deref()
+                .unwrap_or("")
+                .ends_with("; --profile is configured but not loaded"),
+            "{:?}",
+            r.reason
+        );
+        // A browser this run launched has no session of the user's, so a denial
+        // there, even at the HTTP tier the next request starts from, is a
+        // missing session. A configured identity in that browser is the user's
+        // own session, so its denial stays an expired login.
+        for status in [401, 403] {
+            let denial = denied_by(Tier::Http, status, &req);
+            let launched = require_session(denial.clone(), SessionKind::Cdp, None, true);
+            assert_eq!(launched.stop, Some(Stop::SessionRequired), "{status}");
+            assert!(
+                launched
+                    .reason
+                    .as_deref()
+                    .unwrap_or("")
+                    .ends_with("(the browser this run launched has no session)"),
+                "{status}: {:?}",
+                launched.reason
+            );
+            let configured = require_session(denial, SessionKind::Cdp, Some("profile"), true);
+            assert_eq!(configured.stop, Some(Stop::AuthExpired), "{status}");
+        }
+    }
+
+    #[test]
+    fn a_credential_the_file_cannot_send_stays_soft_until_a_tier_supplies_it() {
+        let mut req = prepared("s1r1");
+        req.expect.stripped_auth = true;
+        // Nothing open and nothing configured: the page or the replay may mint
+        // a guest token, so the denial stays soft and the run goes on.
+        for (kind, identity) in [
+            (SessionKind::None, None),
+            (SessionKind::None, Some("state")),
+            (SessionKind::Other, None),
+            (SessionKind::Cdp, None),
+        ] {
+            for status in [401, 403] {
+                let soft = denied_by(Tier::Http, status, &req);
+                assert_eq!(soft.stop, None, "{status} {kind:?}");
+                assert_eq!(soft.soft_stop, Some(Stop::CredentialNotSendable));
+                let r = require_session(soft.clone(), kind, identity, false);
+                assert_eq!(r.stop, None, "{status} {kind:?} {identity:?}");
+                assert_eq!(
+                    r.soft_stop,
+                    Some(Stop::CredentialNotSendable),
+                    "{status} {kind:?} {identity:?}"
+                );
+                assert!(r.drift, "{status} {kind:?} {identity:?}");
+                assert_eq!(r.reason, soft.reason, "{status} {kind:?}");
+            }
+        }
+        // The same holds for a recorded signature the first tiers cannot make.
+        let mut signed = prepared("s1r1");
+        signed
+            .headers
+            .push(("X-Ts".to_string(), "1730000000".to_string()));
+        let soft = denied_by(Tier::Http, 401, &signed);
+        assert_eq!(soft.soft_stop, Some(Stop::RequestSigned));
+        for kind in [SessionKind::None, SessionKind::Other] {
+            let r = require_session(soft.clone(), kind, None, false);
+            assert_eq!(r.stop, None, "{kind:?}");
+            assert_eq!(r.soft_stop, Some(Stop::RequestSigned), "{kind:?}");
+        }
+    }
+
+    /// A server that answers every request with `status`.
+    fn deny_loopback(status: u16) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::Ordering;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                counted.fetch_add(1, Ordering::SeqCst);
+                let reply = format!(
+                    "HTTP/1.1 {} Nope\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}",
+                    status
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        (format!("http://{}", addr), hits)
+    }
+
+    /// The tiers over a scripted browser and a real HTTP client, so a run
+    /// stops or falls to the replay the way it does in the daemon.
+    struct ColdSenders<'a> {
+        client: HttpClients,
+        flow: &'a Flow,
+        browser: &'a mut ScriptBrowser,
+        run: Option<ReplayRun>,
+    }
+
+    #[async_trait::async_trait]
+    impl Senders for ColdSenders<'_> {
+        async fn send(
+            &mut self,
+            tier: Tier,
+            req: &PreparedRequest,
+            ctx: &SendCtx<'_>,
+        ) -> TierResult {
+            match tier {
+                Tier::Http => http::send(&self.client, self.browser, req, far()).await,
+                Tier::Page => tier_result(
+                    req,
+                    tier,
+                    Instant::now(),
+                    Err(Failure::skipped("no page".to_string())),
+                ),
+                Tier::Replay => {
+                    replay::send(self.flow, &[], self.browser, &mut self.run, req, ctx, far()).await
+                }
+            }
+        }
+
+        fn replay_ran(&self) -> bool {
+            self.run.is_some()
+        }
+    }
+
+    /// A cold write denied for a credential the file cannot hold still falls
+    /// to the replay: a page that mints a guest token answers it there. The
+    /// write itself went out once and is never sent again.
+    #[test]
+    fn a_cold_write_denied_for_its_credential_still_reaches_the_replay() {
+        let (url, hits) = deny_loopback(401);
+        let flow = flow_of(json!({
+            "output": "s1r1",
+            "startUrl": url.clone(),
+            "writes": [{ "id": "s1r1", "method": "POST", "kind": "explicit" }],
+            "steps": [{ "command": { "action": "click", "selector": "#add" }, "requests": [
+                { "id": "s1r1", "method": "POST", "url": url, "body": "{}",
+                  "expect": { "signature": signature(&json!({ "ok": true })), "strippedAuth": true } }] }]
+        }));
+        let reqs = prepare_all(&flow, &[]).unwrap();
+        let mut browser = ScriptBrowser::new(Vec::new(), Vec::new()).cold();
+        let results = block_on(async {
+            let client = http_client(None, &flow).await.unwrap();
+            let mut senders = ColdSenders {
+                client,
+                flow: &flow,
+                browser: &mut browser,
+                run: None,
+            };
+            let check = |_: &PreparedRequest| Ok(());
+            run_requests(&flow, &reqs, &mut senders, &check)
+                .await
+                .unwrap()
+        });
+        let tiers: Vec<Tier> = results.iter().map(|r| r.tier).collect();
+        // The page tier has no tab to run in, so the replay is what answers.
+        assert_eq!(
+            tiers,
+            vec![Tier::Http, Tier::Page, Tier::Replay],
+            "{tiers:?}"
+        );
+        assert_eq!(results[0].stop, None, "a soft denial goes on");
+        assert_eq!(results[0].soft_stop, Some(Stop::CredentialNotSendable));
+        assert!(results[1].skipped, "the page tier was not tried");
+        assert_eq!(results[2].tier, Tier::Replay, "the replay was reached");
+        assert!(
+            !browser.ran.is_empty(),
+            "the replay ran the recorded commands"
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            next_tier(&flow, &reqs[0], &results, &WriteLedger::default()),
+            None,
+            "the replay's answer ends the request"
+        );
+    }
+
+    #[test]
+    fn a_denial_that_is_not_about_a_session_is_left_alone() {
+        let req = prepared("s1r1");
+        let cases = [
+            (Some(429), Some(Stop::RateLimited)),
+            (Some(200), Some(Stop::Blocked)),
+            (Some(401), Some(Stop::OutcomeUnknown)),
+            (Some(403), Some(Stop::WriteApplied)),
+            (None, Some(Stop::AddressRefused)),
+        ];
+        for (status, stop) in cases {
+            let mut result = denied_by(Tier::Http, 401, &req);
+            result.status = status;
+            result.stop = stop;
+            for (kind, identity, launched) in [
+                (SessionKind::None, None, false),
+                (SessionKind::Other, None, false),
+                (SessionKind::Cdp, Some("profile"), true),
+            ] {
+                let r = require_session(result.clone(), kind, identity, launched);
+                assert_eq!(r.stop, stop, "{status:?} {stop:?} {kind:?}");
+                assert_eq!(r.reason, result.reason, "{status:?} {stop:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_route_answer_is_not_a_session_denial() {
+        block_on(async {
+            let flow = flow_of(json!({ "startUrl": "https://a.test/" }));
+            let client = http_client(None, &flow).await.unwrap();
+            let req = PreparedRequest {
+                url: "https://a.test/api".to_string(),
+                ..prepared("s1r1")
+            };
+            // A mock answers for the page, whatever session is open.
+            let mut browser =
+                ScriptBrowser::new(Vec::new(), Vec::new())
+                    .cold()
+                    .routed(RoutedResponse {
+                        abort: false,
+                        status: 401,
+                        body: "{}".to_string(),
+                    });
+            let r = http::send(&client, &mut browser, &req, far()).await;
+            assert_eq!(r.status, Some(401));
+            assert_eq!(r.stop, Some(Stop::AuthExpired), "{:?}", r.reason);
+        });
+    }
+
+    /// A replay denial says what the session it ran in was: a browser this run
+    /// launched has no login to lose, while the user's own configured session
+    /// can only be signed out again.
+    #[test]
+    fn a_replay_denial_names_the_session_it_ran_in() {
+        let denied_entry = |url: &str, write: bool| {
+            let mut denied = entry("p", url, "Fetch", "application/json", "{}");
+            denied.status = Some(401);
+            if write {
+                denied.method = "POST".to_string();
+                denied.post_data = Some("{}".to_string());
+            }
+            denied
+        };
+        let cases: [(&str, bool, Option<&'static str>, Option<Stop>); 4] = [
+            (
+                "read in a browser the run launched",
+                false,
+                None,
+                Some(Stop::SessionRequired),
+            ),
+            (
+                "read in the user's configured session",
+                false,
+                Some("profile"),
+                None,
+            ),
+            (
+                "write in a browser the run launched",
+                true,
+                None,
+                Some(Stop::SessionRequired),
+            ),
+            (
+                "write in the user's configured session",
+                true,
+                Some("restore"),
+                None,
+            ),
+        ];
+        for (label, write, identity, expected) in cases {
+            let (flow, req, url) = match write {
+                true => (
+                    flow_of(json!({
+                        "output": "s1r1",
+                        "writes": [{ "id": "s1r1", "method": "POST", "kind": "explicit" }],
+                        "steps": [{ "command": { "action": "click", "selector": "#add" },
+                          "requests": [{ "id": "s1r1", "method": "POST", "url": "https://a.test/cart",
+                            "body": "{}", "expect": { "signature": signature(&json!({ "ok": true })) } }] }]
+                    })),
+                    PreparedRequest {
+                        write: true,
+                        method: "POST".to_string(),
+                        body: Some("{}".to_string()),
+                        url: "https://a.test/cart".to_string(),
+                        ..prepared("s1r1")
+                    },
+                    "https://a.test/cart",
+                ),
+                false => (
+                    flow_of(json!({
+                        "output": "s1r1",
+                        "steps": [{ "command": { "action": "click", "selector": "#go" },
+                          "requests": [{ "id": "s1r1", "method": "GET", "url": "https://a.test/api",
+                            "expect": { "signature": signature(&json!({ "ok": true })) } }] }]
+                    })),
+                    PreparedRequest {
+                        url: "https://a.test/api".to_string(),
+                        ..prepared("s1r1")
+                    },
+                    "https://a.test/api",
+                ),
+            };
+            let mut browser = ScriptBrowser::new(
+                vec![json!({ "success": true })],
+                vec![denied_entry(url, write)],
+            )
+            .launched();
+            if let Some(identity) = identity {
+                browser = browser.with_identity(identity);
+            }
+            let ledger = WriteLedger::default();
+            let ctx = SendCtx {
+                ledger: &ledger,
+                wanted: &[],
+            };
+            let mut run = None;
+            let r = block_on(replay::send(
+                &flow,
+                &[],
+                &mut browser,
+                &mut run,
+                &req,
+                &ctx,
+                far(),
+            ));
+            let reason = r.reason.clone().unwrap_or_default();
+            match expected {
+                Some(stop) => {
+                    assert_eq!(r.stop, Some(stop), "{label}: {reason}");
+                    assert!(
+                        reason.ends_with("(the browser this run launched has no session)"),
+                        "{label}: {reason}"
+                    );
+                }
+                None => {
+                    assert_eq!(r.stop, Some(Stop::AuthExpired), "{label}: {reason}");
+                    assert!(r.soft_stop.is_none(), "{label}: {reason}");
+                }
+            }
+        }
+    }
+
+    /// A second request in a multi-request flow starts at the HTTP tier, and
+    /// once an earlier request has fallen back to the replay, the run sends
+    /// from a browser it launched itself. That browser has no session, so a
+    /// denial in it asks for one instead of reporting an expired login.
+    #[test]
+    fn an_http_denial_in_a_browser_the_run_launched_asks_for_a_session() {
+        let (url, hits) = deny_loopback(401);
+        let flow = flow_of(json!({
+            "output": "s1r1",
+            "startUrl": url.clone(),
+            "steps": [{ "command": { "action": "click", "selector": "#go" },
+              "requests": [{ "id": "s1r1", "method": "GET", "url": url,
+                "expect": { "signature": signature(&json!({})) } }] }]
+        }));
+        let reqs = prepare_all(&flow, &[]).unwrap();
+        let cases: [(Option<&'static str>, Option<Stop>, bool); 3] = [
+            (None, Some(Stop::SessionRequired), true),
+            (Some("profile"), Some(Stop::AuthExpired), false),
+            (None, Some(Stop::AuthExpired), false),
+        ];
+        for (identity, expected, launched) in cases {
+            let mut browser = ScriptBrowser::new(Vec::new(), Vec::new());
+            if launched {
+                browser = browser.launched();
+            }
+            if let Some(identity) = identity {
+                browser = browser.with_identity(identity);
+            }
+            let r = block_on(async {
+                let client = http_client(None, &flow).await.unwrap();
+                http::send(&client, &mut browser, &reqs[0], far()).await
+            });
+            let reason = r.reason.clone().unwrap_or_default();
+            assert_eq!(
+                r.stop, expected,
+                "{identity:?} launched={launched}: {reason}"
+            );
+            if expected == Some(Stop::SessionRequired) {
+                assert!(
+                    reason.ends_with("(the browser this run launched has no session)"),
+                    "{reason}"
+                );
+                assert!(r.soft_stop.is_none(), "{reason}");
+                assert!(!r.drift, "{reason}");
+            }
+        }
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "every case reached the server"
+        );
+    }
+
+    /// The multi-request case: an earlier request falls back to the replay,
+    /// which launches a fresh anonymous browser this run owns. The next
+    /// request starts over at the HTTP tier and sends from that same browser,
+    /// so a denial there is a missing session, not the user's expired login.
+    #[test]
+    fn the_request_after_a_replay_launch_asks_for_a_session() {
+        let (url, hits) = deny_loopback(401);
+        let one = format!("{url}/one");
+        let two = format!("{url}/two");
+        let flow = flow_of(json!({
+            "output": "s1r1",
+            "startUrl": url.clone(),
+            "steps": [{ "command": { "action": "click", "selector": "#go" }, "requests": [
+                { "id": "s1r1", "method": "GET", "url": one,
+                  "expect": { "signature": signature(&json!({ "items": [] })), "strippedAuth": true } },
+                { "id": "s1r2", "method": "GET", "url": two,
+                  "expect": { "signature": signature(&json!({ "items": [] })) } }
+            ]}]
+        }));
+        let reqs = prepare_all(&flow, &[]).unwrap();
+        // The replay's capture answers the first request, as a signed-in page
+        // would; the server denies both, since that browser has no login.
+        let mut browser =
+            ScriptBrowser::new(vec![json!({ "success": true })], vec![replayed(&one)])
+                .cold()
+                .launching();
+        // The replay runs on the flow's own site, so the tab stays on it.
+        browser.tab = Some(one.clone());
+        let results = block_on(async {
+            let client = http_client(None, &flow).await.unwrap();
+            let mut senders = ColdSenders {
+                client,
+                flow: &flow,
+                browser: &mut browser,
+                run: None,
+            };
+            let check = |_: &PreparedRequest| Ok(());
+            run_requests(&flow, &reqs, &mut senders, &check)
+                .await
+                .unwrap()
+        });
+        // The first request's denial was soft (a credential the file cannot
+        // keep), so the replay answered it and the browser is open now.
+        let first: Vec<Tier> = results
+            .iter()
+            .filter(|r| r.id == "s1r1")
+            .map(|r| r.tier)
+            .collect();
+        assert_eq!(
+            first,
+            vec![Tier::Http, Tier::Page, Tier::Replay],
+            "{first:?}"
+        );
+        assert!(results.iter().any(|r| r.id == "s1r1" && r.ok));
+        assert!(browser.launched_by_run(), "the replay launched the browser");
+        // The second request starts over at the HTTP tier, and its denial is
+        // judged by the browser it sent from.
+        let second = results
+            .iter()
+            .find(|r| r.id == "s1r2")
+            .expect("the second request was sent");
+        let reason = second.reason.clone().unwrap_or_default();
+        assert_eq!(second.tier, Tier::Http, "{reason}");
+        assert_eq!(second.stop, Some(Stop::SessionRequired), "{reason}");
+        assert_ne!(second.stop, Some(Stop::AuthExpired), "{reason}");
+        assert!(
+            reason.ends_with("(the browser this run launched has no session)"),
+            "{reason}"
+        );
+        assert!(second.soft_stop.is_none() && !second.drift, "{reason}");
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "both requests reached the server"
         );
     }
 
@@ -10323,6 +11723,17 @@ mod tests {
         last_eval: Option<String>,
         /// Why the browser cannot start, if it cannot.
         launch_error: Option<String>,
+        /// The kind of session open, as the run can read it.
+        kind: SessionKind,
+        /// Whether this run launched the browser.
+        started_here: bool,
+        /// Whether asking for a browser starts one, the way a cold run's
+        /// replay does: the session becomes a CDP session this run launched.
+        launches: bool,
+        /// A session route's answer for every request.
+        route: Option<RoutedResponse>,
+        /// The configured way a launch would supply a session.
+        identity: Option<&'static str>,
     }
 
     impl ScriptBrowser {
@@ -10339,7 +11750,44 @@ mod tests {
                 preflight_hangs: None,
                 last_eval: None,
                 launch_error: None,
+                kind: SessionKind::Cdp,
+                started_here: false,
+                launches: false,
+                route: None,
+                identity: None,
             }
+        }
+
+        fn launched(mut self) -> ScriptBrowser {
+            self.started_here = true;
+            self
+        }
+
+        /// The browser a run launches on a fallback to the replay: asking for
+        /// one starts a CDP session this run owns.
+        fn launching(mut self) -> ScriptBrowser {
+            self.launches = true;
+            self
+        }
+
+        fn cold(mut self) -> ScriptBrowser {
+            self.kind = SessionKind::None;
+            self
+        }
+
+        fn non_cdp(mut self) -> ScriptBrowser {
+            self.kind = SessionKind::Other;
+            self
+        }
+
+        fn routed(mut self, route: RoutedResponse) -> ScriptBrowser {
+            self.route = Some(route);
+            self
+        }
+
+        fn with_identity(mut self, identity: &'static str) -> ScriptBrowser {
+            self.identity = Some(identity);
+            self
         }
 
         fn failing_launch(mut self, reason: &str) -> ScriptBrowser {
@@ -10380,7 +11828,7 @@ mod tests {
             if self.preflight_hangs == Some("routes") {
                 std::future::pending::<()>().await;
             }
-            None
+            self.route.take()
         }
         async fn tab_url(&mut self) -> Option<String> {
             if self.tab_hangs {
@@ -10394,7 +11842,14 @@ mod tests {
             self.page.clone()
         }
         async fn ensure_browser(&mut self) -> Result<(), String> {
-            self.launch_error.clone().map_or(Ok(()), Err)
+            if let Some(reason) = self.launch_error.clone() {
+                return Err(reason);
+            }
+            if self.launches {
+                self.kind = SessionKind::Cdp;
+                self.started_here = true;
+            }
+            Ok(())
         }
         async fn begin_capture(&mut self) -> Result<usize, String> {
             Ok(0)
@@ -10421,6 +11876,15 @@ mod tests {
         }
         fn protocol(&self) -> Option<crate::native::command_spec::Protocol> {
             None
+        }
+        fn session_kind(&self) -> SessionKind {
+            self.kind
+        }
+        fn launch_identity(&self) -> Option<&'static str> {
+            self.identity
+        }
+        fn launched_by_run(&self) -> bool {
+            self.started_here
         }
     }
 

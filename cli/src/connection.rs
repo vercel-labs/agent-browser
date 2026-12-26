@@ -1384,8 +1384,11 @@ fn ensure_daemon_locked(session: &str, opts: &DaemonOptions) -> Result<DaemonRes
     }
 
     let spawned_pid = daemon_child.as_ref().map(|child| child.id());
+    let startup_deadline = Instant::now() + Duration::from_secs(5);
+    let mut poll_delay = Duration::from_millis(2);
+    const MAX_STARTUP_POLL: Duration = Duration::from_millis(50);
 
-    for _ in 0..50 {
+    loop {
         if daemon_ready(session) {
             if let Some(result) = ready_spawned_daemon_result(session, opts, spawned_pid, restarted)
             {
@@ -1458,7 +1461,12 @@ fn ensure_daemon_locked(session: &str, opts: &DaemonOptions) -> Result<DaemonRes
             }
         }
 
-        thread::sleep(Duration::from_millis(100));
+        let remaining = startup_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        thread::sleep(poll_delay.min(remaining));
+        poll_delay = (poll_delay * 2).min(MAX_STARTUP_POLL);
     }
 
     // The daemon never became reachable; do not leave it running unattended.

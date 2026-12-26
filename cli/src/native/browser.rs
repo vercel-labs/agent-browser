@@ -1019,6 +1019,8 @@ const CDP_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const LIVENESS_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Budget for the Ping/Pong check that decides a timed-out external probe.
 const LIVENESS_PING_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Owned browsers that answered within this window and are not wedge-suspected skip `Browser.getVersion`.
+const OWNED_LIVENESS_REUSE_WINDOW: Duration = Duration::from_secs(5);
 
 /// Runs `kill` on the browser process off the async runtime. The handle lives in
 /// a shared slot, so it is handed back even when the blocking task panics or is
@@ -2624,6 +2626,22 @@ impl BrowserManager {
     /// stalled for a moment.
     pub async fn is_connection_alive(&self) -> bool {
         self.liveness_probe(LIVENESS_PROBE_TIMEOUT).await
+    }
+
+    pub async fn is_connection_ready(&self) -> bool {
+        if !self.client.is_transport_open() {
+            return false;
+        }
+        if self.browser_process.is_some()
+            && self.wedge_suspect.is_none()
+            && self
+                .client
+                .last_rx_elapsed()
+                .is_some_and(|elapsed| elapsed < OWNED_LIVENESS_REUSE_WINDOW)
+        {
+            return true;
+        }
+        self.is_connection_alive().await
     }
 
     async fn liveness_probe(&self, timeout: Duration) -> bool {
@@ -5687,6 +5705,83 @@ mod tests {
             "a socket that never answers a Ping is dead even without EOF"
         );
         mgr.client.close().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn is_connection_ready_skips_probe_for_owned_and_probes_external() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let get_version_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&get_version_calls);
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let counter = Arc::clone(&counter);
+                tokio::spawn(async move {
+                    let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    let (mut tx, mut rx) = ws.split();
+                    while let Some(Ok(Message::Text(text))) = rx.next().await {
+                        let Ok(command) = serde_json::from_str::<Value>(&text) else {
+                            continue;
+                        };
+                        if command["method"].as_str() == Some("Browser.getVersion") {
+                            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        let reply = json!({ "id": command["id"], "result": {} });
+                        if tx.send(Message::Text(reply.to_string())).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        #[cfg(unix)]
+        {
+            let child = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            let owned_client = CdpClient::connect(&url).await.unwrap();
+            let owned = BrowserManager::for_test_with_process(
+                owned_client,
+                url.clone(),
+                BrowserProcess::Chrome(ChromeProcess::for_test(child)),
+            );
+            // Before any CDP reply arrives, even an owned browser probes once.
+            assert!(owned.is_connection_ready().await);
+            assert_eq!(
+                get_version_calls.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "first readiness check before any CDP frame must still probe"
+            );
+            // Immediately after receiving that reply, warm commands skip Browser.getVersion.
+            assert!(owned.is_connection_ready().await);
+            assert_eq!(
+                get_version_calls.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "owned local browser with recent CDP reply must skip Browser.getVersion"
+            );
+            owned.client.close().await;
+            assert!(!owned.is_connection_ready().await);
+        }
+
+        let before_ext = get_version_calls.load(std::sync::atomic::Ordering::SeqCst);
+        let ext_client = CdpClient::connect(&url).await.unwrap();
+        let external = BrowserManager::for_test(ext_client, url);
+        assert!(external.is_connection_ready().await);
+        assert_eq!(
+            get_version_calls.load(std::sync::atomic::Ordering::SeqCst),
+            before_ext + 1,
+            "external connections must retain bounded pre-dispatch liveness"
+        );
+        external.client.close().await;
+        assert!(!external.is_connection_ready().await);
         server.abort();
     }
 

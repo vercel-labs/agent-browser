@@ -38,7 +38,7 @@ keys! {
     // Security.
     AllowedDomains, ActionPolicy, ConfirmActions,
     // Lifetimes and per-session behaviour.
-    IdleTimeout, DefaultTimeout, ConnectTimeout, NoAutoDialog, PinTab, Debug,
+    IdleTimeout, DefaultTimeout, ConnectTimeout, NoAutoDialog, PinTab, Debug, FlowAuto,
     RestoreKey, RestoreSave, RestoreCheckUrl, RestoreCheckText, RestoreCheckFn,
 }
 
@@ -403,6 +403,9 @@ fn read_restore_check_text(f: &Flags) -> Option<Requested> {
 }
 fn read_restore_check_fn(f: &Flags) -> Option<Requested> {
     restore_check(f, &f.restore_check_fn)
+}
+fn read_flow_auto(f: &Flags) -> Option<Requested> {
+    string(&f.flow_auto)
 }
 
 macro_rules! row {
@@ -796,6 +799,16 @@ pub static SPECS: &[Spec] = &[
         read_pin_tab
     ),
     row!(Debug, "debug", "--debug", Live, Memory, false, Bool, read_debug),
+    row!(
+        FlowAuto,
+        "flow-auto",
+        "",
+        Live,
+        Memory,
+        false,
+        Str,
+        read_flow_auto
+    ),
     row!(
         RestoreKey,
         "restore-key",

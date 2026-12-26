@@ -557,6 +557,8 @@ pub struct CdpClient {
     ws_tx: WsTx,
     socket: socket2::Socket,
     closed: Arc<AtomicBool>,
+    connected_at: std::time::Instant,
+    last_rx_ms: Arc<AtomicU64>,
     close_complete: AtomicBool,
     close_lock: Mutex<()>,
     cancel_tx: watch::Sender<bool>,
@@ -799,6 +801,8 @@ impl CdpClient {
         let (raw_tx, _) = broadcast::channel(4096);
         let (pong_tx, _) = broadcast::channel(16);
         let closed = Arc::new(AtomicBool::new(false));
+        let connected_at = std::time::Instant::now();
+        let last_rx_ms = Arc::new(AtomicU64::new(u64::MAX));
 
         let private_sessions: PrivateSessions = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let method_taps: MethodTaps = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -816,6 +820,7 @@ impl CdpClient {
         let raw_tx_clone = raw_tx.clone();
         let pong_tx_clone = pong_tx.clone();
         let closed_reader = closed.clone();
+        let last_rx_reader = last_rx_ms.clone();
         let private_clone = private_sessions.clone();
         let taps_clone = method_taps.clone();
         let detached_clone = detached_sessions.clone();
@@ -831,11 +836,19 @@ impl CdpClient {
                 // Accept both Text and Binary frames — remote CDP proxies
                 // (e.g. Browserless) may send responses as Binary frames.
                 let msg = match msg {
-                    Ok(Message::Text(text)) => text,
-                    Ok(Message::Binary(data)) => match String::from_utf8(data) {
-                        Ok(text) => text,
-                        Err(_) => continue,
-                    },
+                    Ok(Message::Text(text)) => {
+                        last_rx_reader
+                            .store(connected_at.elapsed().as_millis() as u64, Ordering::Relaxed);
+                        text
+                    }
+                    Ok(Message::Binary(data)) => {
+                        last_rx_reader
+                            .store(connected_at.elapsed().as_millis() as u64, Ordering::Relaxed);
+                        match String::from_utf8(data) {
+                            Ok(text) => text,
+                            Err(_) => continue,
+                        }
+                    }
                     Ok(Message::Close(frame)) => {
                         if std::env::var("AGENT_BROWSER_DEBUG").is_ok() {
                             let reason = frame
@@ -848,6 +861,8 @@ impl CdpClient {
                         break;
                     }
                     Ok(Message::Pong(payload)) => {
+                        last_rx_reader
+                            .store(connected_at.elapsed().as_millis() as u64, Ordering::Relaxed);
                         let _ = pong_tx_clone.send(payload);
                         continue;
                     }
@@ -1098,6 +1113,8 @@ impl CdpClient {
             ws_tx,
             socket,
             closed,
+            connected_at,
+            last_rx_ms,
             close_complete: AtomicBool::new(false),
             close_lock: Mutex::new(()),
             cancel_tx,
@@ -1211,6 +1228,15 @@ impl CdpClient {
     /// keepalive Ping, or a failed probe Ping does.
     pub fn is_transport_open(&self) -> bool {
         !self.closed.load(Ordering::SeqCst)
+    }
+
+    pub fn last_rx_elapsed(&self) -> Option<Duration> {
+        let last_ms = self.last_rx_ms.load(Ordering::Relaxed);
+        if last_ms == u64::MAX {
+            return None;
+        }
+        let now_ms = self.connected_at.elapsed().as_millis() as u64;
+        Some(Duration::from_millis(now_ms.saturating_sub(last_ms)))
     }
 
     /// Proves the socket still round-trips by sending a WebSocket Ping with a
@@ -1763,6 +1789,7 @@ fn enable_tcp_keepalive(stream: &tokio_tungstenite::MaybeTlsStream<tokio::net::T
     #[cfg(not(any(target_os = "openbsd", target_os = "haiku")))]
     let keepalive = keepalive.with_interval(std::time::Duration::from_secs(10));
 
+    let _ = tcp_stream.set_nodelay(true);
     let _ = sock.set_tcp_keepalive(&keepalive);
 }
 

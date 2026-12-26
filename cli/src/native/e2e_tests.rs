@@ -7884,6 +7884,119 @@ async fn e2e_press_dispatches_single_keystroke() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_type_into_focused_canvas_dispatches_key_events() {
+    let mut state = DaemonState::new();
+
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    // A canvas app reads raw key events; `Input.insertText` writes nothing
+    // here, so `type` used to report success while the page saw no input.
+    let canvas = concat!(
+        "data:text/html,<html><body><canvas id=c tabindex=0 width=300 height=150></canvas><script>",
+        "window.__keys=[];",
+        "const c=document.getElementById('c');",
+        "for(const t of ['keydown','keypress','keyup'])",
+        "c.addEventListener(t,e=>__keys.push(t+':'+e.key));",
+        "c.focus();",
+        "</script></body></html>"
+    );
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": canvas }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    // `keyboard type` goes to the focused canvas.
+    let resp = execute_command(
+        &json!({ "id": "3", "action": "keyboard", "subaction": "type", "text": "ab" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_evaluate(
+        &mut state,
+        "4",
+        "__keys",
+        json!([
+            "keydown:a",
+            "keypress:a",
+            "keyup:a",
+            "keydown:b",
+            "keypress:b",
+            "keyup:b"
+        ]),
+    )
+    .await;
+
+    // `type <selector>` on the canvas dispatches the same key events.
+    let resp = execute_command(
+        &json!({ "id": "5", "action": "evaluate", "script": "window.__keys=[]" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let resp = execute_command(
+        &json!({ "id": "6", "action": "type", "selector": "#c", "text": "cd" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_evaluate(
+        &mut state,
+        "7",
+        "__keys",
+        json!([
+            "keydown:c",
+            "keypress:c",
+            "keyup:c",
+            "keydown:d",
+            "keypress:d",
+            "keyup:d"
+        ]),
+    )
+    .await;
+
+    // A text control keeps the insert path: the text lands, and no key events
+    // are sent for it.
+    let input = concat!(
+        "data:text/html,<html><body><input id=i><script>",
+        "window.__keys=[];",
+        "const i=document.getElementById('i');",
+        "for(const t of ['keydown','keyup']) i.addEventListener(t,e=>__keys.push(t));",
+        "</script></body></html>"
+    );
+    let resp = execute_command(
+        &json!({ "id": "8", "action": "navigate", "url": input }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let resp = execute_command(
+        &json!({ "id": "9", "action": "type", "selector": "#i", "text": "hi" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_evaluate(
+        &mut state,
+        "10",
+        "({ keys: __keys, value: document.getElementById('i').value })",
+        json!({ "keys": [], "value": "hi" }),
+    )
+    .await;
+
+    let resp = execute_command(&json!({ "id": "11", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_keydown_keyup_send_code_and_key_code() {
     let mut state = DaemonState::new();
 
@@ -35450,6 +35563,777 @@ async fn e2e_flow_a_route_limited_by_resource_type_applies_the_same_on_both_tier
     let _ = exec(&run(&mut n, json!({ "action": "close" })), &mut state).await;
 }
 
+const BEACON_FIXTURE_PAGE: &str = r#"<!doctype html><html><body>
+<input id="q" name="q">
+<button id="rows">Rows</button>
+<input id="name" name="name">
+<input id="email" name="email">
+<button id="items">Items</button>
+<button id="add">Add</button>
+<button id="order">Order</button>
+<script>
+fetch('/__event', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ app: 'shop', type: 'visit' }), keepalive: true }).catch(function () {});
+let items = [];
+document.getElementById('rows').addEventListener('click', async function () {
+  const r = await fetch('/api/rows?q=' + encodeURIComponent(document.getElementById('q').value));
+  const j = await r.json();
+  document.title = 'rows ' + j.rows.length;
+});
+document.getElementById('items').addEventListener('click', async function () {
+  const r = await fetch('/api/items');
+  items = (await r.json()).items;
+  document.title = 'items ' + items.length;
+});
+document.getElementById('add').addEventListener('click', async function () {
+  const r = await fetch('/api/cart/add', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sku: items[0].sku }) });
+  const j = await r.json();
+  document.title = 'cart ' + j.cart.length;
+});
+document.getElementById('order').addEventListener('click', async function () {
+  const r = await fetch('/api/order', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: document.getElementById('name').value, email: document.getElementById('email').value }) });
+  const j = await r.json();
+  document.title = 'order ' + j.orderId;
+});
+</script></body></html>"#;
+
+/// A page reports on load with a `keepalive` fetch the site answers with a
+/// plain `200`, the way `fixtures/server.ts` does, but the browser never reads
+/// the answer, so save finds the request still loading. It cannot have set
+/// session state, so a read flow saved from that page still runs cold over
+/// HTTP without a write allowance, and a two-step checkout keeps both of its
+/// writes on HTTP.
+#[tokio::test]
+#[ignore]
+async fn e2e_flow_keepalive_beacon_does_not_block_cold_http_run_and_checkout() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let event_hits = Arc::new(AtomicUsize::new(0));
+    let cart_hits = Arc::new(AtomicUsize::new(0));
+    let order_hits = Arc::new(AtomicUsize::new(0));
+
+    async fn read_request(stream: &mut tokio::net::TcpStream) -> (String, String, String, String) {
+        let mut data = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            data.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&data).to_string();
+            if let Some(head_end) = text.find("\r\n\r\n") {
+                let length = text[..head_end]
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                if data.len() >= head_end + 4 + length {
+                    break;
+                }
+            }
+        }
+        let text = String::from_utf8_lossy(&data).to_string();
+        let head_end = text.find("\r\n\r\n").unwrap_or(text.len());
+        let mut lines = text[..head_end].lines();
+        let first = lines.next().unwrap_or("").to_string();
+        let mut parts = first.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let path = parts.next().unwrap_or("").to_string();
+        let cookie = lines
+            .find(|l| l.to_ascii_lowercase().starts_with("cookie:"))
+            .unwrap_or("")
+            .to_string();
+        let body = text.get(head_end + 4..).unwrap_or("").to_string();
+        (method, path, cookie, body)
+    }
+
+    async fn reply(
+        stream: &mut tokio::net::TcpStream,
+        status: &str,
+        ctype: &str,
+        extra: &str,
+        body: &str,
+    ) {
+        let response = format!(
+            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\n{}Connection: close\r\n\r\n{}",
+            status, ctype, body.len(), extra, body
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+    }
+
+    let site_log = log.clone();
+    let events = event_hits.clone();
+    let carts = cart_hits.clone();
+    let orders = order_hits.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (method, path, cookie, body) = read_request(&mut stream).await;
+            site_log
+                .lock()
+                .unwrap()
+                .push(format!("{} {} {}", method, path, body));
+            let route = path.split('?').next().unwrap_or("").to_string();
+            match (method.as_str(), route.as_str()) {
+                ("GET", "/") => {
+                    reply(&mut stream, "200 OK", "text/html", "", BEACON_FIXTURE_PAGE).await
+                }
+                ("POST", "/__event") => {
+                    // Answer immediately in one write using Node HTTP/1.1's exact
+                    // wire framing (`Transfer-Encoding: chunked`, `Connection:
+                    // keep-alive`, matching `fixtures/server.ts:56`). Because the
+                    // page fires `fetch('/__event', { keepalive: true })` without
+                    // consuming the body, Chrome emits `responseReceived` (200)
+                    // without `loadingFinished`.
+                    events.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\nb\r\n{\"ok\":true}\r\n0\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.flush().await;
+                        // Keep the HTTP/1.1 keep-alive socket open as Node's
+                        // server does until the peer closes or the test aborts.
+                        let mut buf = [0u8; 64];
+                        let _ = stream.read(&mut buf).await;
+                    });
+                }
+                ("GET", "/api/rows") => {
+                    reply(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        "",
+                        r#"{"rows":[{"id":1,"name":"Kettle"},{"id":2,"name":"Toaster"}]}"#,
+                    )
+                    .await
+                }
+                ("GET", "/api/items") => {
+                    reply(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        "",
+                        r#"{"items":[{"sku":"kettle-7","name":"Kettle","price":3949}]}"#,
+                    )
+                    .await
+                }
+                ("POST", "/api/cart/add") => {
+                    carts.fetch_add(1, Ordering::SeqCst);
+                    reply(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        "Set-Cookie: sid=abc123; Path=/\r\n",
+                        r#"{"cart":[{"sku":"kettle-7","qty":1,"price":3949}],"total":3949,"freeShipping":false}"#,
+                    )
+                    .await
+                }
+                ("POST", "/api/order") if cookie.contains("sid=abc123") => {
+                    orders.fetch_add(1, Ordering::SeqCst);
+                    reply(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        "",
+                        r#"{"orderId":1001,"total":3949}"#,
+                    )
+                    .await
+                }
+                _ => reply(&mut stream, "404 Not Found", "application/json", "", "{}").await,
+            }
+        }
+    });
+    let site = format!("http://127.0.0.1:{}", port);
+    let hits = |needle: &str| {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains(needle))
+            .count()
+    };
+    // A click that fires a request is done when the browser has read it. The
+    // page's own report is sent keepalive and never read, so it stays out of
+    // the wait.
+    async fn settle(state: &mut DaemonState) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let _ = state.drain_cdp_events_background().await;
+            let pending: Vec<String> = state
+                .har_entries
+                .iter()
+                .filter(|e| !e.url.ends_with("/__event"))
+                .filter(|e| e.loading_finished_timestamp.is_none())
+                .map(|e| format!("{} {}", e.method, e.url))
+                .collect();
+            if pending.is_empty() {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "requests still loading after 20s: {pending:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let guard = EnvGuard::new(&[
+        "AGENT_BROWSER_FLOWS_DIR",
+        "AGENT_BROWSER_ACTION_POLICY",
+        "AGENT_BROWSER_CONFIRM_ACTIONS",
+    ]);
+    guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+    guard.remove("AGENT_BROWSER_ACTION_POLICY");
+    guard.remove("AGENT_BROWSER_CONFIRM_ACTIONS");
+    let mut state = DaemonState::new();
+    state.policy = None;
+    state.confirm_actions = None;
+    let mut n = 0;
+    fn run(n: &mut u32, mut cmd: Value) -> Value {
+        *n += 1;
+        cmd["id"] = json!(format!("b{}", n));
+        cmd
+    }
+
+    assert_success(
+        &exec(
+            &run(
+                &mut n,
+                json!({ "action": "launch", "headless": true, "capture": ["flow"] }),
+            ),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &run(
+                &mut n,
+                json!({ "action": "navigate", "url": format!("{}/", site) }),
+            ),
+            &mut state,
+        )
+        .await,
+    );
+    let mut seq_of = std::collections::HashMap::new();
+    for (action, selector, value) in [
+        ("fill", "#q", Some("Kettle")),
+        ("click", "#rows", None),
+        ("fill", "#name", Some("Ada")),
+        ("fill", "#email", Some("ada@example.com")),
+        ("click", "#items", None),
+        ("click", "#add", None),
+        ("click", "#order", None),
+    ] {
+        let mut cmd = json!({ "action": action, "selector": selector });
+        if let Some(v) = value {
+            cmd["value"] = json!(v);
+        }
+        let resp = exec(&run(&mut n, cmd), &mut state).await;
+        assert_success(&resp);
+        settle(&mut state).await;
+        if let Some(seq) = resp["recorded"]["seq"].as_u64() {
+            seq_of.insert(selector, seq);
+        }
+    }
+    assert!(hits("POST /api/order") >= 1, "{:?}", log.lock().unwrap());
+
+    // The read flow: saved from the page load, so the report is in range.
+    let _ = state.drain_cdp_events_background().await;
+    let event_entry = state
+        .har_entries
+        .iter()
+        .find(|e| e.url.ends_with("/__event"))
+        .expect("page-load /__event beacon should be recorded in HAR");
+    assert_eq!(
+        event_entry.status,
+        Some(200),
+        "beacon answered 200 (got {:?})",
+        event_entry.status
+    );
+    assert!(
+        event_entry.loading_finished_timestamp.is_none(),
+        "Chrome keeps a keepalive fetch without loadingFinished (got {:?})",
+        event_entry.loading_finished_timestamp
+    );
+    assert!(
+        !state
+            .flow
+            .set_cookie_requests
+            .contains(&event_entry.request_id),
+        "beacon response carries no Set-Cookie"
+    );
+    let cart_entry = state
+        .har_entries
+        .iter()
+        .find(|e| e.url.ends_with("/api/cart/add"))
+        .expect("/api/cart/add should be recorded in HAR");
+    assert!(
+        state
+            .flow
+            .set_cookie_requests
+            .contains(&cart_entry.request_id),
+        "Network.responseReceivedExtraInfo should record Set-Cookie on /api/cart/add"
+    );
+    let saved = exec(
+        &run(
+            &mut n,
+            json!({
+                "action": "flow_save",
+                "name": "rows",
+                "from": 1,
+                "to": seq_of["#rows"],
+                "params": { "q": "Kettle" },
+            }),
+        ),
+        &mut state,
+    )
+    .await;
+    assert_success(&saved);
+    let rows_id = saved["data"]["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["url"].as_str().unwrap().contains("/api/rows"))
+        .and_then(|r| r["id"].as_str())
+        .unwrap()
+        .to_string();
+    assert_eq!(saved["data"]["output"], rows_id, "{saved}");
+    assert!(
+        saved["data"]["writes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["url"].as_str().unwrap().ends_with("/__event")),
+        "the report is still listed as a write: {saved}"
+    );
+    assert!(
+        saved["data"]["gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["reason"] == "still loading at save: POST /__event"),
+        "the save found the report unfinished: {saved}"
+    );
+    let path = dir.path().join("127.0.0.1").join("rows.json");
+    let flow: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let rows_request = flow["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|s| s["requests"].as_array().unwrap().iter())
+        .find(|r| r["url"].as_str().unwrap().contains("/api/rows"))
+        .unwrap();
+    assert_eq!(
+        rows_request["tier"],
+        Value::Null,
+        "the beacon pins nothing: {flow}"
+    );
+    // No saved request of the read flow starts on the replay tier: the site's
+    // answer to the report was never read, so it changed nothing a run would
+    // have to repeat.
+    for req in flow["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|s| s["requests"].as_array().unwrap().iter())
+    {
+        assert!(
+            req.get("tier").is_none_or(Value::is_null),
+            "{} must keep its own tier: {flow}",
+            req["id"]
+        );
+    }
+
+    // The checkout flow: two writes, and the order step holds the params the
+    // agent passed, so it is what the run answers with.
+    let bought = exec(
+        &run(
+            &mut n,
+            json!({
+                "action": "flow_save",
+                "name": "buy",
+                "from": seq_of["#items"],
+                "to": seq_of["#order"],
+                "params": { "name": "Ada", "email": "ada@example.com" },
+            }),
+        ),
+        &mut state,
+    )
+    .await;
+    assert_success(&bought);
+    let order_id = bought["data"]["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["url"].as_str().unwrap().contains("/api/order"))
+        .and_then(|r| r["id"].as_str())
+        .unwrap()
+        .to_string();
+    let add_id = bought["data"]["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["url"].as_str().unwrap().contains("/api/cart/add"))
+        .and_then(|r| r["id"].as_str())
+        .unwrap()
+        .to_string();
+    assert_eq!(bought["data"]["output"], order_id, "{bought}");
+    let bytes_of = |id: &str| {
+        bought["data"]["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .and_then(|r| r["bytes"].as_u64())
+            .unwrap()
+    };
+    assert!(
+        bytes_of(&add_id) > bytes_of(&order_id),
+        "the cart step answers with the most bytes: {bought}"
+    );
+    assert!(
+        bought["data"]["detectedParams"]
+            .to_string()
+            .contains("kettle-7"),
+        "the cart step repeats a value read from the items response: {bought}"
+    );
+    let buy_path = dir.path().join("127.0.0.1").join("buy.json");
+    let buy_flow: Value =
+        serde_json::from_str(&std::fs::read_to_string(&buy_path).unwrap()).unwrap();
+    for req in buy_flow["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|s| s["requests"].as_array().unwrap().iter())
+    {
+        assert!(
+            req.get("tier").is_none_or(Value::is_null),
+            "{} keeps its own tier: {buy_flow}",
+            req["id"]
+        );
+    }
+
+    let _ = exec(&run(&mut n, json!({ "action": "close" })), &mut state).await;
+    assert!(state.browser.is_none(), "the session closed its browser");
+    // The cold runs are measured on their own: the recording above already
+    // sent the page's report and the checkout requests.
+    for counter in [&event_hits, &cart_hits, &order_hits] {
+        counter.store(0, Ordering::SeqCst);
+    }
+
+    // Cold: the read flow needs no write allowance and no browser.
+    let before = hits("GET /api/rows?q=Crimson");
+    let rows = exec(
+        &run(
+            &mut n,
+            json!({ "action": "flow_run", "name": "rows", "params": { "q": "Crimson" } }),
+        ),
+        &mut state,
+    )
+    .await;
+    assert_eq!(rows["data"]["ok"], true, "{rows}");
+    let steps = rows["data"]["steps"].as_array().unwrap();
+    assert!(
+        steps.iter().all(|s| s["tier"] == "http"),
+        "every request runs over HTTP: {rows}"
+    );
+    assert!(
+        rows["data"]["data"]["rows"]
+            .as_array()
+            .is_some_and(|r| r.len() == 2),
+        "{rows}"
+    );
+    assert_eq!(hits("GET /api/rows?q=Crimson"), before + 1, "{rows}");
+    assert_eq!(
+        event_hits.load(Ordering::SeqCst),
+        0,
+        "the run replays nothing, so the page never reports again: {rows}"
+    );
+    assert!(
+        state.browser.is_none(),
+        "an HTTP run launches no browser: {rows}"
+    );
+
+    // Cold checkout: both writes, once each, and the order the site recorded.
+    let buy = exec(
+        &run(
+            &mut n,
+            json!({
+                "action": "flow_run",
+                "name": "buy",
+                "params": { "name": "Ada", "email": "ada@example.com" },
+                "allowWrite": "all",
+            }),
+        ),
+        &mut state,
+    )
+    .await;
+    assert_eq!(buy["data"]["ok"], true, "{buy}");
+    let steps = buy["data"]["steps"].as_array().unwrap();
+    let ids: Vec<&str> = steps.iter().filter_map(|s| s["id"].as_str()).collect();
+    assert!(
+        ids.contains(&add_id.as_str()) && ids.contains(&order_id.as_str()),
+        "both steps of the checkout run: {buy}"
+    );
+    assert!(
+        steps.iter().all(|s| s["tier"] == "http"),
+        "both writes stay on HTTP: {buy}"
+    );
+    assert_eq!(buy["data"]["data"]["orderId"], 1001, "{buy}");
+    assert_eq!(
+        cart_hits.load(Ordering::SeqCst),
+        1,
+        "the cart write is sent once: {buy}"
+    );
+    assert_eq!(
+        order_hits.load(Ordering::SeqCst),
+        1,
+        "the order is placed once: {buy}"
+    );
+    assert_eq!(
+        event_hits.load(Ordering::SeqCst),
+        0,
+        "the run replays nothing, so the page never reports again: {buy}"
+    );
+    assert!(
+        state.browser.is_none(),
+        "an HTTP run launches no browser: {buy}"
+    );
+    server.abort();
+}
+
+/// A visitor is signed in only by the login click, so a cold run sends the
+/// saved request with no cookies: it must ask for a session instead of
+/// blaming the login, and must not launch a browser that has none either.
+#[tokio::test]
+#[ignore]
+async fn e2e_flow_cold_auth_returns_session_required_without_launching_browser() {
+    const PAGE: &str = r#"<!doctype html><html><body>
+<button id="login">Sign in</button>
+<button id="me">Load me</button>
+<script>
+document.getElementById("login").addEventListener("click", () => { fetch("/login", { method: "POST" }); });
+document.getElementById("me").addEventListener("click", () => { fetch("/api/me"); });
+</script>
+</body></html>"#;
+
+    /// Reads one request, head and body, so a cookie can be asserted.
+    async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
+        let mut data = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            if let Some(head_end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&data[..head_end]).to_string();
+                let length = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                if data.len() >= head_end + 4 + length {
+                    break;
+                }
+            }
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => data.extend_from_slice(&buf[..n]),
+            }
+        }
+        String::from_utf8_lossy(&data).into_owned()
+    }
+
+    async fn serve(mut stream: tokio::net::TcpStream, hits: Arc<AtomicUsize>) {
+        let request = read_request(&mut stream).await;
+        let head_end = request.find("\r\n\r\n").unwrap_or(request.len());
+        let head = &request[..head_end];
+        let mut lines = head.lines();
+        let first = lines.next().unwrap_or("").to_string();
+        let mut parts = first.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let path = parts.next().unwrap_or("").to_string();
+        let route = path.split('?').next().unwrap_or("").to_string();
+        let signed_in =
+            lines.any(|l| l.to_ascii_lowercase().starts_with("cookie:") && l.contains("sid=ok"));
+        let (status, ctype, extra, body) = match (method.as_str(), route.as_str()) {
+            ("GET", "/") => ("200 OK", "text/html", "", PAGE),
+            ("POST", "/login") => (
+                "200 OK",
+                "application/json",
+                "Set-Cookie: sid=ok; Path=/\r\n",
+                r#"{"ok":true}"#,
+            ),
+            ("GET", "/api/me") => {
+                hits.fetch_add(1, Ordering::SeqCst);
+                match signed_in {
+                    true => ("200 OK", "application/json", "", r#"{"user":"ana"}"#),
+                    false => ("401 Unauthorized", "application/json", "", "{}"),
+                }
+            }
+            _ => ("404 Not Found", "application/json", "", "{}"),
+        };
+        let response = format!(
+            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\n{}Connection: close\r\n\r\n{}",
+            status,
+            ctype,
+            body.len(),
+            extra,
+            body
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let server_hits = hits.clone();
+    let server = LazyServer(tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        for _ in 0..200 {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else {
+                        break;
+                    };
+                    connections.spawn(serve(stream, server_hits.clone()));
+                }
+                _ = connections.join_next(), if !connections.is_empty() => {}
+            }
+        }
+    }));
+
+    let dir = tempfile::tempdir().unwrap();
+    let guard = EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+    guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+    let mut state = DaemonState::new();
+    state.policy = None;
+    state.confirm_actions = None;
+    let mut n = 0;
+    fn run(n: &mut u32, mut cmd: Value) -> Value {
+        *n += 1;
+        cmd["id"] = json!(format!("c{}", n));
+        cmd
+    }
+    for cmd in [
+        json!({ "action": "launch", "headless": true, "capture": ["flow"] }),
+        json!({ "action": "navigate", "url": format!("{}/", site) }),
+        json!({ "action": "click", "selector": "#login" }),
+    ] {
+        assert_success(&exec(&run(&mut n, cmd), &mut state).await);
+    }
+    let signed = exec(
+        &run(&mut n, json!({ "action": "click", "selector": "#me" })),
+        &mut state,
+    )
+    .await;
+    assert_success(&signed);
+    let seq = signed["recorded"]["seq"]
+        .as_u64()
+        .expect("a recorded click");
+    let saved = exec(
+        &run(
+            &mut n,
+            json!({ "action": "flow_save", "name": "me", "from": seq, "to": seq }),
+        ),
+        &mut state,
+    )
+    .await;
+    assert_success(&saved);
+    let requests = saved["data"]["requests"].as_array().unwrap();
+    let me_id = requests
+        .iter()
+        .find(|r| r["url"].as_str().unwrap_or("").ends_with("/api/me"))
+        .and_then(|r| r["id"].as_str())
+        .expect("the saved flow holds the read")
+        .to_string();
+    let resaved = exec(
+        &run(
+            &mut n,
+            json!({ "action": "flow_save", "name": "me", "from": seq, "to": seq, "output": me_id }),
+        ),
+        &mut state,
+    )
+    .await;
+    assert_success(&resaved);
+    let path = dir.path().join("127.0.0.1").join("me.json");
+    let flow: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(flow["output"], json!(me_id), "{flow}");
+    assert_eq!(
+        flow["writes"].as_array().map(Vec::len),
+        Some(0),
+        "a read-only flow: {flow}"
+    );
+    let recorded = hits.load(Ordering::SeqCst);
+    assert_eq!(recorded, 1, "the signed-in click was answered: {flow}");
+
+    let _ = exec(&run(&mut n, json!({ "action": "close" })), &mut state).await;
+    assert!(state.browser.is_none(), "the session closed its browser");
+
+    // Cold: the saved request goes out with no cookies, and the run asks for
+    // a session instead of launching a browser that has none.
+    let cold = exec(
+        &run(
+            &mut n,
+            json!({ "action": "flow_run", "name": "me", "params": {} }),
+        ),
+        &mut state,
+    )
+    .await;
+    assert_eq!(cold["success"], json!(false), "{cold}");
+    assert_eq!(cold["code"], json!("session_required"), "{cold}");
+    let error = cold["error"].as_str().unwrap_or("");
+    assert!(
+        error.contains("(http)"),
+        "stopped on the first tier: {error}"
+    );
+    assert!(error.contains("no browser session is open"), "{cold}");
+    assert!(
+        !error.contains("Sign in again"),
+        "the run must not blame the login: {error}"
+    );
+    assert!(
+        state.browser.is_none(),
+        "a cold denial launches no browser: {cold}"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        recorded + 1,
+        "one anonymous request, then the run stopped: {cold}"
+    );
+
+    // Signed in again in the session: the same flow answers with data.
+    for cmd in [
+        json!({ "action": "launch", "headless": true }),
+        json!({ "action": "navigate", "url": format!("{}/", site) }),
+        json!({ "action": "click", "selector": "#login" }),
+    ] {
+        assert_success(&exec(&run(&mut n, cmd), &mut state).await);
+    }
+    let warm = exec(
+        &run(
+            &mut n,
+            json!({ "action": "flow_run", "name": "me", "params": {} }),
+        ),
+        &mut state,
+    )
+    .await;
+    assert_eq!(warm["data"]["ok"], json!(true), "{warm}");
+    assert_eq!(warm["data"]["data"]["user"], json!("ana"), "{warm}");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        recorded + 2,
+        "the signed-in read answered: {warm}"
+    );
+    let _ = exec(&run(&mut n, json!({ "action": "close" })), &mut state).await;
+    drop(server);
+}
+
 struct PublicAddressForTest;
 
 impl PublicAddressForTest {
@@ -39933,6 +40817,130 @@ async fn e2e_overflow_container_smooth_scroll_settles() {
     let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
 }
 
+/// A button whose click animates an overflow container from its own animation
+/// frames, so the container is still scrolling one frame after the click.
+const RAF_OVERFLOW_SCROLL_CLICK_PAGE: &str = concat!(
+    "<!doctype html><html><head><style>",
+    "body{margin:0}#go{display:block;margin:8px}",
+    "#box{width:300px;height:200px;overflow:auto}#tall{height:2000px}",
+    "</style></head><body><button id='go'>Go</button>",
+    "<div id='box'><div id='tall'></div></div><script>",
+    "document.getElementById('go').addEventListener('click', () => {",
+    "const box = document.getElementById('box');",
+    "const step = () => { box.scrollTop += 40; if (box.scrollTop < 800) requestAnimationFrame(step); };",
+    "requestAnimationFrame(step);",
+    "});",
+    "</script></body></html>"
+);
+
+/// A page whose key press animates an overflow container from its own animation
+/// frames, so the scroll is still running after the command's frame settle.
+const RAF_OVERFLOW_SCROLL_KEY_PAGE: &str = concat!(
+    "<!doctype html><html><head><style>",
+    "body{margin:0}#box{width:300px;height:200px;overflow:auto}#tall{height:2000px}",
+    "</style></head><body>",
+    "<div id='box'><div id='tall'></div></div><script>",
+    "document.addEventListener('keydown', (e) => {",
+    "if (e.key !== 'PageDown') return;",
+    "const box = document.getElementById('box');",
+    "const step = () => { box.scrollTop += 40; if (box.scrollTop < 800) requestAnimationFrame(step); };",
+    "requestAnimationFrame(step);",
+    "});",
+    "</script></body></html>"
+);
+
+/// A click on default owned Chrome, where smooth scrolling is disabled, returns
+/// only once the overflow scroll its own animation frame started has finished.
+#[tokio::test]
+#[ignore]
+async fn e2e_default_chrome_waits_for_a_raf_overflow_scroll() {
+    let (_env, _dir) = scroll_test_environment();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "launch", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": scroll_page_url(RAF_OVERFLOW_SCROLL_CLICK_PAGE)
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let resp = execute_command(
+        &json!({ "id": "click", "action": "click", "selector": "#go" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_no_warning(&resp);
+    assert_eq!(
+        evaluate_value(
+            &mut state,
+            "Math.round(document.getElementById('box').scrollTop)"
+        )
+        .await,
+        json!(800),
+        "a click must wait for the overflow scroll it started in an animation frame: {resp}"
+    );
+
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
+/// A key press on default owned Chrome returns only once the overflow scroll its
+/// own animation frame started has finished.
+#[tokio::test]
+#[ignore]
+async fn e2e_default_chrome_waits_for_a_raf_overflow_scroll_after_a_key() {
+    let (_env, _dir) = scroll_test_environment();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "launch", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": scroll_page_url(RAF_OVERFLOW_SCROLL_KEY_PAGE)
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let resp = execute_command(
+        &json!({ "id": "press", "action": "press", "key": "PageDown" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_no_warning(&resp);
+    assert_eq!(
+        evaluate_value(
+            &mut state,
+            "Math.round(document.getElementById('box').scrollTop)"
+        )
+        .await,
+        json!(800),
+        "a key press must wait for the overflow scroll it started in an animation frame: {resp}"
+    );
+
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
 /// Filling an off-screen input on a smooth-scrolling page waits out the scroll
 /// its focus handler starts, so the offset is already final when `fill` returns.
 #[tokio::test]
@@ -41599,4 +42607,849 @@ async fn e2e_observe_frame_drops_tab_baseline_selector() {
     assert_eq!(get_data(&follow)["snapshot"]["baseRevision"], 1, "{follow}");
 
     assert_success(&execute_command(&json!({ "id": "9", "action": "close" }), &mut state).await);
+}
+
+/// A page whose search box debounces a `fetch` of the rows it shows, so the
+/// request a flow records is made while the command after the `fill` runs.
+const PASSIVE_TABLE_PAGE: &str = r#"<!doctype html>
+<title>Rows</title>
+<input id="search" type="search" aria-label="Search rows">
+<ul id="rows"></ul>
+<script>
+let timer;
+document.getElementById('search').addEventListener('input', (event) => {
+  clearTimeout(timer);
+  timer = setTimeout(async () => {
+    const response = await fetch('/table/api/rows?q=' + encodeURIComponent(event.target.value));
+    const body = await response.json();
+    document.getElementById('rows').innerHTML = body.rows.map((row) => '<li>' + row.name + '</li>').join('');
+  }, 120);
+});
+</script>
+"#;
+
+/// A page whose form posts natively, so the write is a `Document` navigation
+/// and a passive recording keeps no request for it. Its search box debounces a
+/// `fetch` the same way the table page does, so the flow has a request and a
+/// param to answer with.
+const PASSIVE_FORM_PAGE: &str = r#"<!doctype html>
+<title>Order</title>
+<input id="search" type="search" aria-label="Search rows">
+<ul id="rows"></ul>
+<form id="order" method="post" action="/form/orders">
+  <input name="q" value="Kettle">
+  <button id="place" type="submit">Place order</button>
+</form>
+<script>
+let timer;
+document.getElementById('search').addEventListener('input', (event) => {
+  clearTimeout(timer);
+  timer = setTimeout(async () => {
+    const response = await fetch('/form/api/rows?q=' + encodeURIComponent(event.target.value));
+    const body = await response.json();
+    document.getElementById('rows').innerHTML = body.rows.map((row) => '<li>' + row.name + '</li>').join('');
+  }, 120);
+});
+</script>
+"#;
+
+/// What a native form POST answers with: an HTML document, not a flow request.
+const PASSIVE_ORDER_PAGE: &str = "<!doctype html><title>Placed</title><p id='placed'>Placed</p>";
+
+/// A page whose password field lives inside a frame, so the top document's
+/// focused element is the `<iframe>` and never the field itself.
+const PASSIVE_FRAME_PAGE: &str = r#"<!doctype html>
+<title>Sign in</title>
+<iframe id="signin" src="/frame/inner" width="320" height="120"></iframe>
+"#;
+
+/// The frame's own page: a password field that asks the site for rows as it is
+/// typed into, so the value reaches a request a flow would keep.
+const PASSIVE_FRAME_INNER: &str = r#"<!doctype html>
+<title>Sign in</title>
+<label for="pw">Password</label>
+<input id="pw" type="password" aria-label="Password">
+<ul id="rows"></ul>
+<script>
+let timer;
+document.getElementById('pw').addEventListener('input', (event) => {
+  clearTimeout(timer);
+  timer = setTimeout(async () => {
+    const response = await fetch('/frame/api/rows?q=' + encodeURIComponent(event.target.value));
+    const body = await response.json();
+    document.getElementById('rows').innerHTML = body.rows.map((row) => '<li>' + row.name + '</li>').join('');
+  }, 120);
+});
+</script>
+"#;
+
+struct PassiveFixture {
+    site: String,
+    log: Arc<Mutex<Vec<String>>>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl PassiveFixture {
+    fn hits(&self, needle: &str) -> usize {
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.contains(needle))
+            .count()
+    }
+
+    fn table_url(&self) -> String {
+        format!("{}/table/", self.site)
+    }
+}
+
+impl Drop for PassiveFixture {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+async fn passive_fixture() -> PassiveFixture {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let site_log = log.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut data = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&chunk[..n]);
+                if String::from_utf8_lossy(&data).contains("\r\n\r\n") {
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&data).to_string();
+            let first = text.lines().next().unwrap_or("").to_string();
+            let mut parts = first.split_whitespace();
+            let method = parts.next().unwrap_or("").to_string();
+            let path = parts.next().unwrap_or("").to_string();
+            // A POST sends a body after its headers: read it fully, so the
+            // answer is not written while the browser is still sending.
+            if method == "POST" {
+                let header_end = text.find("\r\n\r\n").map(|at| at + 4).unwrap_or(0);
+                let length: usize = text
+                    .split("\r\n")
+                    .find_map(|line| {
+                        let line = line.to_ascii_lowercase();
+                        line.strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse().ok())
+                    })
+                    .unwrap_or(0);
+                while data.len() < header_end + length {
+                    let n = stream.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    data.extend_from_slice(&chunk[..n]);
+                }
+            }
+            site_log
+                .lock()
+                .unwrap()
+                .push(format!("site {} {}", method, path));
+            let route = path.split('?').next().unwrap_or("").to_string();
+            let (status, ctype, body) = match (method.as_str(), route.as_str()) {
+                ("GET", "/table/") => ("200 OK", "text/html", PASSIVE_TABLE_PAGE.to_string()),
+                ("GET", "/form/") => ("200 OK", "text/html", PASSIVE_FORM_PAGE.to_string()),
+                ("GET", "/frame/") => ("200 OK", "text/html", PASSIVE_FRAME_PAGE.to_string()),
+                ("GET", "/frame/inner") => ("200 OK", "text/html", PASSIVE_FRAME_INNER.to_string()),
+                ("POST", "/form/orders") => ("200 OK", "text/html", PASSIVE_ORDER_PAGE.to_string()),
+                ("GET", "/form/api/rows")
+                | ("GET", "/table/api/rows")
+                | ("GET", "/frame/api/rows") => {
+                    let query = path.split_once("q=").map(|(_, q)| q).unwrap_or("");
+                    let query = urlencoding::decode(query).unwrap_or_default().to_string();
+                    let rows: Vec<String> = [("Kettle", 1), ("Crimson", 2)]
+                        .into_iter()
+                        .filter(|(name, _)| name.contains(&query))
+                        .map(|(name, id)| format!(r#"{{"id":{id},"name":"{name}"}}"#))
+                        .collect();
+                    (
+                        "200 OK",
+                        "application/json",
+                        format!(r#"{{"rows":[{}],"total":{}}}"#, rows.join(","), rows.len()),
+                    )
+                }
+                _ => ("404 Not Found", "application/json", "{}".to_string()),
+            };
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+                status,
+                ctype,
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+    PassiveFixture {
+        site: format!("http://127.0.0.1:{port}"),
+        log,
+        server,
+    }
+}
+
+fn files_under(dir: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(files_under(&path));
+        } else {
+            out.push(path.to_string_lossy().to_string());
+        }
+    }
+    out
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_flow_auto_record_distills_on_close_and_reuses_next_session() {
+    let fx = passive_fixture().await;
+    let guard = EnvGuard::new(&[
+        "AGENT_BROWSER_FLOWS_DIR",
+        "AGENT_BROWSER_FLOW_AUTO",
+        "AGENT_BROWSER_ACTION_POLICY",
+        "AGENT_BROWSER_CONFIRM_ACTIONS",
+    ]);
+    guard.remove("AGENT_BROWSER_FLOW_AUTO");
+    guard.remove("AGENT_BROWSER_ACTION_POLICY");
+    guard.remove("AGENT_BROWSER_CONFIRM_ACTIONS");
+    let dir = tempfile::tempdir().unwrap();
+    guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+
+    // Session 1 records passively: no `--capture flow` and no `flow save`.
+    let mut state = DaemonState::new();
+    state.policy = None;
+    state.confirm_actions = None;
+    let page = fx.table_url();
+    assert_success(
+        &exec(
+            &json!({ "id": "1", "action": "navigate", "url": page }),
+            &mut state,
+        )
+        .await,
+    );
+    assert!(state.flow_passive, "a local CDP session records passively");
+    assert!(!state.flow.active(), "nothing asked for a capture");
+    let filled = exec(
+        &json!({ "id": "2", "action": "fill", "selector": "#search", "value": "Kettle" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&filled);
+    assert!(
+        filled.get("recorded").is_none(),
+        "a passive step is not reported: {filled}"
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "3", "action": "wait", "timeout": 400 }),
+            &mut state,
+        )
+        .await,
+    );
+    // Submitting types nothing, so it is no reason to drop the recording.
+    assert_success(
+        &exec(
+            &json!({ "id": "4", "action": "press", "key": "Enter" }),
+            &mut state,
+        )
+        .await,
+    );
+    // The debounced fetch lands while the `wait` runs; its body has to be on
+    // the passive entry before the session closes.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !state
+        .passive_entries
+        .iter()
+        .any(|entry| entry.response_body.is_some())
+        && std::time::Instant::now() < deadline
+    {
+        let _ = state.drain_cdp_events_background().await;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        fx.hits("GET /table/api/rows?q=Kettle"),
+        1,
+        "the page fetched the rows once: {:#?}",
+        fx.log.lock().unwrap()
+    );
+    assert_eq!(state.passive_entries.len(), 1, "one request kept");
+    let closed = exec(&json!({ "id": "5", "action": "close" }), &mut state).await;
+    assert_success(&closed);
+    assert_eq!(closed["data"]["autoSavedFlow"], "table-rows", "{closed}");
+    let path = dir.path().join("127.0.0.1").join("table-rows.json");
+    let flow: Value = serde_json::from_str(
+        &std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())),
+    )
+    .unwrap();
+    assert_eq!(flow["provenance"], "auto");
+    assert_eq!(flow["startUrl"], page);
+    assert_eq!(flow["params"][0]["name"], "search");
+    let steps = flow["steps"].as_array().unwrap();
+    let (at, saved) = steps
+        .iter()
+        .enumerate()
+        .find_map(|(at, step)| {
+            let request = step["requests"].as_array()?.first()?;
+            Some((at, request.clone()))
+        })
+        .expect("the rows request is saved");
+    assert_eq!(
+        saved["url"],
+        format!("{}/table/api/rows?q={{{{search}}}}", fx.site)
+    );
+    assert_eq!(flow["output"], format!("s{}r1", at + 1));
+
+    // Session 2 is a fresh daemon: it announces the saved flow and runs it.
+    let mut second = DaemonState::new();
+    second.policy = None;
+    second.confirm_actions = None;
+    let reopened = exec(
+        &json!({ "id": "1", "action": "navigate", "url": page }),
+        &mut second,
+    )
+    .await;
+    assert_success(&reopened);
+    let announced = reopened["data"]["flows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the auto flow is announced: {reopened}"));
+    assert!(
+        announced
+            .iter()
+            .any(|flow| flow["name"] == "table-rows" && flow["provenance"] == "auto"),
+        "{reopened}"
+    );
+    let ran = exec(
+        &json!({
+            "id": "2",
+            "action": "flow_run",
+            "name": "table-rows",
+            "params": { "search": "Crimson" },
+        }),
+        &mut second,
+    )
+    .await;
+    assert_success(&ran);
+    assert_eq!(ran["data"]["ok"], true, "{ran}");
+    assert_eq!(ran["data"]["verified"], true, "{ran}");
+    assert_eq!(ran["data"]["steps"][0]["tier"], "http", "{ran}");
+    assert_eq!(
+        ran["data"]["data"]["rows"],
+        json!([{ "id": 2, "name": "Crimson" }]),
+        "{ran}"
+    );
+    let _ = exec(&json!({ "id": "3", "action": "close" }), &mut second).await;
+
+    // Opening and snapshotting is not a task: nothing is written.
+    let idle_dir = tempfile::tempdir().unwrap();
+    guard.set("AGENT_BROWSER_FLOWS_DIR", idle_dir.path().to_str().unwrap());
+    let mut idle = DaemonState::new();
+    idle.policy = None;
+    idle.confirm_actions = None;
+    assert_success(
+        &exec(
+            &json!({ "id": "1", "action": "navigate", "url": page }),
+            &mut idle,
+        )
+        .await,
+    );
+    assert_success(&exec(&json!({ "id": "2", "action": "snapshot" }), &mut idle).await);
+    let idle_closed = exec(&json!({ "id": "3", "action": "close" }), &mut idle).await;
+    assert_success(&idle_closed);
+    assert!(
+        idle_closed["data"].get("autoSavedFlow").is_none(),
+        "{idle_closed}"
+    );
+    assert!(
+        files_under(idle_dir.path()).is_empty(),
+        "{:?}",
+        files_under(idle_dir.path())
+    );
+
+    // The opt-out turns passive recording off entirely.
+    let off_dir = tempfile::tempdir().unwrap();
+    guard.set("AGENT_BROWSER_FLOWS_DIR", off_dir.path().to_str().unwrap());
+    guard.set("AGENT_BROWSER_FLOW_AUTO", "0");
+    let mut off = DaemonState::new();
+    off.policy = None;
+    off.confirm_actions = None;
+    assert_success(
+        &exec(
+            &json!({ "id": "1", "action": "navigate", "url": page }),
+            &mut off,
+        )
+        .await,
+    );
+    assert!(!off.flow_passive, "AGENT_BROWSER_FLOW_AUTO=0 opts out");
+    assert_success(
+        &exec(
+            &json!({ "id": "2", "action": "fill", "selector": "#search", "value": "Kettle" }),
+            &mut off,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "3", "action": "wait", "timeout": 300 }),
+            &mut off,
+        )
+        .await,
+    );
+    let off_closed = exec(&json!({ "id": "4", "action": "close" }), &mut off).await;
+    assert_success(&off_closed);
+    assert!(
+        files_under(off_dir.path()).is_empty(),
+        "the opt-out writes nothing: {:?}",
+        files_under(off_dir.path())
+    );
+    guard.remove("AGENT_BROWSER_FLOW_AUTO");
+
+    // The user's HAR recording takes the recorder without an `har_in_use`.
+    let har_dir = tempfile::tempdir().unwrap();
+    guard.set("AGENT_BROWSER_FLOWS_DIR", har_dir.path().to_str().unwrap());
+    let mut har = DaemonState::new();
+    har.policy = None;
+    har.confirm_actions = None;
+    assert_success(
+        &exec(
+            &json!({ "id": "1", "action": "navigate", "url": page }),
+            &mut har,
+        )
+        .await,
+    );
+    assert!(har.flow_passive);
+    assert_success(
+        &exec(
+            &json!({ "id": "2", "action": "fill", "selector": "#search", "value": "Kettle" }),
+            &mut har,
+        )
+        .await,
+    );
+    let started = exec(&json!({ "id": "3", "action": "har_start" }), &mut har).await;
+    assert_success(&started);
+    assert_eq!(started["data"]["started"], true, "{started}");
+    assert!(!har.flow_passive, "the user's recording wins");
+    assert!(har.passive_entries.is_empty());
+    assert!(har.har_recording);
+    // The recording the user started keeps the traffic a passive one would
+    // have kept, so `network har stop` still answers with it.
+    assert_success(
+        &exec(
+            &json!({ "id": "4", "action": "fill", "selector": "#search", "value": "Crimson" }),
+            &mut har,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "5", "action": "wait", "timeout": 400 }),
+            &mut har,
+        )
+        .await,
+    );
+    let har_path = har_dir.path().join("out.har");
+    let stopped = exec(
+        &json!({ "id": "6", "action": "har_stop", "path": har_path.to_str().unwrap() }),
+        &mut har,
+    )
+    .await;
+    assert_success(&stopped);
+    assert!(
+        stopped["data"]["requestCount"].as_u64().unwrap_or(0) > 0,
+        "{stopped}"
+    );
+    let har_text = std::fs::read_to_string(&har_path).unwrap();
+    assert!(har_text.contains("/table/api/rows"), "{har_text}");
+    let har_closed = exec(&json!({ "id": "7", "action": "close" }), &mut har).await;
+    assert_success(&har_closed);
+    assert!(
+        har_closed["data"].get("autoSavedFlow").is_none(),
+        "{har_closed}"
+    );
+}
+
+/// The recording mode a close command carries decides what that close does
+/// with the passive recording: an explicit off drops it instead of saving it
+/// under the mode the session started with, and `read` keeps a flow that
+/// writes out of a file.
+#[tokio::test]
+#[ignore]
+async fn e2e_flow_auto_record_close_honours_the_commands_mode() {
+    let fx = passive_fixture().await;
+    let guard = EnvGuard::new(&[
+        "AGENT_BROWSER_FLOWS_DIR",
+        "AGENT_BROWSER_FLOW_AUTO",
+        "AGENT_BROWSER_ACTION_POLICY",
+        "AGENT_BROWSER_CONFIRM_ACTIONS",
+    ]);
+    guard.remove("AGENT_BROWSER_FLOW_AUTO");
+    guard.remove("AGENT_BROWSER_ACTION_POLICY");
+    guard.remove("AGENT_BROWSER_CONFIRM_ACTIONS");
+    let dir = tempfile::tempdir().unwrap();
+    guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+    let page = fx.table_url();
+
+    // A session records passively, and the close that ends it opts out.
+    let mut off = DaemonState::new();
+    off.policy = None;
+    off.confirm_actions = None;
+    assert_success(
+        &exec(
+            &json!({ "id": "1", "action": "navigate", "url": page }),
+            &mut off,
+        )
+        .await,
+    );
+    assert!(off.flow_passive, "the session records passively");
+    assert_success(
+        &exec(
+            &json!({ "id": "2", "action": "fill", "selector": "#search", "value": "Kettle" }),
+            &mut off,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "3", "action": "wait", "timeout": 400 }),
+            &mut off,
+        )
+        .await,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while off.passive_entries.is_empty() && std::time::Instant::now() < deadline {
+        let _ = off.drain_cdp_events_background().await;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        off.passive_entries.len(),
+        1,
+        "the recording holds the request"
+    );
+    let off_closed = exec(
+        &json!({
+            "id": "4",
+            "action": "close",
+            "settings": { "flow-auto": "0" },
+        }),
+        &mut off,
+    )
+    .await;
+    assert_success(&off_closed);
+    assert!(
+        off_closed["data"].get("autoSavedFlow").is_none(),
+        "the close took its opt-out: {off_closed}"
+    );
+    assert!(!off.flow_passive, "the recording was dropped");
+    assert!(
+        files_under(dir.path()).is_empty(),
+        "the opt-out writes nothing: {:?}",
+        files_under(dir.path())
+    );
+
+    // A second session records the same task and closes with `read`.
+    let read_dir = tempfile::tempdir().unwrap();
+    guard.set("AGENT_BROWSER_FLOWS_DIR", read_dir.path().to_str().unwrap());
+    let mut read = DaemonState::new();
+    read.policy = None;
+    read.confirm_actions = None;
+    assert_success(
+        &exec(
+            &json!({ "id": "1", "action": "navigate", "url": page }),
+            &mut read,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "2", "action": "fill", "selector": "#search", "value": "Kettle" }),
+            &mut read,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "3", "action": "wait", "timeout": 400 }),
+            &mut read,
+        )
+        .await,
+    );
+    let read_closed = exec(
+        &json!({
+            "id": "4",
+            "action": "close",
+            "settings": { "flow-auto": "read" },
+        }),
+        &mut read,
+    )
+    .await;
+    assert_success(&read_closed);
+    assert_eq!(
+        read.settings.flow_auto().as_deref(),
+        Some("read"),
+        "the close took its mode: {read_closed}"
+    );
+    // The recorded task here only reads, so `read` still saves it, and the
+    // close reports it the same way a default-mode close does.
+    assert_eq!(
+        read_closed["data"]["autoSavedFlow"], "table-rows",
+        "{read_closed}"
+    );
+    let path = read_dir.path().join("127.0.0.1").join("table-rows.json");
+    let flow: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(flow["provenance"], "auto");
+    assert_eq!(
+        flow["writes"].as_array().map(Vec::len),
+        Some(0),
+        "a read mode saves no flow that writes: {flow}"
+    );
+}
+
+/// A password field inside a frame is not the top document's focused element,
+/// so the after-the-step read cannot tell what it is. The passive recorder reads
+/// the field a selector names before the step runs, which reaches into the frame
+/// and keeps a signed-in session out of an auto flow.
+#[tokio::test]
+#[ignore]
+async fn e2e_flow_auto_record_saves_nothing_from_a_password_in_a_frame() {
+    let fx = passive_fixture().await;
+    let guard = EnvGuard::new(&[
+        "AGENT_BROWSER_FLOWS_DIR",
+        "AGENT_BROWSER_FLOW_AUTO",
+        "AGENT_BROWSER_ACTION_POLICY",
+        "AGENT_BROWSER_CONFIRM_ACTIONS",
+    ]);
+    guard.remove("AGENT_BROWSER_FLOW_AUTO");
+    guard.remove("AGENT_BROWSER_ACTION_POLICY");
+    guard.remove("AGENT_BROWSER_CONFIRM_ACTIONS");
+    let dir = tempfile::tempdir().unwrap();
+    guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+
+    let mut state = DaemonState::new();
+    state.policy = None;
+    state.confirm_actions = None;
+    assert_success(
+        &exec(
+            &json!({ "id": "1", "action": "navigate", "url": format!("{}/frame/", fx.site) }),
+            &mut state,
+        )
+        .await,
+    );
+    assert!(state.flow_passive, "a local CDP session records passively");
+    assert_success(
+        &exec(
+            &json!({ "id": "2", "action": "frame", "selector": "#signin" }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "3", "action": "fill", "selector": "#pw", "value": "hunter2" }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "4", "action": "wait", "timeout": 400 }),
+            &mut state,
+        )
+        .await,
+    );
+    // The frame's fetch has to land, so the recording has a request the typed
+    // value reaches: without the fix that is enough to save a flow.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !state
+        .passive_entries
+        .iter()
+        .any(|entry| entry.response_body.is_some())
+        && std::time::Instant::now() < deadline
+    {
+        let _ = state.drain_cdp_events_background().await;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        fx.hits("GET /frame/api/rows?q=hunter2"),
+        1,
+        "the frame fetched the rows with the typed value: {:#?}",
+        fx.log.lock().unwrap()
+    );
+    assert_eq!(state.passive_entries.len(), 1, "one request kept");
+    let closed = exec(&json!({ "id": "5", "action": "close" }), &mut state).await;
+    assert_success(&closed);
+    assert!(
+        closed["data"].get("autoSavedFlow").is_none(),
+        "a password typed in a frame keeps the session out of a flow: {closed}"
+    );
+    assert!(
+        files_under(dir.path()).is_empty(),
+        "no flow file of a session that typed a password: {:?}",
+        files_under(dir.path())
+    );
+}
+
+/// A click that submits a native form sends a write no kept request stands
+/// for: the flow lists it, a read-only session saves no such flow, and a saved
+/// one refuses to replay the step without approval.
+#[tokio::test]
+#[ignore]
+async fn e2e_flow_auto_record_lists_a_native_form_post_as_a_write() {
+    let fx = passive_fixture().await;
+    let guard = EnvGuard::new(&[
+        "AGENT_BROWSER_FLOWS_DIR",
+        "AGENT_BROWSER_FLOW_AUTO",
+        "AGENT_BROWSER_ACTION_POLICY",
+        "AGENT_BROWSER_CONFIRM_ACTIONS",
+    ]);
+    guard.remove("AGENT_BROWSER_FLOW_AUTO");
+    guard.remove("AGENT_BROWSER_ACTION_POLICY");
+    guard.remove("AGENT_BROWSER_CONFIRM_ACTIONS");
+    let dir = tempfile::tempdir().unwrap();
+    guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+    let page = format!("{}/form/", fx.site);
+
+    // A session that may write saves the flow, with the form listed.
+    let mut state = DaemonState::new();
+    state.policy = None;
+    state.confirm_actions = None;
+    assert_success(
+        &exec(
+            &json!({ "id": "1", "action": "navigate", "url": page }),
+            &mut state,
+        )
+        .await,
+    );
+    assert!(state.flow_passive, "a local CDP session records passively");
+    assert_success(
+        &exec(
+            &json!({ "id": "2", "action": "fill", "selector": "#search", "value": "Kettle" }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "3", "action": "wait", "timeout": 400 }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "4", "action": "click", "selector": "#place" }),
+            &mut state,
+        )
+        .await,
+    );
+    // The form post lands while the click or the wait runs: it is a document
+    // navigation, so the recording keeps no entry for it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while state.flow.unkept_writes().is_empty() && std::time::Instant::now() < deadline {
+        let _ = state.drain_cdp_events_background().await;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        fx.hits("POST /form/orders"),
+        1,
+        "the form was submitted: {:#?}",
+        fx.log.lock().unwrap()
+    );
+    assert_eq!(
+        state.flow.unkept_writes().len(),
+        1,
+        "the write is kept: {:?}",
+        state.flow.unkept_writes()
+    );
+    assert_eq!(state.flow.unkept_writes()[0].1, "POST");
+    assert!(state.flow.unkept_writes()[0].2.ends_with("/form/orders"));
+    let closed = exec(&json!({ "id": "5", "action": "close" }), &mut state).await;
+    assert_success(&closed);
+    assert_eq!(closed["data"]["autoSavedFlow"], "form-rows", "{closed}");
+    let path = dir.path().join("127.0.0.1").join("form-rows.json");
+    let flow: Value = serde_json::from_str(
+        &std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())),
+    )
+    .unwrap();
+    let writes = flow["writes"].as_array().unwrap();
+    assert_eq!(writes.len(), 1, "{flow}");
+    assert_eq!(writes[0]["method"], "POST");
+    assert_eq!(writes[0]["kind"], "explicit");
+    assert_eq!(writes[0]["url"], format!("{}/form/orders", fx.site));
+    // The form is the only write, and no saved request stands for it.
+    let requests: Vec<&str> = flow["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|step| step["requests"].as_array().unwrap().iter())
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert!(
+        !requests.contains(&writes[0]["id"].as_str().unwrap()),
+        "{flow}"
+    );
+
+    // A read-only session keeps the traffic but saves no flow that writes.
+    let read_dir = tempfile::tempdir().unwrap();
+    guard.set("AGENT_BROWSER_FLOWS_DIR", read_dir.path().to_str().unwrap());
+    guard.set("AGENT_BROWSER_FLOW_AUTO", "read");
+    let mut read = DaemonState::new();
+    read.policy = None;
+    read.confirm_actions = None;
+    assert_success(
+        &exec(
+            &json!({ "id": "1", "action": "navigate", "url": page }),
+            &mut read,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "2", "action": "fill", "selector": "#search", "value": "Kettle" }),
+            &mut read,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "3", "action": "wait", "timeout": 400 }),
+            &mut read,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "4", "action": "click", "selector": "#place" }),
+            &mut read,
+        )
+        .await,
+    );
+    let read_closed = exec(&json!({ "id": "5", "action": "close" }), &mut read).await;
+    assert_success(&read_closed);
+    assert!(
+        read_closed["data"].get("autoSavedFlow").is_none(),
+        "{read_closed}"
+    );
+    assert!(
+        files_under(read_dir.path()).is_empty(),
+        "a read-only session saves no flow that writes: {:?}",
+        files_under(read_dir.path())
+    );
+    guard.remove("AGENT_BROWSER_FLOW_AUTO");
 }
