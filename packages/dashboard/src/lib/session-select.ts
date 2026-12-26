@@ -8,6 +8,23 @@ export function getRequestedSession(search: string): string | null {
   return new URLSearchParams(search).get("session")?.trim() || null;
 }
 
+/** A late poll cannot restore a port after disconnect or supersede a newer result. */
+export function createSessionPollTracker() {
+  let started = 0;
+  let applied = 0;
+  return {
+    start: () => ++started,
+    accept(id: number) {
+      if (id <= applied) return false;
+      applied = id;
+      return true;
+    },
+    invalidate() {
+      applied = started;
+    },
+  };
+}
+
 /**
  * The port to stream after a session poll. A view tied to a session only ever
  * gets that session's current port, and 0 while it is not running: falling back

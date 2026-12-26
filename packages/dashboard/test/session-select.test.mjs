@@ -1,11 +1,38 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { getRequestedSession, getStreamPort, selectActivePort } from "../src/lib/session-select.ts";
+import { getSessionStreamUrl } from "../src/lib/dashboard-routes.ts";
+import { createSessionPollTracker, getRequestedSession, getStreamPort, selectActivePort } from "../src/lib/session-select.ts";
 
 const sessions = [
   { session: "alpha", port: 1000 },
   { session: "beta", port: 1001 },
 ];
+
+test("only a named stream asks the proxy to verify the port owner", () => {
+  assert.equal(getSessionStreamUrl(1001), "/api/session/1001/stream");
+  assert.equal(getSessionStreamUrl(1001, "my app"), "/api/session/1001/stream?session=my%20app");
+});
+
+test("a delayed poll cannot restore a disconnected session's reused port", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const polls = createSessionPollTracker();
+  let port = selectActivePort(sessions, 0, "beta");
+  const delayed = polls.start();
+  setTimeout(() => {
+    if (polls.accept(delayed)) port = selectActivePort(sessions, port, "beta");
+  }, 2000);
+
+  polls.invalidate();
+  port = 0;
+  t.mock.timers.tick(2000);
+  assert.equal(port, 0);
+  const reused = polls.start();
+  assert.ok(polls.accept(reused));
+  assert.equal(selectActivePort([{ session: "alpha", port: 1001 }], port, "beta"), 0);
+  const slow = polls.start();
+  assert.ok(polls.accept(polls.start()));
+  assert.equal(polls.accept(slow), false);
+});
 
 test("the session name is read from the query and decoded", () => {
   assert.equal(getRequestedSession("?session=beta"), "beta");

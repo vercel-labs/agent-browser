@@ -86,7 +86,11 @@ export const clearConsoleLogsAtom = atom(null, (_get, set) => {
 // Sync hook
 // ---------------------------------------------------------------------------
 
-export function useStreamSync(port: number) {
+export function useStreamSync(
+  port: number,
+  requestedSession: string | null = null,
+  invalidateSession?: () => void,
+) {
   const setConnected = useSetAtom(streamConnectedAtom);
   const setBrowserConnected = useSetAtom(browserConnectedAtom);
   const setScreencasting = useSetAtom(screencastingAtom);
@@ -135,7 +139,7 @@ export function useStreamSync(port: number) {
     if (port <= 0) return;
     if (wsRef.current?.readyState === WebSocket.OPEN) return;
 
-    const ws = new WebSocket(getSessionStreamUrl(port));
+    const ws = new WebSocket(getSessionStreamUrl(port, requestedSession));
     wsRef.current = ws;
     setWsRef(ws);
 
@@ -148,8 +152,15 @@ export function useStreamSync(port: number) {
     // A socket replaced by a port change must not reconnect or write state.
     ws.onclose = () => {
       if (wsRef.current !== ws) return;
+      wsRef.current = null;
+      setWsRef(null);
       setConnected(false);
       setTabs([]);
+      if (requestedSession !== null) {
+        // The next session poll will reconnect. The old port may already be reused.
+        invalidateSession?.();
+        return;
+      }
       const delay = Math.min(2000 * 2 ** retryCountRef.current, 30000);
       retryCountRef.current++;
       reconnectTimerRef.current = setTimeout(connect, delay);
@@ -260,7 +271,7 @@ export function useStreamSync(port: number) {
           break;
       }
     };
-  }, [port, setWsRef, setConnected, setBrowserConnected, setScreencasting, setRecording, setVpWidth, setVpHeight, setFrame, setEvents, setConsoleLogs, setTabs, setEngine, setTabCache, setEngineCache, setPointer, setFrameMetadata]);
+  }, [port, requestedSession, invalidateSession, setWsRef, setConnected, setBrowserConnected, setScreencasting, setRecording, setVpWidth, setVpHeight, setFrame, setEvents, setConsoleLogs, setTabs, setEngine, setTabCache, setEngineCache, setPointer, setFrameMetadata]);
 
   useEffect(() => {
     connect();

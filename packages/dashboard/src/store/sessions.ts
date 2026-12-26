@@ -1,12 +1,12 @@
 "use client";
 
 import { atom } from "jotai";
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useAtomCallback } from "jotai/utils";
 import type { SessionInfo } from "@/types";
 import { type ExecResult, execCommand, killSession, sessionArgs } from "@/lib/exec";
 import { getDashboardApiPath, getSessionTabsPath } from "@/lib/dashboard-routes";
-import { selectActivePort } from "@/lib/session-select";
+import { createSessionPollTracker, selectActivePort } from "@/lib/session-select";
 import { tabCacheAtom, engineCacheAtom } from "@/store/tabs";
 import { disposeChat } from "@/store/chat";
 import { streamTabsAtom, streamEngineAtom } from "@/store/stream";
@@ -211,6 +211,14 @@ const reconcileSessionsAtom = atom(
 export function useSessionsSync(pollInterval = 5000, requestedSession: string | null = null) {
   const failCountRef = useRef(0);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const [polls] = useState(createSessionPollTracker);
+
+  const invalidate = useAtomCallback(
+    useCallback((_get, set) => {
+      polls.invalidate();
+      set(activePortAtom, 0);
+    }, [polls]),
+  );
 
   const reconcile = useAtomCallback(
     useCallback((_get, set) => {
@@ -221,12 +229,14 @@ export function useSessionsSync(pollInterval = 5000, requestedSession: string | 
   const fetchSessions = useAtomCallback(
     useCallback(
       async (get, set) => {
+        const id = polls.start();
         try {
           const resp = await fetch(getSessionsUrl());
           if (resp.ok) {
-            failCountRef.current = 0;
             const data: SessionInfo[] = await resp.json();
             data.sort((a, b) => a.session.localeCompare(b.session));
+            if (!polls.accept(id)) return;
+            failCountRef.current = 0;
             const names = new Set(data.map((x) => x.session));
             for (const prev of get(polledSessionsAtom)) {
               if (!names.has(prev.session)) disposeChat(prev.session);
@@ -273,10 +283,11 @@ export function useSessionsSync(pollInterval = 5000, requestedSession: string | 
         } catch {
           // Server unreachable
         }
+        if (!polls.accept(id)) return;
         failCountRef.current++;
         if (failCountRef.current >= 2) set(polledSessionsAtom, []);
       },
-      [reconcile, requestedSession],
+      [polls, reconcile, requestedSession],
     ),
   );
 
@@ -285,6 +296,9 @@ export function useSessionsSync(pollInterval = 5000, requestedSession: string | 
     timerRef.current = setInterval(fetchSessions, pollInterval);
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);
+      polls.invalidate();
     };
-  }, [fetchSessions, pollInterval]);
+  }, [fetchSessions, pollInterval, polls]);
+
+  return invalidate;
 }

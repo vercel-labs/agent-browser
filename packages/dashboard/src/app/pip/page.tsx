@@ -164,8 +164,8 @@ export default function PipPage() {
   initializeDashboardAccessToken();
   const session = useAtomValue(activeSessionNameAtom);
   const port = getStreamPort(useAtomValue(activePortAtom), session, REQUESTED_SESSION);
-  useStreamSync(port);
-  useSessionsSync(2000, REQUESTED_SESSION);
+  const invalidateSession = useSessionsSync(2000, REQUESTED_SESSION);
+  useStreamSync(port, REQUESTED_SESSION, invalidateSession);
 
   const frame = useAtomValue(currentFrameAtom);
   const streamConnected = useAtomValue(streamConnectedAtom);
@@ -361,6 +361,13 @@ export default function PipPage() {
     postToHost({ type: "interact", on: false });
     showChrome();
   }, [cancel, showChrome]);
+
+  useEffect(() => {
+    if (!connected) {
+      cancel("option");
+      stopDriving();
+    }
+  }, [connected, cancel, stopDriving]);
 
   const startDriving = useCallback(() => {
     if (drivingRef.current || !connected) return;
