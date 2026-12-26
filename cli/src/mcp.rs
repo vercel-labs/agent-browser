@@ -1589,7 +1589,7 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_RECORD_STOP,
             "Record stop",
-            "Stop video recording.",
+            "Stop video recording. For screenshot takes, captureFps reports average captures per second of video alongside the output fps.",
             json!({}),
             &[],
         ),
@@ -9467,6 +9467,12 @@ mod tests {
 
     #[test]
     fn record_schema_and_args_match_cli_options() {
+        let stop = tools()
+            .into_iter()
+            .find(|tool| tool["name"].as_str() == Some(TOOL_RECORD_STOP))
+            .unwrap();
+        assert!(stop["description"].as_str().unwrap().contains("captureFps"));
+
         for name in [TOOL_RECORD_START, TOOL_RECORD_RESTART] {
             let tool = tools()
                 .into_iter()
