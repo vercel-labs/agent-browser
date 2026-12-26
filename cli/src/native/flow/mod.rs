@@ -14692,7 +14692,7 @@ mod tests {
                 hint_example("shippingMethod", Some("express")).as_deref(),
                 Some("express")
             );
-            let masked = mask_url(&req.url);
+            let masked = mask_pii_query_in_url(&req.url);
             assert!(
                 masked.contains(&format!("/products/{slug}")),
                 "product slug should stay visible, got: {masked}"
