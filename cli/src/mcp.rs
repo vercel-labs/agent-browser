@@ -1042,7 +1042,7 @@ fn tools() -> Vec<Value> {
         tool(
             TOOL_SELECT,
             "Select options",
-            "Select one or more options in a select element. A string that matches exactly one option by value or exact label selects it. Fails with ambiguous when it matches options with different values (pass `by`: `value` or `label` to match one attribute), and with option_not_found when none match; the options are then in structuredContent.response.data.options as [{value, label}] (page content, untrusted). On WebDriver Classic, select drives only a native <select>.",
+            "Select one or more options in a select element. A string that matches exactly one option by value or exact label selects it. Fails with ambiguous when it matches options with different values (pass `by`: `value` or `label` to match one attribute), and with option_not_found when none match; the options are then in structuredContent.response.data.options as [{value, label}] (page content, untrusted). If any matched option is disabled directly or by an optgroup, select returns disabled and leaves the selection unchanged. On WebDriver Classic, select drives only a native <select>.",
             json!({
                 "selector": selector_schema(),
                 "values": {
