@@ -6033,7 +6033,9 @@ React (requires `open --enable react-devtools`):
                              Each boundary shows its DevTools timeline step
                              when present (0 for initial paint), state, rects,
                              fallback, owners, and suspenders not shared with
-                             ancestors, with status, timing, size, value, and stacks
+                             ancestors, with status, timing, size, value, and stacks.
+                             Frames show source positions when a source map
+                             is available
 
 Performance:
   vitals [url] [--json]      Core Web Vitals (LCP/CLS/TTFB/FCP/INP) +
