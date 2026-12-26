@@ -304,6 +304,12 @@ impl Running {
         self.bool(Key::PinTab).unwrap_or(false)
     }
 
+    /// Whether an attach to an existing browser withholds `Runtime.enable`
+    /// and evaluates in an isolated world.
+    pub fn stealth_attach(&self) -> bool {
+        self.bool(Key::StealthAttach).unwrap_or(false)
+    }
+
     pub fn no_auto_dialog(&self) -> bool {
         self.bool(Key::NoAutoDialog).unwrap_or(false)
     }

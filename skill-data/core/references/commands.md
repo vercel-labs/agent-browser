@@ -643,6 +643,7 @@ agent-browser --cdp <url> --cdp-headers '{"Authorization":"Bearer <token>"}' ...
 agent-browser --cdp <url> --capabilities '{"browserName":"firefox"}' ...  # W3C capabilities for a WebDriver server
 agent-browser --pin-tab ...           # Pin the bound tab (CDP, owned Firefox BiDi, owned local Safari/Ladybird/iOS; attached BiDi/WebDriver reject it)
 agent-browser --no-pin-tab ...        # Disable a sticky pin previously enabled with --pin-tab
+agent-browser --cdp <port> --stealth-attach ...  # Attach without Runtime.enable; eval runs in an isolated world (sees the DOM, not page globals); console/errors stay empty
 agent-browser -p <provider> ...       # Browser provider or configured provider plugin
 agent-browser --proxy <url> ...       # Use proxy server
 agent-browser --proxy-bypass <hosts>  # Hosts to bypass proxy
@@ -766,6 +767,7 @@ AGENT_BROWSER_EXTENSIONS="/ext1,/ext2"       # Comma-separated extension paths
 AGENT_BROWSER_INIT_SCRIPTS="/a.js,/b.js"     # Comma-separated init script paths
 AGENT_BROWSER_ENABLE="react-devtools"        # Comma-separated built-in init script features
 AGENT_BROWSER_HIDE_SCROLLBARS="false"        # Keep native scrollbars visible in headless Chromium screenshots
+AGENT_BROWSER_STEALTH_ATTACH="1"             # Attach over CDP without Runtime.enable and evaluate in an isolated world
 AGENT_BROWSER_SMOOTH_SCROLLING="1"           # Keep smooth scrolling so scroll and scrollintoview animate (default: off; applies in place on an attached browser)
 AGENT_BROWSER_OBSERVE="1"                    # Attach a delta snapshot to the reply of a command that changes the page
 AGENT_BROWSER_WEBGPU="1"                     # Enable the WebGPU launch preset (see references/webgpu.md)

@@ -74,6 +74,8 @@ pub(crate) fn full_flags() -> Flags {
     f.device = Some("iPhone 15".to_string());
     f.auto_connect = true;
     f.cli_auto_connect = true;
+    f.stealth_attach = true;
+    f.cli_stealth_attach = true;
     f.pin_tab = true;
     f.cli_pin_tab = true;
     f.restore = Some("work".to_string());
@@ -2589,4 +2591,32 @@ fn an_envelope_target_displaces_the_other_connection_keys() {
         plan.next.connection(),
         Connection::Provider("browserbox".to_string())
     );
+}
+
+#[test]
+fn stealth_attach_reattaches_an_attached_browser() {
+    let mut flags = blank_flags();
+    flags.stealth_attach = true;
+    flags.cli_stealth_attach = true;
+    assert_eq!(
+        set(&Patch::from_flags(&flags), Key::StealthAttach),
+        json!(true)
+    );
+    // An explicit false reaches a session that attached with it on.
+    let mut off = blank_flags();
+    off.cli_stealth_attach = true;
+    assert_eq!(
+        set(&Patch::from_flags(&off), Key::StealthAttach),
+        json!(false)
+    );
+    assert!(seeded(&[("AGENT_BROWSER_STEALTH_ATTACH", "1")]).stealth_attach());
+    assert!(!seeded(&[]).stealth_attach());
+
+    let mut running = Running::defaults();
+    running.set(Key::Cdp, json!("ws://127.0.0.1:9333/devtools/browser/x"));
+    let plan = running.plan(&patch_of(&[is(Key::StealthAttach, json!(true))]));
+    assert!(plan.ignored.is_empty(), "{:?}", plan.ignored);
+    assert_eq!(changed_keys(&plan), vec![Key::StealthAttach]);
+    assert!(plan.relaunch);
+    assert!(plan.next.stealth_attach());
 }

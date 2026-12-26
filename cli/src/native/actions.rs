@@ -7844,6 +7844,7 @@ async fn launch_browser_from_settings(
         let Some(prepared) = prepared_cdp else {
             return Err(format!("No CDP endpoint at {cdp}"));
         };
+        prepared.set_stealth_attach(state.settings.stealth_attach());
         let mgr = BrowserManager::connect_cdp_prepared(prepared).await?;
         state.cdp_headers = headers.map(|headers| (cdp.clone(), headers));
         state.reset_input_state();
@@ -7874,7 +7875,7 @@ async fn launch_browser_from_settings(
             storage_state,
         })?;
         state.reset_input_state();
-        state.browser = Some(BrowserManager::connect_auto().await?);
+        state.browser = Some(BrowserManager::connect_auto(state.settings.stealth_attach()).await?);
         if !apply_tab_binding_on_attach_or_rollback(state).await? {
             if let Err(e) = open_fresh_tab_for_auto_connect(state).await {
                 let _ = rollback_failed_launch(state).await;
@@ -13251,6 +13252,7 @@ pub(crate) async fn handle_console(cmd: &Value, state: &mut DaemonState) -> Resu
         state.event_tracker.clear_console();
         Ok(json!({ "cleared": true }))
     } else {
+        warn_if_stealth_attach(state, "Console messages");
         let result = state.event_tracker.get_console_json();
         Ok(result)
     }
@@ -13263,7 +13265,22 @@ pub(crate) async fn handle_errors(cmd: &Value, state: &mut DaemonState) -> Resul
         state.event_tracker.clear_errors();
         Ok(json!({ "cleared": true }))
     } else {
+        warn_if_stealth_attach(state, "Page errors");
         Ok(state.event_tracker.get_errors_json())
+    }
+}
+
+/// Stealth attach never enables the Runtime domain, so the browser sends no
+/// console or exception events and `console` and `errors` stay empty.
+fn warn_if_stealth_attach(state: &mut DaemonState, what: &str) {
+    if state
+        .browser
+        .as_ref()
+        .is_some_and(|browser| browser.client.stealth_attach())
+    {
+        state.push_action_warning(&format!(
+            "{what} are not captured with --stealth-attach. Attach without it to capture them."
+        ));
     }
 }
 

@@ -577,6 +577,32 @@ pub(super) async fn create_frame_isolated_world(
         .ok_or_else(|| format!("Could not create isolated world for frame {}", frame_id))
 }
 
+/// World a ref's node must be resolved into, when naming none would be wrong.
+/// Under stealth attach a `DOM.resolveNode` without a context lands in the
+/// isolated world of the session's main frame, so a node inside a
+/// same-process iframe would be wrapped in the top document's world and
+/// scripts reading `document` would search the wrong one. Such refs get an
+/// isolated world of their own frame instead. A cross-process iframe has its
+/// own session whose main frame is the iframe, so it needs nothing extra.
+async fn ref_frame_world(
+    client: &CdpClient,
+    host_session: &str,
+    frame_id: Option<&str>,
+    iframe_sessions: &HashMap<String, String>,
+) -> Result<Option<i64>, String> {
+    let Some(fid) = frame_id else {
+        return Ok(None);
+    };
+    if !client.stealth_attach()
+        || iframe_sessions.get(fid).map(String::as_str) == Some(host_session)
+    {
+        return Ok(None);
+    }
+    create_frame_isolated_world(client, host_session, fid)
+        .await
+        .map(Some)
+}
+
 /// Find the CDP session that owns `frame_id` within the active tab's frame tree.
 /// Rejects frames belonging to background tabs even if their OOPIF sessions are
 /// retained in `iframe_sessions`.
@@ -832,11 +858,18 @@ async fn resolve_ref_center(
         None => session_id.to_string(),
     };
     let effective_session_id = effective_session_id.as_str();
+    let world = ref_frame_world(
+        client,
+        effective_session_id,
+        entry.frame_id.as_deref(),
+        iframe_sessions,
+    )
+    .await?;
 
     // Try cached backend_node_id first (fast path)
     if let Some(backend_node_id) = entry.backend_node_id {
         if let Some(object_id) =
-            resolve_node_object_id(client, effective_session_id, backend_node_id).await
+            resolve_node_object_id(client, effective_session_id, backend_node_id, world).await
         {
             if let Some(placed) = placed_node_click_point(
                 client,
@@ -874,7 +907,7 @@ async fn resolve_ref_center(
         iframe_sessions,
     )
     .await?;
-    let object_id = resolve_node_object_id(client, effective_session_id, fresh_id)
+    let object_id = resolve_node_object_id(client, effective_session_id, fresh_id, world)
         .await
         .ok_or_else(|| format!("Element not found: {}", selector_or_ref))?;
     let placed = placed_node_click_point(
@@ -1026,6 +1059,7 @@ async fn resolve_node_object_id(
     client: &CdpClient,
     session_id: &str,
     backend_node_id: i64,
+    execution_context_id: Option<i64>,
 ) -> Option<String> {
     let resolved: DomResolveNodeResult = client
         .send_command_typed(
@@ -1034,6 +1068,7 @@ async fn resolve_node_object_id(
                 backend_node_id: Some(backend_node_id),
                 node_id: None,
                 object_group: Some("agent-browser".to_string()),
+                execution_context_id,
             },
             Some(session_id),
         )
@@ -1393,6 +1428,13 @@ async fn resolve_ref_object_id(
         None => session_id.to_string(),
     };
     let effective_session_id = effective_session_id.as_str();
+    let world = ref_frame_world(
+        client,
+        effective_session_id,
+        entry.frame_id.as_deref(),
+        iframe_sessions,
+    )
+    .await?;
 
     // Try cached backend_node_id first (fast path)
     if let Some(backend_node_id) = entry.backend_node_id {
@@ -1403,6 +1445,7 @@ async fn resolve_ref_object_id(
                     backend_node_id: Some(backend_node_id),
                     node_id: None,
                     object_group: Some("agent-browser".to_string()),
+                    execution_context_id: world,
                 },
                 Some(effective_session_id),
             )
@@ -1439,6 +1482,7 @@ async fn resolve_ref_object_id(
                 backend_node_id: Some(fresh_id),
                 node_id: None,
                 object_group: Some("agent-browser".to_string()),
+                execution_context_id: world,
             },
             Some(effective_session_id),
         )

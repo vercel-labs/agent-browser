@@ -1904,10 +1904,11 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_CONNECT,
             "Connect to any CDP, WebDriver BiDi, or WebDriver endpoint",
-            "Connect to any browser endpoint: CDP over ws:// or http(s)://, WebDriver BiDi over ws(s)://, or a W3C WebDriver http(s):// endpoint. An explicit WebSocket URL is classified on the wire; an http(s):// URL or bare port probes CDP, then W3C WebDriver /status (upgrading to BiDi when webSocketUrl is negotiated), then direct WebDriver BiDi. Connect headers for the endpoint go in headers. W3C WebDriver launch capabilities (--capabilities) are intentionally excluded from MCP alongside --executable-path and --args so MCP callers cannot supply vendor binary or argument options; configure them in trusted server environment or config instead. With pinTab on a Chrome CDP session, the session is strictly bound to its own tab: it re-binds by target id after restarts and fails with a tab_gone error instead of adopting another tab. The pinTab binding and its tab_gone guarantee are enforced on CDP and on owned launches; attached BiDi and WebDriver sessions reject pinTab. Structured errors include code=tab_gone, data.targetId, and optional sanitized data.lastUrl. Pass pinTab: false to explicitly disable a sticky pin; omit it to keep the current state. The session stays attached until agent_browser_close, so later tools without a connection target use the same browser; after the daemon restarts those tools fail with code=attach_required instead of launching a local browser, so call this tool again with the same target (or pass --cdp, --auto-connect, or --provider on the CLI) to reconnect, or close the session first.",
+            "Connect to any browser endpoint: CDP over ws:// or http(s)://, WebDriver BiDi over ws(s)://, or a W3C WebDriver http(s):// endpoint. An explicit WebSocket URL is classified on the wire; an http(s):// URL or bare port probes CDP, then W3C WebDriver /status (upgrading to BiDi when webSocketUrl is negotiated), then direct WebDriver BiDi. Connect headers for the endpoint go in headers. W3C WebDriver launch capabilities (--capabilities) are intentionally excluded from MCP alongside --executable-path and --args so MCP callers cannot supply vendor binary or argument options; configure them in trusted server environment or config instead. With pinTab on a Chrome CDP session, the session is strictly bound to its own tab: it re-binds by target id after restarts and fails with a tab_gone error instead of adopting another tab. The pinTab binding and its tab_gone guarantee are enforced on CDP and on owned launches; attached BiDi and WebDriver sessions reject pinTab. Structured errors include code=tab_gone, data.targetId, and optional sanitized data.lastUrl. Pass pinTab: false to explicitly disable a sticky pin; omit it to keep the current state. With stealthAttach on a Chrome CDP endpoint, the session never sends Runtime.enable and evaluates scripts (eval and internal helpers) in an isolated world instead of the page's main world, so pages cannot observe the attach through console serialization or main-world hooks; eval then sees the DOM but not page-defined globals, and console and errors stay empty. The session stays attached until agent_browser_close, so later tools without a connection target use the same browser; after the daemon restarts those tools fail with code=attach_required instead of launching a local browser, so call this tool again with the same target (or pass --cdp, --auto-connect, or --provider on the CLI) to reconnect, or close the session first.",
             json!({
                 "target": { "type": "string", "description": "CDP port or URL, a WebDriver BiDi WebSocket URL such as ws://127.0.0.1:9333/session, or a W3C WebDriver endpoint such as http://127.0.0.1:4444." },
                 "pinTab": { "type": "boolean", "description": "Strict session-to-tab binding (sticky for the session; enforced on CDP and on owned launches, rejected on attached BiDi and WebDriver sessions). Explicit false disables a sticky pin; omitted leaves it unchanged." },
+                "stealthAttach": { "type": "boolean", "description": "Attach to a CDP browser without enabling the Runtime domain and evaluate in an isolated world. Explicit true/false is forwarded as --stealth-attach; omitted leaves the session setting unchanged." },
                 "headers": { "type": ["object", "string"], "description": "Connect headers for the endpoint, as an object or a JSON object string. Forwarded as --cdp-headers." }
             }),
             &["target"],
@@ -3052,6 +3053,7 @@ const MCP_EXTRA_ARGS_GLOBALS: &[&str] = &[
     "--annotate",
     "--pin-tab",
     "--no-pin-tab",
+    "--stealth-attach",
     "-v",
     "--verbose",
     "-q",
@@ -3405,6 +3407,10 @@ fn connect_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
         Some(true) => args.push("--pin-tab".to_string()),
         Some(false) => args.push("--no-pin-tab".to_string()),
         None => {}
+    }
+    if let Some(stealth_attach) = optional_bool(arguments, "stealthAttach")? {
+        args.push("--stealth-attach".to_string());
+        args.push(stealth_attach.to_string());
     }
     if let Some(value) = json_object_argument(arguments, "headers")? {
         reject_mcp_authority_headers(&value)?;
@@ -6843,6 +6849,29 @@ mod tests {
                 assert_eq!(command["cdpUrl"], target);
             }
         }
+    }
+
+    #[test]
+    fn connect_forwards_stealth_attach_through_mcp() {
+        let args = connect_args(&json!({ "target": "9333", "stealthAttach": true })).unwrap();
+        assert_eq!(args, vec!["connect", "9333", "--stealth-attach", "true"]);
+        let flags = crate::flags::parse_flags(&args);
+        assert!(flags.stealth_attach && flags.cli_stealth_attach);
+        let command =
+            crate::commands::parse_command(&crate::flags::clean_args(&args), &flags).unwrap();
+        assert_eq!(command["action"], "launch");
+        assert_eq!(command["cdpPort"], 9333);
+
+        let off = connect_args(&json!({ "target": "9333", "stealthAttach": false })).unwrap();
+        assert_eq!(off, vec!["connect", "9333", "--stealth-attach", "false"]);
+        let flags = crate::flags::parse_flags(&off);
+        assert!(!flags.stealth_attach && flags.cli_stealth_attach);
+
+        assert_eq!(
+            connect_args(&json!({ "target": "9333" })).unwrap(),
+            vec!["connect", "9333"]
+        );
+        assert!(connect_args(&json!({ "target": "9333", "stealthAttach": "yes" })).is_err());
     }
 
     #[test]

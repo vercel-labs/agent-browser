@@ -97,6 +97,7 @@ impl Running {
             (Key::Webgpu, "AGENT_BROWSER_WEBGPU"),
             (Key::SmoothScrolling, "AGENT_BROWSER_SMOOTH_SCROLLING"),
             (Key::NoXvfb, "AGENT_BROWSER_NO_XVFB"),
+            (Key::StealthAttach, "AGENT_BROWSER_STEALTH_ATTACH"),
             (Key::Debug, "AGENT_BROWSER_DEBUG"),
         ];
         for (key, name) in flags {

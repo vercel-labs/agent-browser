@@ -129,6 +129,27 @@ The structured <code>lastUrl</code> is emitted only for sanitized HTTP(S) URLs a
 
 When re-running a shared-tab script such as the repro from #1530, add `--pin-tab` to the first command for every session. Without it, `open` intentionally preserves the legacy behavior and navigates the shared active tab, so the original script still collides. The same rule applies when sessions attach with `--auto-connect` instead of `--cdp`.
 
+## Stealth attach
+
+By default, attaching to a Chrome you started enables the CDP `Runtime` domain on its tabs and runs `eval` and agent-browser's own page helpers in the page's main world. A page can observe both. With `Runtime` enabled, Chrome serializes the arguments of every `console` call for the client, so a page can log an object with a getter and see the getter run. Code in the main world shares the page's globals and prototypes, so a page that wraps a DOM method sees agent-browser call it. Bot detection scripts use these checks to flag automated browsers even when the browser itself is a regular, unmodified Chrome.
+
+Pass `--stealth-attach` (or set `AGENT_BROWSER_STEALTH_ATTACH=1`, or `"stealthAttach": true` in config) to attach without either footprint:
+
+```bash
+agent-browser --cdp 9222 --stealth-attach open https://example.com
+agent-browser connect 9222 --stealth-attach
+agent-browser --auto-connect --stealth-attach snapshot
+```
+
+With `--stealth-attach`:
+
+- agent-browser never sends `Runtime.enable` to the browser
+- `eval`, snapshots, and element actions run in an isolated world of each tab's main frame, created with `Page.createIsolatedWorld`. The world is recreated when the tab loads a new document
+- `eval` sees the DOM but not globals or functions the page defines, such as `window.myApp`. An isolated world has its own `window`, so values set there are not visible to the page either
+- `console` and `errors` stay empty and print a warning, because the browser sends no console or exception events without `Runtime` enabled. Attach without the flag when you need them
+
+The flag applies to Chrome attached with `--cdp`, `connect`, or `--auto-connect`. It does not change how agent-browser drives a browser it launches itself, a provider, or Firefox. Changing it on a running session re-attaches to the same browser. Scripts you add with `--init-script` or `--enable` still run in the main world, because that is their purpose.
+
 ## Color scheme
 
 Use `--color-scheme` to set a persistent preference when connecting via CDP:
@@ -180,6 +201,7 @@ This enables control of:
     <tr><td><code>--no-auto-connect</code></td><td>Return a session attached with <code>--auto-connect</code> to a local launch; also <code>--auto-connect false</code>. Overrides <code>AGENT_BROWSER_AUTO_CONNECT</code> and config <code>autoConnect</code></td></tr>
     <tr><td><code>--pin-tab</code></td><td>Pin the session to its bound tab (CDP, owned Firefox/BiDi and local Classic launches; rejected on attached external BiDi or WebDriver sessions)</td></tr>
     <tr><td><code>--no-pin-tab</code></td><td>Disable a sticky pin previously enabled with <code>--pin-tab</code></td></tr>
+    <tr><td><code>--stealth-attach</code></td><td>Attach to Chrome without enabling the CDP <code>Runtime</code> domain and evaluate in an isolated world. See <a href="#stealth-attach">Stealth attach</a></td></tr>
     <tr><td><code>--color-scheme &lt;scheme&gt;</code></td><td>Persistent color scheme (<code>dark</code>, <code>light</code>, <code>no-preference</code>)</td></tr>
     <tr><td><code>--debug</code></td><td>Debug output</td></tr>
   </tbody>
