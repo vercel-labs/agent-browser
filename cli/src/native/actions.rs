@@ -4927,6 +4927,23 @@ async fn run_flow_command(
     }
 }
 
+/// A dialog pauses its tab's renderer. Even a command that can run while it
+/// is open (notably `dialog status` and `dialog accept`) must not wait on
+/// that renderer for optional recording metadata.
+fn flow_page(state: &DaemonState) -> Option<&BrowserManager> {
+    let mgr = state.browser.as_ref()?;
+    if state.pending_dialog.is_some()
+        && state.has_pending_dialog_for_session(mgr.active_session_id().ok()?)
+    {
+        return None;
+    }
+    Some(mgr)
+}
+
+async fn flow_page_url(state: &DaemonState) -> Option<String> {
+    flow_page(state)?.get_url().await.ok()
+}
+
 fn begin_flow_step<'a>(
     action: &'a str,
     cmd: &'a Value,
@@ -4942,10 +4959,7 @@ async fn record_flow_step(action: &str, cmd: &Value, state: &mut DaemonState) {
         return;
     }
     if state.flow.wants_context(action) {
-        let from_url = match state.browser.as_ref() {
-            Some(mgr) => mgr.get_url().await.ok(),
-            None => None,
-        };
+        let from_url = flow_page_url(state).await;
         let traits = flow_field_traits(action, cmd, state).await;
         state.flow.begin(
             action,
@@ -5361,23 +5375,21 @@ async fn execute_command_flow(cmd: &Value, state: &mut DaemonState) -> Value {
     if let Some(seq) = state.flow.exit(outer) {
         let ok = resp.get("success") == Some(&json!(true));
         let capturing = state.flow.active();
-        // Only a capture asks the page where it is: a passive step is recorded
-        // without a page read, so the command costs what it did before.
-        let url = if capturing {
-            match state.browser.as_ref() {
-                Some(mgr) => mgr.get_url().await.ok(),
-                None => None,
-            }
+        // Input can report a dialog before the daemon has seen its event.
+        // Still finish the step: an unread paste or field must stay unknown.
+        let opened_dialog = resp["data"]["dialogOpened"] == true;
+        let url = if capturing && !opened_dialog {
+            flow_page_url(state).await
         } else {
             None
         };
         let (wants_value, wants_traits) = state.flow.after_reads(seq);
-        let value = if wants_value {
+        let value = if wants_value && !opened_dialog {
             flow_active_field_value(state).await
         } else {
             None
         };
-        let traits = if wants_traits {
+        let traits = if wants_traits && !opened_dialog {
             flow_active_field_traits(state).await
         } else {
             None
@@ -9120,10 +9132,7 @@ async fn start_flow_capture_if(state: &mut DaemonState, wanted: bool) -> Result<
         return Err(HAR_IN_USE_ERROR.to_string());
     }
     Box::pin(handle_har_start(&json!({}), state)).await?;
-    let page_url = match state.browser.as_ref() {
-        Some(mgr) => mgr.get_url().await.ok(),
-        None => None,
-    };
+    let page_url = flow_page_url(state).await;
     state.flow.begin_capture(page_url);
     Ok(())
 }
@@ -19334,7 +19343,7 @@ const NOT_CAPTURING: &str =
 /// Whether the page the session shows asks for a password, so the session
 /// touched an account and no flow should be distilled from it.
 async fn probe_login_wall(state: &DaemonState) -> bool {
-    match state.browser.as_ref() {
+    match flow_page(state) {
         Some(mgr) => mgr
             .evaluate(
                 "[...document.querySelectorAll('input[type=password]')].some(e => e.offsetParent !== null)",
@@ -19355,6 +19364,11 @@ async fn probe_login_wall(state: &DaemonState) -> bool {
 async fn auto_compile_flow(state: &mut DaemonState) -> Option<String> {
     let mode = flow_auto_mode(state)?;
     if !state.flow_passive {
+        return None;
+    }
+    // A dialog prevents checking for a login wall. Never distil a passive
+    // recording when we cannot rule one out.
+    if state.pending_dialog.is_some() && flow_page(state).is_none() {
         return None;
     }
     // A recording that dropped traffic the budget allows, ran opaque script
@@ -19726,7 +19740,7 @@ fn with_save_note(message: String, saved: Option<&str>) -> String {
 
 /// The focused field's current value, when the page exposes one.
 async fn flow_active_field_value(state: &DaemonState) -> Option<String> {
-    let mgr = state.browser.as_ref()?;
+    let mgr = flow_page(state)?;
     mgr.evaluate(
         "(() => { const e = document.activeElement; \
          return e && typeof e.value === 'string' ? e.value : null; })()",
@@ -19740,7 +19754,7 @@ async fn flow_active_field_value(state: &DaemonState) -> Option<String> {
 
 /// What the focused element says about itself.
 async fn flow_active_field_traits(state: &DaemonState) -> Option<super::flow::FieldTraits> {
-    let mgr = state.browser.as_ref()?;
+    let mgr = flow_page(state)?;
     let value = mgr
         .evaluate(
             "(() => { const e = document.activeElement; if (!e) return null; \
@@ -19782,7 +19796,7 @@ async fn flow_field_traits(
         return None;
     }
     let selector = cmd.get("selector").and_then(|v| v.as_str())?;
-    let mgr = state.browser.as_ref()?;
+    let mgr = flow_page(state)?;
     let session_id = mgr.active_session_id().ok()?.to_string();
     let value = super::element::get_field_traits(
         &mgr.client,
@@ -19933,10 +19947,7 @@ impl super::flow::Browser for FlowWiring<'_> {
     }
 
     async fn tab_url(&mut self) -> Option<String> {
-        match self.state.browser.as_ref() {
-            Some(mgr) => mgr.get_url().await.ok(),
-            None => None,
-        }
+        flow_page_url(self.state).await
     }
 
     async fn eval(&mut self, script: &str) -> Result<Value, String> {
@@ -20110,10 +20121,7 @@ async fn add_flow_availability(resp: &mut Value, action: &str, state: &mut Daemo
     if !super::flow::wants_hint(action, resp) {
         return;
     }
-    let url = match state.browser.as_ref() {
-        Some(mgr) => mgr.get_url().await.ok(),
-        None => None,
-    };
+    let url = flow_page_url(state).await;
     super::flow::attach_availability(
         resp,
         url.as_deref(),
@@ -39375,6 +39383,84 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             None,
             "the restore unit must not run"
         );
+    }
+
+    #[tokio::test]
+    async fn flow_capture_trusts_dialog_opened_before_the_daemon_sees_the_event() {
+        let (_env, mut state) = isolated_state();
+        let (url, seen) = press_server(vec!["keyDown:Enter"]).await;
+        let mut browser = BrowserManager::for_test(CdpClient::connect(&url).await.unwrap(), url);
+        browser.seed_page("S-PAGE");
+        // Only the input handler subscribes; the daemon has no pending dialog yet.
+        state.browser = Some(browser);
+        state.settings.set(Key::Capture, json!(["flow"]));
+        state.har_recording = true;
+        state.flow.begin_capture(None);
+        let resp = execute_command(
+            &json!({ "id": "p", "action": "press", "key": "Enter" }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["data"]["dialogOpened"], true, "{resp}");
+        assert_eq!(resp["recorded"]["seq"], 1, "{resp}");
+        assert_eq!(state.flow.steps()["steps"][0]["ok"], true);
+        let methods = sent_methods(&seen);
+        let dispatch = methods
+            .iter()
+            .position(|m| m == "Input.dispatchKeyEvent")
+            .unwrap();
+        assert!(
+            !methods[dispatch..].iter().any(|m| m == "Runtime.evaluate"),
+            "{methods:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn flow_recording_skips_field_reads_only_on_the_blocked_tab() {
+        let (_env, mut state) = isolated_state();
+        let (client, calls) = mock_cdp(|_| {
+            Ok(json!({ "result": { "type": "string", "value": "https://shop.test/" } }))
+        })
+        .await;
+        let mut browser = BrowserManager::for_test(client, "ws://test".to_string());
+        browser.seed_page("active");
+        state.browser = Some(browser);
+        state.pending_dialog = Some(PendingDialog {
+            dialog_type: "prompt".into(),
+            session_id: Some("active".into()),
+            ..Default::default()
+        });
+
+        let fill = json!({ "id": "f", "action": "fill", "selector": "#name", "value": "abc" });
+        let passive = execute_command(&fill, &mut state).await;
+        assert_eq!(passive["success"], false, "{passive}");
+        assert!(passive.get("recorded").is_none());
+        assert!(
+            state.flow.touched_secret(),
+            "an unread passive field fails closed"
+        );
+
+        let status = json!({ "action": "dialog", "response": "status" });
+        let mut start = status.clone();
+        start["settings"] = json!({ "capture": ["flow"] });
+        let resp = execute_command(&start, &mut state).await;
+        assert_eq!(resp["data"]["hasDialog"], true, "{resp}");
+        assert_eq!(resp["recorded"]["seq"], 1, "{resp}");
+        let refused = execute_command(&fill, &mut state).await;
+        assert_eq!(refused["recorded"]["seq"], 2, "{refused}");
+        assert_eq!(state.flow.steps()["steps"][1]["ok"], false);
+        let methods = sent_methods(&calls);
+        assert!(
+            !methods
+                .iter()
+                .any(|m| m.starts_with("Runtime.") || m.starts_with("DOM.")),
+            "{methods:?}"
+        );
+
+        state.pending_dialog.as_mut().unwrap().session_id = Some("background".into());
+        let resp = execute_command(&status, &mut state).await;
+        assert_eq!(resp["recorded"]["seq"], 3, "{resp}");
+        assert_eq!(state.flow.steps()["steps"][2]["url"], "https://shop.test/");
     }
 
     #[tokio::test]
