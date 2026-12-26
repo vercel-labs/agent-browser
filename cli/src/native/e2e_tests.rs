@@ -27100,6 +27100,20 @@ async fn firefox_snapshot(state: &mut DaemonState, id: &str, extra: Value) -> St
     get_data(&resp)["snapshot"].as_str().unwrap().to_string()
 }
 
+/// The `-s @ref` checks of `e2e_snapshot_selector_scopes_to_a_ref`, over WebDriver BiDi.
+#[tokio::test]
+#[ignore = "requires FIREFOX_BIN; run serially"]
+async fn e2e_firefox_snapshot_selector_scopes_to_a_ref() {
+    required_firefox_binary();
+    let tmp = tempfile::tempdir().unwrap();
+    let _env = firefox_test_environment(tmp.path());
+    let mut state = DaemonState::new();
+    launch_firefox(&mut state, json!({})).await;
+    firefox_open(&mut state, REF_SCOPE_HTML).await;
+    assert_snapshot_ref_scopes(&mut state).await;
+    assert_success(&firefox_command(&mut state, json!({ "id": "close", "action": "close" })).await);
+}
+
 /// A BiDi snapshot scopes to an open modal dialog: an author `aria-modal` dialog, a native
 /// `showModal()` dialog, the top of a reversed z-index stack including one whose paint order comes
 /// from an ancestor stacking context, and the most recently shown of two disjoint native dialogs.
