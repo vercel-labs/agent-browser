@@ -34237,6 +34237,111 @@ async fn flow_fixture_session(fx: &FlowFixture, state: &mut DaemonState) {
     );
 }
 
+/// The same daemon must return the triggering input before it can handle
+/// the dialog. The next request still belongs to the recording.
+#[tokio::test]
+#[ignore]
+async fn e2e_flow_capture_handles_dialogs_in_the_same_session() {
+    let fx = flow_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let guard = EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+    guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+    let mut state = DaemonState::new();
+    state.policy = None;
+    state.confirm_actions = None;
+    flow_fixture_session(&fx, &mut state).await;
+    assert_evaluate(
+        &mut state,
+        "setup",
+        r#"(() => {
+            const ask = document.querySelector('#login');
+            ask.onclick = () => window.note = prompt('Note');
+            ask.onkeyup = e => window.released = e.key;
+            ask.focus();
+            document.querySelector('#session').onclick = () => window.answer = confirm('Continue?');
+            return true;
+        })()"#,
+        json!(true),
+    )
+    .await;
+
+    for (seq, input, kind, response) in [
+        (
+            3,
+            json!({ "action": "press", "key": "Enter", "observe": true }),
+            "prompt",
+            json!({ "action": "dialog", "response": "accept", "promptText": "hello" }),
+        ),
+        (
+            6,
+            json!({ "action": "click", "selector": "#session", "observe": true }),
+            "confirm",
+            json!({ "action": "dialog", "response": "dismiss" }),
+        ),
+    ] {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let opened = exec(&input, &mut state).await;
+            assert_success(&opened);
+            assert_eq!(opened["recorded"]["seq"], seq, "{opened}");
+            assert_eq!(opened["data"]["dialogOpened"], true, "{opened}");
+            assert_eq!(
+                opened["data"]["observation"]["skipped"], "dialog",
+                "{opened}"
+            );
+            let status = exec(
+                &json!({ "action": "dialog", "response": "status" }),
+                &mut state,
+            )
+            .await;
+            assert_eq!(status["data"]["type"], kind, "{status}");
+            assert_eq!(status["recorded"]["seq"], seq + 1, "{status}");
+            let handled = exec(&response, &mut state).await;
+            assert_eq!(handled["data"]["handled"], true, "{handled}");
+            assert_eq!(handled["recorded"]["seq"], seq + 2, "{handled}");
+        })
+        .await
+        .expect("a captured command waited on the dialog it must let us handle");
+    }
+    assert_evaluate(
+        &mut state,
+        "result",
+        "[window.note, window.released, window.answer]",
+        json!(["hello", "Enter", false]),
+    )
+    .await;
+    let next = exec(
+        &json!({ "action": "click", "selector": "#slow" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&next);
+    assert_eq!(next["recorded"]["seq"], 10, "{next}");
+    fx.wait_until(|| fx.hits("GET /api/slow") == 1).await;
+    let steps = exec(&json!({ "action": "flow_steps" }), &mut state).await;
+    let steps = steps["data"]["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 10);
+    for (i, step) in steps.iter().enumerate() {
+        assert_eq!(step["seq"], i + 1, "{step}");
+        assert_eq!(step["ok"], true, "{step}");
+    }
+    assert_eq!(steps[9]["url"], format!("{}/", fx.site));
+    let saved = exec(
+        &json!({ "action": "flow_save", "name": "dialogs" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&saved);
+    let run = exec(
+        &json!({ "action": "flow_run", "name": "dialogs", "params": {} }),
+        &mut state,
+    )
+    .await;
+    assert_success(&run);
+    assert_eq!(run["data"]["verified"], true, "{run}");
+    assert_eq!(fx.hits("GET /api/slow"), 2, "{run}");
+    let _ = exec(&json!({ "action": "close" }), &mut state).await;
+}
+
 #[tokio::test]
 #[ignore]
 async fn e2e_flow_save_does_not_wait_on_redirected_requests() {
