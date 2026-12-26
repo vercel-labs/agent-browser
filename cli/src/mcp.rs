@@ -994,7 +994,7 @@ fn tools() -> Vec<Value> {
         tool(
             TOOL_CLICK,
             "Click element",
-            "Click an element by @ref or CSS selector, optionally with another mouse button or held modifier keys. On WebDriver Classic, click is a plain left click without button, modifiers, or new-tab.",
+            "Click an element by @ref or CSS selector, optionally with another mouse button or held modifier keys. In Chrome, use the combobox ref to open a non-searchable React Select menu. On WebDriver Classic, click is a plain left click without button, modifiers, or new-tab.",
             json!({
                 "selector": selector_schema(),
                 "button": mouse_button_schema(),
@@ -10980,6 +10980,18 @@ mod flag_shaped_values {
             error.message,
             "storageType expects local or session, got 'x'"
         );
+    }
+
+    #[test]
+    fn click_preserves_combobox_ref_for_native_resolution() {
+        let (result, runs) = record_call(TOOL_CLICK, json!({"selector": "@e96"}));
+        assert!(result.is_ok());
+        assert_eq!(runs.len(), 1);
+        let cleaned = crate::flags::clean_args(&runs[0]);
+        let flags = crate::flags::parse_flags(&runs[0]);
+        let parsed = crate::commands::parse_command(&cleaned, &flags).unwrap();
+        assert_eq!(parsed["action"], "click");
+        assert_eq!(parsed["selector"], "@e96");
     }
 
     #[test]
