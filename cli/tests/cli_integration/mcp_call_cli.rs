@@ -128,6 +128,31 @@ fn assert_mcp_session(result: &Value, session: &str) {
 }
 
 #[test]
+#[ignore = "launches Chrome"]
+fn e2e_select_disabled_option_in_cli_and_mcp() {
+    let home = tempfile::tempdir().unwrap();
+    let page = "data:text/html,<select><option>A</option><optgroup disabled><option>B</option></optgroup></select>";
+    let opened = run(command(&home).args(["open", page]), "");
+    assert!(opened.status.success(), "{opened:?}");
+
+    let cli = run(command(&home).args(["--json", "select", "select", "B"]), "");
+    let mcp = run(
+        command(&home).args(["mcp", "call", "agent_browser_select", "-"]),
+        r#"{"selector":"select","values":["B"]}"#,
+    );
+    let _ = run(command(&home).arg("close"), "");
+
+    let response: Value = serde_json::from_slice(&cli.stdout).unwrap();
+    let result: Value = serde_json::from_slice(&mcp.stdout).unwrap();
+    assert_eq!(response["code"], "disabled", "{response}");
+    assert_eq!(result["isError"], true, "{result}");
+    assert_eq!(
+        result["structuredContent"]["response"]["code"],
+        response["code"]
+    );
+}
+
+#[test]
 fn mcp_call_prints_the_tool_result_and_version() {
     let (code, result) = mcp_call(&["agent_browser_tools_profiles"], None);
     assert_eq!(code, 0, "{result}");

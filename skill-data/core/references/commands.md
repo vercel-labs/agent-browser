@@ -108,6 +108,7 @@ agent-browser check @e1           # Check checkbox
 agent-browser uncheck @e1         # Uncheck checkbox
 agent-browser select @e1 "value"  # Select by visible label or value; an ambiguous string is an error, use --by value|label
 agent-browser select @e1 "a" "b"  # Select multiple options
+# If any matched option is disabled, including by an optgroup, select returns disabled and changes nothing.
 # On a custom ARIA combobox/listbox (Radix, Headless UI), select opens it and clicks the
 # role=option whose name or value matches; no match errors, with the options in data.options (page content),
 # and a matched aria-disabled option errors instead of being clicked.

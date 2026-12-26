@@ -18775,12 +18775,17 @@ async fn handle_multiselect(cmd: &Value, state: &DaemonState) -> Result<Value, S
             }}
             const by = {by};
             const keyOf = (o) => (by === 'label' ? o.label.trim() : o.value);
-            const missing = vals.map((v, i) => i).filter((i) => !Array.from(select.options).some((o) => keyOf(o) === vals[i]));
+            const options = Array.from(select.options);
+            const missing = vals.map((v, i) => i).filter((i) => !options.some((o) => keyOf(o) === vals[i]));
             if (missing.length > 0) {{
-                return {{ kind: 'multi_not_found', missing, n: select.options.length }};
+                return {{ kind: 'multi_not_found', missing, n: options.length }};
             }}
-            for (const opt of select.options) {{
-                opt.selected = vals.includes(keyOf(opt));
+            const wanted = new Set(options.filter((o) => vals.includes(keyOf(o))));
+            for (const opt of wanted) {{
+                if (opt.matches(':disabled')) return {{ kind: 'option_disabled' }};
+            }}
+            for (const opt of options) {{
+                opt.selected = wanted.has(opt);
             }}
             select.dispatchEvent(new Event('change', {{ bubbles: true }}));
             return {{ selected: Array.from(select.selectedOptions).map(o => o.value) }};
