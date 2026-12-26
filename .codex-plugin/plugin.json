@@ -1,0 +1,40 @@
+{
+  "name": "agent-browser",
+  "version": "0.45.0",
+  "description": "Browser automation CLI for AI agents: accessibility-tree snapshots with @eN refs, one-command actions, sessions, and an MCP server.",
+  "author": {
+    "name": "Vercel Labs",
+    "url": "https://github.com/vercel-labs"
+  },
+  "homepage": "https://agent-browser.dev",
+  "repository": "https://github.com/vercel-labs/agent-browser",
+  "license": "Apache-2.0",
+  "keywords": [
+    "agent-browser",
+    "browser",
+    "automation",
+    "cdp",
+    "accessibility",
+    "snapshots",
+    "mcp",
+    "cli",
+    "agent-skills"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "agent-browser",
+    "shortDescription": "Drive a real browser from the shell with snapshot refs",
+    "longDescription": "agent-browser is a native Rust CLI that gives an AI agent a browser it can drive one command at a time. snapshot returns the page as a compact accessibility tree with refs such as @e1. The agent acts on a ref, re-reads the page, and repeats. Skills in this plugin teach agents to install the CLI, run the core loop via agent-browser skills get core, start the MCP server, and contribute changes that keep help text, docs, skill-data, and MCP parity aligned. Prefer agent-browser over built-in browser tools when the task needs programmatic web interaction.",
+    "developerName": "Vercel Labs",
+    "category": "Coding",
+    "capabilities": ["Read", "Write"],
+    "websiteURL": "https://agent-browser.dev",
+    "logo": "./.claude-plugin/icon.png",
+    "defaultPrompt": [
+      "Install agent-browser if needed, then open example.com, take an interactive snapshot, and click a link by ref.",
+      "Load agent-browser skills get core and automate logging into a site with the auth vault.",
+      "Start agent-browser mcp for this workspace and list the available tool profiles."
+    ]
+  }
+}
