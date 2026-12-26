@@ -6134,6 +6134,8 @@ Authentication:
                              --auto-connect; `state load` is refused in an attached session.
   --auto-connect             Connect to a running Chrome to reuse its auth state
                              Tip: agent-browser --auto-connect state save ./auth.json
+                             If Chrome is already running but not found, check
+                             chrome://inspect/#remote-debugging in Chrome
   --headers <json>           HTTP headers scoped to URL's origin (e.g., Authorization bearer token)
 
 Options:
@@ -6413,6 +6415,8 @@ Examples:
   agent-browser --cdp 9222 snapshot      # Connect via CDP port
   agent-browser --cdp 9222 --pin-tab open example.com  # Pin session to its own tab
   agent-browser --auto-connect snapshot  # Auto-discover running Chrome
+  # If auto-connect reports no running Chrome, enable "Allow remote debugging
+  # for this browser instance" at chrome://inspect/#remote-debugging
   agent-browser stream enable            # Start runtime streaming on an auto-selected port
   agent-browser stream status            # Inspect runtime streaming state
   agent-browser --color-scheme dark open example.com  # Dark mode
