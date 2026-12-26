@@ -12765,6 +12765,17 @@ pub(crate) fn is_transient_wait_error(err: &str) -> bool {
         || err.contains("Could not resolve the selected frame's execution context")
 }
 
+/// Whether a poll on the page's own session failed in a way a wait can retry.
+///
+/// A detached session is not one of them. When the session hosting the page
+/// goes away there is nothing to rebind to, so treating it as transient only
+/// makes the wait run to its deadline instead of reporting the lost page
+/// (#2993). Frame scopes keep `is_transient_wait_error` because a frame that
+/// moved between processes does come back on another session.
+pub(crate) fn is_transient_page_wait_error(err: &str) -> bool {
+    is_transient_wait_error(err) && !is_session_detached_error(err)
+}
+
 /// Where a `wait` predicate runs. A frame selected with `frame <sel>` is a
 /// dedicated session when it is out-of-process, and otherwise the host session
 /// plus the frame's own default execution context, so page globals stay visible
@@ -12917,7 +12928,7 @@ impl WaitScope {
                 match evaluated {
                     Ok(Some(object)) => Ok(Poll::Value(object.value.unwrap_or(Value::Null))),
                     Ok(None) => Ok(Poll::TimedOut),
-                    Err(err) if is_transient_wait_error(&err) => Ok(Poll::Gone),
+                    Err(err) if is_transient_page_wait_error(&err) => Ok(Poll::Gone),
                     Err(err) => Err(err),
                 }
             }
