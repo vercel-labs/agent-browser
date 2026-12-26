@@ -234,6 +234,36 @@ impl Patch {
         self.entries.is_empty() && !self.relaunch
     }
 
+    /// Whether the patch resets the session's connection targets and names no
+    /// other one, which is how a caller switches a session back to a local
+    /// browser on purpose: `--no-auto-connect`, `--cdp ""`, `-p ""`, or the
+    /// same value cleared through a command's settings. A patch that names no
+    /// target at all is not a reset: it is what a command that follows a
+    /// daemon restart looks like.
+    pub fn clears_connection_targets(&self) -> bool {
+        let mut clears = false;
+        for key in TARGET_KEYS {
+            if self.is_ambient(key) {
+                continue;
+            }
+            match self.entries.get(&key) {
+                Some(Requested::Default) => clears = true,
+                Some(Requested::Set(value)) => {
+                    let blank = match key {
+                        Key::AutoConnect => value.as_bool() != Some(true),
+                        _ => value.as_str().is_none_or(|target| target.trim().is_empty()),
+                    };
+                    if !blank {
+                        return false;
+                    }
+                    clears = true;
+                }
+                None => {}
+            }
+        }
+        clears
+    }
+
     /// Whether the invocation asked for a relaunch regardless of changes.
     pub fn forces_relaunch(&self) -> bool {
         self.relaunch

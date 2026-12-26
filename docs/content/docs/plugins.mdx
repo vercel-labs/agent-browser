@@ -341,7 +341,7 @@ For external vaults, prefer calling the vendor CLI from the plugin and relying o
 
 ## Browser provider plugin
 
-A browser provider plugin receives `browser.launch` and returns a CDP URL:
+A browser provider plugin receives `browser.launch` and returns a browser endpoint:
 
 ```json
 {
@@ -359,6 +359,8 @@ A browser provider plugin receives `browser.launch` and returns a CDP URL:
   }
 }
 ```
+
+The endpoint can be a CDP, direct WebDriver BiDi, or HTTP WebDriver server. Return it as `endpoint` in the `browser` object; `directPage: true` forces CDP. `cdpUrl`, `wsUrl`, and `connectUrl` are accepted as aliases for the same field. A provider can also return `headers` and `capabilities`; `headers` apply the same way as `--cdp-headers`, and `capabilities` apply to HTTP WebDriver sessions as `--capabilities` does.
 
 Then users launch through the plugin name:
 

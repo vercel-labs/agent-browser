@@ -1086,8 +1086,10 @@ mod tests {
             "doctor",
             "install",
             "mcp",
+            "pip",
             "plugin",
             "plugins",
+            "poppy", // runs a local shell command
             "profiles",
             "upgrade",
         ];

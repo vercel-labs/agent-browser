@@ -12,7 +12,7 @@ use super::input::{
     key_chord_actions, key_event_actions, key_from_raw, key_text_actions, pointer_click, Origin,
 };
 use super::interact::{act_element, perform_actions, PointerAction};
-use super::session::FirefoxSession;
+use super::session::BidiSession;
 use super::target::{resolve_target, Target};
 use crate::native::actions::{
     self as chrome, check_upload_files, raw_key, upload_browser_is_remote, upload_files,
@@ -20,7 +20,6 @@ use crate::native::actions::{
 };
 use crate::native::browser::ensure_file_input_shape;
 use crate::native::forms::{self, CallError, FormControl};
-use crate::native::interaction::{CLEAR_VALUE_JS, SELECT_ALL_JS};
 use crate::native::pointer::MouseButton;
 
 /// Inserts or replaces literal text in the target or active editable element inside the BiDi sandbox.
@@ -100,20 +99,6 @@ fn require<'a>(cmd: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("Missing '{key}' parameter"))
 }
 
-pub(super) async fn run(
-    ff: &FirefoxSession,
-    target: &Target,
-    js: &str,
-    args: Vec<Value>,
-) -> Result<Option<Value>, String> {
-    ff.race_prompt(
-        &target.context,
-        ff.bidi
-            .call_function(&target.context, js, Some(target.node_ref()), args),
-    )
-    .await
-}
-
 /// Walks focused child frames from `start` inside the BiDi sandbox and fails closed
 /// when a focused iframe cannot be resolved to a child browsing context.
 pub(super) async fn focused_context(
@@ -160,7 +145,7 @@ pub(super) async fn focused_context(
 
 /// The context an edit runs in: the target's own, or without a target the tab or the frame
 /// focused inside it.
-async fn edit_context(ff: &FirefoxSession, target: Option<&Target>) -> Result<String, String> {
+async fn edit_context(ff: &BidiSession, target: Option<&Target>) -> Result<String, String> {
     if let Some(target) = target {
         return Ok(target.context.clone());
     }
@@ -170,7 +155,7 @@ async fn edit_context(ff: &FirefoxSession, target: Option<&Target>) -> Result<St
 /// Replaces the target's value, or types `text` at the focused element. Typing at a target stays
 /// in the target's document, so text meant for it never reaches another frame that took focus.
 async fn literal_edit_in_context(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     context: &str,
     target: Option<&Target>,
     text: &str,
@@ -199,7 +184,7 @@ async fn literal_edit_in_context(
 }
 
 async fn literal_edit(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     target: Option<&Target>,
     text: &str,
     replace: bool,
@@ -211,7 +196,7 @@ async fn literal_edit(
 }
 
 /// Whether the target's document is still the one its context shows, asked in the sandbox.
-async fn in_current_document(ff: &FirefoxSession, target: &Target) -> bool {
+async fn in_current_document(ff: &BidiSession, target: &Target) -> bool {
     ff.bidi
         .call_function_on_in_sandbox(
             &target.context,
@@ -226,7 +211,7 @@ async fn in_current_document(ff: &FirefoxSession, target: &Target) -> bool {
 /// Types `text` one character at a time. Typing ends early, still as a success, when a dialog opens
 /// or a navigation replaces the target's document.
 async fn send_text(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     target: Option<&Target>,
     text: &str,
     delay_ms: Option<u64>,
@@ -295,7 +280,7 @@ impl<'a> FirefoxControl<'a> {
         })
     }
 
-    fn session(&mut self) -> Result<&mut FirefoxSession, CallError> {
+    fn session(&mut self) -> Result<&mut BidiSession, CallError> {
         session(self.state).map_err(CallError::Failed)
     }
 }
@@ -508,24 +493,6 @@ pub async fn inserttext(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
     Ok(json!({ "inserted": true }))
 }
 
-/// Clears an input through the shared page JS.
-pub async fn clear(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let selector = require(cmd, "selector")?;
-    let target = resolve_target(state, selector).await?;
-    let ff = session(state)?;
-    run(ff, &target, CLEAR_VALUE_JS, vec![]).await?;
-    Ok(json!({ "cleared": selector }))
-}
-
-/// Selects all text in an input or the contents of an element.
-pub async fn selectall(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let selector = require(cmd, "selector")?;
-    let target = resolve_target(state, selector).await?;
-    let ff = session(state)?;
-    run(ff, &target, SELECT_ALL_JS, vec![]).await?;
-    Ok(json!({ "selected": selector }))
-}
-
 /// Selects one or more options in a select, combobox or listbox.
 pub async fn select(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let selector = require(cmd, "selector")?;
@@ -552,20 +519,6 @@ async fn set_checked(cmd: &Value, state: &mut DaemonState, want: bool) -> Result
     let outcome = Box::pin(forms::set_checked(&mut control, want)).await?;
     let key = if want { "checked" } else { "unchecked" };
     Ok(chrome::toggle_response(state, key, selector, &outcome))
-}
-
-/// Sets an input's value and dispatches `input` and `change`, as Chrome does.
-pub async fn setvalue(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let selector = require(cmd, "selector")?;
-    let value = require(cmd, "value")?;
-    let js = format!(
-        "function() {{ this.value = {}; this.dispatchEvent(new Event('input', {{bubbles: true}})); this.dispatchEvent(new Event('change', {{bubbles: true}})); }}",
-        serde_json::to_string(value).unwrap_or_default()
-    );
-    let target = resolve_target(state, selector).await?;
-    let ff = session(state)?;
-    run(ff, &target, &js, vec![]).await?;
-    Ok(json!({ "set": selector, "value": value }))
 }
 
 /// Uploads files to a file input with `input.setFiles`.
@@ -611,9 +564,9 @@ mod tests {
     use crate::native::bidi::session::tests::{fake_session, fake_session_with, Calls};
     use crate::native::browser::precondition_code;
 
-    fn state_with(ff: FirefoxSession) -> DaemonState {
+    fn state_with(ff: BidiSession) -> DaemonState {
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state
     }
 
@@ -867,7 +820,7 @@ mod tests {
             input_keyboard(&json!({"type": "keyDown", "code": "Launch42"}), &mut state)
                 .await
                 .unwrap_err(),
-            "Raw key code Launch42 is not supported on Firefox"
+            "Raw key code Launch42 is not supported on BiDi"
         );
         assert_eq!(
             requests.lock().unwrap()[0]["params"]["actions"],
@@ -951,30 +904,6 @@ mod tests {
             .lock()
             .unwrap()
             .contains(&"input.performActions".to_string()));
-    }
-
-    #[tokio::test]
-    async fn clear_selectall_and_setvalue_run_the_shared_page_js() {
-        let (ff, _tx, calls) = fake_session_with(node_responder).await;
-        let mut state = state_with(ff);
-
-        assert_eq!(
-            clear(&json!({"selector": "#a"}), &mut state).await.unwrap(),
-            json!({"cleared": "#a"})
-        );
-        assert_eq!(
-            selectall(&json!({"selector": "#a"}), &mut state)
-                .await
-                .unwrap(),
-            json!({"selected": "#a"})
-        );
-        assert_eq!(
-            setvalue(&json!({"selector": "#a", "value": "v"}), &mut state)
-                .await
-                .unwrap(),
-            json!({"set": "#a", "value": "v"})
-        );
-        assert_eq!(calls.lock().unwrap().len(), 6);
     }
 
     #[tokio::test]

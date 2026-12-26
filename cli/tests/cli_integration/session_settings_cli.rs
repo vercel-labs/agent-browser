@@ -247,6 +247,87 @@ fn close_clears_a_file_when_no_daemon_is_running() {
 }
 
 #[test]
+fn close_on_an_idle_session_starts_no_daemon() {
+    let session = Session::new();
+
+    let out = session.output(&["close"]);
+
+    assert!(out.status.success(), "{out:?}");
+    let response: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(response["success"], true, "{response}");
+    assert_eq!(
+        response["data"]["closed"], false,
+        "an idle session reports that nothing was running: {response}"
+    );
+    // Nothing was started to answer the close: only the session lock a close
+    // takes (and never removes) is left behind.
+    let mut leftovers: Vec<String> = fs::read_dir(session.dir())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    leftovers.sort();
+    assert_eq!(
+        leftovers,
+        vec![format!("{SESSION}.lock")],
+        "a close must not start a daemon"
+    );
+}
+
+#[test]
+fn a_close_with_an_action_policy_does_not_take_the_no_daemon_shortcut() {
+    let session = Session::new();
+    let policy = session.tmp.path().join("deny-close.json");
+    fs::write(&policy, r#"{"deny":["close"]}"#).unwrap();
+    assert!(
+        !session.settings().exists(),
+        "nothing stored would enforce the policy"
+    );
+
+    let out = session.output(&["--action-policy", policy.to_str().unwrap(), "close"]);
+
+    let out_text = text(&out);
+    assert!(!out.status.success(), "{out_text}");
+    assert!(out_text.contains("denied by policy"), "{out_text}");
+    assert!(
+        !out_text.contains("\"closed\":false"),
+        "the close was answered without a daemon: {out_text}"
+    );
+}
+
+#[test]
+fn a_close_with_confirmation_rules_does_not_take_the_no_daemon_shortcut() {
+    let session = Session::new();
+    assert!(!session.settings().exists());
+
+    let out = session.output(&["--confirm-actions", "close", "close"]);
+
+    let response: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
+        panic!(
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    assert_eq!(
+        response["data"]["confirmation_required"], true,
+        "a daemon must park the close for confirmation: {response}"
+    );
+    let id = response["data"]["confirmation_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(!id.is_empty(), "{response}");
+    assert!(
+        response["data"].get("closed").is_none(),
+        "the close was answered without a daemon: {response}"
+    );
+
+    // The parked close is the daemon's, so confirming it ends the session.
+    let confirmed = session.run(&["confirm", &id]);
+    assert_eq!(confirmed["success"], true, "{confirmed}");
+}
+
+#[test]
 fn a_cli_driven_restart_keeps_the_settings_and_the_filter() {
     let session = Session::new();
     session.touch(&["--allowed-domains", "example.com"]);
@@ -538,6 +619,38 @@ fn close_clears_an_empty_directory_in_place_of_the_settings_file() {
 
     assert!(out.status.success(), "{}", text(&out));
     assert!(!session.settings().exists());
+}
+
+/// A forced `close --all` ends a session whose daemon stopped answering. The
+/// session is gone, so its attach record must go too: left behind, it makes
+/// every later command for that session refuse to launch a local browser
+/// (#2780).
+#[test]
+fn forced_close_all_clears_the_attach_record() {
+    let session = Session::new();
+    fs::create_dir_all(session.dir()).unwrap();
+    let attach = session.dir().join(format!("{SESSION}.attach"));
+    fs::write(&attach, r#"{"via":"cdp"}"#).unwrap();
+
+    // A live process that is not an agent-browser daemon stands in for a
+    // daemon that stopped answering: it keeps the session in the inventory so
+    // `close --all` takes the force path, which never reaches an answered close.
+    let mut holder = Command::new("sleep").arg("60").spawn().unwrap();
+    fs::write(
+        session.dir().join(format!("{SESSION}.pid")),
+        holder.id().to_string(),
+    )
+    .unwrap();
+
+    let out = session.output(&["close", "--all"]);
+    let _ = holder.kill();
+    let _ = holder.wait();
+
+    assert!(out.status.success(), "{}", text(&out));
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["data"]["sessions"][0], "sec", "{json}");
+    assert_eq!(json["data"]["closed"], 1, "{json}");
+    assert!(!attach.exists(), "the attach record outlived the session");
 }
 
 #[test]

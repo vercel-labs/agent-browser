@@ -535,7 +535,7 @@ mod tests {
             activity,
         );
         state.engine = "firefox".into();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.update_stream_client().await;
         calls.lock().unwrap().clear();
 
@@ -574,11 +574,11 @@ mod tests {
         );
         state.engine = "firefox".into();
         first.bidi.stop_reader();
-        state.firefox = Some(first);
+        state.bidi = Some(first);
         state.update_stream_client().await;
         tokio::time::sleep(POLL_INTERVAL * 3).await;
 
-        state.firefox = Some(second);
+        state.bidi = Some(second);
         state.update_stream_client().await;
         let _ws = dashboard(&server).await;
         assert!(
@@ -790,7 +790,7 @@ mod tests {
             .record(&json!({"context": "ctx-other", "url": "https://two.test/"}));
         let (server, mut state) = firefox_http_server("firefox-api-tabs").await;
         state.engine = "firefox".into();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.update_stream_client().await;
 
         let tabs = api_tabs(&server).await;
@@ -825,7 +825,7 @@ mod tests {
             .await;
 
         state.engine = "firefox".into();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.update_stream_client().await;
 
         let tabs = api_tabs(&server).await;
@@ -857,7 +857,7 @@ mod tests {
         .await;
         let (server, mut state) = firefox_http_server("firefox-popup-tabs").await;
         state.engine = "firefox".into();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.update_stream_client().await;
         assert_eq!(api_tabs(&server).await.len(), 1);
 

@@ -53,13 +53,24 @@ pub struct ResolvedCredential {
     pub submit_selector: Option<String>,
 }
 
+/// What a `browser.provider` plugin returns: an endpoint of any supported
+/// protocol plus optional connect headers and capabilities.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserProviderResult {
-    #[serde(alias = "wsUrl", alias = "connectUrl", alias = "cdp_url")]
-    pub cdp_url: String,
+    #[serde(
+        alias = "cdpUrl",
+        alias = "wsUrl",
+        alias = "connectUrl",
+        alias = "cdp_url"
+    )]
+    pub endpoint: String,
     #[serde(default)]
     pub direct_page: bool,
+    #[serde(default)]
+    pub headers: Option<std::collections::HashMap<String, String>>,
+    #[serde(default)]
+    pub capabilities: Option<serde_json::Value>,
     #[serde(default)]
     pub cleanup: Option<serde_json::Value>,
     #[serde(default)]
@@ -408,9 +419,9 @@ pub async fn connect_browser_provider_with_plugins(
         .browser
         .or(response.data)
         .ok_or_else(|| format!("Browser provider plugin '{}' returned no browser", provider))?;
-    if browser.cdp_url.is_empty() {
+    if browser.endpoint.is_empty() {
         return Err(format!(
-            "Browser provider plugin '{}' returned an empty CDP URL",
+            "Browser provider plugin '{}' returned an empty endpoint URL",
             provider
         ));
     }
@@ -547,6 +558,16 @@ fn parse_plugin_source(reference: &str) -> Result<PluginSource, String> {
     })
 }
 
+/// Splits a `--capability` value, which may hold a comma-separated list.
+fn capability_values(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
 fn parse_plugin_add_args(args: &[String]) -> Result<PluginAddOptions, String> {
     let mut reference = None;
     let mut name = None;
@@ -568,14 +589,13 @@ fn parse_plugin_add_args(args: &[String]) -> Result<PluginAddOptions, String> {
                 let Some(value) = args.get(i + 1) else {
                     return Err(format!("plugin add {} requires a value", args[i]));
                 };
-                capabilities.extend(
-                    value
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(String::from),
-                );
+                capabilities.extend(capability_values(value));
                 i += 1;
+            }
+            flag if flag.starts_with("--capability=") || flag.starts_with("--capabilities=") => {
+                capabilities.extend(capability_values(
+                    flag.split_once('=').map(|(_, value)| value).unwrap_or(""),
+                ));
             }
             "--global" => {
                 scope = PluginConfigScope::Global;
@@ -1006,6 +1026,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn browser_provider_result_accepts_every_endpoint_alias_and_extras() {
+        let result: BrowserProviderResult = serde_json::from_value(json!({
+            "endpoint": "ws://127.0.0.1:9333/session",
+            "headers": { "Authorization": "Bearer token" },
+            "capabilities": { "browserName": "firefox" }
+        }))
+        .unwrap();
+        assert_eq!(result.endpoint, "ws://127.0.0.1:9333/session");
+        assert_eq!(
+            result
+                .headers
+                .unwrap()
+                .get("Authorization")
+                .map(String::as_str),
+            Some("Bearer token")
+        );
+        assert_eq!(result.capabilities.unwrap()["browserName"], "firefox");
+
+        for (field, url) in [
+            ("cdpUrl", "ws://127.0.0.1:9222/devtools/browser/a"),
+            ("wsUrl", "ws://127.0.0.1:9222/devtools/browser/b"),
+            ("connectUrl", "ws://127.0.0.1:9222/devtools/browser/c"),
+            ("cdp_url", "ws://127.0.0.1:9222/devtools/browser/d"),
+        ] {
+            let mut object = serde_json::Map::new();
+            object.insert(field.to_string(), json!(url));
+            let legacy: BrowserProviderResult =
+                serde_json::from_value(serde_json::Value::Object(object)).unwrap();
+            assert_eq!(legacy.endpoint, url, "{field}");
+            assert!(legacy.headers.is_none(), "{field}");
+            assert!(legacy.capabilities.is_none(), "{field}");
+        }
+    }
+
+    #[test]
     fn find_plugin_prefers_last_entry() {
         let plugins = vec![
             PluginConfig {
@@ -1155,6 +1210,55 @@ mod tests {
             plugin.source.as_deref(),
             Some("npm:agent-browser-plugin-captcha")
         );
+    }
+
+    #[test]
+    fn plugin_add_accepts_capabilities_equals_form() {
+        let args = vec![
+            "plugin".to_string(),
+            "add".to_string(),
+            "agent-browser-plugin-captcha".to_string(),
+            "--capabilities=command.run, captcha.solve".to_string(),
+            "--no-manifest".to_string(),
+        ];
+        let options = parse_plugin_add_args(&args).unwrap();
+        assert_eq!(
+            options.capabilities,
+            vec!["command.run".to_string(), "captcha.solve".to_string()]
+        );
+    }
+
+    #[test]
+    fn plugin_run_payload_survives_global_capabilities_cleaning() {
+        for flag in [
+            vec!["--capabilities", r#"{"browserName":"firefox"}"#],
+            vec![r#"--capabilities={"browserName":"firefox"}"#],
+        ] {
+            let mut args = vec![
+                "plugin".to_string(),
+                "run".to_string(),
+                "example".to_string(),
+                "example.request".to_string(),
+            ];
+            args.extend(flag.iter().map(|arg| arg.to_string()));
+            args.extend(["--payload".to_string(), r#"{"value":1}"#.to_string()]);
+
+            let clean = crate::flags::clean_args(&args);
+            assert_eq!(
+                clean,
+                vec![
+                    "plugin",
+                    "run",
+                    "example",
+                    "example.request",
+                    "--payload",
+                    r#"{"value":1}"#,
+                ],
+                "{flag:?}"
+            );
+            let payload = parse_run_payload(&clean).unwrap();
+            assert_eq!(payload["value"], 1, "{flag:?}");
+        }
     }
 
     #[test]
@@ -1532,7 +1636,10 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             .await
             .unwrap();
 
-        assert_eq!(browser.cdp_url, "ws://127.0.0.1:9222/devtools/browser/test");
+        assert_eq!(
+            browser.endpoint,
+            "ws://127.0.0.1:9222/devtools/browser/test"
+        );
         assert!(browser.direct_page);
         assert_eq!(browser.metadata.unwrap()["sessionId"], "s1");
         assert_eq!(browser.cleanup.unwrap()["sessionId"], "s1");

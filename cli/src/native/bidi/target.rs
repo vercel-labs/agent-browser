@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 
 use super::client::{Script, SANDBOX};
 use super::daemon::session;
-use super::session::FirefoxSession;
+use super::session::BidiSession;
 use crate::native::actions::DaemonState;
 use crate::native::element::{build_find_element_js, parse_ref, RefEntry};
 
@@ -31,7 +31,7 @@ pub(crate) enum FindError {
 
 /// Finds the first element matching a CSS or `xpath=` selector in `context`.
 pub async fn find_element(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     context: &str,
     selector: &str,
 ) -> Result<Option<String>, FindError> {
@@ -50,7 +50,7 @@ pub(crate) const IN_DOCUMENT_JS: &str =
 
 /// Whether the node is still in the page. It is asked in the sandbox, where the page cannot
 /// answer for it.
-async fn is_connected(ff: &FirefoxSession, target: &Target) -> bool {
+async fn is_connected(ff: &BidiSession, target: &Target) -> bool {
     let r = ff
         .bidi
         .call_function_on_in_sandbox(&target.context, SANDBOX, IN_DOCUMENT_JS, target.node_ref())
@@ -58,7 +58,7 @@ async fn is_connected(ff: &FirefoxSession, target: &Target) -> bool {
     r.is_ok_and(|v| v == true)
 }
 
-pub(crate) async fn current_document_id(ff: &FirefoxSession, context: &str) -> Option<String> {
+pub(crate) async fn current_document_id(ff: &BidiSession, context: &str) -> Option<String> {
     ff.bidi
         .call_function_in_sandbox(context, SANDBOX, "() => document", vec![])
         .await
@@ -66,7 +66,7 @@ pub(crate) async fn current_document_id(ff: &FirefoxSession, context: &str) -> O
         .and_then(|document| document["sharedId"].as_str().map(String::from))
 }
 
-pub(crate) async fn target_document_id(ff: &FirefoxSession, target: &Target) -> Option<String> {
+pub(crate) async fn target_document_id(ff: &BidiSession, target: &Target) -> Option<String> {
     ff.bidi
         .call_function_on_in_sandbox(
             &target.context,
@@ -135,7 +135,7 @@ pub async fn resolve_target(
 }
 
 async fn recover(
-    ff: &mut FirefoxSession,
+    ff: &mut BidiSession,
     entry: &RefEntry,
     context: &str,
     document_id: &str,
@@ -213,7 +213,7 @@ mod tests {
         let (mut ff, _tx, calls) = fake_session_with_script(document_responder(document)).await;
         ff.refs
             .insert(("ctx-active".into(), "sid".into(), "doc1".into()), 7);
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state
             .ref_map
             .add_with_frame("e1".into(), Some(7), "button", "OK", nth, None);
@@ -223,7 +223,7 @@ mod tests {
     #[tokio::test]
     async fn ref_from_an_earlier_document_is_never_recovered() {
         let (mut state, calls) = state_with_document(None, "doc2").await;
-        let ff = state.firefox.as_mut().unwrap();
+        let ff = state.bidi.as_mut().unwrap();
         ff.refs
             .insert(("ctx-active".into(), "sid-2".into(), "doc2".into()), 8);
         state
@@ -278,7 +278,7 @@ mod tests {
         ff.refs
             .insert(("ctx-frame".into(), "sid".into(), "doc1".into()), 42);
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state
             .ref_map
             .add_with_frame("e1".into(), Some(42), "button", "OK", None, None);
@@ -301,7 +301,7 @@ mod tests {
     #[tokio::test]
     async fn stale_shadow_ref_is_not_recovered_by_role_and_name() {
         let (mut state, calls) = state_with_ref(None).await;
-        state.firefox.as_mut().unwrap().shadow_ids.insert(7);
+        state.bidi.as_mut().unwrap().shadow_ids.insert(7);
 
         let error = resolve_target(&mut state, "@e1").await.unwrap_err();
 

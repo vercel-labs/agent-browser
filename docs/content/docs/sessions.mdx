@@ -55,7 +55,7 @@ A command that never launches a browser, such as `read`, applies live settings a
 
 The security settings (`--allowed-domains`, `--action-policy`, `--confirm-actions`) also survive a daemon restart. They are kept in an owner-only file next to the session's socket (`<session>.settings` in the socket directory), written before a new value takes effect, so idle expiry, a crash, a kill or an upgrade does not silently drop containment. A restarted daemon starts with the stored values; the environment is used only when no file exists, and a value you pass replaces the stored one. An empty `--allowed-domains` is an error, so the filter cannot be cleared on a live session: `--relaunch` keeps it and `close` removes it. A relative `--action-policy` path is resolved against the directory of the command that set it and stored as an absolute path, so a restarted daemon never reads another directory's policy. The file is removed when a `close` succeeds. `close --all` also closes sessions whose daemon is gone but whose file remains, by starting a daemon with the stored settings, so the same rules apply; a close that policy denies or that waits for confirmation keeps it, and so does a restart the CLI triggers (upgrade, changed daemon options). If the file exists but cannot be read or parsed, or on Unix is readable by other users, the daemon refuses to start and names the file; `agent-browser --session <name> close` clears it. Windows has no mode check, so the file relies on the access rules of the socket directory.
 
-Settings that describe a browser agent-browser starts itself (`--profile`, `--args`, `--executable-path`, `--extension`, `--proxy`, `--state`, and similar) are ignored for a session attached over `--cdp`, `--auto-connect` or a provider. They never relaunch it or start a new cloud session, and they appear in `lifecycle.settings.changes` with `effect: "ignored"`. Values of the sensitive ones (`--state`, `--profile`, `--extension`, `--proxy` and its credentials, `--executable-path`, `--args`) inherited from before the switch are dropped, so a state file or proxy credentials from a local launch are never applied to an external browser. An empty `--provider` resets a provider session to a local launch, and `--no-auto-connect` does the same for a session attached with `--auto-connect`. Setting `--state` replaces an inherited `--profile` or `--extension`, and setting `--profile` or `--extension` replaces an inherited `--state`.
+Settings that describe a browser agent-browser starts itself (`--profile`, `--args`, `--executable-path`, `--extension`, `--proxy`, `--state`, and similar) are ignored for a session attached over `--cdp`, `--auto-connect` or a provider. They never relaunch it or start a new cloud session, and they appear in `lifecycle.settings.changes` with `effect: "ignored"`. Saved state is refused instead, with `--cdp` and `--auto-connect`: a restore key (`--restore`, `--session-name`) and `--state`. Loading saved state into a browser agent-browser only attached to replaces that browser's login, and the restore key stays on the session once set, so an attach that never mentions it would replay it too. The command does not run; pass the flag to a session that launches the browser, or drop it. `state load` is refused the same way in a session attached to a browser agent-browser did not launch. Values of the sensitive ones (`--state`, `--profile`, `--extension`, `--proxy` and its credentials, `--executable-path`, `--args`) inherited from before the switch are dropped, so a state file or proxy credentials from a local launch are never applied to an external browser. An empty `--provider` resets a provider session to a local launch, and `--no-auto-connect` does the same for a session attached with `--auto-connect`. Setting `--state` replaces an inherited `--profile` or `--extension`, and setting `--profile` or `--extension` replaces an inherited `--state`.
 
 With `--relaunch` in a batch, the browser is relaunched once, for the first command.
 
@@ -69,7 +69,7 @@ agent-browser --profile ./b get url
 # ⚠ profile: ./a → ./b (--profile), relaunched browser
 ```
 
-`--state <path>` loads the file when the browser launches. Passing the same path again does not reload it; pass `--relaunch` to relaunch the browser and load it again.
+`--state <path>` loads the file when the browser launches, never into a browser attached over `--cdp` or `--auto-connect`. Passing the same path again does not reload it; pass `--relaunch` to relaunch the browser and load it again.
 
 ## Tab pinning in a shared browser
 
@@ -175,6 +175,8 @@ agent-browser open about:blank
 agent-browser state load ./my-auth.json
 agent-browser open https://app.example.com/dashboard
 ```
+
+`state load` needs a browser agent-browser launched. In a session attached over `--cdp` or `--auto-connect`, it is refused, because the file would replace that browser's own login.
 
 Saved localStorage and sessionStorage are written through Chrome DevTools, not page JavaScript, and only while the page is on the saved origin. If an origin redirects elsewhere or fails to load, its storage is skipped, the rest still loads, and `state load` lists it under `skippedOrigins`. For `--state` and `--restore` at launch, `session info` lists it under `restoreSkippedOrigins`.
 
@@ -325,6 +327,24 @@ For headers on all domains:
 ```bash
 agent-browser set headers '{"X-Custom-Header": "value"}'
 ```
+
+## Limiting concurrent sessions
+
+A run can accumulate live session daemons and browsers with no ceiling. Set `--max-sessions <n>`, `AGENT_BROWSER_MAX_SESSIONS=<n>`, or `"maxSessions": <n>` in a trusted config file to refuse a new daemon once `n` sessions are running in the socket directory. The cap is opt-in: unset or `0` means unlimited, and a flag overrides the environment, which overrides the config.
+
+```bash
+# At most two live sessions in this socket directory
+agent-browser --max-sessions 2 --session a open site-a.com
+agent-browser --max-sessions 2 --session b open site-b.com
+agent-browser --max-sessions 2 --session c open site-c.com
+# Session limit reached: 2 of 2 sessions are running (max sessions: 2).
+```
+
+A new session is refused, never evicted, so a running session is never killed to make room. Only a cold daemon start is checked, so a running session keeps answering commands at the cap. `close` is exempt, including `close --all`, because refusing it would block the cleanup that frees a slot. A daemon that a `close` started records the exemption while it runs, so the next command for that session is refused at the cap rather than reusing an uncapped daemon. A session that crashes leaves nothing counted: the next start ignores a dead pid, reclaims its files, and frees the slot. A pid record names a running session only while it is a live `agent-browser` process or, on Unix, for the few seconds a starting daemon needs to publish its socket, so a pid the system reused never holds a slot. The same session restarted for an upgrade or a changed daemon option is slot neutral, and a restart that would exceed the cap is refused before the running daemon is stopped.
+
+The cap applies per socket directory, so each namespace is capped separately, and every starting daemon uses the value its own command resolved. Callers that share a socket directory should use the same value, and a caller with no cap is not limited. MCP tool calls are CLI subprocesses, so the MCP server passes the cap it resolved from its own flags, environment, or config to every call it starts; `extraArgs` cannot set `--max-sessions`, and a server that enforces a cap refuses a tool's `namespace` argument, because a namespace keeps its own sessions.
+
+In `--json` mode the refusal is `{"success": false, "error": "Session limit reached…", "type": "session_limit"}`. Close a session you no longer need with `agent-browser --session <name> close`, or raise the cap, and retry.
 
 ## Environment variables
 

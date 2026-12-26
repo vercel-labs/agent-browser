@@ -1,4 +1,6 @@
 use crate::color;
+use std::cmp::Ordering;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -66,7 +68,7 @@ pub fn find_installed_chrome() -> Option<PathBuf> {
         })
         .collect();
 
-    versions.sort_by_key(|b| std::cmp::Reverse(b.file_name()));
+    versions.sort_by(|a, b| compare_chrome_dir_names(&a.file_name(), &b.file_name()));
 
     for entry in versions {
         let dir = entry.path();
@@ -96,6 +98,34 @@ pub fn find_installed_chrome() -> Option<PathBuf> {
         let _ = writeln!(io::stderr(), "[chrome-search] no installed Chrome found");
     }
     None
+}
+
+/// Splits a `chrome-<version>` cache directory name into its numeric version
+/// segments, or `None` when the name is not a dotted Chrome version.
+fn chrome_version_segments(name: &OsStr) -> Option<Vec<u64>> {
+    name.to_str()?
+        .strip_prefix("chrome-")?
+        .split('.')
+        .map(|segment| segment.parse::<u64>().ok())
+        .collect()
+}
+
+/// Orders installed Chrome cache directories newest build first, so the first
+/// entry that holds a Chrome binary is the build to launch.
+///
+/// The version segments compare as numbers, one segment at a time, so
+/// `chrome-158.0.8127.107` ranks above `chrome-158.0.8127.91` and
+/// `chrome-100.0.4896.60` above `chrome-99.0.4844.51`. Comparing the directory
+/// names as text gets both backwards, because `9` sorts above `1`. A name that
+/// is not a dotted version sorts after every version, in reverse text order as
+/// before.
+fn compare_chrome_dir_names(a: &OsStr, b: &OsStr) -> Ordering {
+    match (chrome_version_segments(a), chrome_version_segments(b)) {
+        (Some(a_segments), Some(b_segments)) => b_segments.cmp(&a_segments).then_with(|| b.cmp(a)),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => b.cmp(a),
+    }
 }
 
 fn chrome_binary_in_dir(dir: &Path) -> Option<PathBuf> {
@@ -949,6 +979,82 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    /// Sorts `chrome-<version>` directory names the way `find_installed_chrome`
+    /// does, newest build first.
+    fn sorted_chrome_dirs(names: &[&str]) -> Vec<String> {
+        let mut dirs: Vec<std::ffi::OsString> =
+            names.iter().map(std::ffi::OsString::from).collect();
+        dirs.sort_by(|a, b| compare_chrome_dir_names(a, b));
+        dirs.iter()
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn chrome_version_segments_read_each_part_as_a_number() {
+        assert_eq!(
+            chrome_version_segments(OsStr::new("chrome-158.0.8127.107")),
+            Some(vec![158, 0, 8127, 107])
+        );
+        assert_eq!(chrome_version_segments(OsStr::new("chrome-unknown")), None);
+        assert_eq!(chrome_version_segments(OsStr::new("firefox-1.2.3")), None);
+    }
+
+    #[test]
+    fn chrome_dir_names_sort_by_numeric_segments_not_text() {
+        // Text order ranks both pairs backwards.
+        assert_eq!(
+            sorted_chrome_dirs(&["chrome-99.0.4844.51", "chrome-100.0.4896.60"]),
+            ["chrome-100.0.4896.60", "chrome-99.0.4844.51"]
+        );
+        assert_eq!(
+            sorted_chrome_dirs(&["chrome-158.0.8127.91", "chrome-158.0.8127.107"]),
+            ["chrome-158.0.8127.107", "chrome-158.0.8127.91"]
+        );
+    }
+
+    #[test]
+    fn chrome_dir_names_sort_newest_build_first() {
+        assert_eq!(
+            sorted_chrome_dirs(&[
+                "chrome-158.0.8127.91",
+                "chrome-157.0.8132.40",
+                "chrome-159.0.8000.2",
+                "chrome-158.0.8127.107",
+            ]),
+            [
+                "chrome-159.0.8000.2",
+                "chrome-158.0.8127.107",
+                "chrome-158.0.8127.91",
+                "chrome-157.0.8132.40",
+            ]
+        );
+    }
+
+    #[test]
+    fn chrome_dir_names_compare_extra_segments_as_numbers() {
+        assert_eq!(
+            sorted_chrome_dirs(&[
+                "chrome-158.0.8127",
+                "chrome-158.0.8127.9",
+                "chrome-158.0.8127.10",
+            ]),
+            [
+                "chrome-158.0.8127.10",
+                "chrome-158.0.8127.9",
+                "chrome-158.0.8127",
+            ]
+        );
+    }
+
+    #[test]
+    fn chrome_dir_names_sort_non_versions_after_versions() {
+        assert_eq!(
+            sorted_chrome_dirs(&["chrome-unknown", "chrome-158.0.8127.91", "chrome-"]),
+            ["chrome-158.0.8127.91", "chrome-unknown", "chrome-"]
+        );
+    }
+
     fn failed_exit_status() -> ExitStatus {
         #[cfg(unix)]
         {
@@ -1274,11 +1380,8 @@ mod tests {
 
     #[test]
     fn linux_chrome_binary_in_dir_finds_arm64_and_x64_layouts() {
-        let base = std::env::temp_dir().join(format!(
-            "agent-browser-install-linux-bin-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
 
         let empty = base.join("empty");
         fs::create_dir_all(&empty).unwrap();
@@ -1301,7 +1404,5 @@ mod tests {
         fs::create_dir_all(&flat).unwrap();
         fs::write(&flat_bin, b"").unwrap();
         assert_eq!(linux_chrome_binary_in_dir(&flat), Some(flat_bin));
-
-        let _ = fs::remove_dir_all(&base);
     }
 }

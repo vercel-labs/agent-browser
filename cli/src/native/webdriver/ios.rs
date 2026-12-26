@@ -84,30 +84,59 @@ pub fn list_real_devices() -> Result<Vec<IosDevice>, String> {
         if !in_devices || trimmed.is_empty() {
             continue;
         }
-        // Format: "Device Name (OS Version) (UDID)"
-        if let Some(udid_start) = trimmed.rfind('(') {
-            let udid_end = trimmed.len() - 1;
-            let udid = &trimmed[udid_start + 1..udid_end];
-            // Validate it looks like a UDID (contains hyphens)
-            if udid.contains('-') && udid.len() > 20 {
-                let name_part = trimmed[..udid_start].trim();
-                let name = if let Some(paren_pos) = name_part.rfind('(') {
-                    name_part[..paren_pos].trim().to_string()
-                } else {
-                    name_part.to_string()
-                };
-                devices.push(IosDevice {
-                    name,
-                    udid: udid.to_string(),
-                    state: "Connected".to_string(),
-                    runtime: String::new(),
-                    is_real: true,
-                });
-            }
+        if let Some(device) = parse_xctrace_device_line(trimmed) {
+            devices.push(device);
         }
     }
 
     Ok(devices)
+}
+
+/// One line of `xctrace list devices`, formatted
+/// `Device Name (OS Version) (UDID)`. The OS version kept in `runtime` is what
+/// the device list prints, so dropping it leaves a bare `()` in the output.
+fn parse_xctrace_device_line(line: &str) -> Option<IosDevice> {
+    if !line.ends_with(')') {
+        return None;
+    }
+    let udid_start = line.rfind('(')?;
+    let udid = &line[udid_start + 1..line.len() - 1];
+    // Validate it looks like a UDID (contains hyphens)
+    if !(udid.contains('-') && udid.len() > 20) {
+        return None;
+    }
+    let name_part = line[..udid_start].trim();
+    let (name, runtime) = match name_part.strip_suffix(')').and_then(|rest| {
+        rest.rfind('(')
+            .map(|paren_pos| (rest[..paren_pos].trim(), &rest[paren_pos + 1..]))
+    }) {
+        Some((name, version)) => (name.to_string(), runtime_label(version)),
+        None => (name_part.to_string(), String::new()),
+    };
+    Some(IosDevice {
+        name,
+        udid: udid.to_string(),
+        state: "Connected".to_string(),
+        runtime,
+        is_real: true,
+    })
+}
+
+/// `xctrace` prints the OS version alone (`18.0`), so label it the way the iOS
+/// docs show it (`iOS 18.0`). Anything else is kept as printed.
+fn runtime_label(version: &str) -> String {
+    let version = version.trim();
+    if version.is_empty() {
+        return String::new();
+    }
+    let numeric = version
+        .split('.')
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    if numeric {
+        format!("iOS {}", version)
+    } else {
+        version.to_string()
+    }
 }
 
 pub fn list_all_devices() -> Result<Vec<IosDevice>, String> {
@@ -128,22 +157,6 @@ pub fn boot_simulator(udid: &str) -> Result<(), String> {
             return Ok(());
         }
         return Err(format!("Failed to boot simulator {}: {}", udid, stderr));
-    }
-    Ok(())
-}
-
-pub fn shutdown_simulator(udid: &str) -> Result<(), String> {
-    let output = Command::new("xcrun")
-        .args(["simctl", "shutdown", udid])
-        .output()
-        .map_err(|e| format!("Failed to shutdown simulator: {}", e))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if stderr.contains("current state: Shutdown") {
-            return Ok(());
-        }
-        return Err(format!("Failed to shutdown simulator {}: {}", udid, stderr));
     }
     Ok(())
 }
@@ -231,5 +244,50 @@ mod tests {
         }];
         let json = to_device_json(&devices);
         assert!(json.get("devices").unwrap().as_array().unwrap().len() == 1);
+    }
+
+    #[test]
+    fn test_parse_xctrace_line_keeps_the_os_version() {
+        let device =
+            parse_xctrace_device_line("John's iPhone (18.0) (00008120-001A2C3E0E91801E)").unwrap();
+        assert_eq!(device.name, "John's iPhone");
+        assert_eq!(device.udid, "00008120-001A2C3E0E91801E");
+        assert_eq!(device.runtime, "iOS 18.0");
+        assert!(device.is_real);
+        // The device list prints this runtime, so it must not be empty.
+        assert!(!device.runtime.is_empty());
+    }
+
+    #[test]
+    fn test_parse_xctrace_line_keeps_a_parenthesized_device_name() {
+        let device =
+            parse_xctrace_device_line("iPad Pro 13-inch (M4) (17.4) (00008110-000A1B2C3D4E5F6)")
+                .unwrap();
+        assert_eq!(device.name, "iPad Pro 13-inch (M4)");
+        assert_eq!(device.runtime, "iOS 17.4");
+    }
+
+    #[test]
+    fn test_parse_xctrace_line_without_a_version() {
+        let device =
+            parse_xctrace_device_line("John's iPhone (00008120-001A2C3E0E91801E)").unwrap();
+        assert_eq!(device.name, "John's iPhone");
+        assert_eq!(device.runtime, "");
+    }
+
+    #[test]
+    fn test_parse_xctrace_line_ignores_section_headings_and_noise() {
+        assert!(parse_xctrace_device_line("== Devices ==").is_none());
+        assert!(parse_xctrace_device_line("").is_none());
+        assert!(parse_xctrace_device_line("John's iPhone (18.0)").is_none());
+    }
+
+    #[test]
+    fn test_runtime_label_matches_the_documented_form() {
+        assert_eq!(runtime_label("18.0"), "iOS 18.0");
+        assert_eq!(runtime_label(" 17.4 "), "iOS 17.4");
+        assert_eq!(runtime_label(""), "");
+        // A non-numeric version is printed as it comes.
+        assert_eq!(runtime_label("iOS 18.0"), "iOS 18.0");
     }
 }

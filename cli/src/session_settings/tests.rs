@@ -84,6 +84,7 @@ pub(crate) fn full_flags() -> Flags {
     f.color_scheme = Some("dark".to_string());
     f.download_path = Some("/downloads".to_string());
     f.capture = Some(vec!["flow".to_string()]);
+    f.flow_auto = Some("read".to_string());
     f.allowed_domains = Some(vec!["a.test".to_string(), "*.b.test".to_string()]);
     f.action_policy = Some("/policy.json".to_string());
     f.confirm_actions = Some("click,fill".to_string());
@@ -415,6 +416,39 @@ fn no_auto_connect_resets_the_connection_and_beats_env_and_config() {
 
     f.no_auto_connect = false;
     assert_eq!(Patch::from_flags(&f).get(Key::AutoConnect), None);
+}
+
+/// A command that names no target at all is not a switch back to a local
+/// browser; it is what follows a daemon restart. Only a reset names a target
+/// as cleared, and that tells the daemon the caller means to go local.
+#[test]
+fn a_connection_reset_is_told_apart_from_a_command_that_names_no_target() {
+    assert!(
+        !Patch::from_flags(&blank_flags()).clears_connection_targets(),
+        "a targetless command is not a reset"
+    );
+
+    let mut f = blank_flags();
+    f.no_auto_connect = true;
+    assert!(Patch::from_flags(&f).clears_connection_targets());
+
+    let mut f = blank_flags();
+    f.cdp = Some(String::new());
+    f.cli_cdp = true;
+    assert!(Patch::from_flags(&f).clears_connection_targets());
+
+    let mut f = blank_flags();
+    f.provider = Some(String::new());
+    f.cli_provider = true;
+    assert!(Patch::from_flags(&f).clears_connection_targets());
+
+    let mut f = blank_flags();
+    f.cdp = Some("ws://a.example/cdp".to_string());
+    f.cli_cdp = true;
+    assert!(
+        !Patch::from_flags(&f).clears_connection_targets(),
+        "naming a browser is not a local switch"
+    );
 }
 
 #[test]
@@ -1504,6 +1538,99 @@ fn attached_browser_settings_follow_the_placement_table() {
 }
 
 #[test]
+fn capture_turns_on_in_place_in_the_browser_the_session_already_drives() {
+    let capture = patch_of(&[is(Key::Capture, json!(["flow"]))]);
+
+    // A local browser the session already runs takes it in place, after the
+    // gates: no relaunch, and nothing in the pre-gate pass.
+    let local = Running::defaults();
+    let plan = local.plan(&capture);
+    assert!(
+        !plan.relaunch,
+        "capture must not relaunch a running browser"
+    );
+    assert_eq!(changed_keys(&plan), vec![Key::Capture]);
+    assert_eq!(plan.changes[0].effect, Effect::Live);
+    assert!(plan.changes[0].in_place);
+    assert!(plan.next.captures_flow());
+    assert!(
+        plan.live_only(&local).changes.is_empty(),
+        "capture must wait for the policy gates"
+    );
+    assert_eq!(
+        plan.in_place_only(&local)
+            .changes
+            .iter()
+            .map(|change| change.key)
+            .collect::<Vec<_>>(),
+        vec![Key::Capture]
+    );
+
+    // An attached CDP browser takes it in place too, without reconnecting.
+    let attached = running_with(&[(Key::Cdp, json!("ws://127.0.0.1:9999/devtools/browser/x"))]);
+    let plan = attached.plan(&capture);
+    assert!(
+        !plan.relaunch,
+        "capture must not reconnect an attached browser"
+    );
+    assert_eq!(plan.changes[0].effect, Effect::Live);
+    assert!(plan.changes[0].in_place);
+    assert!(plan.next.captures_flow());
+    assert!(plan.ignored.is_empty());
+    assert!(plan.live_only(&attached).changes.is_empty());
+
+    // Attaching to a new target still goes through the attach, which refuses
+    // a protocol that cannot record a flow.
+    let moved = Running::defaults().plan(&patch_of(&[
+        is(Key::Cdp, json!("9550")),
+        is(Key::Capture, json!(["flow"])),
+    ]));
+    assert!(moved.relaunch);
+    let firefox = running_with(&[
+        (Key::Cdp, json!("http://127.0.0.1:9333")),
+        (Key::Engine, json!("firefox")),
+    ]);
+    assert!(firefox.plan(&capture).relaunch);
+
+    // A forced relaunch keeps planning the launch instead of an in-place change.
+    let forced = Patch::from_wire(Some(&json!({ "capture": ["flow"], "relaunch": true }))).unwrap();
+    assert!(local.plan(&forced).relaunch);
+}
+
+#[test]
+fn a_later_command_sets_the_flow_auto_mode_in_place() {
+    // AGENT_BROWSER_FLOW_AUTO is read on every command, so the value a running
+    // session is used with reaches it without closing it.
+    let off = patch_of(&[is(Key::FlowAuto, json!("0"))]);
+    let plan = Running::defaults().plan(&off);
+    assert!(!plan.relaunch, "the mode never relaunches a browser");
+    assert_eq!(changed_keys(&plan), vec![Key::FlowAuto]);
+    assert_eq!(plan.changes[0].effect, Effect::Live);
+    assert!(plan.changes[0].in_place);
+    assert_eq!(plan.next.flow_auto().as_deref(), Some("0"));
+
+    // The environment travels the same way, including to a session that is
+    // already recording and would otherwise save a flow on close.
+    let from_env = Patch::from_flags(&parse_with_env(&[("AGENT_BROWSER_FLOW_AUTO", "0")], &[]));
+    assert_eq!(from_env.to_wire().unwrap()["flow-auto"], "0");
+    let recording = running_with(&[(Key::FlowAuto, json!("1"))]);
+    assert_eq!(
+        recording.plan(&from_env).next.flow_auto().as_deref(),
+        Some("0")
+    );
+    let narrowed = Patch::from_flags(&parse_with_env(&[("AGENT_BROWSER_FLOW_AUTO", "read")], &[]));
+    assert_eq!(
+        recording.plan(&narrowed).next.flow_auto().as_deref(),
+        Some("read")
+    );
+
+    // A command without the variable leaves the session's mode alone, as the
+    // other environment settings do.
+    assert!(Patch::from_flags(&parse_with_env(&[], &[])).is_noop());
+    assert_eq!(recording.flow_auto().as_deref(), Some("1"));
+}
+
+#[test]
 fn a_user_agent_for_a_new_target_waits_for_the_attach_to_name_its_engine() {
     let plan = Running::defaults().plan(&patch_of(&[
         is(Key::Cdp, json!("9550")),
@@ -2326,8 +2453,7 @@ fn a_replaced_target_receives_an_equal_in_place_setting_again() {
         attached.destination(&same_target).transition,
         Transition::Reuse
     );
-    let recovered =
-        attached.plan_with_transition(&same_target, Engine::Firefox, Transition::Replace);
+    let recovered = attached.plan_with_transition(&same_target, Engine::Bidi, Transition::Replace);
     assert_eq!(changed_keys(&recovered), vec![Key::UserAgent]);
     assert!(recovered.changes[0].in_place);
 
@@ -2357,7 +2483,7 @@ fn a_probed_firefox_takes_a_setting_a_target_it_has_not_attached_to_cannot() {
     assert_eq!(waiting.awaiting_engine.len(), 1);
     assert_eq!(waiting.next.engine(), None);
 
-    let probed = attached.plan_with_engine(&patch, Engine::Firefox);
+    let probed = attached.plan_with_engine(&patch, Engine::Bidi);
     assert!(probed.awaiting_engine.is_empty());
     assert_eq!(probed.next.engine().as_deref(), Some("firefox"));
     assert!(probed.ignored.is_empty());

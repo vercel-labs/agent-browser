@@ -1,11 +1,11 @@
 //! Firefox's view of the shared daemon state: the live session and the page state tied to the active tab.
 
-use super::session::FirefoxSession;
+use super::session::BidiSession;
 use crate::native::actions::DaemonState;
 
 /// The launched Firefox session, or the standard not-launched error.
-pub fn session(state: &mut DaemonState) -> Result<&mut FirefoxSession, String> {
-    state.firefox.as_mut().ok_or("Browser not launched".into())
+pub fn session(state: &mut DaemonState) -> Result<&mut BidiSession, String> {
+    state.bidi.as_mut().ok_or("Browser not launched".into())
 }
 
 /// Drops element refs and frame scope after the active document is replaced or the active tab
@@ -14,7 +14,7 @@ pub fn reset_page(state: &mut DaemonState) {
     state.ref_map.invalidate_all_documents();
     state.active_iframe_sessions.clear();
     state.active_frame_id = None;
-    if let Some(ff) = state.firefox.as_mut() {
+    if let Some(ff) = state.bidi.as_mut() {
         ff.contexts.leave_frame();
         ff.forget_refs();
     }
@@ -35,7 +35,7 @@ mod tests {
         ff.refs
             .insert(("ctx-frame".into(), "node".into(), "doc".into()), 17);
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.active_iframe_sessions.insert("frame-session".into());
         state.active_frame_id = Some("frame-id".into());
         state.ref_map.add_with_frame(
@@ -54,7 +54,7 @@ mod tests {
         assert_eq!(state.ref_map.next_ref_num(), 2);
         assert!(state.active_iframe_sessions.is_empty());
         assert!(state.active_frame_id.is_none());
-        let ff = state.firefox.as_ref().unwrap();
+        let ff = state.bidi.as_ref().unwrap();
         assert_eq!(ff.contexts.active(), "ctx-active");
         assert!(ff.refs.is_empty());
         assert_eq!(ff.next_node_id, 42);

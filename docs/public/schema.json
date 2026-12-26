@@ -178,6 +178,11 @@
       "minimum": 0,
       "description": "Max characters for page output (truncates beyond limit)."
     },
+    "maxSessions": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Refuse to start a new session daemon when this many are running in the socket directory. 0 or unset means unlimited."
+    },
     "allowedDomains": {
       "type": "array",
       "minItems": 1,

@@ -3,13 +3,15 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::{broadcast, mpsc, Mutex};
 
-use super::cdp::chrome::{auto_connect_cdp, launch_chrome, ChromeProcess, LaunchOptions};
+use super::cdp::chrome::{
+    auto_connect_cdp, launch_chrome, ChromeProcess, LaunchOptions, CHROME_STARTUP_BUDGET,
+};
 use super::cdp::client::{
     is_session_detached_error, is_target_crashed_error, is_transport_failure_error, CdpClient,
 };
-use super::cdp::discovery::discover_cdp_url_with_headers_and_tls;
+use super::cdp::discovery::{discover_cdp_target_with_tls, discover_cdp_url_with_headers_and_tls};
 use super::cdp::lightpanda::{launch_lightpanda, LightpandaLaunchOptions, LightpandaProcess};
 use super::cdp::obscura::{
     launch_obscura, stealth_from_env as obscura_stealth_from_env, ObscuraLaunchOptions,
@@ -255,19 +257,9 @@ fn active_page_index_after_add(
     }
 }
 
-/// Machine-readable codes for commands that reject an unmet precondition. An
-/// error message carries one as a `<code>: ` prefix.
-const PRECONDITION_CODES: [&str; 5] = [
-    "file_not_found",
-    "not_file_input",
-    "no_baseline",
-    "baseline_mismatch",
-    "no_har_recording",
-];
-
+/// The precondition code an error declares, from the shared code list.
 pub fn precondition_code(error: &str) -> Option<&'static str> {
-    let (code, _) = error.split_once(": ")?;
-    PRECONDITION_CODES.iter().copied().find(|c| *c == code)
+    super::error_code::precondition_code(error)
 }
 
 const HTML_TAGS: &[&str] = &[
@@ -468,16 +460,13 @@ fn ensure_file_input(selector: &str, describe: &Value) -> Result<(), String> {
 
 /// Converts common error messages into AI-friendly, actionable descriptions.
 pub fn to_ai_friendly_error(error: &str) -> String {
-    if error.starts_with(TAB_GONE_PREFIX) || error.starts_with(PAGE_WEDGED_PREFIX) {
+    if super::error_code::declared_code(error).is_some() {
         return error.to_string();
     }
     if super::forms::form_error_code(error).is_some() {
         return error.to_string();
     }
     let lower = error.to_lowercase();
-    if precondition_code(error).is_some() {
-        return error.to_string();
-    }
     // Classify a genuine locator miss first: its anchored shape ("No element
     // found: ...") echoes the selector/name, which may itself contain a word like
     // "timeout" or "intercept". The broad substring checks below would otherwise
@@ -700,12 +689,28 @@ enum LifecycleWaitError {
     StreamClosed,
 }
 
+/// Page events that report a navigation's commit and its load completion. A
+/// dedicated tap for these keeps a heavy page's event volume from dropping them.
+const NAVIGATION_EVENTS: &[&str] = &[
+    "Page.frameNavigated",
+    "Page.loadEventFired",
+    "Page.domContentEventFired",
+];
+
 /// Error returned when a load-state wait exceeds the caller's timeout budget.
 pub(crate) fn load_state_timeout_error(wait_until: WaitUntil, timeout: Duration) -> String {
     format!(
         "Timed out after {}ms waiting for load state '{}'",
         timeout.as_millis(),
         wait_until.label()
+    )
+}
+
+/// Error returned when the navigation did not start within its budget.
+fn navigation_timeout_error(timeout: Duration) -> String {
+    format!(
+        "Timed out after {}ms waiting for the page to start navigating",
+        timeout.as_millis()
     )
 }
 
@@ -771,6 +776,21 @@ impl BrowserProcess {
         }
     }
 
+    /// Kills the process tree and waits for it to exit, confirming it is reaped.
+    pub fn kill_and_wait(&mut self) -> Result<(), String> {
+        match self {
+            BrowserProcess::Chrome(p) => p.kill_and_wait(),
+            BrowserProcess::Lightpanda(p) => {
+                p.kill();
+                Ok(())
+            }
+            BrowserProcess::Obscura(p) => {
+                p.kill();
+                Ok(())
+            }
+        }
+    }
+
     /// Non-blocking check whether the browser process has exited.
     pub fn has_exited(&mut self) -> bool {
         match self {
@@ -794,7 +814,8 @@ pub struct PreparedCdp {
 }
 
 impl PreparedCdp {
-    fn new(ws_url: String, client: CdpClient) -> Self {
+    /// Wraps an existing CDP client and its WebSocket URL.
+    pub fn from_client(client: CdpClient, ws_url: String) -> Self {
         Self {
             ws_url,
             client: Some(Arc::new(client)),
@@ -871,7 +892,6 @@ pub struct BrowserManager {
     /// pin and this session explicitly promotes the tab.
     observed_control_sessions: HashMap<String, String>,
     active_page_index: usize,
-    default_timeout_ms: u64,
     /// Stored download path from launch options, re-applied to new contexts (e.g., recording)
     pub download_path: Option<String>,
     /// Whether to ignore HTTPS certificate errors, re-applied to new contexts (e.g., recording)
@@ -993,13 +1013,48 @@ const OBSCURA_CDP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const OBSCURA_CDP_CONNECT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const OBSCURA_TARGET_INIT_TIMEOUT: Duration = Duration::from_secs(10);
 
-const CDP_PORT_WAIT: Duration = Duration::from_secs(2);
-const CDP_PORT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CDP_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Budget for the liveness probe. A slow reply only condemns an owned browser.
 const LIVENESS_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Budget for the Ping/Pong check that decides a timed-out external probe.
 const LIVENESS_PING_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Owned browsers that answered within this window and are not wedge-suspected skip `Browser.getVersion`.
+const OWNED_LIVENESS_REUSE_WINDOW: Duration = Duration::from_secs(5);
+
+/// Runs `kill` on the browser process off the async runtime. The handle lives in
+/// a shared slot, so it is handed back even when the blocking task panics or is
+/// cancelled: the caller never loses its only way to retry the kill.
+pub(crate) async fn kill_shared_process(
+    process: BrowserProcess,
+    kill: impl FnOnce(&mut BrowserProcess) -> Result<(), String> + Send + 'static,
+) -> (Option<BrowserProcess>, Result<(), String>) {
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(Some(process)));
+    let worker = std::sync::Arc::clone(&shared);
+    let task = tokio::task::spawn_blocking(move || {
+        let mut slot = worker.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(process) = slot.as_mut() else {
+            return Err("the browser process handle was lost".to_string());
+        };
+        let result = kill(process);
+        if result.is_ok() {
+            *slot = None;
+        }
+        result
+    })
+    .await;
+    // A panic poisons the slot, but the process is still inside it.
+    let leftover = shared
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
+    match task {
+        Ok(result) => (leftover, result),
+        Err(error) => (
+            leftover,
+            Err(format!("could not join the browser kill task: {error}")),
+        ),
+    }
+}
 
 impl BrowserManager {
     #[cfg(test)]
@@ -1023,6 +1078,7 @@ impl BrowserManager {
 
     pub async fn launch(options: LaunchOptions, engine: Option<&str>) -> Result<Self, String> {
         let engine = engine.unwrap_or("chrome");
+        let deadline = Instant::now() + CHROME_STARTUP_BUDGET;
 
         match engine {
             "chrome" => {
@@ -1049,7 +1105,7 @@ impl BrowserManager {
             }
             _ => {
                 return Err(format!(
-                    "Unknown engine '{}'. Supported engines: chrome, lightpanda, obscura, firefox",
+                    "unknown_engine: Unknown engine '{}'. Supported engines: chrome, lightpanda, obscura, firefox",
                     engine
                 ));
             }
@@ -1084,9 +1140,19 @@ impl BrowserManager {
                 (url, BrowserProcess::Obscura(ob))
             }
             _ => {
-                let chrome = tokio::task::spawn_blocking(move || launch_chrome(&options))
-                    .await
-                    .map_err(|e| format!("Chrome launch task failed: {}", e))??;
+                let mut launch =
+                    tokio::task::spawn_blocking(move || launch_chrome(&options, deadline));
+                let chrome = match tokio::time::timeout_at(deadline.into(), &mut launch).await {
+                    Ok(Ok(Ok(chrome))) => chrome,
+                    Ok(Ok(Err(error))) => return Err(error),
+                    Ok(Err(join)) => return Err(format!("Chrome launch task failed: {}", join)),
+                    Err(_) => {
+                        tokio::spawn(async move {
+                            let _ = launch.await;
+                        });
+                        return Err(chrome_startup_timeout());
+                    }
+                };
                 let url = chrome.ws_url.clone();
                 (url, BrowserProcess::Chrome(chrome))
             }
@@ -1097,7 +1163,8 @@ impl BrowserManager {
         } else if engine == "obscura" {
             initialize_obscura_manager(ws_url, process).await?
         } else {
-            let client = Arc::new(CdpClient::connect(&ws_url).await?);
+            let client =
+                Arc::new(within_launch_deadline(deadline, CdpClient::connect(&ws_url)).await?);
             let mut manager = Self {
                 client,
                 browser_process: Some(process),
@@ -1106,7 +1173,6 @@ impl BrowserManager {
                 tab_keep: HashMap::new(),
                 observed_control_sessions: HashMap::new(),
                 active_page_index: 0,
-                default_timeout_ms: 25_000,
                 download_path: download_path.clone(),
                 ignore_https_errors,
                 visited_origins: HashSet::new(),
@@ -1119,7 +1185,9 @@ impl BrowserManager {
                 headless,
                 product_checked: false,
             };
-            if let Err(error) = manager.discover_and_attach_targets().await {
+            if let Err(error) =
+                within_launch_deadline(deadline, manager.discover_and_attach_targets()).await
+            {
                 let _ = manager
                     .close_with_timeout(Some(FAILED_INITIALIZATION_CLOSE_TIMEOUT))
                     .await;
@@ -1139,39 +1207,55 @@ impl BrowserManager {
         };
 
         if ignore_https_errors {
-            let _ = manager
-                .client
-                .send_command(
-                    "Security.setIgnoreCertificateErrors",
-                    Some(json!({ "ignore": true })),
-                    Some(&session_id),
-                )
-                .await;
+            within_launch_deadline(deadline, async {
+                let _ = manager
+                    .client
+                    .send_command(
+                        "Security.setIgnoreCertificateErrors",
+                        Some(json!({ "ignore": true })),
+                        Some(&session_id),
+                    )
+                    .await;
+                Ok(())
+            })
+            .await?;
         }
 
         if let Some(ref ua) = user_agent {
-            let _ = manager
-                .client
-                .send_command(
-                    "Emulation.setUserAgentOverride",
-                    Some(json!({ "userAgent": ua })),
-                    Some(&session_id),
-                )
-                .await;
+            within_launch_deadline(deadline, async {
+                let _ = manager
+                    .client
+                    .send_command(
+                        "Emulation.setUserAgentOverride",
+                        Some(json!({ "userAgent": ua })),
+                        Some(&session_id),
+                    )
+                    .await;
+                Ok(())
+            })
+            .await?;
         }
 
         if let Some(ref scheme) = color_scheme {
-            let _ = manager
-                .client
-                .send_command(
-                    "Emulation.setEmulatedMedia",
-                    Some(json!({ "features": [{ "name": "prefers-color-scheme", "value": scheme }] })),
-                    Some(&session_id),
-                )
-                .await;
+            within_launch_deadline(deadline, async {
+                let _ = manager
+                    .client
+                    .send_command(
+                        "Emulation.setEmulatedMedia",
+                        Some(json!({ "features": [{ "name": "prefers-color-scheme", "value": scheme }] })),
+                        Some(&session_id),
+                    )
+                    .await;
+                Ok(())
+            })
+            .await?;
         }
 
-        manager.enable_download_events().await;
+        within_launch_deadline(deadline, async {
+            manager.enable_download_events().await;
+            Ok(())
+        })
+        .await?;
 
         Ok(manager)
     }
@@ -1185,16 +1269,6 @@ impl BrowserManager {
         trust: &crate::tls::TrustOptions,
     ) -> Result<Self, String> {
         Self::connect_cdp_inner(url, false, None, trust).await
-    }
-
-    /// Like [`Self::connect_cdp`], but first waits up to two seconds while the target
-    /// port refuses connections, so attaching right after a browser starts succeeds.
-    pub async fn connect_cdp_when_listening(
-        url: &str,
-        headers: Option<Vec<(String, String)>>,
-    ) -> Result<Self, String> {
-        wait_while_cdp_port_refuses(url, CDP_PORT_WAIT).await;
-        Self::connect_cdp_with_headers(url, headers).await
     }
 
     /// Resolves and probes a CDP target without creating or attaching pages.
@@ -1213,9 +1287,65 @@ impl BrowserManager {
         headers: Option<Vec<(String, String)>>,
         trust: &crate::tls::TrustOptions,
     ) -> Result<PreparedCdp, String> {
-        wait_while_cdp_port_refuses(input, CDP_PORT_WAIT).await;
-        let ws_url = resolve_cdp_url(input, headers.as_deref().unwrap_or_default(), trust).await?;
+        Self::resolve_cdp_target_with_discovery(input, headers, trust, false).await
+    }
+
+    pub(crate) async fn resolve_cdp_target_with_discovery(
+        input: &str,
+        headers: Option<Vec<(String, String)>>,
+        trust: &crate::tls::TrustOptions,
+        explicit_port: bool,
+    ) -> Result<PreparedCdp, String> {
+        let address = cdp_port_address(input).or_else(|| {
+            if !explicit_port {
+                return None;
+            }
+            let url = url::Url::parse(input).ok()?;
+            Some(format!(
+                "{}:{}",
+                url.host_str()?,
+                url.port_or_known_default()?
+            ))
+        });
+        let ws_url = resolve_cdp_url(
+            input,
+            headers.as_deref().unwrap_or_default(),
+            trust,
+            true,
+            !explicit_port,
+        )
+        .await?;
+        Self::prepare_cdp_target(input, ws_url, headers, trust, address).await
+    }
+
+    /// Resolves CDP with HTTP discovery on the URL's authority, even for a root
+    /// URL without a port, so a plain HTTP(S) endpoint is probed for CDP first.
+    pub(crate) async fn resolve_cdp_target_with_http_discovery(
+        input: &str,
+        headers: Option<Vec<(String, String)>>,
+        trust: &crate::tls::TrustOptions,
+    ) -> Result<PreparedCdp, String> {
         let address = cdp_port_address(input);
+        let ws_url = resolve_cdp_url(
+            input,
+            headers.as_deref().unwrap_or_default(),
+            trust,
+            true,
+            false,
+        )
+        .await?;
+        Self::prepare_cdp_target(input, ws_url, headers, trust, address).await
+    }
+
+    /// Dials a resolved CDP WebSocket and verifies it answers `Browser.getVersion`.
+    async fn prepare_cdp_target(
+        input: &str,
+        ws_url: String,
+        headers: Option<Vec<(String, String)>>,
+        trust: &crate::tls::TrustOptions,
+        address: Option<String>,
+    ) -> Result<PreparedCdp, String> {
+        let headers = headers_for_resolved_websocket(input, &ws_url, headers);
         let client = tokio::time::timeout(
             CDP_PROBE_TIMEOUT,
             CdpClient::connect_with_headers_and_tls(&ws_url, headers, trust),
@@ -1227,7 +1357,7 @@ impl BrowserManager {
         })??;
         // Guard the socket from the upgrade on: a dropped or failed probe closes
         // the transport instead of leaving it to the `Drop` fallback.
-        let prepared = PreparedCdp::new(ws_url, client);
+        let prepared = PreparedCdp::from_client(client, ws_url);
         let probe = tokio::time::timeout(
             CDP_PROBE_TIMEOUT,
             prepared
@@ -1236,6 +1366,19 @@ impl BrowserManager {
         )
         .await;
         match probe {
+            Ok(Ok(value))
+                if value.get("ready").and_then(|v| v.as_bool()).is_some()
+                    && value.get("protocolVersion").is_none()
+                    && value.get("product").is_none() =>
+            {
+                prepared.close().await;
+                Err(match &address {
+                    Some(address) => {
+                        format!("Target {address} returned a non-CDP reply to Browser.getVersion")
+                    }
+                    None => "Target returned a non-CDP reply to Browser.getVersion".to_string(),
+                })
+            }
             Ok(Ok(_)) => Ok(prepared),
             // A rejected or unanswered probe leaves nothing to reuse, so the
             // candidate socket is closed here.
@@ -1258,22 +1401,20 @@ impl BrowserManager {
     /// Connect to a provider CDP proxy where the WebSocket IS the page session.
     /// Skips browser-level Target.* commands that most proxies don't support.
     pub async fn connect_cdp_direct(url: &str) -> Result<Self, String> {
-        Self::connect_cdp_direct_with_tls(url, &crate::tls::TrustOptions::default()).await
+        Self::connect_cdp_direct_with_headers_and_tls(
+            url,
+            None,
+            &crate::tls::TrustOptions::default(),
+        )
+        .await
     }
 
-    pub async fn connect_cdp_direct_with_tls(
-        url: &str,
-        trust: &crate::tls::TrustOptions,
-    ) -> Result<Self, String> {
-        Self::connect_cdp_inner(url, true, None, trust).await
-    }
-
-    pub async fn connect_cdp_with_headers(
+    pub async fn connect_cdp_direct_with_headers_and_tls(
         url: &str,
         headers: Option<Vec<(String, String)>>,
+        trust: &crate::tls::TrustOptions,
     ) -> Result<Self, String> {
-        Self::connect_cdp_with_headers_and_tls(url, headers, &crate::tls::TrustOptions::default())
-            .await
+        Self::connect_cdp_inner(url, true, headers, trust).await
     }
 
     pub async fn connect_cdp_with_headers_and_tls(
@@ -1302,7 +1443,15 @@ impl BrowserManager {
         headers: Option<Vec<(String, String)>>,
         trust: &crate::tls::TrustOptions,
     ) -> Result<Self, String> {
-        let ws_url = resolve_cdp_url(url, headers.as_deref().unwrap_or_default(), trust).await?;
+        let ws_url = resolve_cdp_url(
+            url,
+            headers.as_deref().unwrap_or_default(),
+            trust,
+            false,
+            true,
+        )
+        .await?;
+        let headers = headers_for_resolved_websocket(url, &ws_url, headers);
         let client =
             Arc::new(CdpClient::connect_with_headers_and_tls(&ws_url, headers, trust).await?);
         Self::from_connected_client(client, ws_url, direct_page).await
@@ -1321,7 +1470,6 @@ impl BrowserManager {
             tab_keep: HashMap::new(),
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
-            default_timeout_ms: 25_000,
             download_path: None,
             ignore_https_errors: false,
             visited_origins: HashSet::new(),
@@ -1977,38 +2125,66 @@ impl BrowserManager {
         }
     }
 
-    pub async fn navigate(&mut self, url: &str, wait_until: WaitUntil) -> Result<Value, String> {
+    /// Navigates the active page and reports its url, title, and target.
+    ///
+    /// A same-document navigation returns without waiting, since no lifecycle
+    /// event follows it.
+    pub async fn navigate(
+        &mut self,
+        url: &str,
+        wait_until: WaitUntil,
+        timeout_ms: u64,
+    ) -> Result<Value, String> {
         let session_id = self.active_session_id()?.to_string();
-        let mut lifecycle_rx = self.client.subscribe();
+        let mut events = matches!(wait_until, WaitUntil::Load | WaitUntil::DomContentLoaded)
+            .then(|| self.client.subscribe_methods(NAVIGATION_EVENTS));
+        let network_events =
+            (wait_until == WaitUntil::NetworkIdle).then(|| self.client.subscribe());
+        let timeout = Duration::from_millis(timeout_ms);
+        let deadline = Instant::now() + timeout;
 
-        let nav_result: PageNavigateResult = self
-            .client
-            .send_command_typed(
+        let nav_result: PageNavigateResult = match tokio::time::timeout(
+            remaining_budget(deadline),
+            self.client.send_command_typed(
                 "Page.navigate",
                 &PageNavigateParams {
                     url: url.to_string(),
                     referrer: None,
                 },
                 Some(&session_id),
-            )
-            .await?;
+            ),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_) => return Err(navigation_timeout_error(timeout)),
+        };
 
         if let Some(ref error_text) = nav_result.error_text {
             return Err(format!("Navigation failed: {}", error_text));
         }
 
-        // Only wait for lifecycle events if Chrome created a new loader (full navigation).
-        // If loader_id is None, it was a same-document navigation (e.g., hash routing)
-        // which does not fire Page.loadEventFired or Page.domContentEventFired.
-        if nav_result.loader_id.is_some() && wait_until != WaitUntil::None {
-            let timeout = Duration::from_millis(self.default_timeout_ms);
-            self.wait_for_lifecycle(wait_until, &session_id, &mut lifecycle_rx, timeout)
-                .await
-                .map_err(|error| lifecycle_wait_error(wait_until, timeout, error))?;
+        if let Some(loader_id) = nav_result.loader_id.as_deref() {
+            self.wait_for_lifecycle(
+                wait_until,
+                &session_id,
+                Some((nav_result.frame_id.as_str(), loader_id)),
+                events.as_mut(),
+                network_events,
+                deadline,
+            )
+            .await
+            .map_err(|error| lifecycle_wait_error(wait_until, timeout, error))?;
         }
 
-        let page_url = self.get_url().await.unwrap_or_else(|_| url.to_string());
-        let title = self.get_title().await.unwrap_or_default();
+        let page_url = self
+            .navigation_read("location.href", deadline)
+            .await
+            .unwrap_or_else(|| url.to_string());
+        let title = self
+            .navigation_read("document.title", deadline)
+            .await
+            .unwrap_or_default();
 
         // Track visited origin for cross-origin localStorage collection in save_state
         if let Ok(parsed) = url::Url::parse(&page_url) {
@@ -2030,43 +2206,69 @@ impl BrowserManager {
         Ok(json!({ "url": page_url, "title": title, "targetId": target_id }))
     }
 
+    /// Waits until `session_id` reports `wait_until`, bounded by `deadline`.
+    ///
+    /// `commit` names the navigation the wait belongs to: its completion event
+    /// only counts after that navigation commits, so a load event from the
+    /// document being replaced cannot end the wait.
     async fn wait_for_lifecycle(
         &self,
         wait_until: WaitUntil,
         session_id: &str,
-        rx: &mut broadcast::Receiver<CdpEvent>,
-        timeout: Duration,
+        commit: Option<(&str, &str)>,
+        events: Option<&mut mpsc::UnboundedReceiver<CdpEvent>>,
+        network: Option<broadcast::Receiver<CdpEvent>>,
+        deadline: Instant,
     ) -> Result<(), LifecycleWaitError> {
-        let event_name = match wait_until {
+        let method = match wait_until {
+            WaitUntil::None => return Ok(()),
+            WaitUntil::NetworkIdle => {
+                let mut network = network.unwrap_or_else(|| self.client.subscribe());
+                return poll_network_idle(session_id, &mut network, remaining_budget(deadline))
+                    .await
+                    .map_err(|_| LifecycleWaitError::TimedOut);
+            }
             WaitUntil::Load => "Page.loadEventFired",
             WaitUntil::DomContentLoaded => "Page.domContentEventFired",
-            WaitUntil::NetworkIdle => {
-                return poll_network_idle(session_id, rx, timeout)
-                    .await
-                    .map_err(|_| LifecycleWaitError::TimedOut)
-            }
-            WaitUntil::None => return Ok(()),
         };
-
-        tokio::time::timeout(timeout, async {
-            loop {
-                match rx.recv().await {
-                    Ok(event) => {
-                        if event.method == event_name
-                            && session_matches(Some(session_id), event.session_id.as_deref())
-                        {
-                            return Ok(());
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        return Err(LifecycleWaitError::StreamClosed)
-                    }
-                }
+        let mut fallback;
+        let events = match events {
+            Some(events) => events,
+            None => {
+                fallback = self.client.subscribe_methods(NAVIGATION_EVENTS);
+                &mut fallback
             }
-        })
+        };
+        wait_for_lifecycle_event(method, session_id, commit, events, deadline).await
+    }
+
+    /// Reads a value for the navigation result within the navigation budget, so
+    /// a renderer that stops answering cannot hold the command past it.
+    async fn navigation_read(&self, expression: &str, deadline: Instant) -> Option<String> {
+        let session_id = self.active_session_id().ok()?.to_string();
+        let params = EvaluateParams {
+            expression: expression.to_string(),
+            return_by_value: Some(true),
+            await_promise: Some(false),
+        };
+        let result = tokio::time::timeout(
+            remaining_budget(deadline),
+            self.client
+                .send_command_typed::<EvaluateParams, EvaluateResult>(
+                    "Runtime.evaluate",
+                    &params,
+                    Some(&session_id),
+                ),
+        )
         .await
-        .map_err(|_| LifecycleWaitError::TimedOut)?
+        .ok()?
+        .ok()?;
+        result
+            .result
+            .value
+            .as_ref()
+            .and_then(Value::as_str)
+            .map(str::to_string)
     }
 
     pub async fn get_url(&self) -> Result<String, String> {
@@ -2219,13 +2421,10 @@ impl BrowserManager {
         self.evaluate(expression, None).await
     }
 
-    /// Wait for a page lifecycle state using the caller's timeout budget.
+    /// Waits for a page lifecycle state within the caller's timeout budget.
     ///
-    /// The caller owns the deadline: `wait --load` and `waitforloadstate` pass
-    /// the command timeout (explicit `--timeout` or the configured default)
-    /// instead of the browser's built-in default, so a larger budget is
-    /// actually waited out. The ready-state probe and the event wait share one
-    /// deadline, so a slow probe cannot extend the total wait past the budget.
+    /// The ready-state probe and the event wait share one deadline, so a slow
+    /// probe cannot extend the total wait past the budget.
     pub async fn wait_for_lifecycle_external(
         &self,
         wait_until: WaitUntil,
@@ -2236,7 +2435,8 @@ impl BrowserManager {
         let deadline = Instant::now() + timeout;
         // Subscribe before probing so a lifecycle event that fires between
         // the probe and the wait cannot be missed.
-        let mut rx = self.client.subscribe();
+        let mut events = matches!(wait_until, WaitUntil::Load | WaitUntil::DomContentLoaded)
+            .then(|| self.client.subscribe_methods(NAVIGATION_EVENTS));
 
         // `wait_for_lifecycle` waits for the NEXT lifecycle event, which is
         // right mid-navigation but wrong for a standalone `wait --load`: a
@@ -2278,13 +2478,50 @@ impl BrowserManager {
             }
         }
 
-        self.wait_for_lifecycle(wait_until, session_id, &mut rx, remaining_budget(deadline))
-            .await
-            .map_err(|error| lifecycle_wait_error(wait_until, timeout, error))
+        self.wait_for_lifecycle(
+            wait_until,
+            session_id,
+            None,
+            events.as_mut(),
+            None,
+            deadline,
+        )
+        .await
+        .map_err(|error| lifecycle_wait_error(wait_until, timeout, error))
     }
 
     pub async fn close(&mut self) -> Result<(), String> {
         self.close_with_timeout(None).await
+    }
+
+    /// Kills the launched browser process tree and waits for it to exit, so it is
+    /// reaped before this returns. On failure the handle stays on the manager, so
+    /// the caller keeps an owner for the process and can try again, even when the
+    /// blocking task itself fails.
+    pub(crate) async fn kill_and_reap(&mut self) -> Result<(), String> {
+        let Some(process) = self.browser_process.take() else {
+            return Ok(());
+        };
+        let (leftover, result) =
+            kill_shared_process(process, |process| process.kill_and_wait()).await;
+        self.browser_process = leftover;
+        result
+    }
+
+    /// Takes the launched process handle out of the manager, leaving it without
+    /// one. A failed kill uses this so the handle survives for a later retry.
+    pub(crate) fn take_browser_process(&mut self) -> Option<BrowserProcess> {
+        self.browser_process.take()
+    }
+
+    /// The PID of the Chrome this daemon launched, for tests that assert a
+    /// command reused the same browser.
+    #[cfg(test)]
+    pub(crate) fn process_id(&self) -> Option<u32> {
+        match &self.browser_process {
+            Some(BrowserProcess::Chrome(process)) => Some(process.process_id()),
+            _ => None,
+        }
     }
 
     async fn close_with_timeout(
@@ -2321,10 +2558,6 @@ impl BrowserManager {
         !self.pages.is_empty()
     }
 
-    pub fn default_timeout_ms(&self) -> u64 {
-        self.default_timeout_ms
-    }
-
     /// Checks if the CDP connection is alive by sending a simple command.
     /// Returns false if the command times out or fails on an owned browser.
     ///
@@ -2336,6 +2569,22 @@ impl BrowserManager {
     /// stalled for a moment.
     pub async fn is_connection_alive(&self) -> bool {
         self.liveness_probe(LIVENESS_PROBE_TIMEOUT).await
+    }
+
+    pub async fn is_connection_ready(&self) -> bool {
+        if !self.client.is_transport_open() {
+            return false;
+        }
+        if self.browser_process.is_some()
+            && self.wedge_suspect.is_none()
+            && self
+                .client
+                .last_rx_elapsed()
+                .is_some_and(|elapsed| elapsed < OWNED_LIVENESS_REUSE_WINDOW)
+        {
+            return true;
+        }
+        self.is_connection_alive().await
     }
 
     async fn liveness_probe(&self, timeout: Duration) -> bool {
@@ -2388,7 +2637,6 @@ impl BrowserManager {
             tab_keep: HashMap::new(),
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
-            default_timeout_ms: 25_000,
             download_path: None,
             ignore_https_errors: false,
             visited_origins: HashSet::new(),
@@ -2401,6 +2649,19 @@ impl BrowserManager {
             headless: true,
             product_checked: false,
         }
+    }
+
+    /// Test manager that owns a browser process, so tests can check that a
+    /// failed join kills and reaps it.
+    #[cfg(test)]
+    pub(crate) fn for_test_with_process(
+        client: CdpClient,
+        ws_url: String,
+        process: BrowserProcess,
+    ) -> Self {
+        let mut manager = Self::for_test(client, ws_url);
+        manager.browser_process = Some(process);
+        manager
     }
 
     /// Adds one controlled page so tests can drive paths that read the active
@@ -3729,8 +3990,25 @@ impl BrowserManager {
         &self.visited_origins
     }
 
+    /// Returns true if this session launched and owns the browser process
+    /// (not an external `--cdp`, `--auto-connect`, provider, or direct-page connection).
     pub fn owns_browser(&self) -> bool {
-        self.browser_process.is_some()
+        self.browser_process.is_some() && !self.direct_page
+    }
+
+    /// Whether this manager launched Chrome itself. Only Chrome has a process
+    /// tree the daemon can kill and confirm dead.
+    pub(crate) fn launches_chrome(&self) -> bool {
+        matches!(self.browser_process, Some(BrowserProcess::Chrome(_)))
+    }
+
+    /// Final argv passed when launching owned Chrome, or empty when no owned
+    /// Chrome process is attached.
+    pub(crate) fn launched_chrome_args(&self) -> &[String] {
+        match self.browser_process {
+            Some(BrowserProcess::Chrome(ref chrome)) => chrome.launch_args(),
+            _ => &[],
+        }
     }
 
     pub fn is_pin_tab(&self) -> bool {
@@ -3791,6 +4069,59 @@ impl BrowserManager {
 
 /// How long the network must be quiet to count as idle.
 pub const NETWORK_IDLE_MS: u64 = 500;
+
+/// Waits for `method` on `session_id` from a dedicated tap, bounded by `deadline`.
+///
+/// The wait arms only when the navigation's own loader commits, so neither the
+/// document it replaces nor an older commit can satisfy it. A later commit for
+/// the same frame supersedes that document, and the wait then ends on the load
+/// of the document the frame actually holds.
+async fn wait_for_lifecycle_event(
+    method: &str,
+    session_id: &str,
+    commit: Option<(&str, &str)>,
+    events: &mut mpsc::UnboundedReceiver<CdpEvent>,
+    deadline: Instant,
+) -> Result<(), LifecycleWaitError> {
+    let mut armed = commit.is_none();
+    loop {
+        let event = match tokio::time::timeout(remaining_budget(deadline), events.recv()).await {
+            Ok(Some(event)) => event,
+            Ok(None) => return Err(LifecycleWaitError::StreamClosed),
+            Err(_) => return Err(LifecycleWaitError::TimedOut),
+        };
+        if !session_matches(Some(session_id), event.session_id.as_deref()) {
+            continue;
+        }
+        if let Some((frame_id, loader_id)) = commit {
+            if event.method == "Page.frameNavigated" {
+                let (navigated_frame, navigated_loader) = frame_and_loader(&event.params);
+                if navigated_frame == Some(frame_id) {
+                    if navigated_loader == Some(loader_id) {
+                        armed = true;
+                    }
+                    continue;
+                }
+            }
+        }
+        if armed && event.method == method {
+            return Ok(());
+        }
+    }
+}
+
+/// The frame and loader a `Page.frameNavigated` event reports.
+fn frame_and_loader(params: &Value) -> (Option<&str>, Option<&str>) {
+    let frame = params.get("frame");
+    (
+        frame
+            .and_then(|frame| frame.get("id"))
+            .and_then(Value::as_str),
+        frame
+            .and_then(|frame| frame.get("loaderId"))
+            .and_then(Value::as_str),
+    )
+}
 
 /// Core network-idle polling loop, extracted so it can be unit-tested without a
 /// full `BrowserManager` / CDP connection.
@@ -3917,7 +4248,6 @@ async fn initialize_lightpanda_manager(
             tab_keep: HashMap::new(),
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
-            default_timeout_ms: 25_000,
             download_path: None,
             ignore_https_errors: false,
             visited_origins: HashSet::new(),
@@ -3963,6 +4293,24 @@ async fn discover_and_attach_lightpanda_targets(
 
 fn remaining_until(deadline: Instant) -> Option<Duration> {
     deadline.checked_duration_since(Instant::now())
+}
+
+/// Runs one launch step inside the shared cold-start deadline.
+async fn within_launch_deadline<T>(
+    deadline: Instant,
+    step: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let remaining = remaining_until(deadline).ok_or_else(chrome_startup_timeout)?;
+    tokio::time::timeout(remaining, step)
+        .await
+        .map_err(|_| chrome_startup_timeout())?
+}
+
+fn chrome_startup_timeout() -> String {
+    format!(
+        "Timed out after {}ms waiting for Chrome to start",
+        CHROME_STARTUP_BUDGET.as_millis()
+    )
 }
 
 async fn run_with_lightpanda_deadline<F, T>(
@@ -4030,7 +4378,6 @@ async fn initialize_obscura_manager(
             tab_keep: HashMap::new(),
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
-            default_timeout_ms: 25_000,
             download_path: None,
             ignore_https_errors: false,
             visited_origins: HashSet::new(),
@@ -4107,21 +4454,68 @@ fn cdp_port_address(input: &str) -> Option<String> {
 }
 
 /// Polls the CDP port until it stops refusing connections or `window` elapses.
+///
+/// An endpoint the environment routes through a proxy is left alone: a direct
+/// TCP dial would leave the proxy and send packets the proxy setting exists to
+/// prevent, and it would stall the attach for the whole window. That includes a
+/// proxy setting this client rejects, which must not fall back to a direct
+/// connection either.
+#[cfg(test)]
 async fn wait_while_cdp_port_refuses(input: &str, window: Duration) {
+    if super::cdp::proxy::applies_to(input) {
+        return;
+    }
     let Some(address) = cdp_port_address(input) else {
         return;
     };
-    let deadline = Instant::now() + window;
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        match tokio::time::timeout(remaining, tokio::net::TcpStream::connect(&address)).await {
-            Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionRefused => {}
-            _ => return,
+    let Ok(url) = url::Url::parse(&format!("http://{address}")) else {
+        return;
+    };
+    super::connect::wait_while_port_refuses(&url, window).await;
+}
+
+/// The HTTP authority CDP discovery dials for a parsed CDP URL.
+struct CdpAuthority {
+    host: String,
+    port: u16,
+    secure: bool,
+}
+
+/// Derives the discovery authority from a CDP URL, using the scheme's default
+/// port when the URL omits one so credentials stay on the configured origin.
+fn cdp_authority(parsed: &url::Url) -> Result<CdpAuthority, String> {
+    Ok(CdpAuthority {
+        host: parsed
+            .host_str()
+            .ok_or_else(|| format!("No host in CDP URL: {parsed}"))?
+            .to_string(),
+        port: parsed
+            .port_or_known_default()
+            .ok_or_else(|| format!("No default port for CDP URL: {parsed}"))?,
+        secure: parsed.scheme() == "https",
+    })
+}
+
+/// Returns true for an empty or `/` path.
+fn is_cdp_root_path(parsed: &url::Url) -> bool {
+    parsed.path().is_empty() || parsed.path() == "/"
+}
+
+/// Keeps endpoint headers only when the resolved WebSocket stays on the origin
+/// of `input`, so discovery results cannot redirect credentials elsewhere.
+fn headers_for_resolved_websocket(
+    input: &str,
+    ws_url: &str,
+    headers: Option<Vec<(String, String)>>,
+) -> Option<Vec<(String, String)>> {
+    let headers = headers?;
+    let target = url::Url::parse(ws_url).ok()?;
+    match url::Url::parse(input) {
+        Ok(source) if source.host().is_some() => {
+            let allowed = crate::native::connect::headers_on_origin(&source, &target, &headers);
+            (!allowed.is_empty()).then_some(allowed)
         }
-        if Instant::now() + CDP_PORT_POLL_INTERVAL >= deadline {
-            return;
-        }
-        tokio::time::sleep(CDP_PORT_POLL_INTERVAL).await;
+        _ => Some(headers),
     }
 }
 
@@ -4129,6 +4523,8 @@ async fn resolve_cdp_url(
     input: &str,
     headers: &[(String, String)],
     trust: &crate::tls::TrustOptions,
+    retain_probe: bool,
+    provider_root: bool,
 ) -> Result<String, String> {
     if input.starts_with("ws://") || input.starts_with("wss://") {
         return Ok(input.to_string());
@@ -4136,49 +4532,54 @@ async fn resolve_cdp_url(
 
     if input.starts_with("http://") || input.starts_with("https://") {
         let parsed = url::Url::parse(input).map_err(|e| format!("Invalid CDP URL: {}", e))?;
-        // If no explicit port and path is empty/root, this is likely a provider
-        // WebSocket endpoint (e.g. https://xxx.cdp0.browser-use.com). Convert
-        // the scheme to ws/wss and connect directly instead of probing :9222.
-        if parsed.port().is_none() && (parsed.path().is_empty() || parsed.path() == "/") {
-            let ws_scheme = if input.starts_with("https://") {
+        // A root URL without a port is likely a provider WebSocket endpoint
+        // (e.g. https://xxx.cdp0.browser-use.com), so dial it directly unless
+        // the caller wants HTTP discovery on the default port.
+        if provider_root && parsed.port().is_none() && is_cdp_root_path(&parsed) {
+            let ws_scheme = if parsed.scheme() == "https" {
                 "wss"
             } else {
                 "ws"
             };
-            let mut ws_url = parsed.clone();
+            let mut ws_url = parsed;
             let _ = ws_url.set_scheme(ws_scheme);
             return Ok(ws_url.to_string());
         }
-        let host = parsed
-            .host_str()
-            .ok_or_else(|| format!("No host in CDP URL: {}", input))?;
-        let port = parsed.port().unwrap_or(9222);
+        let authority = cdp_authority(&parsed)?;
         let query = parsed.query().map(|q| q.to_string());
         // Preserve the input's encryption: an https:// CDP URL must discover
         // over https/wss so CDP auth headers are never sent in plaintext.
-        let secure = parsed.scheme() == "https";
-        return discover_cdp_url_with_headers_and_tls(
-            host,
-            port,
-            query.as_deref(),
-            headers,
-            secure,
-            trust,
-        )
-        .await;
+        return if retain_probe {
+            discover_cdp_target_with_tls(
+                &authority.host,
+                authority.port,
+                query.as_deref(),
+                headers,
+                authority.secure,
+                trust,
+            )
+            .await
+        } else {
+            discover_cdp_url_with_headers_and_tls(
+                &authority.host,
+                authority.port,
+                query.as_deref(),
+                headers,
+                authority.secure,
+                trust,
+            )
+            .await
+        };
     }
 
     // Try as numeric port
     if let Ok(port) = input.parse::<u16>() {
-        return discover_cdp_url_with_headers_and_tls(
-            "127.0.0.1",
-            port,
-            None,
-            headers,
-            false,
-            trust,
-        )
-        .await;
+        return if retain_probe {
+            discover_cdp_target_with_tls("127.0.0.1", port, None, headers, false, trust).await
+        } else {
+            discover_cdp_url_with_headers_and_tls("127.0.0.1", port, None, headers, false, trust)
+                .await
+        };
     }
 
     Err(format!(
@@ -4202,6 +4603,31 @@ pub(crate) fn parse_default_execution_context(params: &Value) -> Option<(String,
 
 #[cfg(test)]
 mod tests {
+    /// A blocking kill that panics must still hand the process handle back, so a
+    /// quarantine keeps a way to retry.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_panicking_kill_keeps_the_process_handle() {
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let process = super::BrowserProcess::Chrome(
+            super::super::cdp::chrome::ChromeProcess::for_test(child),
+        );
+
+        let (leftover, result) = super::kill_shared_process(process, |_| panic!("boom")).await;
+
+        assert!(result.is_err(), "a panicking kill does not succeed");
+        let mut leftover = leftover.expect("the process handle survives a panicking kill");
+        leftover.kill();
+        assert!(
+            unsafe { libc::kill(pid as i32, 0) } == -1,
+            "the recovered handle still owns the process"
+        );
+    }
+
     #[test]
     fn ensure_file_input_accepts_only_file_inputs() {
         let node =
@@ -4274,6 +4700,56 @@ mod tests {
         assert_eq!(cdp_port_address("wss://cdp.example.com/session"), None);
     }
 
+    #[test]
+    fn http_discovery_uses_the_default_port_not_9222() {
+        let https = url::Url::parse("https://grid.example/wd/hub").unwrap();
+        let authority = cdp_authority(&https).unwrap();
+        assert_eq!(authority.host, "grid.example");
+        assert_eq!(authority.port, 443);
+        assert!(authority.secure);
+
+        let http = url::Url::parse("http://grid.example/wd/hub").unwrap();
+        assert_eq!(cdp_authority(&http).unwrap().port, 80);
+
+        let explicit = url::Url::parse("https://grid.example:8443/wd/hub").unwrap();
+        assert_eq!(cdp_authority(&explicit).unwrap().port, 8443);
+    }
+
+    #[test]
+    fn resolved_websocket_keeps_headers_only_on_the_input_origin() {
+        let headers = Some(vec![(
+            "Authorization".to_string(),
+            "Bearer secret".to_string(),
+        )]);
+        let kept = headers_for_resolved_websocket(
+            "https://grid.example/wd/hub",
+            "wss://grid.example/devtools/browser/1",
+            headers.clone(),
+        );
+        assert_eq!(kept, headers);
+        for other in [
+            "ws://grid.example/devtools/browser/1",
+            "wss://other.example/devtools/browser/1",
+            "wss://grid.example:9222/devtools/browser/1",
+        ] {
+            assert!(
+                headers_for_resolved_websocket(
+                    "https://grid.example/wd/hub",
+                    other,
+                    headers.clone()
+                )
+                .is_none(),
+                "{other}"
+            );
+        }
+        assert!(headers_for_resolved_websocket(
+            "9222",
+            "ws://127.0.0.1:9222/devtools/browser",
+            headers
+        )
+        .is_some());
+    }
+
     fn free_local_port() -> u16 {
         std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -4316,6 +4792,75 @@ mod tests {
         wait_while_cdp_port_refuses(&port.to_string(), Duration::from_millis(300)).await;
         assert!(started.elapsed() >= Duration::from_millis(200));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    /// A local address that is not loopback, so proxy routing treats it as a
+    /// remote target. UDP `connect` picks the route without sending a packet.
+    fn non_loopback_local_ip() -> Option<std::net::IpAddr> {
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+        socket.connect("192.0.2.1:9").ok()?;
+        let ip = socket.local_addr().ok()?.ip();
+        (!ip.is_loopback()).then_some(ip)
+    }
+
+    #[tokio::test]
+    async fn cdp_port_wait_leaves_a_proxied_target_without_a_direct_dial() {
+        let watched = [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
+            "REQUEST_METHOD",
+        ];
+        let guard = crate::test_utils::EnvGuard::new(&watched);
+        for name in watched {
+            guard.remove(name);
+        }
+
+        let Some(ip) = non_loopback_local_ip() else {
+            return;
+        };
+        let listener = std::net::TcpListener::bind((ip, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = dials.clone();
+        let server = tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let host = if ip.is_ipv6() {
+            format!("[{ip}]")
+        } else {
+            ip.to_string()
+        };
+        // Both a proxy this client can use and one it rejects stop the wait:
+        // neither may fall back to a direct dial.
+        for proxy in ["http://proxy.invalid:3128", "socks5://proxy.invalid:1080"] {
+            guard.set("HTTPS_PROXY", proxy);
+            let started = Instant::now();
+            wait_while_cdp_port_refuses(&format!("https://{host}:{port}"), Duration::from_secs(2))
+                .await;
+            assert!(
+                started.elapsed() < Duration::from_millis(200),
+                "{proxy} stalled the port wait"
+            );
+        }
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            dials.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a proxied target must not be dialled directly"
+        );
+        server.abort();
     }
 
     async fn cdp_probe_server(
@@ -4425,6 +4970,74 @@ mod tests {
             format!("ws://127.0.0.1:{}/devtools/browser/from-http", port)
         );
         assert_eq!(*methods.lock().unwrap(), ["Browser.getVersion"]);
+    }
+
+    #[tokio::test]
+    async fn resolve_cdp_fallback_retains_the_only_websocket() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut head = [0; 64];
+                let n = loop {
+                    let n = stream.peek(&mut head).await.unwrap();
+                    if n == 0 || n >= 17 {
+                        break n;
+                    }
+                    tokio::task::yield_now().await;
+                };
+                if n == 0 {
+                    continue;
+                }
+                if head.starts_with(b"GET /json/") {
+                    let mut request = [0; 2048];
+                    let _ = stream.read(&mut request).await.unwrap();
+                    stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                    continue;
+                }
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let Message::Text(text) = ws.next().await.unwrap().unwrap() else {
+                    panic!("expected command")
+                };
+                let command: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(command["method"], "Browser.getVersion");
+                ws.send(Message::Text(
+                    json!({"id":command["id"],"result":{}}).to_string(),
+                ))
+                .await
+                .unwrap();
+                let Message::Text(text) = ws.next().await.unwrap().unwrap() else {
+                    panic!("expected command")
+                };
+                let command: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(command["method"], "Browser.getVersion");
+                ws.send(Message::Text(
+                    json!({"id":command["id"],"result":{}}).to_string(),
+                ))
+                .await
+                .unwrap();
+                break;
+            }
+        });
+        let prepared = BrowserManager::resolve_cdp_target(&port.to_string(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            prepared.ws_url(),
+            format!("ws://127.0.0.1:{port}/devtools/browser")
+        );
+        prepared
+            .client()
+            .send_command("Browser.getVersion", None, None)
+            .await
+            .unwrap();
+        prepared.close().await;
+        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -4905,6 +5518,83 @@ mod tests {
             "a socket that never answers a Ping is dead even without EOF"
         );
         mgr.client.close().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn is_connection_ready_skips_probe_for_owned_and_probes_external() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let get_version_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&get_version_calls);
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let counter = Arc::clone(&counter);
+                tokio::spawn(async move {
+                    let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    let (mut tx, mut rx) = ws.split();
+                    while let Some(Ok(Message::Text(text))) = rx.next().await {
+                        let Ok(command) = serde_json::from_str::<Value>(&text) else {
+                            continue;
+                        };
+                        if command["method"].as_str() == Some("Browser.getVersion") {
+                            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        let reply = json!({ "id": command["id"], "result": {} });
+                        if tx.send(Message::Text(reply.to_string())).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        #[cfg(unix)]
+        {
+            let child = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            let owned_client = CdpClient::connect(&url).await.unwrap();
+            let owned = BrowserManager::for_test_with_process(
+                owned_client,
+                url.clone(),
+                BrowserProcess::Chrome(ChromeProcess::for_test(child)),
+            );
+            // Before any CDP reply arrives, even an owned browser probes once.
+            assert!(owned.is_connection_ready().await);
+            assert_eq!(
+                get_version_calls.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "first readiness check before any CDP frame must still probe"
+            );
+            // Immediately after receiving that reply, warm commands skip Browser.getVersion.
+            assert!(owned.is_connection_ready().await);
+            assert_eq!(
+                get_version_calls.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "owned local browser with recent CDP reply must skip Browser.getVersion"
+            );
+            owned.client.close().await;
+            assert!(!owned.is_connection_ready().await);
+        }
+
+        let before_ext = get_version_calls.load(std::sync::atomic::Ordering::SeqCst);
+        let ext_client = CdpClient::connect(&url).await.unwrap();
+        let external = BrowserManager::for_test(ext_client, url);
+        assert!(external.is_connection_ready().await);
+        assert_eq!(
+            get_version_calls.load(std::sync::atomic::Ordering::SeqCst),
+            before_ext + 1,
+            "external connections must retain bounded pre-dispatch liveness"
+        );
+        external.client.close().await;
+        assert!(!external.is_connection_ready().await);
         server.abort();
     }
 
@@ -5644,7 +6334,6 @@ mod tests {
             tab_keep: HashMap::new(),
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
-            default_timeout_ms: 25_000,
             download_path: None,
             ignore_https_errors: false,
             visited_origins: HashSet::new(),
@@ -5708,7 +6397,6 @@ mod tests {
             tab_keep: HashMap::new(),
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
-            default_timeout_ms: 25_000,
             download_path: None,
             ignore_https_errors: false,
             visited_origins: HashSet::new(),
@@ -5991,10 +6679,12 @@ mod tests {
     async fn test_failed_lightpanda_initialization_disconnects_before_retry() {
         let (url, server) = initialization_server("Network.enable", false, 2, false).await;
         let (dir, options) = initialization_process(&url);
-        let process = tokio::task::spawn_blocking(move || launch_chrome(&options))
-            .await
-            .unwrap()
-            .unwrap();
+        let process = tokio::task::spawn_blocking(move || {
+            launch_chrome(&options, Instant::now() + CHROME_STARTUP_BUDGET)
+        })
+        .await
+        .unwrap()
+        .unwrap();
         let mut manager = tokio::time::timeout(
             Duration::from_secs(4),
             initialize_lightpanda_manager(url, BrowserProcess::Chrome(process)),
@@ -7236,54 +7926,194 @@ mod tests {
         );
     }
 
-    /// The caller's budget is the one that counts: a wait budget larger than
-    /// the manager default must be waited out instead of failing at the
-    /// built-in default.
+    fn lifecycle_tap() -> (
+        tokio::sync::mpsc::UnboundedSender<CdpEvent>,
+        tokio::sync::mpsc::UnboundedReceiver<CdpEvent>,
+    ) {
+        tokio::sync::mpsc::unbounded_channel()
+    }
+
+    /// A completion event that arrives a little late still ends the wait.
     #[tokio::test]
-    async fn test_wait_for_lifecycle_uses_caller_budget_not_manager_default() {
-        let mut manager = test_manager(Vec::new()).await;
-        manager.default_timeout_ms = 100;
-        let (tx, mut rx) = broadcast::channel::<CdpEvent>(16);
+    async fn a_late_load_event_ends_the_wait() {
+        let (tx, mut events) = lifecycle_tap();
         tokio::spawn(async move {
-            sleep(Duration::from_millis(400)).await;
+            sleep(Duration::from_millis(300)).await;
             let _ = tx.send(cdp_event("Page.loadEventFired", "s1", json!({})));
         });
 
-        manager
-            .wait_for_lifecycle(WaitUntil::Load, "s1", &mut rx, Duration::from_secs(5))
-            .await
-            .expect("caller budget should outlast the manager default");
+        wait_for_lifecycle_event(
+            "Page.loadEventFired",
+            "s1",
+            None,
+            &mut events,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("the wait should last until the event arrives");
     }
 
-    /// A short caller budget stops on its own schedule.
+    /// A deadline that passes without the event stops the wait.
     #[tokio::test]
-    async fn test_wait_for_lifecycle_reports_caller_timeout() {
-        let manager = test_manager(Vec::new()).await;
-        let (_tx, mut rx) = broadcast::channel::<CdpEvent>(16);
+    async fn a_short_deadline_stops_the_wait() {
+        let (_tx, mut events) = lifecycle_tap();
 
-        let start = Instant::now();
-        let error = manager
-            .wait_for_lifecycle(
-                WaitUntil::DomContentLoaded,
-                "s1",
-                &mut rx,
-                Duration::from_millis(150),
-            )
-            .await
-            .unwrap_err();
+        let started = Instant::now();
+        let error = wait_for_lifecycle_event(
+            "Page.domContentEventFired",
+            "s1",
+            None,
+            &mut events,
+            Instant::now() + Duration::from_millis(150),
+        )
+        .await
+        .unwrap_err();
 
         assert!(
-            start.elapsed() < Duration::from_secs(5),
+            started.elapsed() < Duration::from_secs(5),
             "wait should stop at the caller budget, took {:?}",
-            start.elapsed()
+            started.elapsed()
         );
         assert_eq!(error, LifecycleWaitError::TimedOut);
     }
 
-    /// Network idle honors the caller budget too.
+    /// A load event from the document being replaced must not end the wait for
+    /// the navigation that replaces it.
     #[tokio::test]
-    async fn test_wait_for_lifecycle_network_idle_reports_caller_timeout() {
-        let manager = test_manager(Vec::new()).await;
+    async fn a_load_event_from_the_replaced_document_does_not_end_the_wait() {
+        let (tx, mut events) = lifecycle_tap();
+        tx.send(cdp_event("Page.loadEventFired", "s1", json!({})))
+            .unwrap();
+        tx.send(cdp_event(
+            "Page.frameNavigated",
+            "s1",
+            json!({ "frame": { "id": "main", "loaderId": "loader-2" } }),
+        ))
+        .unwrap();
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(200)).await;
+            let _ = tx.send(cdp_event("Page.loadEventFired", "s1", json!({})));
+        });
+
+        let started = Instant::now();
+        wait_for_lifecycle_event(
+            "Page.loadEventFired",
+            "s1",
+            Some(("main", "loader-2")),
+            &mut events,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("the new document's load event ends the wait");
+
+        assert!(
+            started.elapsed() >= Duration::from_millis(200),
+            "the replaced document's load event ended the wait"
+        );
+    }
+
+    /// Only the navigation's own commit arms the wait: a load from the document
+    /// it replaces cannot end it, and a superseding commit still ends on the
+    /// document the frame holds afterwards.
+    #[tokio::test]
+    async fn a_commit_from_another_document_does_not_arm_the_wait() {
+        let (tx, mut events) = lifecycle_tap();
+        let commit = |loader: &str| {
+            cdp_event(
+                "Page.frameNavigated",
+                "s1",
+                json!({ "frame": { "id": "main", "loaderId": loader } }),
+            )
+        };
+        tx.send(commit("loader-1")).unwrap();
+        tx.send(cdp_event("Page.loadEventFired", "s1", json!({})))
+            .unwrap();
+        tx.send(commit("loader-2")).unwrap();
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(150)).await;
+            let _ = tx.send(cdp_event("Page.loadEventFired", "s1", json!({})));
+        });
+
+        let started = Instant::now();
+        wait_for_lifecycle_event(
+            "Page.loadEventFired",
+            "s1",
+            Some(("main", "loader-2")),
+            &mut events,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("the wait follows the frame's newest document");
+
+        assert!(
+            started.elapsed() >= Duration::from_millis(150),
+            "a load from the replaced document ended the wait"
+        );
+    }
+
+    /// A heavy page's event volume cannot drop the lifecycle event a wait needs.
+    ///
+    /// The client sends a command first, so its tap exists before the flood.
+    #[tokio::test]
+    async fn a_flood_of_unrelated_events_does_not_drop_the_lifecycle_event() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let event = |method: &str, params: Value| {
+                json!({ "method": method, "params": params, "sessionId": "s1" }).to_string()
+            };
+            if let Some(Ok(Message::Text(text))) = ws.next().await {
+                let command: Value = serde_json::from_str(&text).unwrap();
+                let reply = json!({ "id": command["id"], "result": {} });
+                let _ = ws.send(Message::Text(reply.to_string())).await;
+            }
+            for _ in 0..5000 {
+                let _ = ws
+                    .send(Message::Text(event("Network.dataReceived", json!({}))))
+                    .await;
+            }
+            let _ = ws
+                .send(Message::Text(event(
+                    "Page.frameNavigated",
+                    json!({ "frame": { "id": "main", "loaderId": "loader-2" } }),
+                )))
+                .await;
+            let _ = ws
+                .send(Message::Text(event("Page.loadEventFired", json!({}))))
+                .await;
+            sleep(Duration::from_secs(5)).await;
+        });
+
+        let client = CdpClient::connect(&format!("ws://{}", addr)).await.unwrap();
+        let mut events = client.subscribe_methods(NAVIGATION_EVENTS);
+        let wait = tokio::spawn(async move {
+            wait_for_lifecycle_event(
+                "Page.loadEventFired",
+                "s1",
+                Some(("main", "loader-2")),
+                &mut events,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .await
+        });
+
+        let _ = client
+            .send_command_no_params("Browser.getVersion", None)
+            .await;
+        wait.await
+            .unwrap()
+            .expect("filtered taps keep the lifecycle event");
+        server.abort();
+    }
+
+    /// Network idle honors its budget while requests keep arriving.
+    #[tokio::test]
+    async fn network_idle_stops_at_the_budget_while_requests_arrive() {
         let (tx, mut rx) = broadcast::channel::<CdpEvent>(16);
         tokio::spawn(async move {
             for i in 0u64.. {
@@ -7300,22 +8130,15 @@ mod tests {
         });
 
         let start = Instant::now();
-        let error = manager
-            .wait_for_lifecycle(
-                WaitUntil::NetworkIdle,
-                "s1",
-                &mut rx,
-                Duration::from_millis(300),
-            )
+        poll_network_idle("s1", &mut rx, Duration::from_millis(300))
             .await
-            .unwrap_err();
+            .expect_err("a page that keeps requesting is not idle");
         assert!(start.elapsed() >= Duration::from_millis(300));
         assert!(
             start.elapsed() < Duration::from_secs(5),
             "wait should stop at the caller budget, took {:?}",
             start.elapsed()
         );
-        assert_eq!(error, LifecycleWaitError::TimedOut);
     }
 
     /// The reported message keeps the configured budget and the state name.
