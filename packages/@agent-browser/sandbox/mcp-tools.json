@@ -1370,6 +1370,66 @@
     {
       "annotations": {
         "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "description": "Experimental. Delete every saved flow, or only the auto-recorded ones with auto, for one site or for every site. Flows saved by hand are kept when auto is set.",
+      "inputSchema": {
+        "properties": {
+          "auto": {
+            "description": "Delete only flows agent-browser recorded itself. Manual flows are kept.",
+            "type": "boolean"
+          },
+          "origin": {
+            "description": "Only flows for this host's site.",
+            "type": "string"
+          },
+          "session": {
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "agent_browser_flow_clear",
+      "profiles": [
+        "core"
+      ],
+      "title": "Clear saved flows"
+    },
+    {
+      "annotations": {
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "description": "Experimental. Delete one task saved with flow save. Fails when the same name is saved for more than one site until you pass origin.",
+      "inputSchema": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "origin": {
+            "description": "The host of the site whose flow to delete.",
+            "type": "string"
+          },
+          "session": {
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "agent_browser_flow_delete",
+      "profiles": [
+        "core"
+      ],
+      "title": "Delete saved flow"
+    },
+    {
+      "annotations": {
+        "openWorldHint": true,
         "readOnlyHint": true
       },
       "description": "Experimental. List tasks saved with flow save, with their params and whether their last run verified.",

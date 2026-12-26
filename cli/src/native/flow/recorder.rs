@@ -1016,9 +1016,53 @@ impl FieldTraits {
     }
 }
 
-fn has_secret_marker(text: &str) -> bool {
-    let text = text.to_lowercase();
-    SECRET_MARKERS.iter().any(|m| text.contains(m))
+pub(super) fn has_secret_marker(text: &str) -> bool {
+    let mut current = String::new();
+    let mut after_lower = false;
+    let is_marker = |token: &str| {
+        SECRET_MARKERS.contains(&token)
+            || (token.ends_with("pin")
+                && !matches!(
+                    token,
+                    "spin" | "hairpin" | "kingpin" | "pushpin" | "linchpin" | "tailspin" | "tenpin"
+                ))
+            || matches!(
+                token,
+                "password"
+                    | "passwd"
+                    | "passcode"
+                    | "passphrase"
+                    | "passkey"
+                    | "contrasena"
+                    | "pincode"
+                    | "cvc"
+                    | "cardnumber"
+                    | "creditcard"
+                    | "totp"
+                    | "hotp"
+            )
+    };
+    for ch in text.chars() {
+        if !ch.is_alphanumeric() {
+            if !current.is_empty() && is_marker(&current) {
+                return true;
+            }
+            current.clear();
+            after_lower = false;
+            continue;
+        }
+        if ch.is_uppercase() && after_lower && !current.is_empty() {
+            if is_marker(&current) {
+                return true;
+            }
+            current.clear();
+        }
+        after_lower = ch.is_lowercase() || ch.is_numeric();
+        for lc in ch.to_lowercase() {
+            current.push(lc);
+        }
+    }
+    !current.is_empty() && is_marker(&current)
 }
 
 pub(super) const SECRET_MARKERS: &[&str] = &[

@@ -141,6 +141,8 @@ pub const SPECS: &[CommandSpec] = &[
     command!("expose", true, Protocols::CDP),
     command!("fill", true, Protocols::ALL),
     command!("find", true, Protocols::CDP_BIDI),
+    command!("flow_clear", false, Protocols::ALL),
+    command!("flow_delete", false, Protocols::ALL),
     command!("flow_list", false, Protocols::ALL),
     command!("flow_run", false, Protocols::ALL),
     command!("flow_save", false, Protocols::ALL),

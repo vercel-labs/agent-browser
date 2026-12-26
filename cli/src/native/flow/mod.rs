@@ -1274,6 +1274,7 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
         item_fields,
         provenance: "observed".to_string(),
         verified_at: None,
+        last_failed_at: None,
         writes,
         steps,
     };
@@ -2027,10 +2028,163 @@ fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The origin directories to work on, sorted by name. A filter picks the
+/// directory whose host matches it exactly; only when no directory does, the
+/// site's base domain decides, so `--origin a.example.com` never reaches
+/// `b.example.com`. A symbolic link is not an origin directory.
+fn origin_dirs(origin: Option<&str>) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(flows_dir()) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| {
+            (
+                entry.file_name().to_string_lossy().to_string(),
+                entry.path(),
+            )
+        })
+        .collect();
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    let Some(filter) = origin else {
+        return dirs;
+    };
+    if dirs
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case(filter))
+    {
+        return dirs
+            .into_iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(filter))
+            .collect();
+    }
+    // Only a bare base domain stands for the sites under it. A full host
+    // (`a.example.com`) narrowed to its base domain would reach a sibling
+    // (`b.example.com`) once its own directory is gone, which the doc comment
+    // above and the docs both rule out.
+    let base = base_domain(filter);
+    if !base.eq_ignore_ascii_case(filter) {
+        return Vec::new();
+    }
+    dirs.into_iter()
+        .filter(|(name, _)| base == base_domain(name))
+        .collect()
+}
+
+/// A saved flow file by name, in each origin directory that holds one. A file
+/// only counts when it really is the saved flow it is named for: a flows
+/// directory can also hold other JSON, and that must never be deleted.
+fn flow_files(name: &str, origin: Option<&str>) -> Vec<(String, PathBuf)> {
+    let file_name = format!("{}.json", name);
+    origin_dirs(origin)
+        .into_iter()
+        .filter_map(|(dir_origin, dir)| {
+            let path = dir.join(&file_name);
+            if !path.is_file() {
+                return None;
+            }
+            let flow = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Flow>(&text).ok())?;
+            (flow.name == name).then_some((dir_origin, path))
+        })
+        .collect()
+}
+
+/// Remove an origin directory a delete left empty, so `flow list` and the
+/// filesystem agree. The flows directory itself stays.
+fn remove_empty_origin_dir(dir: &std::path::Path) {
+    if dir == flows_dir() || !dir.starts_with(flows_dir()) {
+        return;
+    }
+    // A symbolic link is never an origin directory of ours.
+    if !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+        return;
+    }
+    let empty = std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none());
+    if empty {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
+/// Remove one saved flow by name.
+pub fn delete_flow(name: &str, origin: Option<&str>) -> Result<Value, String> {
+    validate_name(name)?;
+    let mut matches = flow_files(name, origin);
+    match matches.len() {
+        0 => Err(unreadable_flow(name, origin).unwrap_or_else(|| {
+            format!(
+                "no saved flow named '{}'. Run `flow list` to see saved flows",
+                name
+            )
+        })),
+        1 => {
+            let (dir_origin, path) = matches.remove(0);
+            std::fs::remove_file(&path)
+                .map_err(|e| format!("Failed to delete {}: {}", path.display(), e))?;
+            if let Some(dir) = path.parent() {
+                remove_empty_origin_dir(dir);
+            }
+            Ok(json!({ "deleted": 1, "name": name, "origin": dir_origin }))
+        }
+        _ => {
+            let sites: Vec<&str> = matches.iter().map(|(o, _)| o.as_str()).collect();
+            Err(format!(
+                "flow '{}' is saved for {} sites ({}); rerun with --origin <host> to pick one",
+                name,
+                sites.len(),
+                sites.join(", ")
+            ))
+        }
+    }
+}
+
+/// Remove every saved flow, or only the auto-recorded ones. A file that is not
+/// a saved flow, or cannot be read, is kept: a flows directory can also hold
+/// other JSON, and only agent-browser's own files are ever removed.
+pub fn clear_flows(origin: Option<&str>, auto_only: bool) -> Result<Value, String> {
+    let mut names = Vec::new();
+    let mut skipped = 0usize;
+    for (_, dir) in origin_dirs(origin) {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut files: Vec<_> = entries.flatten().filter(is_flow_file).collect();
+        files.sort_by_key(|f| f.file_name());
+        for file in files {
+            let path = file.path();
+            let flow = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Flow>(&text).ok());
+            let Some(flow) = flow else {
+                skipped += 1;
+                continue;
+            };
+            if auto_only && flow.provenance != "auto" {
+                skipped += 1;
+                continue;
+            }
+            std::fs::remove_file(&path)
+                .map_err(|e| format!("Failed to delete {}: {}", path.display(), e))?;
+            names.push(flow.name);
+        }
+        remove_empty_origin_dir(&dir);
+    }
+    Ok(json!({ "deleted": names.len(), "names": names, "skipped": skipped }))
+}
+
 pub fn write_flow(flow: &Flow) -> Result<PathBuf, String> {
     // Whatever produced the flow, nothing sensitive reaches the file.
     let mut flow = flow.clone();
     scrub(&mut flow, &[]);
+    // A stored failure time is an unknown field to a binary that only knows
+    // the older formats, which would fail to decode the whole file and drop
+    // it. Declaring the format that has the field turns that into the upgrade
+    // message instead.
+    if flow.last_failed_at.is_some() && flow.version < FLOW_VERSION_LAST_FAILED_AT {
+        flow.version = FLOW_VERSION_LAST_FAILED_AT;
+    }
     let flow = &flow;
     let path = flow_path(&flow.origin, &flow.name)?;
     if let Some(parent) = path.parent() {
@@ -2281,8 +2435,12 @@ fn check_declared_version(name: &str, value: &Value) -> Result<(), String> {
         return Err(format!("flow '{}' is missing a version; re-save it", name));
     };
     match raw.as_u64() {
-        Some(v) if v > u64::from(FLOW_VERSION_OK_FLAGS) => Err(newer_version(name, v)),
-        Some(v) if v == u64::from(FLOW_VERSION) || v == u64::from(FLOW_VERSION_OK_FLAGS) => Ok(()),
+        Some(v) if v > u64::from(FLOW_VERSION_LAST_FAILED_AT) => Err(newer_version(name, v)),
+        Some(v)
+            if (u64::from(FLOW_VERSION)..=u64::from(FLOW_VERSION_LAST_FAILED_AT)).contains(&v) =>
+        {
+            Ok(())
+        }
         _ => Err(format!(
             "flow '{}' has unsupported version {}; re-save it",
             name, raw
@@ -2341,6 +2499,18 @@ fn validate_flags(name: &str, value: &Value, flow: &Flow) -> Result<(), String> 
 /// The saved flows named like `name`. A file is read once: its version is
 /// checked before the strict decode, so a file from a newer release is named
 /// instead of skipped in favor of another origin's flow.
+/// A persisted failure time is part of the format, so a file that keeps one
+/// must declare a version with room for it.
+fn validate_last_failed(name: &str, flow: &Flow) -> Result<(), String> {
+    if flow.version < FLOW_VERSION_LAST_FAILED_AT && flow.last_failed_at.is_some() {
+        return Err(format!(
+            "flow '{}' is version {} but records lastFailedAt; re-save it",
+            name, flow.version
+        ));
+    }
+    Ok(())
+}
+
 fn flow_candidates(name: &str, origin: Option<&str>) -> Result<Vec<StoredFlow>, String> {
     let mut out = Vec::new();
     let Ok(origins) = std::fs::read_dir(flows_dir()) else {
@@ -2381,6 +2551,7 @@ fn flow_candidates(name: &str, origin: Option<&str>) -> Result<Vec<StoredFlow>, 
                 continue;
             };
             validate_flags(name, &value, &flow)?;
+            validate_last_failed(name, &flow)?;
             out.push(StoredFlow {
                 dir_origin: dir_origin.clone(),
                 flow,
@@ -2513,9 +2684,184 @@ fn looks_like_email(value: &str) -> bool {
             .is_some_and(|(user, host)| !user.is_empty() && host.contains('.'))
 }
 
+/// Whether a recorded key names a credential: a value a hint, an MCP response
+/// or a model transcript must never carry, whatever the site called it. A
+/// recorded body or query can hold a session or API token under a key the PII
+/// list does not know, and reaching a hint is enough to leak it.
+/// Token-based credential key match used for both presentation redaction and
+/// URL route-key classification without substring false positives (such as
+/// `"pin"` inside `"shopping"`).
+fn is_credential_token_name(name: &str) -> bool {
+    const CREDENTIAL: &[&str] = &[
+        "token",
+        "tokens",
+        "secret",
+        "clientsecret",
+        "appsecret",
+        "secretkey",
+        "pass",
+        "passcode",
+        "password",
+        "passwd",
+        "pwd",
+        "passphrase",
+        "passkey",
+        "contrasena",
+        "contraseña",
+        "cvv",
+        "cvc",
+        "card",
+        "cardnumber",
+        "creditcard",
+        "apikey",
+        "accesskey",
+        "privatekey",
+        "key",
+        "keys",
+        "auth",
+        "authorization",
+        "authorisation",
+        "authentication",
+        "authn",
+        "authz",
+        "bearer",
+        "jwt",
+        "oauth",
+        "credential",
+        "credentials",
+        "session",
+        "sessionid",
+        "sid",
+        "cookie",
+        "csrf",
+        "xsrf",
+        "csrftoken",
+        "nonce",
+        "signature",
+        "sig",
+        "hmac",
+        "otp",
+        "totp",
+        "hotp",
+        "pin",
+        "pincode",
+        "mfa",
+    ];
+    let tokens = param_name_tokens(name);
+    if tokens.is_empty() {
+        return false;
+    }
+    let joined = tokens.join("_");
+    let compact = tokens.join("");
+    CREDENTIAL.contains(&joined.as_str())
+        || CREDENTIAL.contains(&compact.as_str())
+        || tokens.iter().any(|t| CREDENTIAL.contains(&t.as_str()))
+}
+
+pub(crate) fn is_credential_param_name(name: &str) -> bool {
+    recorder::has_secret_marker(name) || is_credential_token_name(name)
+}
+
+/// Natural-language hyphenated slugs (such as product URLs) are lowercase words
+/// separated by hyphens, not opaque key material.
+fn looks_like_kebab_slug(value: &str) -> bool {
+    if !value
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return false;
+    }
+    let parts: Vec<&str> = value.split('-').collect();
+    if parts.len() < 3 || parts.iter().any(|p| p.is_empty()) {
+        return false;
+    }
+    // Never treat a UUID (8-4-4-4-12 hex) or any segment carrying a long opaque
+    // token with digits as a benign slug.
+    let is_uuid = parts.len() == 5
+        && parts.iter().map(|p| p.len()).eq([8, 4, 4, 4, 12])
+        && parts
+            .iter()
+            .all(|p| p.chars().all(|c| c.is_ascii_hexdigit()));
+    if is_uuid
+        || parts
+            .iter()
+            .any(|p| p.len() >= 16 && p.chars().any(|c| c.is_ascii_digit()))
+    {
+        return false;
+    }
+    let word_segments = parts
+        .iter()
+        .filter(|p| {
+            p.len() >= 3
+                && p.chars().all(|c| c.is_ascii_lowercase())
+                && !p.chars().all(|c| c.is_ascii_hexdigit())
+        })
+        .count();
+    word_segments >= 2
+}
+
+/// A value shaped like a credential, whatever its key is called: an auth
+/// scheme, a known token prefix, or a long opaque run of key material.
+fn looks_like_credential(value: &str) -> bool {
+    let trimmed = value.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    const PREFIXES: &[&str] = &[
+        "bearer ",
+        "basic ",
+        "token ",
+        "digest ",
+        "apikey ",
+        "api-key ",
+        "sk_",
+        "sk-",
+        "rk_",
+        "pk_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "akia",
+        "asia",
+        "eyj",
+    ];
+    if PREFIXES.iter().any(|prefix| lower.starts_with(prefix)) {
+        return true;
+    }
+    // A short value with no key or URL punctuation is a word, not key material.
+    let opaque = trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '+' | '/' | '='));
+    if trimmed.len() < 12 || !opaque {
+        return false;
+    }
+    let digits = trimmed.chars().filter(char::is_ascii_digit).count();
+    let upper = trimmed.chars().any(|c| c.is_ascii_uppercase());
+    let alpha = trimmed.chars().any(|c| c.is_ascii_lowercase());
+    // Long key material carries digits: an opaque id of 32 or more characters
+    // (excluding natural-language kebab slugs), or a mixed-case secret of 20 or more.
+    (trimmed.len() >= 32 && digits > 0 && !looks_like_kebab_slug(trimmed))
+        || (trimmed.len() >= 20 && digits >= 4 && upper && alpha)
+}
+
+/// Whether a recorded key and value must not be shown: a personal or
+/// credential-shaped key, or a value that looks like an address, phone/SSN, or
+/// key material, whatever the key is called.
+pub(crate) fn hides_pair(name: &str, value: &str) -> bool {
+    is_pii_param_name(name)
+        || looks_like_email(value)
+        || looks_like_phone_or_ssn(value)
+        || is_credential_param_name(name)
+        || looks_like_credential(value)
+}
+
 /// Whether a recorded example must not be shown for this param.
 fn hides_example(name: &str, example: &str) -> bool {
-    is_pii_param_name(name) || looks_like_email(example)
+    hides_pair(name, example)
 }
 
 /// The recorded example a hint or an error may show, if any.
@@ -2527,38 +2873,370 @@ pub(crate) fn hint_example(name: &str, example: Option<&str>) -> Option<String> 
     }
 }
 
-/// A URL as a hint may show it: a personal query value becomes `<value>`. The
-/// flow keeps the real URL, since the run sends it.
-pub(crate) fn mask_pii_query_in_url(url: &str) -> String {
-    let Some((head, rest)) = url.split_once('?') else {
-        return url.to_string();
+fn decode_url_component(text: &str) -> String {
+    let mut current = text.to_string();
+    for _ in 0..2 {
+        match urlencoding::decode(&current) {
+            Ok(decoded) if decoded != current => current = decoded.into_owned(),
+            _ => break,
+        }
+    }
+    current
+}
+
+fn contains_email(text: &str) -> bool {
+    text.split([';', ',', '=', ':', ' ', '\t'])
+        .any(looks_like_email)
+}
+
+fn looks_like_phone_or_ssn(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // US SSN: DDD-DD-DDDD
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 11
+        && bytes[3] == b'-'
+        && bytes[6] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 3 || i == 6 || b.is_ascii_digit())
+    {
+        return true;
+    }
+    // Phone number: only digits and phone punctuation, either leading '+' with
+    // 7..=15 digits or at least two separators with 10..=15 digits (avoids ISO
+    // dates like 2026-12-18 which have 8 digits).
+    let valid_chars = trimmed
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | ' ' | '(' | ')'));
+    if !valid_chars {
+        return false;
+    }
+    let digits = trimmed.chars().filter(char::is_ascii_digit).count();
+    let separators = trimmed
+        .chars()
+        .filter(|c| matches!(c, '-' | '.' | ' ' | '(' | ')'))
+        .count();
+    (trimmed.starts_with('+') && (7..=15).contains(&digits))
+        || (separators >= 2 && (10..=15).contains(&digits))
+}
+
+fn is_pure_placeholder(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.starts_with("{{")
+        && trimmed.ends_with("}}")
+        && !trimmed[2..trimmed.len() - 2].contains("{{")
+        && !trimmed[2..trimmed.len() - 2].contains("}}")
+}
+
+fn decode_query_component(text: &str) -> String {
+    decode_url_component(&text.replace('+', " "))
+}
+
+fn is_sensitive_path_key(seg: &str) -> bool {
+    const IDENTITY_KEYS: &[&str] = &[
+        "user",
+        "users",
+        "member",
+        "members",
+        "customer",
+        "customers",
+        "account",
+        "accounts",
+        "profile",
+        "profiles",
+        "person",
+        "people",
+        "contact",
+        "contacts",
+        "patient",
+        "patients",
+        "client",
+        "clients",
+        "subscriber",
+        "subscribers",
+        "owner",
+        "owners",
+        "recipient",
+        "recipients",
+        "author",
+        "authors",
+        "lead",
+        "leads",
+        "guest",
+        "guests",
+        "employee",
+        "employees",
+        "student",
+        "students",
+    ];
+    // Identifiers with dots (e.g. `jane.cardwell`) are values, not route keys.
+    if seg.contains('.') {
+        return false;
+    }
+    let matches_key = |s: &str| is_pii_param_name(s) || is_credential_token_name(s);
+    let lower = seg.to_ascii_lowercase();
+    IDENTITY_KEYS.contains(&lower.as_str())
+        || matches_key(seg)
+        || seg.strip_suffix('s').is_some_and(matches_key)
+        || seg.strip_suffix("es").is_some_and(matches_key)
+}
+
+fn is_static_route_word(seg: &str) -> bool {
+    const STATIC_WORDS: &[&str] = &[
+        "me",
+        "self",
+        "current",
+        "active",
+        "default",
+        "all",
+        "list",
+        "index",
+        "search",
+        "query",
+        "find",
+        "lookup",
+        "count",
+        "stats",
+        "summary",
+        "new",
+        "create",
+        "add",
+        "edit",
+        "update",
+        "delete",
+        "remove",
+        "cancel",
+        "save",
+        "submit",
+        "confirm",
+        "verify",
+        "validate",
+        "check",
+        "status",
+        "login",
+        "logout",
+        "signin",
+        "signout",
+        "signup",
+        "register",
+        "callback",
+        "refresh",
+        "revoke",
+        "reset",
+        "forgot",
+        "recover",
+        "invite",
+        "join",
+        "settings",
+        "preferences",
+        "config",
+        "profile",
+        "account",
+        "avatar",
+        "roles",
+        "permissions",
+        "sessions",
+        "tokens",
+        "keys",
+        "notifications",
+        "orders",
+        "cart",
+        "checkout",
+        "items",
+        "products",
+        "invoices",
+        "billing",
+        "payments",
+        "addresses",
+        "contacts",
+        "messages",
+        "inbox",
+        "export",
+        "import",
+        "batch",
+        "bulk",
+        "health",
+        "ping",
+        "version",
+        "info",
+        "help",
+        "api",
+        "v1",
+        "v2",
+        "v3",
+        "v4",
+        "public",
+        "private",
+        "internal",
+        "admin",
+    ];
+    STATIC_WORDS.contains(&seg.to_ascii_lowercase().as_str())
+}
+
+fn mask_kv_pair(pair: &str, form_decode: bool) -> String {
+    let decode = |s: &str| {
+        if form_decode {
+            decode_query_component(s)
+        } else {
+            decode_url_component(s)
+        }
     };
-    let (query, fragment) = match rest.split_once('#') {
-        Some((query, fragment)) => (query, Some(fragment)),
-        None => (rest, None),
+    let Some((key, value)) = pair.split_once('=') else {
+        let decoded = decode(pair);
+        if is_pure_placeholder(&decoded) {
+            return pair.to_string();
+        }
+        if contains_email(&decoded)
+            || looks_like_credential(&decoded)
+            || looks_like_phone_or_ssn(&decoded)
+        {
+            return "<value>".to_string();
+        }
+        return pair.to_string();
     };
-    let masked: Vec<String> = query
-        .split('&')
-        .map(|pair| {
-            let Some((key, value)) = pair.split_once('=') else {
-                return pair.to_string();
-            };
-            let decoded = |text: &str| {
-                urlencoding::decode(text)
-                    .map(|v| v.into_owned())
-                    .unwrap_or_else(|_| text.to_string())
-            };
-            if hides_example(&decoded(key), &decoded(value)) {
-                format!("{}=<value>", key)
+    let decoded_key = decode(key);
+    let decoded_value = decode(value);
+    if is_pure_placeholder(&decoded_value) {
+        return pair.to_string();
+    }
+    if hides_example(&decoded_key, &decoded_value)
+        || contains_email(&decoded_value)
+        || looks_like_phone_or_ssn(&decoded_value)
+    {
+        format!("{}=<value>", key)
+    } else {
+        pair.to_string()
+    }
+}
+
+fn mask_path_segments(path: &str) -> String {
+    let mut prev_sensitive = false;
+    let masked: Vec<String> = path
+        .split('/')
+        .map(|seg| {
+            if seg.is_empty() {
+                prev_sensitive = false;
+                return String::new();
+            }
+            // Handle matrix parameters (`/items;token=demo`) separately from the segment head.
+            let mut parts = seg.split(';');
+            let head = parts.next().unwrap_or("");
+            let matrix: Vec<String> = parts.map(|p| mask_kv_pair(p, false)).collect();
+            let masked_head = if head.is_empty() {
+                prev_sensitive = false;
+                String::new()
+            } else if is_pure_placeholder(head) {
+                prev_sensitive = false;
+                head.to_string()
             } else {
-                pair.to_string()
+                let decoded = decode_url_component(head);
+                let stem = decoded
+                    .strip_suffix(".json")
+                    .or_else(|| decoded.strip_suffix(".xml"))
+                    .or_else(|| decoded.strip_suffix(".html"))
+                    .unwrap_or(&decoded);
+                let key_segment = is_sensitive_path_key(&decoded);
+                let value_is_personal = contains_email(&decoded)
+                    || contains_email(stem)
+                    || looks_like_credential(&decoded)
+                    || looks_like_credential(stem)
+                    || looks_like_phone_or_ssn(&decoded)
+                    || looks_like_phone_or_ssn(stem);
+                let after_sensitive_key = prev_sensitive && !is_static_route_word(stem);
+                if value_is_personal || after_sensitive_key {
+                    prev_sensitive = key_segment;
+                    "<value>".to_string()
+                } else {
+                    prev_sensitive = key_segment;
+                    head.to_string()
+                }
+            };
+            if matrix.is_empty() {
+                masked_head
+            } else {
+                format!("{};{}", masked_head, matrix.join(";"))
             }
         })
         .collect();
-    let mut out = format!("{}?{}", head, masked.join("&"));
-    if let Some(fragment) = fragment {
+    masked.join("/")
+}
+
+fn mask_query_pairs(query: &str) -> String {
+    query
+        .split('&')
+        .map(|pair| mask_kv_pair(pair, true))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// A URL as a hint or refusal may show it: personal or credential values in
+/// userinfo, path segments, query values, or fragments become `<value>`. The
+/// flow keeps the real URL, since the run sends it.
+pub(crate) fn mask_pii_query_in_url(url: &str) -> String {
+    let (before_frag, fragment) = match url.split_once('#') {
+        Some((before, frag)) => (before, Some(frag)),
+        None => (url, None),
+    };
+    let (head, query) = match before_frag.split_once('?') {
+        Some((head, q)) => (head, Some(q)),
+        None => (before_frag, None),
+    };
+    let masked_head = if let Some((scheme, rest)) = head.split_once("://") {
+        let (authority, path) = match rest.find('/') {
+            Some(at) => (&rest[..at], Some(&rest[at..])),
+            None => (rest, None),
+        };
+        let masked_authority = match authority.rsplit_once('@') {
+            Some((_, host)) => format!("<value>@{}", host),
+            None => authority.to_string(),
+        };
+        match path {
+            Some(path) => format!(
+                "{}://{}{}",
+                scheme,
+                masked_authority,
+                mask_path_segments(path)
+            ),
+            None => format!("{}://{}", scheme, masked_authority),
+        }
+    } else {
+        mask_path_segments(head)
+    };
+    let mut out = match query {
+        Some(q) => format!("{}?{}", masked_head, mask_query_pairs(q)),
+        None => masked_head,
+    };
+    if let Some(frag) = fragment {
         out.push('#');
-        out.push_str(fragment);
+        let (frag_head, frag_query) = match frag.split_once('?') {
+            Some((fh, fq)) => (fh, Some(fq)),
+            None => (frag, None),
+        };
+        let masked_frag_head = if frag_head.contains('/') {
+            mask_path_segments(frag_head)
+        } else if frag_head.contains('=') {
+            mask_query_pairs(frag_head)
+        } else {
+            let decoded = decode_url_component(frag_head);
+            if !is_pure_placeholder(&decoded)
+                && (contains_email(&decoded)
+                    || looks_like_credential(&decoded)
+                    || looks_like_phone_or_ssn(&decoded))
+            {
+                "<value>".to_string()
+            } else {
+                frag_head.to_string()
+            }
+        };
+        out.push_str(&masked_frag_head);
+        if let Some(fq) = frag_query {
+            out.push('?');
+            out.push_str(&mask_query_pairs(fq));
+        }
     }
     out
 }
@@ -2577,6 +3255,9 @@ fn flow_summary(stored: &StoredFlow) -> Value {
                 json!(hint_example(&p.name, p.example.as_deref()).unwrap_or_else(|| "<value>".to_string())),
             ))
             .collect::<Map<String, Value>>(),
+        "paramLabels": flow.params.iter()
+            .filter_map(|p| Some((p.name.clone(), json!(param_label(p)?))))
+            .collect::<Map<String, Value>>(),
         "description": tool_description(flow),
         "inputSchema": input_schema(flow),
         "paramSources": flow.params.iter()
@@ -2589,7 +3270,103 @@ fn flow_summary(stored: &StoredFlow) -> Value {
         "recordedOn": mask_pii_query_in_url(&flow.start_url),
         "provenance": flow.provenance,
         "verifiedAt": flow.verified_at,
+        "lastFailedAt": flow.last_failed_at,
+        "fixedInputs": flow
+            .request(&flow.output)
+            .filter(|r| !is_write(&r.method, r.body.as_deref()))
+            .map(fixed_request_inputs)
+            .unwrap_or_default(),
+        "writes": hint_writes(flow).iter()
+            .map(|w| {
+                let fixed = flow
+                    .request(&w.id)
+                    .map(fixed_request_inputs)
+                    .unwrap_or_default();
+                json!({
+                    "id": w.id,
+                    "method": w.method,
+                    "url": mask_pii_query_in_url(&w.url),
+                    "fixedInputs": fixed,
+                })
+            })
+            .collect::<Vec<_>>(),
     })
+}
+
+/// Non-placeholder, non-PII literal inputs baked into a recorded request's JSON
+/// body or query string (such as `id=kettle`, `qty=1`, `method=standard`, or
+/// `limit=20`), so an agent can verify what a saved flow sends without driving
+/// the page or guessing blind.
+fn fixed_request_inputs(req: &Request) -> Map<String, Value> {
+    let mut out = Map::new();
+    let mut push_pair = |k: &str, v: String| {
+        if out.len() >= 6 || out.contains_key(k) {
+            return;
+        }
+        if k.is_empty()
+            || k.len() > 32
+            || v.is_empty()
+            || v.len() > 40
+            || v.contains("{{")
+            || hides_pair(k, &v)
+        {
+            return;
+        }
+        out.insert(k.to_string(), json!(v));
+    };
+    if let Some(body) = req.body.as_deref() {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(body) {
+            for (k, v) in map {
+                let shown = match v {
+                    Value::String(s) => s,
+                    Value::Number(n) => n.to_string(),
+                    Value::Bool(b) => b.to_string(),
+                    _ => continue,
+                };
+                push_pair(&k, shown);
+            }
+        }
+    }
+    if let Ok(parsed) = url::Url::parse(&req.url) {
+        for (k, v) in parsed.query_pairs() {
+            push_pair(k.as_ref(), v.into_owned());
+        }
+    }
+    out
+}
+
+/// What a hint says about a param whose value it does not show.
+fn param_label(param: &Param) -> Option<&'static str> {
+    match param.example.as_deref() {
+        None => Some("typed during the recording; pass a value"),
+        Some(example) if hides_example(&param.name, example) => {
+            Some("recorded value hidden; omit to reuse it or pass your own")
+        }
+        Some(_) => None,
+    }
+}
+
+/// How a refusal lists the writes a run would send: method, URL with any
+/// personal-data query value masked, and write id. The CLI refusal and the
+/// replay refusal both use it, so neither echoes a value a hint hides.
+pub(crate) fn listed_writes(writes: &[&Write]) -> String {
+    writes
+        .iter()
+        .map(|w| format!("{} {} ({})", w.method, mask_pii_query_in_url(&w.url), w.id))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The writes a default `flow run` needs `--allow-write` for, in run order. A
+/// flow whose output request or any of its dependencies starts at the replay
+/// repeats every recorded command, so every write it recorded is gated too.
+fn hint_writes(flow: &Flow) -> Vec<&Write> {
+    let needed = dependencies(flow, &flow.output);
+    let replays = needed.iter().any(|id| send::starts_at_replay(flow, id));
+    flow.writes
+        .iter()
+        .filter(|w| replays || needed.iter().any(|id| id == &w.id))
+        .collect()
 }
 
 /// Saved flows as the summaries `flow list`, the hint and WebMCP show.
@@ -2597,22 +3374,80 @@ pub fn list_flows(origin: Option<&str>) -> Vec<Value> {
     stored_flows(origin).iter().map(flow_summary).collect()
 }
 
+/// How many saved flows a navigation hint lists.
+pub const HINT_FLOW_LIMIT: usize = 5;
+
+/// The flows a navigation hint lists: manual flows before auto-recorded ones,
+/// newest first, and never more than [`HINT_FLOW_LIMIT`].
+pub fn hint_flows(origin: Option<&str>) -> Vec<Value> {
+    let mut stored = stored_flows(origin);
+    stored.sort_by(|a, b| {
+        let auto = |flow: &Flow| flow.provenance == "auto";
+        auto(&a.flow)
+            .cmp(&auto(&b.flow))
+            .then_with(|| b.flow.created_at.cmp(&a.flow.created_at))
+    });
+    stored.truncate(HINT_FLOW_LIMIT);
+    stored.iter().map(flow_summary).collect()
+}
+
 /// A one-line description in the shape of a WebMCP tool's.
 fn tool_description(flow: &Flow) -> String {
     if let Some(text) = flow.description.as_deref().filter(|t| !t.trim().is_empty()) {
         return text.chars().take(300).collect();
     }
-    let mut out = format!(
-        "Runs the task recorded on {}",
-        mask_pii_query_in_url(&flow.start_url)
-    );
+    let mut out = String::new();
+    let params: Vec<&str> = flow.params.iter().map(|p| p.name.as_str()).collect();
+    if !params.is_empty() {
+        out.push_str(&params.join(", "));
+        out.push_str(" -> ");
+    }
+    let target = flow
+        .request(&flow.output)
+        .or_else(|| flow.requests().last())
+        .map(|r| format!("{} {}", r.method, url_path(&r.url)));
+    match target {
+        Some(target) => out.push_str(&target),
+        None => out.push_str(&format!(
+            "Runs the task recorded on {}",
+            mask_pii_query_in_url(&flow.start_url)
+        )),
+    }
     if !flow.item_fields.is_empty() {
-        out.push_str(&format!(
-            "; returns items with {}",
-            flow.item_fields.join(", ")
-        ));
+        let fields: Vec<&str> = flow
+            .item_fields
+            .iter()
+            .take(6)
+            .map(String::as_str)
+            .collect();
+        out.push_str(&format!("; returns items with {}", fields.join(", ")));
+        if flow.item_fields.len() > fields.len() {
+            out.push_str(", ...");
+        }
     }
     out
+}
+
+/// The path of a saved URL, as a hint shows it: no query, no fragment, and
+/// personal or credential segments masked, so no personal value reaches the
+/// description.
+fn url_path(url: &str) -> String {
+    let sanitized = mask_pii_query_in_url(url);
+    let without_frag = sanitized
+        .split_once('#')
+        .map_or(sanitized.as_str(), |(h, _)| h);
+    let without_query = without_frag
+        .split_once('?')
+        .map_or(without_frag, |(h, _)| h);
+    if let Some((_, rest)) = without_query.split_once("://") {
+        if let Some(at) = rest.find('/') {
+            let path = &rest[at..];
+            if path.len() > 1 {
+                return path.to_string();
+            }
+        }
+    }
+    without_query.to_string()
 }
 
 /// The flow's params as a JSON Schema, the same shape WebMCP tools declare.
@@ -2675,8 +3510,8 @@ pub fn load_flow(name: &str, origin: Option<&str>) -> Result<Flow, String> {
                     name, stored.dir_origin
                 ));
             }
-            if !matches!(stored.flow.version, FLOW_VERSION | FLOW_VERSION_OK_FLAGS) {
-                return Err(if stored.flow.version > FLOW_VERSION_OK_FLAGS {
+            if !(FLOW_VERSION..=FLOW_VERSION_LAST_FAILED_AT).contains(&stored.flow.version) {
+                return Err(if stored.flow.version > FLOW_VERSION_LAST_FAILED_AT {
                     newer_version(name, u64::from(stored.flow.version))
                 } else {
                     format!(
@@ -3437,14 +4272,15 @@ mod tests {
         let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
         guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
         std::fs::create_dir_all(dir.path().join("a.test")).unwrap();
+        let future = FLOW_VERSION_LAST_FAILED_AT + 1;
         let text = serde_json::to_string(&json!({
-            "version": 3, "name": "future", "origin": "a.test", "startUrl": "https://a.test/",
+            "version": future, "name": "future", "origin": "a.test", "startUrl": "https://a.test/",
             "futureField": 123, "steps": []
         }))
         .unwrap();
         std::fs::write(dir.path().join("a.test").join("future.json"), text).unwrap();
         let err = load_flow("future", None).unwrap_err();
-        assert!(err.contains("version 3"), "{err}");
+        assert!(err.contains(&format!("version {}", future)), "{err}");
         assert!(err.contains("saved by a newer agent-browser"), "{err}");
     }
 
@@ -3492,6 +4328,58 @@ mod tests {
         );
     }
 
+    /// `Flow` refuses an unknown field, so a file that keeps `lastFailedAt`
+    /// must declare the format that has room for it; an older binary then
+    /// reports an upgrade instead of failing to decode and dropping the flow.
+    #[test]
+    fn a_failure_time_is_persisted_only_from_its_own_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        let mut flow = flow_of(json!({ "name": "drifted", "origin": "a.test" }));
+        assert_eq!(flow.version, FLOW_VERSION);
+        flow.last_failed_at = Some("2026-12-01T00:00:00Z".to_string());
+        let path = write_flow(&flow).unwrap();
+        let text: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(text["version"], FLOW_VERSION_LAST_FAILED_AT, "{text}");
+        assert_eq!(
+            load_flow("drifted", None).unwrap().version,
+            FLOW_VERSION_LAST_FAILED_AT
+        );
+        // A file that carries the field under an older version is refused
+        // rather than read as if the field were part of that format.
+        let mut older = text.clone();
+        older["version"] = json!(FLOW_VERSION_OK_FLAGS);
+        std::fs::write(&path, serde_json::to_string(&older).unwrap()).unwrap();
+        let err = load_flow("drifted", None).unwrap_err();
+        assert!(
+            err.contains("lastFailedAt") && err.contains("re-save it"),
+            "{err}"
+        );
+        // A flow with no failure time keeps the version it was saved at.
+        flow.last_failed_at = None;
+        flow.version = FLOW_VERSION;
+        let path = write_flow(&flow).unwrap();
+        let text: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(text["version"], FLOW_VERSION, "{text}");
+    }
+
+    /// A refusal lists method, id and a URL with personal-data query values
+    /// masked, exactly as a hint does.
+    #[test]
+    fn a_refusal_masks_personal_data_in_the_urls_it_lists() {
+        let flow = flow_of(json!({
+            "name": "buy", "origin": "a.test",
+            "writes": [{ "id": "s1r1", "method": "POST", "kind": "explicit", "step": 1,
+                "url": "https://a.test/buy?email=user%40example.com&size=l" }],
+        }));
+        let listed = listed_writes(&flow.writes.iter().collect::<Vec<_>>());
+        assert_eq!(
+            listed, "POST https://a.test/buy?email=<value>&size=l (s1r1)",
+            "{listed}"
+        );
+    }
+
     #[test]
     fn a_newer_file_is_never_skipped_for_another_origins_flow() {
         let dir = tempfile::tempdir().unwrap();
@@ -3500,8 +4388,9 @@ mod tests {
         for host in ["a.example", "b.example"] {
             std::fs::create_dir_all(dir.path().join(host)).unwrap();
         }
+        let future_version = FLOW_VERSION_LAST_FAILED_AT + 1;
         let future = serde_json::to_string(&json!({
-            "version": 3, "name": "search", "origin": "a.example", "startUrl": "https://a.example/",
+            "version": future_version, "name": "search", "origin": "a.example", "startUrl": "https://a.example/",
             "futureField": 1, "steps": []
         }))
         .unwrap();
@@ -3518,7 +4407,10 @@ mod tests {
         // instead of quietly running the other origin's flow.
         for origin in [Some("a.example"), None] {
             let err = load_flow("search", origin).unwrap_err();
-            assert!(err.contains("version 3"), "{origin:?}: {err}");
+            assert!(
+                err.contains(&format!("version {}", future_version)),
+                "{origin:?}: {err}"
+            );
             assert!(err.contains("newer agent-browser"), "{origin:?}: {err}");
         }
         // An origin that names the readable flow still loads it.
@@ -4778,6 +5670,703 @@ mod tests {
         );
         // The flow keeps the recorded URL, since the run sends it.
         assert!(flow.start_url.contains("alice@example.com"));
+    }
+
+    #[test]
+    fn a_hint_never_carries_credential_keys_or_key_material() {
+        let flow = flow_of(json!({
+            "name": "checkout",
+            "origin": "a.test",
+            "output": "s2r1",
+            "startUrl": "https://a.test/checkout?access_token=abc123&store=lima",
+            "params": [
+                { "name": "api_key", "example": "k-7" },
+                { "name": "q", "example": "kettle" },
+                { "name": "session", "example": "zz9" },
+                // A benign name with a token-shaped value is still a credential.
+                { "name": "ref", "example": "sk_live_51H8xQ2eZvKYlo2C" },
+            ],
+            "writes": [
+                { "id": "s1r1", "method": "POST", "url": "https://a.test/api/cart?token=abc123&page=2", "kind": "explicit", "step": 1 },
+            ],
+            "steps": [
+                { "seq": 1, "command": { "action": "click" }, "requests": [{
+                    "id": "s1r1", "method": "POST", "url": "https://a.test/api/cart?token=abc123&page=2",
+                    "body": "{\"qty\":2,\"token\":\"abc123\"}",
+                    "expect": { "status": 200, "mime": "application/json", "signature": {}, "bytes": 2 },
+                }] },
+                { "seq": 2, "command": { "action": "click" }, "requests": [{
+                    "id": "s2r1", "method": "GET", "url": "https://a.test/api/order?page=2&api_key=k-7",
+                    "expect": { "status": 200, "mime": "application/json", "signature": {}, "bytes": 2 },
+                }] },
+            ],
+        }));
+        let stored = StoredFlow {
+            dir_origin: "a.test".to_string(),
+            flow: flow.clone(),
+        };
+        let summary = flow_summary(&stored);
+
+        // Examples and schema descriptions hide a credential key or value.
+        assert_eq!(summary["examples"]["api_key"], "<value>");
+        assert_eq!(summary["examples"]["session"], "<value>");
+        assert_eq!(summary["examples"]["ref"], "<value>");
+        assert_eq!(summary["examples"]["q"], "kettle");
+        assert_eq!(
+            input_schema(&flow)["properties"]["api_key"]["description"],
+            "Recorded value hidden; omit to reuse it or pass your own"
+        );
+        assert_eq!(
+            summary["paramLabels"]["api_key"],
+            "recorded value hidden; omit to reuse it or pass your own"
+        );
+
+        // URLs a hint shows mask a credential query value, and keep the rest.
+        assert_eq!(
+            summary["recordedOn"],
+            "https://a.test/checkout?access_token=<value>&store=lima"
+        );
+        assert_eq!(
+            summary["writes"][0]["url"],
+            "https://a.test/api/cart?token=<value>&page=2"
+        );
+
+        // Fixed inputs of a read and of a write drop the credential pairs.
+        assert_eq!(summary["fixedInputs"]["page"], "2");
+        assert!(!summary["fixedInputs"]
+            .as_object()
+            .unwrap()
+            .contains_key("api_key"));
+        assert_eq!(summary["writes"][0]["fixedInputs"]["qty"], "2");
+        assert!(!summary["writes"][0]["fixedInputs"]
+            .as_object()
+            .unwrap()
+            .contains_key("token"));
+
+        // Nor does any of it reach the rendered hint or the flow file's text.
+        let hint = crate::output::format_flow_hint(&json!({ "flows": [summary] })).unwrap();
+        for secret in ["abc123", "k-7", "zz9", "sk_live_51H8xQ2eZvKYlo2C"] {
+            assert!(!hint.contains(secret), "{secret} in {hint}");
+        }
+        assert!(hint.contains("store=lima"), "{hint}");
+        assert!(hint.contains("page=2"), "{hint}");
+        // The flow keeps what it must send, so a run still sends the token.
+        assert!(flow.start_url.contains("abc123"));
+    }
+
+    #[test]
+    fn a_flow_saved_without_a_description_describes_its_params_and_output() {
+        let flow = flow_of(json!({
+            "name": "search",
+            "provenance": "observed",
+            "params": [{ "name": "q", "example": "kettle" }],
+            "output": "s1r1",
+            "itemFields": ["title", "price", "sku", "link", "stock", "rating", "seller"],
+            "steps": [{
+                "seq": 1,
+                "command": { "action": "navigate", "url": "https://a.test/search?q=kettle" },
+                "requests": [{
+                    "id": "s1r1", "method": "GET",
+                    "url": "https://a.test/search/api?q=kettle",
+                    "expect": { "status": 200, "mime": "application/json", "signature": {}, "bytes": 2 },
+                }],
+            }],
+        }));
+        let summary = flow_summary(&StoredFlow {
+            dir_origin: "a.test".to_string(),
+            flow,
+        });
+        assert_eq!(
+            summary["description"],
+            "q -> GET /search/api; returns items with title, price, sku, link, stock, rating, ..."
+        );
+        assert_eq!(summary["provenance"], "observed");
+        assert!(summary["lastFailedAt"].is_null());
+        // A param whose recorded value the hint may show needs no label.
+        assert!(summary["paramLabels"]["q"].is_null());
+    }
+
+    #[test]
+    fn a_hint_names_the_writes_a_run_needs_and_masks_personal_query_values() {
+        let flow = flow_of(json!({
+            "name": "checkout",
+            "output": "s2r1",
+            "params": [{ "name": "email", "example": "alice@example.com" }],
+            "writes": [
+                { "id": "s1r1", "method": "POST", "url": "https://a.test/api/cart/add?email=alice@example.com", "kind": "explicit", "step": 1 },
+                { "id": "s2r1", "method": "POST", "url": "https://a.test/api/order", "kind": "explicit", "step": 2 },
+            ],
+            "steps": [
+                { "seq": 1, "command": { "action": "click" }, "requests": [{
+                    "id": "s1r1", "method": "POST", "url": "https://a.test/api/cart/add",
+                    "body": "{}", "expect": { "status": 200, "mime": "application/json", "signature": {}, "bytes": 2 },
+                }] },
+                { "seq": 2, "command": { "action": "click" }, "requests": [{
+                    "id": "s2r1", "method": "POST", "url": "https://a.test/api/order",
+                    "body": "{}", "expect": { "status": 200, "mime": "application/json", "signature": {}, "bytes": 2 },
+                }] },
+            ],
+        }));
+        let summary = flow_summary(&StoredFlow {
+            dir_origin: "a.test".to_string(),
+            flow,
+        });
+        let writes = summary["writes"].as_array().unwrap();
+        assert_eq!(writes.len(), 2, "{writes:?}");
+        assert_eq!(writes[0]["id"], "s1r1");
+        assert_eq!(
+            writes[0]["url"],
+            "https://a.test/api/cart/add?email=<value>"
+        );
+        assert_eq!(
+            summary["paramLabels"]["email"],
+            "recorded value hidden; omit to reuse it or pass your own"
+        );
+        let hint = crate::output::format_flow_hint(&json!({ "flows": [summary] })).unwrap();
+        assert!(!hint.contains("alice@example.com"), "{hint}");
+        assert!(
+            hint.contains("changes data: POST https://a.test/api/cart/add?email=<value> (s1r1), POST https://a.test/api/order (s2r1)"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("add --allow-write s1r1,s2r1 only if the task asks for these changes"),
+            "{hint}"
+        );
+    }
+
+    #[test]
+    fn a_hint_lists_manual_flows_first_and_stops_at_five() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        for index in 0..6 {
+            let flow = flow_of(json!({
+                "name": format!("auto{}", index),
+                "origin": "a.test",
+                "createdAt": format!("2026-12-0{}T00:00:00Z", index + 1),
+                "provenance": "auto",
+            }));
+            write_flow(&flow).unwrap();
+        }
+        let manual = flow_of(json!({
+            "name": "mine",
+            "origin": "a.test",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "provenance": "observed",
+        }));
+        write_flow(&manual).unwrap();
+        let hinted = hint_flows(Some("a.test"));
+        assert_eq!(hinted.len(), HINT_FLOW_LIMIT, "{hinted:?}");
+        assert_eq!(hinted[0]["name"], "mine", "{hinted:?}");
+        // The newest auto flow follows, and the oldest ones are left out.
+        assert_eq!(hinted[1]["name"], "auto5", "{hinted:?}");
+        assert_eq!(hinted[4]["name"], "auto2", "{hinted:?}");
+        // `flow list` still returns every flow.
+        assert_eq!(list_flows(Some("a.test")).len(), 7);
+    }
+
+    #[test]
+    fn delete_removes_one_flow_and_refuses_a_shared_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        let cart = |origin: &str| flow_of(json!({ "name": "cart", "origin": origin }));
+        write_flow(&cart("a.test")).unwrap();
+        write_flow(&cart("b.test")).unwrap();
+        write_flow(&flow_of(json!({ "name": "other", "origin": "a.test" }))).unwrap();
+
+        // The same name on two sites is not a guess to make.
+        let ambiguous = delete_flow("cart", None).unwrap_err();
+        assert!(ambiguous.contains("a.test"), "{ambiguous}");
+        assert!(ambiguous.contains("b.test"), "{ambiguous}");
+        assert!(ambiguous.contains("--origin"), "{ambiguous}");
+        assert_eq!(list_flows(None).len(), 3);
+
+        let removed = delete_flow("cart", Some("a.test")).unwrap();
+        assert_eq!(removed["deleted"], 1);
+        assert_eq!(removed["origin"], "a.test");
+        assert!(!dir.path().join("a.test").join("cart.json").exists());
+        assert!(dir.path().join("b.test").join("cart.json").exists());
+
+        let missing = delete_flow("cart", Some("a.test")).unwrap_err();
+        assert!(missing.contains("no saved flow named 'cart'"), "{missing}");
+
+        let traversal = delete_flow("../x", None).unwrap_err();
+        assert!(traversal.contains("invalid flow name"), "{traversal}");
+    }
+
+    #[test]
+    fn a_delete_removes_the_origin_directory_it_emptied() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        write_flow(&flow_of(json!({ "name": "only", "origin": "a.test" }))).unwrap();
+        assert!(dir.path().join("a.test").is_dir());
+        delete_flow("only", None).unwrap();
+        assert!(!dir.path().join("a.test").exists());
+    }
+
+    /// A flows directory can hold other JSON, so a delete may only remove a
+    /// file that really is the saved flow it names.
+    #[test]
+    fn a_delete_keeps_json_that_is_not_a_flow() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        let site = dir.path().join("a.test");
+        std::fs::create_dir_all(&site).unwrap();
+        std::fs::write(site.join("package.json"), r#"{"name":"pkg"}"#).unwrap();
+        std::fs::write(site.join("broken.json"), "{not json").unwrap();
+        // A real flow whose file name and recorded name disagree is not the
+        // flow this delete names.
+        let mut mismatched = flow_of(json!({ "name": "cart", "origin": "a.test" }));
+        mismatched.name = "renamed".to_string();
+        std::fs::write(
+            site.join("cart.json"),
+            serde_json::to_string(&mismatched).unwrap(),
+        )
+        .unwrap();
+        write_flow(&flow_of(json!({ "name": "other", "origin": "a.test" }))).unwrap();
+
+        let foreign = delete_flow("package", None).unwrap_err();
+        assert!(foreign.contains("is not a valid flow"), "{foreign}");
+        assert!(site.join("package.json").exists(), "other JSON is kept");
+
+        let broken = delete_flow("broken", None).unwrap_err();
+        assert!(broken.contains("is not a valid flow"), "{broken}");
+        assert!(site.join("broken.json").exists(), "unreadable JSON is kept");
+
+        let renamed = delete_flow("cart", None).unwrap_err();
+        assert!(renamed.contains("no saved flow named 'cart'"), "{renamed}");
+        assert!(site.join("cart.json").exists(), "a renamed flow is kept");
+
+        // A real flow still deletes, and the files that are not flows stay.
+        assert_eq!(delete_flow("other", None).unwrap()["deleted"], 1);
+        assert!(!site.join("other.json").exists());
+        assert!(site.join("package.json").exists());
+        assert!(site.join("broken.json").exists());
+        assert!(site.join("cart.json").exists());
+    }
+
+    #[test]
+    fn clear_auto_keeps_flows_saved_by_hand() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        for (name, provenance) in [("auto1", "auto"), ("auto2", "auto"), ("mine", "observed")] {
+            write_flow(&flow_of(json!({
+                "name": name, "origin": "a.test", "provenance": provenance,
+            })))
+            .unwrap();
+        }
+        let cleared = clear_flows(Some("a.test"), true).unwrap();
+        assert_eq!(cleared["deleted"], 2, "{cleared}");
+        assert_eq!(cleared["names"], json!(["auto1", "auto2"]));
+        assert_eq!(cleared["skipped"], 1);
+        let left: Vec<Value> = list_flows(Some("a.test"));
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0]["name"], "mine");
+
+        let all = clear_flows(None, false).unwrap();
+        assert_eq!(all["deleted"], 1, "{all}");
+        assert!(list_flows(None).is_empty());
+        // The directory the last flow lived in is gone with it.
+        assert!(!dir.path().join("a.test").exists());
+    }
+
+    #[test]
+    fn a_delete_prefers_the_exact_origin_over_the_shared_base_domain() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        for origin in ["a.example.com", "b.example.com"] {
+            write_flow(&flow_of(json!({ "name": "search", "origin": origin }))).unwrap();
+        }
+        // Both sites share example.com, so only an exact match may pick one.
+        let removed = delete_flow("search", Some("a.example.com")).unwrap();
+        assert_eq!(removed["origin"], "a.example.com", "{removed}");
+        assert!(!dir
+            .path()
+            .join("a.example.com")
+            .join("search.json")
+            .exists());
+        assert!(dir
+            .path()
+            .join("b.example.com")
+            .join("search.json")
+            .exists());
+        // A base domain still reaches the directories that match it.
+        let removed = delete_flow("search", Some("example.com")).unwrap();
+        assert_eq!(removed["origin"], "b.example.com", "{removed}");
+        assert!(list_flows(None).is_empty());
+    }
+
+    #[test]
+    fn a_clear_prefers_the_exact_origin_over_the_shared_base_domain() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        for origin in ["a.example.com", "b.example.com"] {
+            write_flow(&flow_of(json!({ "name": "search", "origin": origin }))).unwrap();
+        }
+        let cleared = clear_flows(Some("a.example.com"), false).unwrap();
+        assert_eq!(cleared["deleted"], 1, "{cleared}");
+        assert_eq!(cleared["names"], json!(["search"]));
+        assert!(!dir.path().join("a.example.com").exists());
+        assert!(dir
+            .path()
+            .join("b.example.com")
+            .join("search.json")
+            .exists());
+    }
+
+    /// Deleting the last flow of `a.example.com` removes its empty directory,
+    /// so a later call must not treat that host as a base domain and reach
+    /// `b.example.com`'s flows.
+    #[test]
+    fn an_origin_whose_directory_is_gone_never_reaches_a_sibling_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        for origin in ["a.example.com", "b.example.com"] {
+            write_flow(&flow_of(json!({ "name": "search", "origin": origin }))).unwrap();
+        }
+        assert_eq!(
+            delete_flow("search", Some("a.example.com")).unwrap()["deleted"],
+            1
+        );
+        assert!(!dir.path().join("a.example.com").exists());
+        // The empty `a.example.com/` directory is gone, and neither call may
+        // fall through to the sibling host.
+        let cleared = clear_flows(Some("a.example.com"), false).unwrap();
+        assert_eq!(cleared["deleted"], 0, "{cleared}");
+        assert!(delete_flow("search", Some("a.example.com")).is_err());
+        assert!(dir
+            .path()
+            .join("b.example.com")
+            .join("search.json")
+            .exists());
+        // A bare base domain still reaches every site under it.
+        let cleared = clear_flows(Some("example.com"), false).unwrap();
+        assert_eq!(cleared["deleted"], 1, "{cleared}");
+    }
+
+    /// A flows directory can hold other JSON, and a symbolic link is not an
+    /// origin directory of ours, so neither may lose data.
+    #[cfg(unix)]
+    #[test]
+    fn a_clear_keeps_json_that_is_not_a_flow_and_leaves_symlinked_directories_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        let site = dir.path().join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        std::fs::write(site.join("package.json"), r#"{"name":"pkg"}"#).unwrap();
+        write_flow(&flow_of(json!({ "name": "cart", "origin": "a.test" }))).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let linked = flow_of(json!({ "name": "keep", "origin": "linked.test" }));
+        std::fs::write(
+            outside.path().join("keep.json"),
+            serde_json::to_string(&linked).unwrap(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("linked.test")).unwrap();
+
+        let cleared = clear_flows(None, false).unwrap();
+        assert_eq!(cleared["deleted"], 1, "{cleared}");
+        assert_eq!(cleared["names"], json!(["cart"]));
+        assert_eq!(cleared["skipped"], 1, "{cleared}");
+        assert!(site.join("package.json").exists(), "other JSON is kept");
+        assert!(
+            outside.path().join("keep.json").exists(),
+            "the link is skipped"
+        );
+        assert!(dir.path().join("linked.test").is_symlink());
+    }
+
+    #[test]
+    fn a_flow_whose_output_replays_lists_every_write_the_replay_sends() {
+        let flow = flow_of(json!({
+            "name": "checkout",
+            "output": "s2r1",
+            "writes": [
+                { "id": "s1r1", "method": "POST", "url": "https://a.test/api/cart/add", "kind": "explicit", "step": 1 },
+                { "id": "s2r1", "method": "POST", "url": "https://a.test/api/order", "kind": "explicit", "step": 2 },
+            ],
+            "steps": [
+                { "seq": 1, "command": { "action": "click" }, "requests": [{
+                    "id": "s1r1", "method": "POST", "url": "https://a.test/api/cart/add", "body": "{}",
+                }] },
+                { "seq": 2, "command": { "action": "click" }, "requests": [{
+                    "id": "s2r1", "method": "POST", "url": "https://a.test/api/order", "body": "{}",
+                }] },
+            ],
+        }));
+        // A run whose output starts at replay leaves the earlier write to the
+        // replay, but the hint still names every write the run can send.
+        let mut replayed = flow.clone();
+        replayed.steps[1].requests[0].tier = Some(Tier::Replay);
+        let run: Vec<&str> = replayed
+            .run_writes()
+            .iter()
+            .map(|w| w.id.as_str())
+            .collect();
+        assert_eq!(run, vec!["s2r1"]);
+        let hinted: Vec<&str> = hint_writes(&replayed)
+            .iter()
+            .map(|w| w.id.as_str())
+            .collect();
+        assert_eq!(hinted, vec!["s1r1", "s2r1"]);
+        // Without the replay pin the run sends both writes itself.
+        let run: Vec<&str> = flow.run_writes().iter().map(|w| w.id.as_str()).collect();
+        assert_eq!(run, vec!["s1r1", "s2r1"]);
+    }
+
+    #[test]
+    fn a_flow_whose_dependency_replays_lists_every_write_the_replay_sends() {
+        let flow = flow_of(json!({
+            "name": "checkout",
+            "output": "s3r1",
+            "writes": [
+                { "id": "s1r1", "method": "POST", "url": "https://a.test/api/cart/add", "kind": "explicit", "step": 1 },
+                { "id": "s3r1", "method": "POST", "url": "https://a.test/api/order", "kind": "explicit", "step": 3 },
+                { "id": "s4w1", "method": "POST", "url": "https://a.test/api/audit", "kind": "explicit", "step": 4 },
+            ],
+            "steps": [
+                { "seq": 1, "command": { "action": "click" }, "requests": [{
+                    "id": "s1r1", "method": "POST", "url": "https://a.test/api/cart/add", "body": "{}",
+                }] },
+                { "seq": 2, "command": { "action": "click" }, "requests": [{
+                    "id": "s2r1", "method": "GET", "url": "https://a.test/api/token", "tier": "replay",
+                }] },
+                { "seq": 3, "command": { "action": "click" }, "requests": [{
+                    "id": "s3r1", "method": "POST", "url": "https://a.test/api/order",
+                    "body": r#"{"token":"{{@s2r1.token}}"}"#,
+                }] },
+            ],
+        }));
+        let hinted: Vec<&str> = hint_writes(&flow).iter().map(|w| w.id.as_str()).collect();
+        assert_eq!(hinted, vec!["s1r1", "s3r1", "s4w1"]);
+    }
+
+    #[test]
+    fn a_generic_start_url_hides_personal_data_in_api_paths_across_later_hints() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+
+        let flow = flow_of(json!({
+            "name": "prefs",
+            "origin": "app.test",
+            "startUrl": "https://app.test/",
+            "output": "s2r1",
+            "writes": [
+                {
+                    "id": "s1r1",
+                    "method": "POST",
+                    "url": "https://app.test/api/users/alice%40example.com/prefs?email=alice@example.com",
+                    "kind": "explicit",
+                    "step": 1,
+                },
+                {
+                    "id": "s2r1",
+                    "method": "POST",
+                    "url": "https://app.test/api/accounts/ada.lovelace/billing",
+                    "kind": "explicit",
+                    "step": 2,
+                },
+            ],
+            "steps": [
+                {
+                    "seq": 1,
+                    "command": { "action": "click" },
+                    "requests": [{
+                        "id": "s1r1",
+                        "method": "POST",
+                        "url": "https://app.test/api/users/alice%40example.com/prefs?email=alice@example.com",
+                        "body": "{}",
+                    }],
+                },
+                {
+                    "seq": 2,
+                    "command": { "action": "click" },
+                    "requests": [{
+                        "id": "s2r1",
+                        "method": "POST",
+                        "url": "https://app.test/api/users/alice@example.com/orders",
+                        "body": "{}",
+                    }],
+                },
+            ],
+        }));
+        write_flow(&flow).unwrap();
+
+        let hints = hint_flows(Some("app.test"));
+        assert_eq!(hints.len(), 1);
+        let summary = &hints[0];
+        let desc = summary["description"].as_str().unwrap();
+        assert_eq!(desc, "POST /api/users/<value>/orders");
+        assert_eq!(
+            summary["writes"][0]["url"],
+            "https://app.test/api/users/<value>/prefs?email=<value>"
+        );
+        assert_eq!(
+            summary["writes"][1]["url"],
+            "https://app.test/api/accounts/<value>/billing"
+        );
+
+        let rendered = crate::output::format_flow_hint(&json!({ "flows": hints })).unwrap();
+        let refusal = listed_writes(&flow.writes.iter().collect::<Vec<_>>());
+        for text in [&rendered, &refusal] {
+            for leaked in ["alice@example.com", "alice%40example.com", "ada.lovelace"] {
+                assert!(!text.contains(leaked), "leaked {leaked} in: {text}");
+            }
+        }
+
+        // Literal URLs stay intact on disk for replay.
+        let disk = std::fs::read_to_string(dir.path().join("app.test/prefs.json")).unwrap();
+        assert!(
+            disk.contains("alice@example.com"),
+            "stored flow keeps literal URL"
+        );
+
+        // Edge cases: phone/SSN, userinfo, and preserving non-PII routes + templates.
+        assert_eq!(
+            mask_pii_query_in_url("https://app.test/api/lookup/555-123-4567"),
+            "https://app.test/api/lookup/<value>"
+        );
+        assert_eq!(
+            mask_pii_query_in_url("https://app.test/api/profile/123-45-6789"),
+            "https://app.test/api/profile/<value>"
+        );
+        assert_eq!(
+            mask_pii_query_in_url("https://alice:secret@app.test/api/items/{{itemId}}"),
+            "https://<value>@app.test/api/items/{{itemId}}"
+        );
+        assert_eq!(
+            mask_pii_query_in_url("https://app.test/api/users/me/orders"),
+            "https://app.test/api/users/me/orders"
+        );
+        assert_eq!(
+            mask_pii_query_in_url("https://app.test/api/cart/add"),
+            "https://app.test/api/cart/add"
+        );
+        assert_eq!(
+            mask_pii_query_in_url("https://app.test/api/accessToken/demo"),
+            "https://app.test/api/accessToken/<value>"
+        );
+        assert_eq!(
+            mask_pii_query_in_url("https://app.test/api/items;token=demo"),
+            "https://app.test/api/items;token=<value>"
+        );
+        assert_eq!(
+            mask_pii_query_in_url(
+                "https://app.test/app#/users/ada.lovelace?email=a@b.test&tab=overview"
+            ),
+            "https://app.test/app#/users/<value>?email=<value>&tab=overview"
+        );
+        assert_eq!(
+            mask_pii_query_in_url("https://app.test/api/search?q=Bearer+demo"),
+            "https://app.test/api/search?q=<value>"
+        );
+        assert_eq!(
+            mask_pii_query_in_url("https://app.test/api/search?email={{email}}"),
+            "https://app.test/api/search?email={{email}}"
+        );
+        assert_eq!(
+            mask_pii_query_in_url("https://app.test/api/shopping/users/ada.lovelace/orders"),
+            "https://app.test/api/shopping/users/<value>/orders"
+        );
+        assert_eq!(
+            mask_pii_query_in_url("https://app.test/api/users/jane.cardwell/orders"),
+            "https://app.test/api/users/<value>/orders"
+        );
+        assert_eq!(
+            mask_pii_query_in_url("https://app.test/api/users/pass_user/orders"),
+            "https://app.test/api/users/<value>/orders"
+        );
+        assert_eq!(
+            mask_pii_query_in_url("https://app.test/api/token/users/ada.lovelace/orders"),
+            "https://app.test/api/token/<value>/<value>/orders"
+        );
+        assert_eq!(
+            mask_pii_query_in_url("https://app.test/api/surname/lovelace/totp/123456/csrf/abc"),
+            "https://app.test/api/surname/<value>/totp/<value>/csrf/<value>"
+        );
+        assert_eq!(
+            mask_pii_query_in_url(
+                "https://app.test/api/surnames/lovelace/usernames/ada/addresses/123main"
+            ),
+            "https://app.test/api/surnames/<value>/usernames/<value>/addresses/<value>"
+        );
+        let route_key_flow = flow_of(json!({
+            "name": "verify",
+            "origin": "app.test",
+            "startUrl": "https://app.test/",
+            "output": "s1r1",
+            "writes": [{
+                "id": "s1r1",
+                "method": "POST",
+                "url": "https://app.test/api/surnames/lovelace/totp/847291/csrf/tok99",
+                "kind": "explicit",
+                "step": 1,
+            }],
+            "steps": [{
+                "seq": 1,
+                "command": { "action": "click" },
+                "requests": [{
+                    "id": "s1r1",
+                    "method": "POST",
+                    "url": "https://app.test/api/surnames/lovelace/totp/847291/csrf/tok99",
+                    "body": "{}",
+                }],
+            }],
+        }));
+        let route_summary = flow_summary(&StoredFlow {
+            dir_origin: "app.test".to_string(),
+            flow: route_key_flow,
+        });
+        let route_hint =
+            crate::output::format_flow_hint(&json!({ "flows": [route_summary.clone()] })).unwrap();
+        let route_json = route_summary.to_string();
+        for text in [&route_hint, &route_json] {
+            for leaked in ["lovelace", "847291", "tok99"] {
+                assert!(!text.contains(leaked), "leaked {leaked} in: {text}");
+            }
+        }
+        assert!(hides_pair("q", "555-123-4567"));
+    }
+
+    #[test]
+    fn a_run_that_drifted_records_when_and_a_clean_run_clears_it() {
+        let mut flow = flow_of(json!({ "name": "f", "output": "s1r1" }));
+        let shape = Shape::from_cmd(&json!({}));
+        finish_run(
+            &mut flow,
+            &[attempt_result(
+                Tier::Http,
+                Some(200),
+                "response changed",
+                true,
+                None,
+                None,
+            )],
+            "then",
+            5,
+            &shape,
+        );
+        assert_eq!(flow.verified_at, None);
+        assert_eq!(flow.last_failed_at.as_deref(), Some("then"));
+
+        finish_run(
+            &mut flow,
+            &[result(Tier::Http, true, Some(200), false, None)],
+            "later",
+            5,
+            &shape,
+        );
+        assert_eq!(flow.verified_at.as_deref(), Some("later"));
+        assert_eq!(flow.last_failed_at, None);
     }
 
     #[test]
@@ -6526,7 +8115,7 @@ mod tests {
             Vec::new()
         }
         async fn end_capture(&mut self) {}
-        fn write_approved(&self, _: &Write) -> Result<(), String> {
+        fn writes_approved(&self, _: &[&Write]) -> Result<(), String> {
             Ok(())
         }
         fn protocol(&self) -> Option<crate::native::command_spec::Protocol> {
@@ -6756,7 +8345,7 @@ mod tests {
         std::fs::write(&path, serde_json::to_string(&text).unwrap()).unwrap();
         let err = load_flow("f", None).unwrap_err();
         assert!(err.contains("surprise"), "{err}");
-        flow.version = FLOW_VERSION_OK_FLAGS + 1;
+        flow.version = FLOW_VERSION_LAST_FAILED_AT + 1;
         write_flow(&flow).unwrap();
         assert!(load_flow("f", None)
             .unwrap_err()
@@ -11871,7 +13460,7 @@ mod tests {
             self.entries.clone()
         }
         async fn end_capture(&mut self) {}
-        fn write_approved(&self, _: &Write) -> Result<(), String> {
+        fn writes_approved(&self, _: &[&Write]) -> Result<(), String> {
             Ok(())
         }
         fn protocol(&self) -> Option<crate::native::command_spec::Protocol> {
@@ -12400,7 +13989,7 @@ mod tests {
                 self.entries.clone()
             }
             async fn end_capture(&mut self) {}
-            fn write_approved(&self, _: &Write) -> Result<(), String> {
+            fn writes_approved(&self, _: &[&Write]) -> Result<(), String> {
                 Ok(())
             }
             fn protocol(&self) -> Option<crate::native::command_spec::Protocol> {
@@ -12929,6 +14518,189 @@ mod tests {
             };
             let r = replay::replay_result(&read, Instant::now(), Some(&posted(None, 200)));
             assert!(r.drift && r.stop.is_none());
+        }
+
+        #[test]
+        fn fixed_request_inputs_skips_placeholders_and_pii() {
+            let mut req: Request = serde_json::from_value(json!({
+                "id": "s1r1",
+                "method": "POST",
+                "url": "https://shop.test/api/order?limit=20&email=alice@example.com&q={{q}}",
+                "body": r#"{"id":"kettle","qty":1,"method":"standard","name":"{{name}}","email":"alice@example.com"}"#,
+                "expect": { "status": 200, "bytes": 40, "signature": null }
+            }))
+            .unwrap();
+            let fixed = fixed_request_inputs(&req);
+            assert_eq!(fixed.get("id").and_then(Value::as_str), Some("kettle"));
+            assert_eq!(fixed.get("qty").and_then(Value::as_str), Some("1"));
+            assert_eq!(
+                fixed.get("method").and_then(Value::as_str),
+                Some("standard")
+            );
+            assert_eq!(fixed.get("limit").and_then(Value::as_str), Some("20"));
+            assert!(!fixed.contains_key("name"), "placeholders skipped");
+            assert!(!fixed.contains_key("q"), "placeholders skipped");
+            assert!(!fixed.contains_key("email"), "PII key skipped");
+            req.body = Some(r#"{"note":"alice@example.com"}"#.to_string());
+            assert!(
+                !fixed_request_inputs(&req).contains_key("note"),
+                "email-shaped value skipped"
+            );
+        }
+
+        #[test]
+        fn fixed_request_inputs_drops_credential_shaped_keys_and_values() {
+            let mut req: Request = serde_json::from_value(json!({
+                "id": "s1r1",
+                "method": "POST",
+                "url": "https://shop.test/api/order?limit=20&access_token=abc123&session=zz9&api_key=k-7&page=2",
+                "body": r#"{"id":"kettle","qty":1,"token":"abc123","apiKey":"k-7","authorization":"Bearer eyJhbGciOiJIUzI1NiJ9.x.y","refresh_token":"7c9f1e","method":"standard"}"#,
+                "expect": { "status": 200, "bytes": 40, "signature": null }
+            }))
+            .unwrap();
+            let fixed = fixed_request_inputs(&req);
+            assert_eq!(fixed.get("id").and_then(Value::as_str), Some("kettle"));
+            assert_eq!(fixed.get("qty").and_then(Value::as_str), Some("1"));
+            assert_eq!(
+                fixed.get("method").and_then(Value::as_str),
+                Some("standard")
+            );
+            assert_eq!(fixed.get("limit").and_then(Value::as_str), Some("20"));
+            assert_eq!(fixed.get("page").and_then(Value::as_str), Some("2"));
+            for key in [
+                "access_token",
+                "session",
+                "api_key",
+                "token",
+                "apiKey",
+                "authorization",
+                "refresh_token",
+            ] {
+                assert!(!fixed.contains_key(key), "credential key {key} skipped");
+            }
+            let printed = Value::Object(fixed.clone()).to_string();
+            assert!(!printed.contains("abc123"), "{printed}");
+            assert!(!printed.contains("zz9"), "{printed}");
+            // A value shaped like key material is dropped whatever its key says.
+            req.body = Some(
+                r#"{"note":"sk_live_51H8xQ2eZvKYlo2C","label":"kettle","ref":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig"}"#
+                    .to_string(),
+            );
+            let fixed = fixed_request_inputs(&req);
+            assert!(!fixed.contains_key("note"), "token-shaped value skipped");
+            assert!(!fixed.contains_key("ref"), "JWT-shaped value skipped");
+            // Prefilled short credentials under recorder secret markers
+            // (including `pass`, `cvv`, `card`, `contraseña`, `mpin`, `loginpin`,
+            // `hotp`) must never reach fixedInputs or navigation hints.
+            req.body = Some(
+                r#"{"id":"kettle","pass":"h2","userPass":"x9","mpin":"1234","loginpin":"5678","hotp":"9012","cvv":"999","card":"4242","contraseña":"sec","method":"standard"}"#
+                    .to_string(),
+            );
+            req.url =
+                "https://shop.test/api/order?limit=20&pass=q2&mpin=4321&hotp=6543".to_string();
+            let fixed = fixed_request_inputs(&req);
+            for key in [
+                "pass",
+                "userPass",
+                "mpin",
+                "loginpin",
+                "hotp",
+                "cvv",
+                "card",
+                "contraseña",
+            ] {
+                assert!(!fixed.contains_key(key), "secret marker key {key} skipped");
+            }
+            assert_eq!(fixed.get("id").and_then(Value::as_str), Some("kettle"));
+            assert_eq!(
+                fixed.get("method").and_then(Value::as_str),
+                Some("standard")
+            );
+            let flow = flow_of(json!({
+                "name": "order",
+                "origin": "shop.test",
+                "startUrl": "https://shop.test/",
+                "output": "s1r1",
+                "writes": [
+                    { "id": "s1r1", "method": "POST", "url": "https://shop.test/api/order?pass=q2", "kind": "explicit", "step": 1 }
+                ],
+                "steps": [
+                    {
+                        "seq": 1,
+                        "command": { "action": "click" },
+                        "requests": [{
+                            "id": "s1r1",
+                            "method": "POST",
+                            "url": "https://shop.test/api/order?pass=q2",
+                            "body": r#"{"id":"kettle","pass":"h2","cvv":"999"}"#,
+                        }],
+                    }
+                ],
+            }));
+            let summary = flow_summary(&StoredFlow {
+                dir_origin: "shop.test".to_string(),
+                flow,
+            });
+            let cli_hint =
+                crate::output::format_flow_hint(&json!({ "flows": [summary.clone()] })).unwrap();
+            let summary_json = summary.to_string();
+            for text in [&cli_hint, &summary_json] {
+                for secret in ["h2", "q2", "999"] {
+                    assert!(!text.contains(secret), "leaked {secret} in: {text}");
+                }
+            }
+        }
+
+        #[test]
+        fn non_secret_shipping_param_and_product_slug_are_not_masked() {
+            // `shippingMethod` contains "pin" only inside "shipping", not at a token boundary.
+            assert!(!is_credential_param_name("shippingMethod"));
+            assert!(!is_credential_param_name("shipping_method"));
+            assert!(!recorder::has_secret_marker("shippingMethod"));
+            assert!(is_credential_param_name("pin"));
+            assert!(is_credential_param_name("pinCode"));
+            assert!(is_credential_param_name("user_pin"));
+            assert!(is_credential_param_name("mpin"));
+            assert!(is_credential_param_name("loginpin"));
+
+            // Lowercase multi-word kebab product slugs with digits are not key material,
+            // while UUIDs, hex tokens, prefixed keys, and slugs carrying a long opaque token stay masked.
+            let slug = "sony-wh1000xm5-wireless-noise-canceling-headphones-2026";
+            assert!(!looks_like_credential(slug));
+            assert!(looks_like_credential(
+                "550e8400-e29b-41d4-a716-446655440000"
+            ));
+            assert!(looks_like_credential("0123456789abcdef0123456789abcdef"));
+            assert!(looks_like_credential(
+                "reset-password-token-9f8e7d6c5b4a3210fedcba9876543210"
+            ));
+
+            let req: Request = serde_json::from_value(json!({
+                "id": "s1r1",
+                "method": "POST",
+                "url": format!("https://shop.test/products/{slug}?shippingMethod=express&id=42&qty=2"),
+                "body": r#"{"shippingMethod":"express","id":"42","qty":2}"#,
+                "expect": { "status": 200, "bytes": 40, "signature": null }
+            }))
+            .unwrap();
+            let fixed = fixed_request_inputs(&req);
+            assert_eq!(
+                fixed.get("shippingMethod").and_then(Value::as_str),
+                Some("express")
+            );
+            assert_eq!(
+                hint_example("shippingMethod", Some("express")).as_deref(),
+                Some("express")
+            );
+            let masked = mask_pii_query_in_url(&req.url);
+            assert!(
+                masked.contains(&format!("/products/{slug}")),
+                "product slug should stay visible, got: {masked}"
+            );
+            assert!(
+                masked.contains("shippingMethod=express"),
+                "shippingMethod should stay visible, got: {masked}"
+            );
         }
     }
 }
