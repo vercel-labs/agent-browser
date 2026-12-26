@@ -5226,6 +5226,9 @@ CLI started and verified; if another process already holds the port, pip fails
 instead of showing it. The window is available on macOS only; on other
 platforms, open http://127.0.0.1:<port>/pip in a browser.
 
+To watch one session instead of the most recently active one, open
+http://127.0.0.1:<port>/pip?session=<name> in a browser.
+
 Drag the window by its top edge or with Cmd held anywhere; it snaps to the
 nearest screen corner. Resize it from the bottom corners. Double-click the top
 edge to open the full dashboard, right-click it to close the window.

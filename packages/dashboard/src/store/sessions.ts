@@ -6,6 +6,7 @@ import { useAtomCallback } from "jotai/utils";
 import type { SessionInfo } from "@/types";
 import { type ExecResult, execCommand, killSession, sessionArgs } from "@/lib/exec";
 import { getDashboardApiPath, getSessionTabsPath } from "@/lib/dashboard-routes";
+import { selectActivePort } from "@/lib/session-select";
 import { tabCacheAtom, engineCacheAtom } from "@/store/tabs";
 import { disposeChat } from "@/store/chat";
 import { streamTabsAtom, streamEngineAtom } from "@/store/stream";
@@ -203,7 +204,11 @@ const reconcileSessionsAtom = atom(
 // Sync hook
 // ---------------------------------------------------------------------------
 
-export function useSessionsSync(pollInterval = 5000) {
+/**
+ * Polls the session list. With `requestedSession` the active port only ever
+ * points at that session; otherwise the first session is selected by default.
+ */
+export function useSessionsSync(pollInterval = 5000, requestedSession: string | null = null) {
   const failCountRef = useRef(0);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
@@ -243,12 +248,10 @@ export function useSessionsSync(pollInterval = 5000) {
             }
             if (engineChanged) set(engineCacheAtom, nextEngine);
 
-            // Auto-select first session if current port is not in list
-            const activePort = get(activePortAtom);
-            const sessions = get(sessionsAtom);
-            if (sessions.length > 0 && !sessions.some((s) => s.port === activePort)) {
-              set(activePortAtom, sessions[0].port);
-            }
+            set(
+              activePortAtom,
+              selectActivePort(get(sessionsAtom), get(activePortAtom), requestedSession),
+            );
 
             // Poll tabs for all sessions
             for (const s of data) {
@@ -273,7 +276,7 @@ export function useSessionsSync(pollInterval = 5000) {
         failCountRef.current++;
         if (failCountRef.current >= 2) set(polledSessionsAtom, []);
       },
-      [reconcile],
+      [reconcile, requestedSession],
     ),
   );
 

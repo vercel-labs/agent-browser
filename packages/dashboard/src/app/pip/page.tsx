@@ -17,6 +17,7 @@ import { getSessionStreamUrl, initializeDashboardAccessToken } from "@/lib/dashb
 import { buildMouseInputMessage, cdpModifiers } from "@/lib/input";
 import { buildKeyboardInputMessage } from "@/lib/viewport-keyboard";
 import { decideFollow, type FollowCandidate } from "@/lib/pip-follow";
+import { getRequestedSession, getStreamPort } from "@/lib/session-select";
 import type { ActivityEvent, CommandMessage } from "@/types";
 
 const CHROME_VISIBLE_MS = 2000;
@@ -33,6 +34,10 @@ const CLOSE_DISCONNECTED_MS = 60_000;
 const CLOSE_NO_SESSION_MS = 30_000;
 const PILL_MAX_CHARS = 50;
 const BAR_HEIGHT = 20;
+
+/** `/pip?session=<name>` stays on one session instead of following the most active one. */
+const REQUESTED_SESSION =
+  typeof window === "undefined" ? null : getRequestedSession(window.location.search);
 
 type RefMap = Record<string, { role?: string; name?: string }>;
 type PipMessage =
@@ -99,6 +104,7 @@ function formatIdle(ms: number): string {
 /**
  * Follows the session whose agent acted most recently, and holds the followed
  * session while `pinned` is set so a takeover cannot switch browsers mid-input.
+ * A view tied to one session follows nothing.
  */
 function useFollowMostActiveSession(pinned: boolean) {
   const sessions = useAtomValue(sessionsAtom);
@@ -111,7 +117,10 @@ function useFollowMostActiveSession(pinned: boolean) {
     .filter((port) => port > 0)
     .sort((a, b) => a - b)
     .join(",");
-  const ports = useMemo(() => (portsKey ? portsKey.split(",").map(Number) : []), [portsKey]);
+  const ports = useMemo(
+    () => (portsKey && REQUESTED_SESSION === null ? portsKey.split(",").map(Number) : []),
+    [portsKey],
+  );
 
   useEffect(() => {
     const sockets = ports.map((port) => {
@@ -153,14 +162,14 @@ function useFollowMostActiveSession(pinned: boolean) {
 
 export default function PipPage() {
   initializeDashboardAccessToken();
-  const port = useAtomValue(activePortAtom);
+  const session = useAtomValue(activeSessionNameAtom);
+  const port = getStreamPort(useAtomValue(activePortAtom), session, REQUESTED_SESSION);
   useStreamSync(port);
-  useSessionsSync(2000);
+  useSessionsSync(2000, REQUESTED_SESSION);
 
   const frame = useAtomValue(currentFrameAtom);
   const streamConnected = useAtomValue(streamConnectedAtom);
   const browserConnected = useAtomValue(browserConnectedAtom);
-  const session = useAtomValue(activeSessionNameAtom);
   const events = useAtomValue(streamEventsAtom);
   const pointer = useAtomValue(pointerAtom);
   const frameMetadata = useAtomValue(frameMetadataAtom);
@@ -183,6 +192,9 @@ export default function PipPage() {
   const [now, setNow] = useState(() => Date.now());
   const [tooltip, setTooltip] = useState(false);
   const [hovered, setHovered] = useState(false);
+  // The exported HTML has no query, so the name is only shown after hydration.
+  const [requestedSession, setRequestedSession] = useState<string | null>(null);
+  useEffect(() => setRequestedSession(REQUESTED_SESSION), []);
 
   const lastCommandIdRef = useRef<string | null>(null);
   const drivingRef = useRef(false);
@@ -447,8 +459,11 @@ export default function PipPage() {
   // Render
   // ---------------------------------------------------------------------------
 
-  let dotClass = "bg-emerald-400";
-  let label = session || "agent-browser";
+  // The last frame of a requested session goes away with it.
+  const notRunning = requestedSession !== null && port === 0;
+
+  let dotClass = notRunning ? "bg-white/30" : "bg-emerald-400";
+  let label = session || requestedSession || "agent-browser";
   if (driving) {
     dotClass = agentActing ? "bg-amber-400" : "bg-sky-400";
     label = agentActing ? "Agent acting" : "You are driving · Esc to hand back";
@@ -510,13 +525,13 @@ export default function PipPage() {
       >
         <canvas
           ref={canvasRef}
-          className="absolute inset-0 size-full object-contain transition-[filter] duration-300"
+          className={`absolute inset-0 size-full object-contain transition-[filter] duration-300 ${notRunning ? "invisible" : ""}`}
           style={port > 0 && !connected ? { filter: "grayscale(1) opacity(0.6)" } : undefined}
         />
 
         {port === 0 && (
           <div className="absolute inset-0 flex items-center justify-center text-xs text-white/60">
-            No agent-browser session
+            {notRunning ? "Session is not running" : "No agent-browser session"}
           </div>
         )}
 
