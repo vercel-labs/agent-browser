@@ -130,9 +130,14 @@ pub fn diff_screenshot(
         .zip(pixels_b.iter())
         .zip(rendered.iter_mut())
     {
-        let dr = f64::from(pa[0]) - f64::from(pb[0]);
-        let dg = f64::from(pa[1]) - f64::from(pb[1]);
-        let db = f64::from(pa[2]) - f64::from(pb[2]);
+        // Compare the colors visible when each screenshot is displayed over white.
+        let visible = |pixel: &[u8; 4], channel: usize| {
+            let alpha = u32::from(pixel[3]);
+            f64::from(u32::from(pixel[channel]) * alpha + 255 * (255 - alpha)) / 255.0
+        };
+        let dr = visible(pa, 0) - visible(pb, 0);
+        let dg = visible(pa, 1) - visible(pb, 1);
+        let db = visible(pa, 2) - visible(pb, 2);
         // Compare the distance itself, not its square: squaring moves the
         // strict cutoff at ties such as threshold 1/255 on a one level change.
         let dist = (dr * dr + dg * dg + db * db).sqrt();
@@ -141,7 +146,7 @@ pub fn diff_screenshot(
             different += 1;
             *out = [255, 0, 0, 255];
         } else {
-            let gray = (u16::from(pa[0]) + u16::from(pa[1]) + u16::from(pa[2])) / 3;
+            let gray = ((visible(pa, 0) + visible(pa, 1) + visible(pa, 2)) / 3.0) as u8;
             let dimmed = (f64::from(gray) * 0.3) as u8;
             *out = [dimmed, dimmed, dimmed, 255];
         }
@@ -339,6 +344,49 @@ pub fn apply_line_hunks(before: &str, hunks: &[LineHunk]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshot_diff_detects_a_visible_alpha_change() {
+        let result =
+            diff_screenshot(&pixel_png([0, 0, 0, 0]), &pixel_png([0, 0, 0, 255]), 0.0).unwrap();
+        assert!(!result.matched);
+        assert_eq!(result.different_pixels, 1);
+        assert_eq!(result.mismatch_percentage, 100.0);
+    }
+
+    #[test]
+    fn screenshot_diff_ignores_colors_beneath_full_transparency() {
+        let result =
+            diff_screenshot(&pixel_png([255, 0, 0, 0]), &pixel_png([0, 0, 255, 0]), 0.0).unwrap();
+        assert!(result.matched);
+        assert!(result.diff_image.is_none());
+    }
+
+    #[test]
+    fn screenshot_diff_compares_composited_partial_transparency() {
+        let result = diff_screenshot(
+            &pixel_png([0, 0, 0, 128]),
+            &pixel_png([127, 127, 127, 255]),
+            0.0,
+        )
+        .unwrap();
+        assert!(result.matched);
+    }
+
+    #[test]
+    fn screenshot_diff_preserves_opaque_thresholds() {
+        let black = pixel_png([0, 0, 0, 255]);
+        let white = pixel_png([255, 255, 255, 255]);
+        assert!(diff_screenshot(&black, &white, 1.0).unwrap().matched);
+        assert!(!diff_screenshot(&black, &white, 0.99).unwrap().matched);
+    }
+
+    fn pixel_png(color: [u8; 4]) -> Vec<u8> {
+        let image = image::RgbaImage::from_pixel(1, 1, image::Rgba(color));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        bytes.into_inner()
+    }
 
     #[test]
     fn test_diff_identical() {
