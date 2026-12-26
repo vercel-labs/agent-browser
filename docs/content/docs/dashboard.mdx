@@ -113,6 +113,16 @@ The window follows the session whose agent acted most recently. It stays on the 
 
 The window dims after a minute without agent activity and closes itself a minute after its session ends. The window only opens for a dashboard the CLI started and verified at `127.0.0.1`: if another process already holds the port, `pip` fails instead of displaying it. On other platforms, open `http://127.0.0.1:4848/pip` in a browser to get the same view. From a source checkout, build the macOS helper with `pnpm build:pip`.
 
+### Watch one session
+
+To keep the view on one session, for example in an editor's preview pane, open `/pip` in a browser with the session name:
+
+```text
+http://127.0.0.1:4848/pip?session=my-app
+```
+
+The view shows only that session, and you can click the frame to take over as in the PiP window. While the session is not running, the view stays empty instead of switching to another browser. It reconnects when a session with the same name starts. The `pip` command itself always follows the most recently active session.
+
 ## WebSocket protocol
 
 The dashboard connects to the same WebSocket endpoint used by [Streaming](/streaming), with additional message types for observability:
