@@ -130,6 +130,43 @@ Every recorded command returns `recorded: {seq}` in its JSON response. Failed co
 
 `har start` and `har stop` are not available while capture owns the recorder. `har stop` fails with a message to use `flow save`. A `network har start` recording that is still open blocks `--capture flow` with a `har_in_use` error: stop it with `network har stop` first, and its entries are kept.
 
+### Recording passively
+
+A local Chrome session also records on its own, without `--capture flow`, and saves the flow it describes when the session closes. Passive recording is on by default for a local anonymous session launched over the Chrome DevTools Protocol. It keeps only the first-party JSON requests the page makes after you act on it, up to 200 entries and 4 MB of bodies, and keeps nothing for `open` or `snapshot` alone.
+
+On `close`, a session that recorded a task writes a flow named after the page and the request it answers, such as `table-rows`, with `provenance: "auto"`. The response reports it as `autoSavedFlow`. A later `open` announces the flow, and `flow run` uses it like any other saved flow. Auto flows keep at most 20 per origin, and a flow you saved by hand is never overwritten: the automatic save moves to `<name>-auto`.
+
+Nothing is saved from a session that typed a secret, met a password field, ran a login, cookie, storage, credential, header, or `state load` command, saved a flow by hand, or outgrew the passive budget. A recording also ends at the first response that sets a cookie, the first request that sends one, and any request that carries a credential header such as `Authorization`, because the browser may hold a session from then on. A site that sets an anonymous session cookie on its first page therefore leaves nothing to save. A flow with no params is skipped, as is one whose typed value reached no saved request or whose answer reports a failure.
+
+The saved flow keeps the reach of its start host: a `localhost` or `*.localhost` session saves a `loopback` flow, and one whose host the browser reached directly at local addresses saves a `local` flow, so `flow run` sends it only to local addresses. A session whose start host the recording cannot confirm as local is not saved.
+
+`AGENT_BROWSER_FLOW_AUTO` changes what a passive recording does:
+
+<table>
+  <thead>
+    <tr><th>Value</th><th>Behavior</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>(unset)</td><td>Record a local anonymous session and save its flow on <code>close</code></td></tr>
+    <tr><td><code>1</code>, <code>true</code>, <code>on</code>, <code>yes</code></td><td>Also record a session that carries a profile, storage state, or restore key, or that signs in</td></tr>
+    <tr><td><code>read</code></td><td>Record, but save no flow that writes: a saved request with a method other than <code>GET</code>, a form the recorded steps submit, or a URL the steps navigate to that changes state</td></tr>
+    <tr><td><code>0</code>, <code>false</code>, <code>off</code>, <code>no</code>, or any other value</td><td>Do not record passively</td></tr>
+  </tbody>
+</table>
+
+A flow that writes lists each write, so `flow run` asks for `--allow-write` before a run sends it, whether the write is a saved API request or a form a recorded step submits again.
+
+The variable is read on every command, not only when a session starts, so a running session can be turned off or narrowed to `read` without closing it.
+
+```bash
+agent-browser open "https://shop.example.com/search?q=kettle"
+agent-browser fill "#q" "toaster"
+agent-browser press Enter
+agent-browser close
+# close reports autoSavedFlow: "search"
+agent-browser flow run search --param q="stove"
+```
+
 ### Steps and saving
 
 `flow steps` lists the recorded steps.

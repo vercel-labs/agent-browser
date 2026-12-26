@@ -181,6 +181,7 @@ pub fn is_top_level_command(value: &str) -> bool {
             | "profiles"
             | "skills"
             | "dashboard"
+            | "pip"
             | "plugin"
             | "plugins"
             | "chat"
@@ -5416,6 +5417,7 @@ mod tests {
             max_sessions: None,
             allowed_domains: None,
             capture: None,
+            flow_auto: None,
             action_policy: None,
             confirm_actions: None,
             confirm_interactive: false,

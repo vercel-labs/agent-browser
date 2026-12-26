@@ -10,6 +10,7 @@ use serde_json::{json, Map, Value};
 use super::actions::HarEntry;
 use slots::Field;
 
+mod auto;
 mod hint;
 mod hosts;
 pub mod http;
@@ -28,11 +29,12 @@ mod send;
 mod slots;
 mod template;
 
+pub use auto::{auto_candidate_starts, auto_save, AutoInput};
 pub use hint::*;
 pub use hosts::*;
 pub use http::*;
 pub use model::*;
-pub use net::{recorded_local_host, RecordedReach};
+pub use net::{is_local_by_name, is_non_public_ip, recorded_local_host, Reach, RecordedReach};
 pub use outcome::*;
 pub use recorder::*;
 pub use replay::*;
@@ -42,6 +44,13 @@ pub use template::{Body, Parts, Slot};
 // ---------------------------------------------------------------------------
 // Request selection
 // ---------------------------------------------------------------------------
+
+/// Shortest typed value that is templated into a request. A shorter one is not
+/// distinctive enough to replace safely (a bare digit turns up in paths, ids,
+/// and unrelated fields), so it is no param at all: it stays literal in the
+/// requests, and the recorded command keeps the value instead of its
+/// placeholder.
+const MIN_TEMPLATED_VALUE_CHARS: usize = 3;
 
 const TELEMETRY_PATH_MARKERS: &[&str] = &[
     "/collect",
@@ -57,7 +66,7 @@ const TELEMETRY_PATH_MARKERS: &[&str] = &[
 ];
 
 /// How a recorded request header is treated.
-#[derive(PartialEq)]
+#[derive(Debug, PartialEq)]
 enum HeaderClass {
     /// Carries a credential the session supplies at run time. Never saved; a
     /// request recorded with one may get a 401 or 403 over HTTP.
@@ -79,11 +88,27 @@ fn header_slot(lower: &str) -> Slot {
     }
 }
 
+/// API-key headers a site hands every visitor, so a flow sends them as
+/// recorded: Algolia's searchable key rides in a header the same way it rides
+/// in a query, which is why `is_credential_param` leaves the name alone too.
+/// Any other API-key header is treated as a credential, because a key a page
+/// sends can be a secret and dropping it fails a run where leaking it does not.
+pub(crate) const PUBLISHABLE_KEY_HEADERS: &[&str] = &["x-algolia-api-key"];
+
 fn classify_header(name: &str) -> HeaderClass {
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
         "authorization" | "proxy-authorization" => HeaderClass::Credential,
+        // Kept in step with `is_credential_header` in `actions.rs`, which asks
+        // the same question of the headers a command sets: a page that sends an
+        // `X-Api-Key` on a first-party call carries a credential there too, and
+        // a saved flow must not keep it.
         _ if lower.contains("token") || lower.contains("csrf") => HeaderClass::Credential,
+        _ if (lower.contains("api-key") || lower.contains("apikey"))
+            && !PUBLISHABLE_KEY_HEADERS.contains(&lower.as_str()) =>
+        {
+            HeaderClass::Credential
+        }
         "cookie" | "host" | "content-length" | "connection" | "accept-encoding" => {
             HeaderClass::Dropped
         }
@@ -755,7 +780,10 @@ fn unreached_param(
         });
     }
     for (name, value) in typed {
-        if value.chars().count() < 3 {
+        // A value shorter than [`MIN_TEMPLATED_VALUE_CHARS`] is never a param:
+        // it is too common to replace inside a request, so its requests keep it
+        // literal and the step keeps the recorded value. Nothing to check.
+        if value.chars().count() < MIN_TEMPLATED_VALUE_CHARS {
             continue;
         }
         let placeholder = format!("{{{{{}}}}}", name);
@@ -825,8 +853,15 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
     // placeholder, and a `--param` with the same value names it. `all_typed`
     // keeps every typed value in the saved range (even when `--param` also
     // names it) so residual-literal checks cover every typed input.
+    //
+    // A value shorter than [`MIN_TEMPLATED_VALUE_CHARS`] is not a param: it is
+    // too common to replace inside a request, so the requests keep it literal,
+    // and a param that fills nothing would let a run name a value the flow
+    // keeps sending the recorded one for. Such a step keeps the recorded value
+    // instead, which is what the request carries.
     let mut typed: Vec<(String, String)> = Vec::new();
     let mut all_typed: Vec<(String, String)> = Vec::new();
+    let mut literal_typed: Vec<(String, String)> = Vec::new();
     let mut renames: Vec<(String, String)> = Vec::new();
     for (name, value, seq) in &input.recorder.typed {
         if !input.commands.iter().any(|(s, _)| s == seq) {
@@ -847,7 +882,11 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
             renames.push((name, renamed.clone()));
             name = renamed;
         }
-        if !typed.iter().any(|(n, _)| *n == name) {
+        if value.chars().count() < MIN_TEMPLATED_VALUE_CHARS {
+            if !literal_typed.iter().any(|(n, _)| *n == name) {
+                literal_typed.push((name.clone(), value.clone()));
+            }
+        } else if !typed.iter().any(|(n, _)| *n == name) {
             typed.push((name.clone(), value.clone()));
         }
         if !all_typed.iter().any(|(n, v)| *n == name && v == value) {
@@ -861,6 +900,9 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
             let mut cmd = cmd.clone();
             let _ = map_strings(&mut cmd, &|text| {
                 let mut text = text.to_string();
+                for (name, value) in &literal_typed {
+                    text = text.replace(&format!("{{{{{}}}}}", name), value);
+                }
                 for (from, to) in &renames {
                     text = text.replace(&format!("{{{{{}}}}}", from), &format!("{{{{{}}}}}", to));
                 }
@@ -870,12 +912,7 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
         })
         .collect();
     let mut explicit_and_typed = input.params.to_vec();
-    explicit_and_typed.extend(
-        typed
-            .iter()
-            .filter(|(_, v)| v.chars().count() >= 3)
-            .cloned(),
-    );
+    explicit_and_typed.extend(typed.iter().cloned());
     // The names the agent passed or typed itself, which name what a run is
     // asked for: a request that carries one of them is the flow's default
     // answer, ahead of a request that only carries a value read from a
@@ -2668,11 +2705,14 @@ fn is_credential_token_name(name: &str) -> bool {
         "passwd",
         "pwd",
         "passphrase",
+        "passkey",
         "contrasena",
         "contraseña",
         "cvv",
         "cvc",
         "card",
+        "cardnumber",
+        "creditcard",
         "apikey",
         "accesskey",
         "privatekey",
@@ -2704,12 +2744,9 @@ fn is_credential_token_name(name: &str) -> bool {
         "totp",
         "hotp",
         "pin",
+        "pincode",
         "mfa",
     ];
-    let lower = name.to_lowercase();
-    if lower.contains("contrasena") || lower.contains("contraseña") || lower.contains("cvc") {
-        return true;
-    }
     let tokens = param_name_tokens(name);
     if tokens.is_empty() {
         return false;
@@ -2723,6 +2760,44 @@ fn is_credential_token_name(name: &str) -> bool {
 
 pub(crate) fn is_credential_param_name(name: &str) -> bool {
     recorder::has_secret_marker(name) || is_credential_token_name(name)
+}
+
+/// Natural-language hyphenated slugs (such as product URLs) are lowercase words
+/// separated by hyphens, not opaque key material.
+fn looks_like_kebab_slug(value: &str) -> bool {
+    if !value
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return false;
+    }
+    let parts: Vec<&str> = value.split('-').collect();
+    if parts.len() < 3 || parts.iter().any(|p| p.is_empty()) {
+        return false;
+    }
+    // Never treat a UUID (8-4-4-4-12 hex) or any segment carrying a long opaque
+    // token with digits as a benign slug.
+    let is_uuid = parts.len() == 5
+        && parts.iter().map(|p| p.len()).eq([8, 4, 4, 4, 12])
+        && parts
+            .iter()
+            .all(|p| p.chars().all(|c| c.is_ascii_hexdigit()));
+    if is_uuid
+        || parts
+            .iter()
+            .any(|p| p.len() >= 16 && p.chars().any(|c| c.is_ascii_digit()))
+    {
+        return false;
+    }
+    let word_segments = parts
+        .iter()
+        .filter(|p| {
+            p.len() >= 3
+                && p.chars().all(|c| c.is_ascii_lowercase())
+                && !p.chars().all(|c| c.is_ascii_hexdigit())
+        })
+        .count();
+    word_segments >= 2
 }
 
 /// A value shaped like a credential, whatever its key is called: an auth
@@ -2767,9 +2842,10 @@ fn looks_like_credential(value: &str) -> bool {
     let digits = trimmed.chars().filter(char::is_ascii_digit).count();
     let upper = trimmed.chars().any(|c| c.is_ascii_uppercase());
     let alpha = trimmed.chars().any(|c| c.is_ascii_lowercase());
-    // Long key material carries digits: an opaque id of 32 or more characters,
-    // or a mixed-case secret of 20 or more.
-    (trimmed.len() >= 32 && digits > 0) || (trimmed.len() >= 20 && digits >= 4 && upper && alpha)
+    // Long key material carries digits: an opaque id of 32 or more characters
+    // (excluding natural-language kebab slugs), or a mixed-case secret of 20 or more.
+    (trimmed.len() >= 32 && digits > 0 && !looks_like_kebab_slug(trimmed))
+        || (trimmed.len() >= 20 && digits >= 4 && upper && alpha)
 }
 
 /// Whether a recorded key and value must not be shown: a personal or
@@ -3629,6 +3705,20 @@ fn has_mutating_segment(url: &str) -> bool {
     })
 }
 
+/// Whether a request is a write even though a passive recording keeps no
+/// entry for it. Passive recording keeps only the first-party JSON calls a
+/// flow replays, so a native form POST, a beacon, or a write to another
+/// origin leaves no entry and no request behind. A flow built from the
+/// session still has to list every non-telemetry mutating request regardless
+/// of destination domain or resource type: replaying the recorded step sends
+/// it again, and nothing else would ask for approval.
+pub(crate) fn is_unkept_write(method: &str, url: &str, post_data: Option<&str>) -> bool {
+    if is_telemetry(url) {
+        return false;
+    }
+    is_write(method, post_data) || (method == "GET" && has_mutating_segment(url))
+}
+
 /// The writes a recording caused, kept as requests or not: each one is
 /// sent again by a run (or by the command replay) and must be allowed.
 /// `suspected` marks a GET whose path has a whole mutating segment. The ids
@@ -3709,6 +3799,39 @@ fn collect_writes(
                 id,
                 method: e.method.clone(),
                 url: template::templatize(&e.url, given, Slot::Url),
+                kind: if explicit {
+                    WriteKind::Explicit
+                } else {
+                    WriteKind::Suspected
+                },
+                step: index + 1,
+            });
+        }
+        // A write the recording kept no request for has no entry of its own:
+        // a form the step submitted, a beacon, a request to another origin.
+        // Replaying the step sends it again, so the flow lists it too.
+        for (_, method, url) in input
+            .recorder
+            .unkept_writes
+            .iter()
+            .filter(|(s, _, _)| s == seq)
+        {
+            let explicit = is_write(method, None);
+            let suspected = !explicit && method == "GET" && has_mutating_segment(url);
+            if !explicit && !suspected {
+                continue;
+            }
+            let key = format!("{method} {url} ");
+            if seen.iter().any(|(k, _)| *k == key) {
+                continue;
+            }
+            extra += 1;
+            let id = format!("s{}w{}", index + 1, extra);
+            seen.push((key, id.clone()));
+            writes.push(Write {
+                id,
+                method: method.clone(),
+                url: template::templatize(url, given, Slot::Url),
                 kind: if explicit {
                     WriteKind::Explicit
                 } else {
@@ -8330,6 +8453,190 @@ mod tests {
         }
     }
 
+    /// A write a passive recording keeps no request for. The entry list holds
+    /// only the JSON calls a flow replays, so a native form POST, a beacon, or a
+    /// write to another origin is in none of them, and replaying the recorded
+    /// step sends it again.
+    /// A first-party call that carries an API key keeps it out of the file,
+    /// the same as an authorization or token header: passive recording is on by
+    /// default, so the flow would otherwise hold the credential in plain text.
+    #[test]
+    fn an_api_key_header_is_never_saved_in_a_flow() {
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://www.example.com.ar/" }),
+            None,
+            None,
+        );
+        r.begin_command(
+            "fill",
+            &json!({ "action": "fill", "selector": "#q", "value": "kettle" }),
+            None,
+            None,
+        );
+        let mut call = entry(
+            "call",
+            "https://www.example.com.ar/api/rows?q=kettle",
+            "Fetch",
+            "application/json",
+            r#"{"rows":[]}"#,
+        );
+        call.request_headers = vec![
+            ("X-Api-Key".to_string(), "k-123".to_string()),
+            ("apikey".to_string(), "k-456".to_string()),
+            ("Accept".to_string(), "application/json".to_string()),
+        ];
+        r.tag_now("call");
+        let entries = vec![call];
+        let (flow, _) = build_flow_value(SaveInput {
+            name: "w",
+            recorder: &r,
+            commands: &r.commands,
+            description: None,
+            entries: &entries,
+            params: &[],
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap();
+        let text = flow.to_string();
+        assert!(!text.contains("k-123"), "{text}");
+        assert!(!text.contains("k-456"), "{text}");
+        let saved = &flow["steps"][1]["requests"][0]["headers"];
+        assert!(saved["X-Api-Key"].is_null(), "{saved}");
+        assert!(saved["apikey"].is_null(), "{saved}");
+        assert_eq!(saved["Accept"], "application/json");
+    }
+
+    /// The one API-key header a site ships to every visitor still rides along,
+    /// so a flow for a page that searches with a public key keeps working.
+    #[test]
+    fn a_publishable_api_key_header_is_sent_as_recorded() {
+        assert_eq!(classify_header("x-algolia-api-key"), HeaderClass::Kept);
+        for secret in ["X-Api-Key", "x-apikey", "X-Goog-Api-Key"] {
+            assert_eq!(classify_header(secret), HeaderClass::Credential, "{secret}");
+        }
+    }
+
+    #[test]
+    fn a_write_no_kept_request_stands_for_is_still_a_write() {
+        for (method, url, body) in [
+            // A native form POST is a document navigation, in this origin or
+            // another host.
+            ("POST", "https://www.example.com.ar/orders", None),
+            ("POST", "https://pay.example.net/charge", None),
+            // Cross-domain Fetch/XHR/beacon API writes must still be
+            // inventoried so replay approval and read-only mode cover them.
+            (
+                "POST",
+                "https://api.example.net/orders",
+                Some(r#"{"id":1}"#),
+            ),
+            (
+                "PUT",
+                "https://api.example.net/cart/1",
+                Some(r#"{"qty":2}"#),
+            ),
+            ("PATCH", "https://api.example.net/profile", Some(r#"{}"#)),
+            ("DELETE", "https://api.example.net/items/9", None),
+            ("POST", "https://www.example.com.ar/api/orders", None),
+            ("PUT", "https://api.example.com.ar/cart/1", None),
+            // A GET whose path names a state change, on this origin or another.
+            ("GET", "https://www.example.com.ar/account/logout", None),
+            ("GET", "https://www.example.com.ar/api/cart/remove", None),
+            ("GET", "https://api.example.net/account/delete", None),
+        ] {
+            assert!(is_unkept_write(method, url, body), "{method} {url}");
+        }
+        for (method, url, body) in [
+            // Telemetry is not the task the session ran.
+            (
+                "POST",
+                "https://www.example.com.ar/analytics/pageview",
+                None,
+            ),
+            ("POST", "https://stats.example.net/collect", None),
+            // GraphQL read queries over POST are not mutations.
+            (
+                "POST",
+                "https://api.example.net/graphql",
+                Some(r#"{"query":"query GetItems { items { id } }"}"#),
+            ),
+            // Reads, and a mutating segment that is only part of one.
+            ("GET", "https://www.example.com.ar/address/list", None),
+            (
+                "GET",
+                "https://www.example.com.ar/product/remove.html",
+                None,
+            ),
+            ("GET", "https://api.example.net/items", None),
+            ("OPTIONS", "https://www.example.com.ar/orders", None),
+            ("HEAD", "https://www.example.com.ar/orders", None),
+        ] {
+            assert!(!is_unkept_write(method, url, body), "{method} {url}");
+        }
+    }
+
+    #[test]
+    fn a_form_post_kept_as_no_request_is_listed_as_a_write() {
+        let mut r = FlowRecorder::default();
+        r.begin_passive(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://www.example.com.ar/checkout/" }),
+            None,
+            None,
+        );
+        r.begin_command(
+            "click",
+            &json!({ "action": "click", "selector": "#place-order" }),
+            None,
+            None,
+        );
+        // The click submits a native form: no entry is kept for it.
+        r.note_unkept_write(0.0, "POST", "https://www.example.com.ar/orders");
+        let entries = vec![entry(
+            "total",
+            "https://www.example.com.ar/api/cart/total",
+            "Fetch",
+            "application/json",
+            r#"{"total":42}"#,
+        )];
+        r.tag_now("total");
+        let (value, _) = build_flow_value(SaveInput {
+            name: "w",
+            recorder: &r,
+            commands: &r.commands,
+            description: None,
+            entries: &entries,
+            params: &[],
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap();
+        let writes = value["writes"].as_array().unwrap();
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert_eq!(writes[0]["id"], "s2w1");
+        assert_eq!(writes[0]["method"], "POST");
+        assert_eq!(writes[0]["url"], "https://www.example.com.ar/orders");
+        assert_eq!(writes[0]["kind"], "explicit");
+        assert_eq!(writes[0]["step"], 2);
+        // The flow sends it by replaying the click, and says so: a run has to
+        // be allowed to send it.
+        let flow = flow_of(value);
+        assert!(flow.run_writes().is_empty());
+        let replay_only = flow.replay_only_writes();
+        assert_eq!(replay_only.len(), 1);
+        assert_eq!(replay_only[0].id, "s2w1");
+        assert_eq!(replay_only[0].action(), "flow_write:s2w1");
+    }
+
     #[test]
     fn a_get_fired_by_navigation_is_a_read_unless_its_path_says_otherwise() {
         let mut r = FlowRecorder::default();
@@ -9135,7 +9442,13 @@ mod tests {
             local_names: &[],
         })
         .unwrap();
-        assert_eq!(flow["steps"][1]["command"]["value"], "{{q}}");
+        assert_eq!(flow["steps"][1]["command"]["value"], "ab");
+        assert_eq!(
+            flow["params"].as_array().map(Vec::len),
+            Some(0),
+            "a short value is not a param: {}",
+            flow["params"]
+        );
         assert_eq!(
             flow["steps"][1]["requests"][0]["url"],
             "https://api.example.com.ar/s?q=ab"
@@ -14336,6 +14649,58 @@ mod tests {
                     assert!(!text.contains(secret), "leaked {secret} in: {text}");
                 }
             }
+        }
+
+        #[test]
+        fn non_secret_shipping_param_and_product_slug_are_not_masked() {
+            // `shippingMethod` contains "pin" only inside "shipping", not at a token boundary.
+            assert!(!is_credential_param_name("shippingMethod"));
+            assert!(!is_credential_param_name("shipping_method"));
+            assert!(!recorder::has_secret_marker("shippingMethod"));
+            assert!(is_credential_param_name("pin"));
+            assert!(is_credential_param_name("pinCode"));
+            assert!(is_credential_param_name("user_pin"));
+            assert!(is_credential_param_name("mpin"));
+            assert!(is_credential_param_name("loginpin"));
+
+            // Lowercase multi-word kebab product slugs with digits are not key material,
+            // while UUIDs, hex tokens, prefixed keys, and slugs carrying a long opaque token stay masked.
+            let slug = "sony-wh1000xm5-wireless-noise-canceling-headphones-2026";
+            assert!(!looks_like_credential(slug));
+            assert!(looks_like_credential(
+                "550e8400-e29b-41d4-a716-446655440000"
+            ));
+            assert!(looks_like_credential("0123456789abcdef0123456789abcdef"));
+            assert!(looks_like_credential(
+                "reset-password-token-9f8e7d6c5b4a3210fedcba9876543210"
+            ));
+
+            let req: Request = serde_json::from_value(json!({
+                "id": "s1r1",
+                "method": "POST",
+                "url": format!("https://shop.test/products/{slug}?shippingMethod=express&id=42&qty=2"),
+                "body": r#"{"shippingMethod":"express","id":"42","qty":2}"#,
+                "expect": { "status": 200, "bytes": 40, "signature": null }
+            }))
+            .unwrap();
+            let fixed = fixed_request_inputs(&req);
+            assert_eq!(
+                fixed.get("shippingMethod").and_then(Value::as_str),
+                Some("express")
+            );
+            assert_eq!(
+                hint_example("shippingMethod", Some("express")).as_deref(),
+                Some("express")
+            );
+            let masked = mask_url(&req.url);
+            assert!(
+                masked.contains(&format!("/products/{slug}")),
+                "product slug should stay visible, got: {masked}"
+            );
+            assert!(
+                masked.contains("shippingMethod=express"),
+                "shippingMethod should stay visible, got: {masked}"
+            );
         }
     }
 }

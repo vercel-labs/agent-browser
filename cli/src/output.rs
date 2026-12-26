@@ -672,6 +672,30 @@ fn format_stream_status_text(action: Option<&str>, data: &serde_json::Value) -> 
     }
 }
 
+/// Human-readable `profiler stop` result: the saved-profile line for stdout and,
+/// when the daemon dropped events before writing the profile, the warning to
+/// print on stderr so a truncated profile is not mistaken for a complete one.
+fn format_profiler_stop_text(
+    data: &serde_json::Value,
+    opts: &OutputOptions,
+) -> (String, Option<String>) {
+    let event_count = data.get("eventCount").and_then(|c| c.as_u64()).unwrap_or(0);
+    let path = data.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let saved = format!(
+        "{} Profile saved to {} ({} events)",
+        color::success_indicator(),
+        color::green(path),
+        event_count
+    );
+    let warning = data
+        .get("warning")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|warning| !warning.is_empty())
+        .map(|warning| format_diagnostic(color::warning_indicator(), warning, opts));
+    (saved, warning)
+}
+
 fn format_webmcp_text(action: Option<&str>, data: &serde_json::Value) -> Option<String> {
     match action {
         Some("webmcp_list") => {
@@ -3039,12 +3063,13 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
                     color::success_indicator(),
                     color::green(path)
                 ),
-                "profiler_stop" => println!(
-                    "{} Profile saved to {} ({} events)",
-                    color::success_indicator(),
-                    color::green(path),
-                    data.get("eventCount").and_then(|c| c.as_u64()).unwrap_or(0)
-                ),
+                "profiler_stop" => {
+                    let (saved, warning) = format_profiler_stop_text(data, opts);
+                    println!("{saved}");
+                    if let Some(warning) = warning {
+                        eprintln!("{warning}");
+                    }
+                }
                 "har_stop" => println!(
                     "{} HAR saved to {} ({} requests)",
                     color::success_indicator(),
@@ -3666,7 +3691,8 @@ page. To send text to a focused element use keyboard type, or
 press for a single key. An element that neither takes focus nor forwards it to a field (a plain div or
 custom element) is refused too (not_editable), since the text would go to whatever was
 focused before. Text made only of newline, carriage return and tab is
-sent as key events to any focused target. If the page does not show the text afterwards,
+sent as key events to any focused target, and so is any text when the focus does not
+take inserted text (a canvas app, or the page body). If the page does not show the text afterwards,
 the command still succeeds and prints a warning.
 Use --clear to clear existing content first. Use --delay to set the delay between keystrokes in milliseconds.
 Use -- before text that looks like a flag to pass it literally. Put options before --.
@@ -3950,6 +3976,8 @@ Lexical, ProseMirror, CodeMirror, and Monaco.
 Subcommands:
   type <text>          Type text character-by-character with real
                        key events (keydown, keypress, keyup per char)
+                       when the focus does not take inserted text; a
+                       text control receives the text in one insert
   inserttext <text>    Insert text without key events (like paste)
 
 Note: For key combos (Enter, Control+a), use the 'press' command
@@ -5339,6 +5367,44 @@ Examples:
 "##
         }
 
+        // === PiP ===
+        "pip" => {
+            r##"
+agent-browser pip - Watch the active session in a floating window
+
+Usage: agent-browser pip [--port <n>]
+       agent-browser pip stop
+
+Open a small always-on-top window that streams the session whose agent acted
+most recently. It shows the agent's last action and where it clicked. Click the
+frame to take over mouse and keyboard; press Esc to hand control back.
+
+The window uses the dashboard's /pip view. If the dashboard is not running, pip
+starts it on --port (default: 4848). The window opens only for a dashboard the
+CLI started and verified; if another process already holds the port, pip fails
+instead of showing it. The window is available on macOS only; on other
+platforms, open http://127.0.0.1:<port>/pip in a browser.
+
+Drag the window by its top edge or with Cmd held anywhere; it snaps to the
+nearest screen corner. Resize it from the bottom corners. Double-click the top
+edge to open the full dashboard, right-click it to close the window.
+
+Subcommands:
+  stop                 Close the PiP window (the dashboard keeps running)
+
+Options:
+  --port <n>           Dashboard port to start when none is running (default: 4848)
+
+Global Options:
+  --json               Output as JSON
+
+Examples:
+  agent-browser pip
+  agent-browser pip --port 8080
+  agent-browser pip stop
+"##
+        }
+
         // === Connect ===
         "connect" => {
             r##"
@@ -5768,7 +5834,7 @@ Tool profiles:
   network    Network routes, request inspection, HAR, headers, credentials, offline
   state      Cookies, storage, auth, saved state, sessions, profiles, skills
   debug      Console/errors, tracing, profiling, recording, accessibility audits,
-             clipboard, plugins, doctor, dashboard, install, upgrade, chat, diff,
+             clipboard, plugins, doctor, dashboard, pip, install, upgrade, chat, diff,
              batch, confirm/deny
   tabs       Back/forward/reload, tabs, windows, frames, dialogs
   react      React tree/inspect/renders/suspense, vitals, pushstate
@@ -6108,7 +6174,8 @@ Personal Agent Protocol (experimental):
                              before discovery, leaving ordinary sessions unchanged.
                              Once the join guard is installed, any failure closes the browser
 
-Saved flows (experimental, open the session with --capture flow):
+Saved flows (experimental; open the session with --capture flow, or let a local
+session record passively with AGENT_BROWSER_FLOW_AUTO):
   flow steps [--json]        Steps recorded so far: number, command, URL, requests, ok or failed
   flow save <name>           Save the steps since the last open as a flow; accepts --from <seq>,
                              --to <seq>, --param k=v, --output <id>, --description <text>,
@@ -6197,6 +6264,8 @@ Dashboard:
   dashboard start --allowed-origins <origins>
                             Allow exact HTTPS reverse-proxied origins
   dashboard stop             Stop the dashboard server
+  pip [--port <n>]           Watch the active session in a floating window (macOS)
+  pip stop                   Close the PiP window
 
 Setup:
   install                    Install browser binaries
@@ -6464,6 +6533,7 @@ Environment:
   AGENT_BROWSER_MAX_OUTPUT       Max characters for page output
   AGENT_BROWSER_MAX_SESSIONS     Max live session daemons per socket directory (default: unlimited; 0 = unlimited)
   AGENT_BROWSER_ALLOWED_DOMAINS  Comma-separated allowed domain patterns; an empty value is rejected; requires a fresh controllable browser context without profile/session startup args, restore/state replay, or direct-page provider plugins
+  AGENT_BROWSER_FLOW_AUTO        Passive flow recording: unset records a local anonymous session and saves a flow on close, 1 also records a session with a profile, state, restore key, or credentials, read saves no flow that writes, 0 turns it off; read on every command, so a running session can be turned off
   AGENT_BROWSER_ACTION_POLICY    Path to action policy JSON file
   AGENT_BROWSER_CONFIRM_ACTIONS  Action categories requiring confirmation
   AGENT_BROWSER_CONFIRM_INTERACTIVE Enable interactive confirmation prompts
@@ -6709,13 +6779,13 @@ mod tests {
         boundary_nonce, boundary_origin, boundary_origin_for_url, format_a11y_text,
         format_auth_result_text, format_diagnostic, format_get_attribute_text,
         format_ios_device_line, format_navigation_text, format_network_request_line,
-        format_observation, format_observation_with_nonce, format_react_tree_text,
-        format_request_detail_text, format_snapshot_delta, format_snapshot_delta_body,
-        format_snapshot_delta_hunks, format_started_text, format_storage_text,
-        format_tab_keep_text, format_tab_open_text, format_tab_or_navigation_text,
-        format_tab_switch_text, format_vitals_text, format_webmcp_context, format_webmcp_text,
-        format_webmcp_tool_text, format_with_boundaries, render_snapshot_diff, split_ios_devices,
-        OutputOptions,
+        format_observation, format_observation_with_nonce, format_profiler_stop_text,
+        format_react_tree_text, format_request_detail_text, format_snapshot_delta,
+        format_snapshot_delta_body, format_snapshot_delta_hunks, format_started_text,
+        format_storage_text, format_tab_keep_text, format_tab_open_text,
+        format_tab_or_navigation_text, format_tab_switch_text, format_vitals_text,
+        format_webmcp_context, format_webmcp_text, format_webmcp_tool_text, format_with_boundaries,
+        render_snapshot_diff, split_ios_devices, OutputOptions,
     };
     use crate::color;
     use serde_json::json;
@@ -7326,6 +7396,47 @@ mod tests {
         let rendered = super::format_stream_status_text(Some("stream_status"), &data).unwrap();
 
         assert_eq!(rendered, "Streaming disabled");
+    }
+
+    #[test]
+    fn test_format_profiler_stop_text_reports_a_complete_profile() {
+        let data = json!({ "path": "/tmp/profile-1.json", "eventCount": 42 });
+
+        let (saved, warning) = format_profiler_stop_text(&data, &OutputOptions::default());
+
+        let expected = format!(
+            "{} Profile saved to {} (42 events)",
+            color::success_indicator(),
+            color::green("/tmp/profile-1.json")
+        );
+        assert_eq!(saved, expected);
+        assert_eq!(warning, None, "a complete profile must not warn");
+    }
+
+    #[test]
+    fn test_format_profiler_stop_text_surfaces_a_dropped_events_warning() {
+        let data = json!({
+            "path": "/tmp/profile-1.json",
+            "eventCount": 42,
+            "warning": "Tracing event buffer overflowed while stopping; some events dropped",
+        });
+
+        let (saved, warning) = format_profiler_stop_text(&data, &OutputOptions::default());
+
+        assert!(saved.contains("Profile saved to"), "{saved}");
+        let warning = warning.expect("a truncated profile must warn on stderr");
+        assert!(warning.contains("dropped"), "{warning}");
+
+        let blank = json!({
+            "path": "/tmp/profile-1.json",
+            "eventCount": 42,
+            "warning": "   ",
+        });
+        assert_eq!(
+            format_profiler_stop_text(&blank, &OutputOptions::default()).1,
+            None,
+            "a blank warning must stay quiet"
+        );
     }
 
     #[test]

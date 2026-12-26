@@ -84,6 +84,7 @@ pub(crate) fn full_flags() -> Flags {
     f.color_scheme = Some("dark".to_string());
     f.download_path = Some("/downloads".to_string());
     f.capture = Some(vec!["flow".to_string()]);
+    f.flow_auto = Some("read".to_string());
     f.allowed_domains = Some(vec!["a.test".to_string(), "*.b.test".to_string()]);
     f.action_policy = Some("/policy.json".to_string());
     f.confirm_actions = Some("click,fill".to_string());
@@ -1594,6 +1595,39 @@ fn capture_turns_on_in_place_in_the_browser_the_session_already_drives() {
     // A forced relaunch keeps planning the launch instead of an in-place change.
     let forced = Patch::from_wire(Some(&json!({ "capture": ["flow"], "relaunch": true }))).unwrap();
     assert!(local.plan(&forced).relaunch);
+}
+
+#[test]
+fn a_later_command_sets_the_flow_auto_mode_in_place() {
+    // AGENT_BROWSER_FLOW_AUTO is read on every command, so the value a running
+    // session is used with reaches it without closing it.
+    let off = patch_of(&[is(Key::FlowAuto, json!("0"))]);
+    let plan = Running::defaults().plan(&off);
+    assert!(!plan.relaunch, "the mode never relaunches a browser");
+    assert_eq!(changed_keys(&plan), vec![Key::FlowAuto]);
+    assert_eq!(plan.changes[0].effect, Effect::Live);
+    assert!(plan.changes[0].in_place);
+    assert_eq!(plan.next.flow_auto().as_deref(), Some("0"));
+
+    // The environment travels the same way, including to a session that is
+    // already recording and would otherwise save a flow on close.
+    let from_env = Patch::from_flags(&parse_with_env(&[("AGENT_BROWSER_FLOW_AUTO", "0")], &[]));
+    assert_eq!(from_env.to_wire().unwrap()["flow-auto"], "0");
+    let recording = running_with(&[(Key::FlowAuto, json!("1"))]);
+    assert_eq!(
+        recording.plan(&from_env).next.flow_auto().as_deref(),
+        Some("0")
+    );
+    let narrowed = Patch::from_flags(&parse_with_env(&[("AGENT_BROWSER_FLOW_AUTO", "read")], &[]));
+    assert_eq!(
+        recording.plan(&narrowed).next.flow_auto().as_deref(),
+        Some("read")
+    );
+
+    // A command without the variable leaves the session's mode alone, as the
+    // other environment settings do.
+    assert!(Patch::from_flags(&parse_with_env(&[], &[])).is_noop());
+    assert_eq!(recording.flow_auto().as_deref(), Some("1"));
 }
 
 #[test]
