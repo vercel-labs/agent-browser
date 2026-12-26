@@ -109,6 +109,8 @@ Refs belong to the tab they were snapshotted on. When the active tab changes, by
 
 A ref keeps pointing at its DOM node while that node exists. If the node was replaced, agent-browser falls back to the one element with the same role and name, but only when the ref was unique in its snapshot. When duplicates make the match ambiguous, the action fails without acting. Run `snapshot` again and use a fresh ref.
 
+A ref whose element is gone and cannot be recovered reports the JSON `code` `stale_ref` on Chrome, Firefox, and WebDriver Classic. `Unknown ref: eN` has no code: the ref was never issued on this tab, or a navigation or a newer snapshot discarded it. Take a new snapshot in both cases.
+
 If a snapshot fails because its scope matches nothing, you can still use refs from the last successful snapshot as long as the document has not changed.
 
 ```bash

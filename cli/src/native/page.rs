@@ -510,7 +510,7 @@ impl<'a> Page<'a> {
 
 /// Whether a BiDi error means the target element left the page.
 pub(crate) fn is_bidi_ref_gone(error: &str) -> bool {
-    error.starts_with("Stale ref for")
+    super::error_code::declared_code(error) == Some("stale_ref")
         || error.contains("Could not locate element")
         || error.contains("Element not found")
         || error.contains("no such node")

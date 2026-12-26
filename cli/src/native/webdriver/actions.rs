@@ -2084,7 +2084,7 @@ async fn pdf(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
 
 /// Whether a WebDriver error says the element or its frame left the page.
 pub(crate) fn element_is_gone(error: &str) -> bool {
-    is_stale(error) || error.starts_with("Stale ref @")
+    is_stale(error) || crate::native::error_code::declared_code(error) == Some("stale_ref")
 }
 
 async fn diff_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
