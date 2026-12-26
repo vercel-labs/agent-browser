@@ -42848,6 +42848,142 @@ async fn e2e_flow_auto_record_distills_on_close_and_reuses_next_session() {
     );
 }
 
+/// The recording mode a close command carries decides what that close does
+/// with the passive recording: an explicit off drops it instead of saving it
+/// under the mode the session started with, and `read` keeps a flow that
+/// writes out of a file.
+#[tokio::test]
+#[ignore]
+async fn e2e_flow_auto_record_close_honours_the_commands_mode() {
+    let fx = passive_fixture().await;
+    let guard = EnvGuard::new(&[
+        "AGENT_BROWSER_FLOWS_DIR",
+        "AGENT_BROWSER_FLOW_AUTO",
+        "AGENT_BROWSER_ACTION_POLICY",
+        "AGENT_BROWSER_CONFIRM_ACTIONS",
+    ]);
+    guard.remove("AGENT_BROWSER_FLOW_AUTO");
+    guard.remove("AGENT_BROWSER_ACTION_POLICY");
+    guard.remove("AGENT_BROWSER_CONFIRM_ACTIONS");
+    let dir = tempfile::tempdir().unwrap();
+    guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+    let page = fx.table_url();
+
+    // A session records passively, and the close that ends it opts out.
+    let mut off = DaemonState::new();
+    off.policy = None;
+    off.confirm_actions = None;
+    assert_success(
+        &exec(
+            &json!({ "id": "1", "action": "navigate", "url": page }),
+            &mut off,
+        )
+        .await,
+    );
+    assert!(off.flow_passive, "the session records passively");
+    assert_success(
+        &exec(
+            &json!({ "id": "2", "action": "fill", "selector": "#search", "value": "Kettle" }),
+            &mut off,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "3", "action": "wait", "timeout": 400 }),
+            &mut off,
+        )
+        .await,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while off.passive_entries.is_empty() && std::time::Instant::now() < deadline {
+        let _ = off.drain_cdp_events_background().await;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        off.passive_entries.len(),
+        1,
+        "the recording holds the request"
+    );
+    let off_closed = exec(
+        &json!({
+            "id": "4",
+            "action": "close",
+            "settings": { "flow-auto": "0" },
+        }),
+        &mut off,
+    )
+    .await;
+    assert_success(&off_closed);
+    assert!(
+        off_closed["data"].get("autoSavedFlow").is_none(),
+        "the close took its opt-out: {off_closed}"
+    );
+    assert!(!off.flow_passive, "the recording was dropped");
+    assert!(
+        files_under(dir.path()).is_empty(),
+        "the opt-out writes nothing: {:?}",
+        files_under(dir.path())
+    );
+
+    // A second session records the same task and closes with `read`.
+    let read_dir = tempfile::tempdir().unwrap();
+    guard.set("AGENT_BROWSER_FLOWS_DIR", read_dir.path().to_str().unwrap());
+    let mut read = DaemonState::new();
+    read.policy = None;
+    read.confirm_actions = None;
+    assert_success(
+        &exec(
+            &json!({ "id": "1", "action": "navigate", "url": page }),
+            &mut read,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "2", "action": "fill", "selector": "#search", "value": "Kettle" }),
+            &mut read,
+        )
+        .await,
+    );
+    assert_success(
+        &exec(
+            &json!({ "id": "3", "action": "wait", "timeout": 400 }),
+            &mut read,
+        )
+        .await,
+    );
+    let read_closed = exec(
+        &json!({
+            "id": "4",
+            "action": "close",
+            "settings": { "flow-auto": "read" },
+        }),
+        &mut read,
+    )
+    .await;
+    assert_success(&read_closed);
+    assert_eq!(
+        read.settings.flow_auto().as_deref(),
+        Some("read"),
+        "the close took its mode: {read_closed}"
+    );
+    // The recorded task here only reads, so `read` still saves it, and the
+    // close reports it the same way a default-mode close does.
+    assert_eq!(
+        read_closed["data"]["autoSavedFlow"], "table-rows",
+        "{read_closed}"
+    );
+    let path = read_dir.path().join("127.0.0.1").join("table-rows.json");
+    let flow: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(flow["provenance"], "auto");
+    assert_eq!(
+        flow["writes"].as_array().map(Vec::len),
+        Some(0),
+        "a read mode saves no flow that writes: {flow}"
+    );
+}
+
 /// A password field inside a frame is not the top document's focused element,
 /// so the after-the-step read cannot tell what it is. The passive recorder reads
 /// the field a selector names before the step runs, which reaches into the frame

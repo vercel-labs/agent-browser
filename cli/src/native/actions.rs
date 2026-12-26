@@ -5579,6 +5579,8 @@ async fn execute_command_inner(
         Err(e) => return error_response(&id, &e.to_string()),
     };
     let (mut patch, restore_patch) = wire_patch.split_restore_unit();
+    // The recording mode a close carries: the one setting a close acts on.
+    let mut close_recording: Option<Patch> = None;
     // `confirm` and `deny` resolve an existing parked command; repeating
     // `--capture flow` on them must neither start capture on its own nor
     // overwrite `pending_confirmation` with `confirm`/`deny`. The parked
@@ -5587,6 +5589,11 @@ async fn execute_command_inner(
         patch.remove(Key::Capture);
     }
     let mut settings_outcome = if action == "close" {
+        // A close ends the session and acts on no setting it carries, apart
+        // from the recording mode: the close itself decides what it discards or
+        // saves. Taken here, before the wire patch is split for other actions,
+        // and applied before passive recording is reconciled below.
+        close_recording = close_recording_patch(&patch);
         SettingsOutcome::default()
     } else {
         if action == "launch" {
@@ -6073,6 +6080,26 @@ async fn execute_command_inner(
     // environment explicitly opts in, the same as a session that carries a
     // profile or restored state.
     note_credentials(action, cmd, state);
+
+    // A close ends the session and takes no other setting a command carries,
+    // but its recording mode decides what the close itself discards or saves.
+    // It lands here, once every gate has passed and before passive recording is
+    // reconciled, so an explicit off drops the recording instead of saving it
+    // under the mode the session started with, and `read` governs the flow the
+    // close writes. Both setting and resetting the mode travel this way.
+    if action == "close" {
+        if let Some(recording) = close_recording.take() {
+            let applied = apply_settings_patch(state, &recording, SettingsPass::InPlace);
+            match Box::pin(applied).await {
+                Ok(outcome) => settings_outcome.absorb_in_place(outcome),
+                Err(e) => {
+                    let mut resp = error_response(&id, &e);
+                    attach_settings_outcome(&mut resp, &settings_outcome);
+                    return resp;
+                }
+            }
+        }
+    }
 
     // Passive recording starts here too, once every gate of the command has
     // passed, so a refused command is never recorded and no policy or
@@ -12006,6 +12033,21 @@ pub(crate) fn eval_data(result: Value, origin: String, unserializable: Option<St
 /// A user `close`: the session is over, so its stored security settings go.
 pub(crate) async fn handle_close(state: &mut DaemonState) -> Result<Value, String> {
     close_session(state, true).await
+}
+
+/// The recording mode a `close` carries, if it carries one. Every other setting
+/// a close command names is ignored: the command ends the session, so there is
+/// no browser left for them to reach. The recording mode is the exception
+/// because the close itself decides what it discards or saves.
+fn close_recording_patch(patch: &Patch) -> Option<Patch> {
+    let mut recording = Patch::from_entries(
+        patch
+            .iter()
+            .filter(|(key, _)| *key == Key::FlowAuto)
+            .map(|(key, requested)| (key, requested.clone())),
+    );
+    recording.clear_relaunch();
+    (!recording.is_noop()).then_some(recording)
 }
 
 /// Closes the browser and what hangs off it. The stored security settings are
@@ -46431,6 +46473,174 @@ mod passive_flow_tests {
             1,
             "{:?}",
             files_under(flows.path())
+        );
+    }
+
+    /// The standard passive recording plus the POST the fill made, so the flow
+    /// it distils writes and a read-only mode has something to exclude.
+    fn recording_with_a_write() -> DaemonState {
+        let mut state = ready_passive_session();
+        let mut order = entry("order", "https://shop.test/table/api/order", "Fetch");
+        order.method = "POST".to_string();
+        order.post_data = Some(r#"{"q":"Kettle"}"#.to_string());
+        order.response_body = Some(r#"{"ok":true}"#.to_string());
+        state.passive_entries.push(order);
+        state.flow.tag("order", 0.0);
+        state
+    }
+
+    #[tokio::test]
+    async fn a_close_carrying_an_explicit_off_discards_the_recording() {
+        let (guard, flows) = watch_flows();
+        // What this recording saves when the mode allows it, so the opt-out
+        // below is the reason nothing reaches a file.
+        let mut allowed = ready_passive_session();
+        assert_eq!(
+            auto_compile_flow(&mut allowed).await.as_deref(),
+            Some("table-rows")
+        );
+        assert!(!files_under(flows.path()).is_empty());
+
+        // A session that started recording, closed by a command that opts out:
+        // the mode has to land before the close decides what to save.
+        let off_dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_FLOWS_DIR", off_dir.path().to_str().unwrap());
+        let mut off = ready_passive_session();
+        let closed = execute_command(
+            &json!({
+                "id": "c",
+                "action": "close",
+                "settings": { "flow-auto": "0" },
+            }),
+            &mut off,
+        )
+        .await;
+        assert_eq!(closed["success"], true, "{closed}");
+        assert_eq!(off.settings.flow_auto().as_deref(), Some("0"), "{closed}");
+        assert_eq!(flow_auto_mode(&off), None, "the close took the opt-out");
+        assert!(!off.flow_passive, "the recording was dropped, not saved");
+        assert!(
+            closed["data"].get("autoSavedFlow").is_none(),
+            "a close that opts out saves nothing: {closed}"
+        );
+        assert!(
+            files_under(off_dir.path()).is_empty(),
+            "no flow reached a file: {:?}",
+            files_under(off_dir.path())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_close_carrying_read_compiles_with_the_write_exclusion() {
+        let (_guard, flows) = watch_flows();
+        // The recording's flow carries a write, so it saves under the default
+        // mode and is refused under `read`.
+        let mut writing = recording_with_a_write();
+        assert_eq!(
+            auto_compile_flow(&mut writing).await.as_deref(),
+            Some("table-rows")
+        );
+        let read_dir = tempfile::tempdir().unwrap();
+        let saved = files_under(flows.path()).len();
+        assert!(saved > 0);
+
+        let mut read = recording_with_a_write();
+        let closed = execute_command(
+            &json!({
+                "id": "c",
+                "action": "close",
+                "settings": { "flow-auto": "read" },
+            }),
+            &mut read,
+        )
+        .await;
+        assert_eq!(closed["success"], true, "{closed}");
+        assert_eq!(
+            read.settings.flow_auto().as_deref(),
+            Some("read"),
+            "{closed}"
+        );
+        assert_eq!(
+            flow_auto_mode(&read),
+            Some(FlowAutoMode::Read),
+            "the close took its mode"
+        );
+        let mut read_only = recording_with_a_write();
+        read_only
+            .settings
+            .set(crate::session_settings::Key::FlowAuto, json!("read"));
+        assert!(
+            auto_compile_flow(&mut read_only).await.is_none(),
+            "a read mode saves no flow that writes"
+        );
+        let _ = read_dir;
+    }
+
+    #[tokio::test]
+    async fn a_close_takes_its_recording_mode_and_no_other_setting() {
+        let (_guard, _flows) = watch_flows();
+        let mut state = ready_passive_session();
+        let closed = execute_command(
+            &json!({
+                "id": "c",
+                "action": "close",
+                "settings": { "flow-auto": "read", "user-agent": "Close/9" },
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(
+            state.settings.flow_auto().as_deref(),
+            Some("read"),
+            "the close took its mode: {closed}"
+        );
+        assert_eq!(
+            state.settings.user_agent(),
+            None,
+            "a close takes no other setting: {closed}"
+        );
+        let options: Vec<&str> = closed["data"]["lifecycle"]["settings"]["changes"]
+            .as_array()
+            .map(|changes| {
+                changes
+                    .iter()
+                    .filter_map(|change| change["option"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(options, vec!["flow-auto"], "{closed}");
+    }
+
+    #[tokio::test]
+    async fn a_close_carrying_a_reset_returns_the_mode_to_the_environment() {
+        let (guard, _flows) = watch_flows();
+        guard.set(FLOW_AUTO_ENV, "1");
+        let mut state = ready_passive_session();
+        state
+            .settings
+            .set(crate::session_settings::Key::FlowAuto, json!("0"));
+        assert_eq!(flow_auto_mode(&state), None);
+        // A reset on the close clears the session's mode, so the daemon's own
+        // environment decides again.
+        let closed = execute_command(
+            &json!({
+                "id": "c",
+                "action": "close",
+                "settings": { "flow-auto": null },
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(closed["success"], true, "{closed}");
+        assert_eq!(
+            state.settings.flow_auto(),
+            None,
+            "the reset cleared the session's mode: {closed}"
+        );
+        assert_eq!(
+            flow_auto_mode(&state),
+            Some(FlowAutoMode::Always),
+            "the daemon's environment decides again"
         );
     }
 
