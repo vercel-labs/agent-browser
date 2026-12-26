@@ -18,7 +18,7 @@ mod suspense;
 mod tree;
 
 pub use renders::{format_renders_report, RendersData};
-pub use suspense::{format_suspense_report, Boundary};
+pub use suspense::{format_suspense_report, only_dynamic_json, Boundary};
 pub use tree::{format_tree, TreeNode};
 
 /// React DevTools hook script (MIT, from facebook/react).

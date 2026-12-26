@@ -6030,6 +6030,10 @@ React (requires `open --enable react-devtools`):
   react suspense [--only-dynamic] [--json]
                              Walk Suspense boundaries + classifier report
                              --only-dynamic hides the "static" list
+                             Each boundary shows its DevTools timeline step
+                             when present (0 for initial paint), state, rects,
+                             fallback, owners, and suspenders not shared with
+                             ancestors, with status, timing, size, value, and stacks
 
 Performance:
   vitals [url] [--json]      Core Web Vitals (LCP/CLS/TTFB/FCP/INP) +
