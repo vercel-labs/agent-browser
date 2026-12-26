@@ -17,6 +17,18 @@ use crate::native::interaction::{
 /// Values `--capture` accepts.
 pub const CAPTURE_MODES: &[&str] = &["flow"];
 
+/// Most writes a recording notes that it keeps no request for. Nothing on the
+/// page bounds them: a page that posts to its own origin on a timer sends one
+/// per tick with no user action, and every one of them is a write a flow
+/// distils into its write list. The list stops at the same size as a passive
+/// recording's requests, and the recording then counts as overflowing, so
+/// nothing is saved from it.
+const MAX_UNKEPT_WRITES: usize = 200;
+
+/// Total URL bytes the noted writes keep. A single long URL (a page that posts
+/// its whole state back as a query string) must not fill memory either.
+const MAX_UNKEPT_WRITE_URL_BYTES: usize = 256 * 1024;
+
 /// Check a `--capture` value list; only `flow` is supported.
 pub fn parse_capture(values: &[String]) -> Result<(), String> {
     for v in values {
@@ -61,6 +73,9 @@ pub struct StepMeta {
 #[derive(Default)]
 pub struct FlowRecorder {
     capturing: bool,
+    /// Recording passively: commands are kept for a flow distilled on `close`,
+    /// but the session is not capturing in the `--capture flow` sense.
+    passive: bool,
     suspended: bool,
     pub(super) commands: Vec<(u64, Value)>,
     pub(super) meta: HashMap<u64, StepMeta>,
@@ -93,10 +108,30 @@ pub struct FlowRecorder {
     /// Values typed into secret fields, kept in memory only, so save can
     /// drop any captured request that carries one.
     pub(super) secrets: Vec<String>,
+    /// Whether a step a passive recording counts as a user action has run, so
+    /// `open` and `snapshot` alone never produce a flow.
+    pub(super) interactive: bool,
     /// The tab's URL when capture began, for flows that start on an open page.
     pub(super) page_url: Option<String>,
     /// Values typed into fields that are not secrets, as (param name, value, seq).
     pub(super) typed: Vec<(String, String, u64)>,
+    /// Writes a passive recording keeps no request for, as (seq, method, url):
+    /// a native form POST, a beacon, a request to another origin. A passive
+    /// recording keeps only the first-party JSON calls a flow replays, so
+    /// without these a flow distilled from the session would replay the step
+    /// that sends the write without listing it, and no approval would cover it.
+    pub(super) unkept_writes: Vec<(u64, String, String)>,
+    /// Bytes of the URLs in `unkept_writes`, held to
+    /// [`MAX_UNKEPT_WRITE_URL_BYTES`].
+    unkept_write_bytes: usize,
+    /// The step span `(first, last)` of writes [`MAX_UNKEPT_WRITES`] or the
+    /// URL budget refused, so a save covering any dropped write knows the
+    /// recording is incomplete.
+    unkept_overflow: Option<(u64, u64)>,
+    /// Peer addresses observed on responses during recording (including
+    /// `Document` navigations not kept in `passive_entries`), as
+    /// `(seq, host, port, addr)`, bounded by [`MAX_UNKEPT_WRITES`].
+    peer_addrs: Vec<(u64, String, u16, std::net::SocketAddr)>,
     /// Sequence number of the last step covered by a save.
     pub(super) last_save_seq: u64,
     /// Flows saved during this session, as (origin, name).
@@ -109,11 +144,45 @@ impl FlowRecorder {
         self.capturing
     }
 
+    /// Whether commands are recorded for a flow distilled on `close`.
+    pub fn passive(&self) -> bool {
+        self.passive
+    }
+
+    /// Whether a passive step is begun later, once every gate of the command
+    /// has passed, so a refused command is never recorded.
+    pub fn defers_step(&self, action: &str) -> bool {
+        self.passive && !self.capturing && !self.suspended && is_recordable(action)
+    }
+
+    /// Whether a passive recording has a user action to build a flow around.
+    pub fn has_interactive_step(&self) -> bool {
+        self.interactive
+    }
+
+    /// Whether the session typed or pasted into a field that keeps a password,
+    /// so no flow may be distilled from it.
+    pub fn touched_secret(&self) -> bool {
+        !self.secrets.is_empty() || !self.unknown_secret_seqs.is_empty()
+    }
+
+    /// The commands recorded so far, which a distilled flow ranges over.
+    pub fn commands(&self) -> &[(u64, Value)] {
+        &self.commands
+    }
+
+    /// Whether the unkept write inventory dropped a write at or after `from`.
+    pub(super) fn has_unkept_overflow(&self, from: u64) -> bool {
+        self.unkept_overflow.is_some_and(|(_, last)| last >= from)
+    }
+
     /// Note that a captured response carried a `Set-Cookie` header without
     /// storing its value. Bounded to match HAR entry retention so sustained
     /// traffic cannot grow this set without limit.
     pub fn note_set_cookie(&mut self, request_id: &str, max_entries: usize) {
-        if self.capturing && !request_id.is_empty() && self.set_cookie_requests.len() < max_entries
+        if (self.capturing || self.passive)
+            && !request_id.is_empty()
+            && self.set_cookie_requests.len() < max_entries
         {
             self.set_cookie_requests.insert(request_id.to_string());
         }
@@ -137,9 +206,10 @@ impl FlowRecorder {
     }
 
     /// Whether a command would be recorded, so the caller reads the page
-    /// only when the recorder will use it.
+    /// only when the recorder will use it. Passive recording reads nothing up
+    /// front: an unread field is checked once its step has run.
     pub fn wants_context(&self, action: &str) -> bool {
-        self.records(action)
+        self.capturing && !self.suspended && is_recordable(action)
     }
 
     /// Record a command and return its step number, or note that a command
@@ -158,7 +228,7 @@ impl FlowRecorder {
             let stable = stable_command(action, cmd, refs);
             self.begin_command(action, &stable, from_url, traits)
         } else {
-            if self.active() {
+            if self.active() || self.passive {
                 self.untag_current();
             }
             None
@@ -192,8 +262,17 @@ impl FlowRecorder {
             self.resolve_paste(seq, field_value);
         }
         if self.needs_traits == Some(seq) {
-            if let Some(traits) = field_traits {
-                self.redact_if_secret(seq, &traits);
+            match field_traits {
+                Some(traits) => self.redact_if_secret(seq, &traits),
+                // A passive recording never read the field beforehand, so a
+                // field it could not read after the step may have kept a
+                // password. It fails closed: the step is unknown, and no flow
+                // is distilled from the session.
+                None if self.passive => {
+                    self.needs_traits = None;
+                    self.unknown_secret_seqs.push(seq);
+                }
+                None => {}
             }
         }
         self.finish_command(seq, ok, url);
@@ -230,6 +309,18 @@ impl FlowRecorder {
     /// Save a range of the recording as a flow and write it. Capture goes on.
     pub fn save(&mut self, args: SaveArgs<'_>) -> Result<Value, String> {
         let (first, last) = self.resolve_range(args.from, args.to)?;
+        // A step in this range sent a write the list had no room for, so the
+        // flow would send a write it does not list: nothing is saved.
+        if self
+            .unkept_overflow
+            .is_some_and(|(min_seq, max_seq)| min_seq <= last && max_seq >= first)
+        {
+            return Err(format!(
+                "the recording sent more than {MAX_UNKEPT_WRITES} writes a flow can list, \
+                 or a write with a URL longer than the record keeps, so it dropped some; \
+                 nothing was saved. Save a shorter range"
+            ));
+        }
         let commands: Vec<(u64, Value)> = self
             .commands
             .iter()
@@ -266,11 +357,26 @@ impl FlowRecorder {
         };
     }
 
+    /// Start recording passively: the steps are kept for a flow distilled when
+    /// the session closes, and nothing is reported as a capture.
+    pub fn begin_passive(&mut self, page_url: Option<String>) {
+        *self = FlowRecorder {
+            passive: true,
+            page_url,
+            ..FlowRecorder::default()
+        };
+    }
+
     /// Stop recording and report the steps no save covers.
     pub fn end_capture(&mut self) -> usize {
         let unsaved = self.unsaved_steps();
         *self = FlowRecorder::default();
         unsaved
+    }
+
+    /// Stop recording passively, discarding what only a distilled flow used.
+    pub fn end_passive(&mut self) {
+        *self = FlowRecorder::default();
     }
 
     pub(super) fn unsaved_steps(&self) -> usize {
@@ -291,7 +397,7 @@ impl FlowRecorder {
     /// Record a command and return its sequence number. The step counts as
     /// failed until `finish_command` says otherwise.
     pub fn records(&self, action: &str) -> bool {
-        self.active() && !self.suspended && is_recordable(action)
+        (self.active() || self.passive) && !self.suspended && is_recordable(action)
     }
 
     pub(super) fn begin_command(
@@ -312,7 +418,7 @@ impl FlowRecorder {
         from_url: Option<String>,
         traits: Option<&FieldTraits>,
     ) -> Option<u64> {
-        if !self.active() || self.suspended || !is_recordable(action) {
+        if !(self.active() || self.passive) || self.suspended || !is_recordable(action) {
             return None;
         }
         self.next_seq += 1;
@@ -335,7 +441,17 @@ impl FlowRecorder {
         } else if let Some(field) = typed_field(&recorded) {
             self.keep_typed_as_param(&mut recorded, field, traits);
         }
+        // A passive recording reads no field before the step runs, so a step
+        // that puts characters into whatever has focus cannot tell a password
+        // from any other field. It fails closed instead of saving a flow that
+        // would replay the keystrokes.
+        if self.passive && traits.is_none() && writes_an_unread_field(action, &recorded) {
+            self.unknown_secret_seqs.push(self.next_seq);
+        }
         self.commands.push((self.next_seq, recorded));
+        if is_interactive(action) {
+            self.interactive = true;
+        }
         self.meta.insert(
             self.next_seq,
             StepMeta {
@@ -388,6 +504,7 @@ impl FlowRecorder {
             return;
         };
         if !traits.looks_secret() {
+            self.name_typed_param(seq, field, traits);
             return;
         }
         let Some(pos) = self.typed.iter().position(|(_, _, s)| *s == seq) else {
@@ -402,6 +519,34 @@ impl FlowRecorder {
         }
     }
 
+    /// A field read only after its step ran still names the param it left, so a
+    /// flow asks for `search` rather than the placeholder a nameless step gets.
+    fn name_typed_param(&mut self, seq: u64, field: &str, traits: &FieldTraits) {
+        let Some(pos) = self.typed.iter().position(|(_, _, s)| *s == seq) else {
+            return;
+        };
+        let taken: Vec<String> = self
+            .typed
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| *at != pos)
+            .map(|(_, (name, _, _))| name.clone())
+            .collect();
+        let name = typed_param_name(Some(traits), &taken);
+        let previous = std::mem::replace(&mut self.typed[pos].0, name.clone());
+        if previous == name {
+            return;
+        }
+        let Some(i) = self.commands.iter().position(|(s, _)| *s == seq) else {
+            return;
+        };
+        let cmd = &mut self.commands[i].1;
+        let placeholder = format!("{{{{{}}}}}", previous);
+        if cmd[field].as_str() == Some(placeholder.as_str()) {
+            cmd[field] = json!(format!("{{{{{}}}}}", name));
+        }
+    }
+
     pub(super) fn finish_command(&mut self, seq: u64, ok: bool, url: Option<String>) {
         if let Some(m) = self.meta.get_mut(&seq) {
             m.ok = ok;
@@ -411,23 +556,122 @@ impl FlowRecorder {
 
     /// A request started at `started_at` (epoch seconds). It belongs to the
     /// command that was running then, not the one running when the event
-    /// was read, so a response that lands late keeps its step.
-    pub fn tag(&mut self, request_id: &str, started_at: f64) {
+    /// was read, so a response that lands late keeps its step. Returns whether
+    /// a recorded step window matched `started_at`.
+    pub fn tag(&mut self, request_id: &str, started_at: f64) -> bool {
+        if let Some(seq) = self.window_seq(started_at) {
+            self.request_tags.insert(request_id.to_string(), seq);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn record_unkept_overflow(&mut self, seq: u64) {
+        self.unkept_overflow = Some(match self.unkept_overflow {
+            Some((first, last)) => (first.min(seq), last.max(seq)),
+            None => (seq, seq),
+        });
+    }
+
+    /// The step whose window was running at `started_at` (epoch seconds), or
+    /// none for a request a command that is not recorded started.
+    fn window_seq(&self, started_at: f64) -> Option<u64> {
         let started_at = if started_at > 0.0 { started_at } else { now() };
-        let seq = self
-            .windows
+        self.windows
             .iter()
             .rev()
             .find(|(begin, _)| *begin <= started_at)
-            .and_then(|(_, seq)| *seq);
-        if let Some(seq) = seq {
-            self.request_tags.insert(request_id.to_string(), seq);
+            .and_then(|(_, seq)| *seq)
+    }
+
+    /// Note a write a passive recording keeps no request for, under the step
+    /// that sent it, so the flow built from the session lists it as a write.
+    /// A form a click submits, a beacon, or a write to another origin leaves no
+    /// entry of its own, and replaying the recorded command sends it again: the
+    /// flow has to carry the write, or the step goes out unapproved.
+    ///
+    /// The list is bounded by [`MAX_UNKEPT_WRITES`] and
+    /// [`MAX_UNKEPT_WRITE_URL_BYTES`], because a page can send writes without
+    /// a user action. A write the bound refuses is not noted: the recording
+    /// counts as overflowing instead, and the caller saves nothing from it.
+    /// Returns whether the bound refused this write.
+    pub fn note_unkept_write(&mut self, started_at: f64, method: &str, url: &str) -> bool {
+        if !(self.active() || self.passive) || self.suspended {
+            return false;
         }
+        let Some(seq) = self.window_seq(started_at) else {
+            if let Some((last_seq, _)) = self.commands.last() {
+                self.record_unkept_overflow(*last_seq);
+                return true;
+            }
+            return false;
+        };
+        if self.unkept_writes.len() >= MAX_UNKEPT_WRITES
+            || self.unkept_write_bytes + url.len() > MAX_UNKEPT_WRITE_URL_BYTES
+        {
+            self.record_unkept_overflow(seq);
+            return true;
+        }
+        self.unkept_write_bytes += url.len();
+        self.unkept_writes
+            .push((seq, method.to_string(), url.to_string()));
+        false
+    }
+
+    /// The writes this recording keeps no request for, as (seq, method, url).
+    pub fn unkept_writes(&self) -> &[(u64, String, String)] {
+        &self.unkept_writes
     }
 
     #[cfg(test)]
     pub(super) fn tag_now(&mut self, request_id: &str) {
         self.tag(request_id, now());
+    }
+
+    /// Note the peer address Chrome connected to for `url` so passive
+    /// recordings retain network-locality evidence even for `Document`
+    /// responses that are not kept in `passive_entries`. Returns whether the
+    /// bounded peer-address table overflowed.
+    pub fn note_peer_addr(
+        &mut self,
+        request_id: Option<&str>,
+        started_at: f64,
+        url: &str,
+        addr: std::net::SocketAddr,
+    ) -> bool {
+        if !(self.active() || self.passive) || self.suspended {
+            return false;
+        }
+        let Ok(parsed) = url::Url::parse(url) else {
+            return false;
+        };
+        let Some(url::Host::Domain(host)) = parsed.host() else {
+            return false;
+        };
+        let Some(port) = parsed.port_or_known_default() else {
+            return false;
+        };
+        let Some(seq) = request_id
+            .and_then(|id| self.request_tags.get(id).copied())
+            .or_else(|| self.window_seq(started_at))
+            .or_else(|| self.commands.last().map(|(s, _)| *s))
+        else {
+            return false;
+        };
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        if self
+            .peer_addrs
+            .iter()
+            .any(|(s, h, p, a)| *s == seq && *p == port && *a == addr && h == &host)
+        {
+            return false;
+        }
+        if self.peer_addrs.len() >= MAX_UNKEPT_WRITES {
+            return true;
+        }
+        self.peer_addrs.push((seq, host, port, addr));
+        false
     }
 
     /// The start host of a save, when named by a domain, its port, and the
@@ -452,7 +696,7 @@ impl FlowRecorder {
         };
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         let port = start.port_or_known_default()?;
-        let addrs = entries
+        let mut addrs: Vec<std::net::SocketAddr> = entries
             .iter()
             .filter(|e| {
                 self.request_tags
@@ -468,6 +712,11 @@ impl FlowRecorder {
             })
             .filter_map(|e| e.remote_addr)
             .collect();
+        for (seq, h, p, addr) in &self.peer_addrs {
+            if *seq >= first && *seq <= last && *p == port && h == &host && !addrs.contains(addr) {
+                addrs.push(*addr);
+            }
+        }
         Some((host, port, addrs))
     }
 
@@ -801,14 +1050,11 @@ fn typed_field(cmd: &Value) -> Option<&'static str> {
     cmd[field].as_str().map(|_| field)
 }
 
-/// Headers a command sends, such as `navigate --headers`, are classified like
-/// a request's: a credential or cookie value is never stored. The step is
-/// marked redacted, and the values count as secrets.
-fn redact_headers(cmd: &mut Value) -> Vec<String> {
-    let mut found = Vec::new();
-    let Some(headers) = cmd.get_mut("headers").and_then(|h| h.as_object_mut()) else {
-        return found;
-    };
+fn redact_header_map(
+    headers: &mut serde_json::Map<String, Value>,
+    found: &mut Vec<String>,
+) -> bool {
+    let mut redacted = false;
     for (name, value) in headers.iter_mut() {
         let lower = name.to_ascii_lowercase();
         let secret = classify_header(&lower) == HeaderClass::Credential
@@ -818,9 +1064,29 @@ fn redact_headers(cmd: &mut Value) -> Vec<String> {
                 found.push(text.to_string());
             }
             *value = json!(REDACTED);
+            redacted = true;
         }
     }
-    if !found.is_empty() || headers.values().any(|v| v == REDACTED) {
+    redacted || headers.values().any(|v| v == REDACTED)
+}
+
+/// Headers a command sends or injects, such as `navigate --headers` or `route`,
+/// are classified like a request's: a credential or cookie value is never
+/// stored. The step is marked redacted, and the values count as secrets.
+fn redact_headers(cmd: &mut Value) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut any_redacted = false;
+    if let Some(headers) = cmd.get_mut("headers").and_then(|h| h.as_object_mut()) {
+        any_redacted |= redact_header_map(headers, &mut found);
+    }
+    if let Some(headers) = cmd
+        .get_mut("response")
+        .and_then(|r| r.get_mut("headers"))
+        .and_then(|h| h.as_object_mut())
+    {
+        any_redacted |= redact_header_map(headers, &mut found);
+    }
+    if !found.is_empty() || any_redacted {
         cmd["redacted"] = json!(true);
     }
     found
@@ -891,6 +1157,40 @@ pub(super) fn typed_param_name(traits: Option<&FieldTraits>, taken: &[String]) -
 }
 
 pub const REDACTED: &str = "<redacted>";
+
+/// Commands that count as the user acting on the page. A passive recording
+/// keeps no request before one of them has run, so `open` and `snapshot` alone
+/// record nothing.
+const INTERACTIVE_ACTIONS: &[&str] = &[
+    "click", "dblclick", "fill", "type", "press", "select", "check", "uncheck",
+];
+
+fn is_interactive(action: &str) -> bool {
+    INTERACTIVE_ACTIONS.contains(&action)
+}
+
+/// Whether a step puts characters into whatever field has focus without
+/// naming it, so the field can only be judged by reading it afterwards. A key
+/// that only navigates or submits types nothing, so it leaves no value behind
+/// to keep a password in.
+fn writes_an_unread_field(action: &str, cmd: &Value) -> bool {
+    match action {
+        "press" | "keydown" => {
+            let Some(raw) = cmd["key"].as_str() else {
+                return false;
+            };
+            let (key, chord_mods) = parse_key_chord(raw);
+            let mods = chord_mods.unwrap_or(0);
+            let paste = ((mods & (2 | 4)) != 0 && key.eq_ignore_ascii_case("v"))
+                || ((mods & 8) != 0 && key.eq_ignore_ascii_case("insert"));
+            paste || ((mods & (2 | 4)) == 0 && !is_non_printable_control_key(&key))
+        }
+        // A keyboard type carries the text, so the field is read afterwards.
+        "keyboard" => typed_field(cmd).is_none(),
+        "clipboard" => cmd["operation"].as_str() == Some("paste"),
+        _ => false,
+    }
+}
 
 fn is_recordable(action: &str) -> bool {
     !(action.is_empty()
@@ -1101,5 +1401,102 @@ mod tests {
             flow.steps[0].command["headers"]["X-Trace"],
             json!("ordinary-arg")
         );
+    }
+
+    fn begin_passive_click(recorder: &mut FlowRecorder) -> u64 {
+        recorder
+            .begin_command(
+                "click",
+                &json!({ "action": "click", "selector": "#go" }),
+                None,
+                None,
+            )
+            .expect("a passive step")
+    }
+
+    /// A page that keeps posting to its own origin sends a write per tick with
+    /// no user action, and a form post or a beacon is no request a flow
+    /// replays: the list of noted writes must not grow with the page.
+    #[test]
+    fn a_page_that_keeps_posting_runs_out_of_noted_writes() {
+        let mut recorder = FlowRecorder::default();
+        recorder.begin_passive(None);
+        let seq = begin_passive_click(&mut recorder);
+        for index in 0..MAX_UNKEPT_WRITES {
+            let url = format!("https://shop.test/orders/{index}");
+            assert!(
+                !recorder.note_unkept_write(now(), "POST", &url),
+                "{url} still fits"
+            );
+        }
+        assert_eq!(recorder.unkept_writes().len(), MAX_UNKEPT_WRITES);
+        // The next write is refused instead of held, and the recording keeps
+        // the step whose write it dropped, so a save knows it lost one.
+        assert!(recorder.note_unkept_write(now(), "POST", "https://shop.test/orders/more"));
+        assert_eq!(recorder.unkept_writes().len(), MAX_UNKEPT_WRITES);
+        assert_eq!(recorder.unkept_overflow, Some((seq, seq)));
+        assert!(recorder.unkept_write_bytes <= MAX_UNKEPT_WRITE_URL_BYTES);
+    }
+
+    /// One long URL is no more room than many short ones: a page that posts its
+    /// whole state back must not fill the list by itself.
+    #[test]
+    fn a_single_long_write_url_does_not_fill_the_noted_writes() {
+        let mut recorder = FlowRecorder::default();
+        recorder.begin_passive(None);
+        let seq = begin_passive_click(&mut recorder);
+        let url = format!(
+            "https://shop.test/orders?state={}",
+            "a".repeat(MAX_UNKEPT_WRITE_URL_BYTES)
+        );
+        assert!(recorder.note_unkept_write(now(), "POST", &url));
+        assert!(recorder.unkept_writes().is_empty());
+        assert_eq!(recorder.unkept_overflow, Some((seq, seq)));
+        // What still fits is still noted.
+        assert!(!recorder.note_unkept_write(now(), "POST", "https://shop.test/orders"));
+        assert_eq!(recorder.unkept_writes().len(), 1);
+    }
+
+    /// A flow that lists no write for a step that sends one would go out
+    /// unapproved, so a save covering a dropped write refuses instead.
+    #[test]
+    fn a_save_over_a_dropped_write_writes_nothing() {
+        let mut recorder = FlowRecorder::default();
+        recorder.begin_capture(Some("https://shop.test/".to_string()));
+        let seq = recorder
+            .begin(
+                "navigate",
+                &json!({ "action": "navigate", "url": "https://shop.test/" }),
+                &RefMap::new(),
+                None,
+                None,
+                0,
+            )
+            .expect("a step");
+        recorder.end(
+            seq,
+            true,
+            Some("https://shop.test/".to_string()),
+            None,
+            None,
+        );
+        for _ in 0..MAX_UNKEPT_WRITES {
+            recorder.note_unkept_write(now(), "POST", "https://shop.test/orders");
+        }
+        assert!(recorder.note_unkept_write(now(), "POST", "https://shop.test/orders"));
+        let err = recorder
+            .save(SaveArgs {
+                name: "t",
+                from: None,
+                to: None,
+                description: None,
+                params: &[],
+                output: None,
+                entries: &[],
+                login_wall: false,
+                local_names: &[],
+            })
+            .unwrap_err();
+        assert!(err.contains("nothing was saved"), "{err}");
     }
 }
