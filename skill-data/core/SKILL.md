@@ -43,7 +43,7 @@ Install once with `npm i -g agent-browser && agent-browser install` (on Linux, `
 
 ### Attach to a running browser
 
-Use `connect <port|url>` or `--cdp <port|url>` to attach to a browser or WebDriver server you started. agent-browser probes the endpoint to detect its protocol: CDP for Chrome, WebDriver BiDi for Firefox 150 or newer, and WebDriver Classic for servers without BiDi. Pass W3C capabilities with `--capabilities <json>`. `--auto-connect` does not support Firefox, and Firefox allows one BiDi client at a time. See [CDP mode](https://agent-browser.dev/cdp-mode) for setup and remote-port security.
+Use `connect <port|url>` or `--cdp <port|url>` to attach to a browser or WebDriver server you started. agent-browser probes the endpoint to detect its protocol: CDP for Chrome, WebDriver BiDi for Firefox 150 or newer, and WebDriver Classic for servers without BiDi. Pass W3C capabilities with `--capabilities <json>`. `--auto-connect` does not support Firefox, and Firefox allows one BiDi client at a time. If `--auto-connect` reports no running Chrome instance while Chrome is open, enable **Allow remote debugging for this browser instance** at `chrome://inspect/#remote-debugging` and retry. See [CDP mode](https://agent-browser.dev/cdp-mode) for setup and remote-port security.
 
 ## Load more when you need it
 
@@ -273,6 +273,7 @@ Run `agent-browser doctor` before anything else when a command fails unexpectedl
 - **Fill or type has no effect**: a custom input is intercepting key events. Run `focus @e1`, then `keyboard inserttext "text"` (or `keyboard type "text"` for raw keystrokes).
 - **Cross-origin iframe missing from the snapshot**: it blocks accessibility access. Select it with `frame "#iframe"`; element commands and `eval` then run inside it.
 - **WebGPU page screenshots black**: relaunch with `--webgpu`, wait for the first rendered frame, then capture. Load `references/webgpu.md` for Linux and Windows.
+- **"No running Chrome instance found" from `--auto-connect` while Chrome is open**: Chrome answers CDP discovery only for a browser instance that allows remote debugging. Enable **Allow remote debugging for this browser instance** at `chrome://inspect/#remote-debugging` in that Chrome window and retry. If Chrome was started without a debugging port, restart it with `--remote-debugging-port=9222` or pass `--cdp`.
 
 ## Working safely
 

@@ -95,6 +95,8 @@ Auto-connect discovers Chrome by:
 
 Chrome 144+ shows a remote-debugging permission prompt on the first connection. Auto-connect waits up to 20 seconds for approval. If the prompt is still open after that, the command fails with a message asking you to approve it and retry, without opening a second prompt.
 
+If `--auto-connect` reports that no running Chrome instance was found while Chrome is open, enable **Allow remote debugging for this browser instance** at `chrome://inspect/#remote-debugging` in that Chrome window and run the command again. Chrome answers CDP discovery only for a browser instance that allows remote debugging, including one started with `--remote-debugging-port`.
+
 This is useful when:
 
 - Chrome 144+ has remote debugging enabled via `chrome://inspect/#remote-debugging` (which uses a dynamic port)

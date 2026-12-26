@@ -48,6 +48,8 @@ Log in to your target site(s) in this Chrome window as you normally would.
 agent-browser --auto-connect state save ./my-auth.json
 ```
 
+If that reports that no running Chrome instance was found, enable **Allow remote debugging for this browser instance** at `chrome://inspect/#remote-debugging` in that Chrome window, then retry.
+
 **Step 3: Reuse in automation**
 
 ```bash

@@ -1767,7 +1767,16 @@ pub async fn auto_connect_cdp() -> Result<String, String> {
         }
     }
 
-    Err("No running Chrome instance found. Launch Chrome with --remote-debugging-port or use --cdp.".to_string())
+    Err(auto_connect_unavailable_error())
+}
+
+/// Guidance for `--auto-connect` when no Chrome endpoint answered.
+///
+/// A running Chrome can refuse CDP discovery until the user allows remote
+/// debugging for that browser instance, which is what the checkbox at
+/// `chrome://inspect/#remote-debugging` does (#1003).
+fn auto_connect_unavailable_error() -> String {
+    "No running Chrome instance found. Launch Chrome with --remote-debugging-port, or if Chrome is already running, open chrome://inspect/#remote-debugging and enable \"Allow remote debugging for this browser instance\". You can also connect explicitly with --cdp.".to_string()
 }
 
 /// Resolve a CDP WebSocket URL from a DevToolsActivePort entry.
@@ -4541,6 +4550,27 @@ exec sleep 60
             result.args.iter().any(|a| a == "--password-store=basic"),
             "profile path should keep keychain flags"
         );
+    }
+
+    // -------------------------------------------------------------------
+    // auto_connect_cdp failure diagnostics (#1003)
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn test_auto_connect_unavailable_error_points_at_remote_debugging_checkbox() {
+        let msg = auto_connect_unavailable_error();
+        assert!(msg.contains("chrome://inspect/#remote-debugging"));
+        assert!(msg.contains("\"Allow remote debugging for this browser instance\""));
+    }
+
+    #[test]
+    fn test_auto_connect_unavailable_error_keeps_recovery_paths() {
+        let msg = auto_connect_unavailable_error();
+        assert!(msg.starts_with("No running Chrome instance found"));
+        assert!(msg.contains("--remote-debugging-port"));
+        assert!(msg.contains("--cdp"));
+        // The CLI prints the error on one line after a single `✗` prefix.
+        assert!(!msg.contains('\n'));
     }
 
     // -------------------------------------------------------------------
