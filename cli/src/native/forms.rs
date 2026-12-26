@@ -48,7 +48,49 @@ macro_rules! editor_js {
     };
 }
 
-const EDITOR_JS: &str = editor_js!();
+/// Resolves the `Selection` for an element (supporting shadow roots and
+/// iframes) and selects its contents, optionally collapsed to the end.
+macro_rules! selection_js {
+    () => {
+        r#"
+        const selectionFor = (n) => {
+            const doc = n.ownerDocument || document;
+            const root = n.getRootNode && n.getRootNode();
+            const inShadow = !!(root && root !== doc);
+            const sel = (inShadow && typeof root.getSelection === 'function' && root.getSelection())
+                || (doc.defaultView && doc.defaultView.getSelection && doc.defaultView.getSelection())
+                || (doc.getSelection && doc.getSelection());
+            return { doc, root, inShadow, sel };
+        };
+        const selectContents = (n, collapseEnd) => {
+            const info = selectionFor(n);
+            if (info.sel) {
+                const range = info.doc.createRange();
+                range.selectNodeContents(n);
+                if (collapseEnd) range.collapse(false);
+                info.sel.removeAllRanges();
+                info.sel.addRange(range);
+            }
+            return info;
+        };
+"#
+    };
+}
+
+pub(crate) use selection_js;
+
+const SELECTION_JS: &str = selection_js!();
+
+macro_rules! composed_range_js {
+    () => {
+        r#"
+        const composedRange = (sel, root) => {
+            try { return typeof sel.getComposedRanges === 'function' ? sel.getComposedRanges({ shadowRoots: [root] })[0] || null : null; }
+            catch (e) { return null; }
+        };
+"#
+    };
+}
 
 /// A label stands for its control, and a part of a date or time input (what a
 /// snapshot ref points at) stands for the input.
@@ -133,6 +175,7 @@ const CHECK_BOX_JS: &str = r#"
 const PROBE_JS: &str = r#"function() {
         /*RETARGET*/
         /*BOX*/
+        /*SELECTION*/
         const tag = el.localName;
         const type = tag === 'input' ? el.type : '';
         const box = boxOf(el);
@@ -156,7 +199,14 @@ const PROBE_JS: &str = r#"function() {
         else if (tag === 'input' || tag === 'textarea') value = el.type === 'password' ? '' : el.value;
         let selected = 0;
         try {
-            if (tag === 'input' || tag === 'textarea') selected = Math.max(0, el.selectionEnd - el.selectionStart) || 0;
+            if (tag === 'input' || tag === 'textarea') {
+                if (typeof el.selectionStart === 'number' && typeof el.selectionEnd === 'number') {
+                    selected = Math.max(0, el.selectionEnd - el.selectionStart) || 0;
+                } else {
+                    const { root, sel } = selectionFor(el);
+                    if (root && root.activeElement === el && sel) selected = sel.toString().length;
+                }
+            }
         } catch (e) {}
         return {
             tag, type,
@@ -317,9 +367,16 @@ pub(crate) trait FormControl {
     async fn bind(&mut self, js: &str) -> Result<(), CallError>;
     /// Binds to the element the target names now.
     async fn rebind(&mut self) -> Result<(), CallError>;
-    /// Inserts `text` into the focused element that was just emptied, as one
-    /// edit.
+    /// Inserts `text` into the focused element, replacing any active selection,
+    /// as one edit.
     async fn insert_text(&mut self, text: &str) -> Result<(), CallError>;
+    /// Deletes the active selection in the focused element via real browser
+    /// input so trusted `beforeinput`/`input` events fire and framework value
+    /// trackers observe the change.
+    async fn delete_selection(&mut self) -> Result<(), CallError>;
+    /// Collapses an active selection to its end (used for text inputs such as
+    /// `email` and `number` where `setSelectionRange` is unavailable).
+    async fn collapse_selection_to_end(&mut self) -> Result<(), CallError>;
     /// Types `text` key by key at the focused element.
     async fn type_text(&mut self, text: &str, delay_ms: Option<u64>) -> Result<(), CallError>;
     /// Presses the bound element with the pointer and returns where, refusing
@@ -357,7 +414,8 @@ async fn inspect(
 async fn probe(control: &mut impl FormControl) -> Result<FormProbe, CallError> {
     let js = PROBE_JS
         .replace("/*RETARGET*/", RETARGET_JS)
-        .replace("/*BOX*/", CHECK_BOX_JS);
+        .replace("/*BOX*/", CHECK_BOX_JS)
+        .replace("/*SELECTION*/", SELECTION_JS);
     let value = control.call(&js, Vec::new()).await?;
     serde_json::from_value(value)
         .map_err(|e| CallError::Failed(format!("Could not inspect the element: {e}")))
@@ -475,15 +533,21 @@ async fn focus_target(
             while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
             return a;
         }};
+        let focusEl = el;
+        if (isEditor(el)) {{
+            while (focusEl.parentElement && focusEl.parentElement.isContentEditable) {{
+                focusEl = focusEl.parentElement;
+            }}
+        }}
         const before = deep(el.ownerDocument);
         let focused = false;
         const seen = (e) => {{ if (e.isTrusted) focused = true; }};
-        el.addEventListener('focus', seen, true);
-        el.focus();
-        el.removeEventListener('focus', seen, true);
+        focusEl.addEventListener('focus', seen, true);
+        focusEl.focus();
+        focusEl.removeEventListener('focus', seen, true);
         const after = deep(el.ownerDocument);
         let landed = after !== before;
-        for (let n = after; n && !landed; n = n.parentNode || n.host) if (n === el) landed = true;
+        for (let n = after; n && !landed; n = n.parentNode || n.host) if (n === el || n === focusEl) landed = true;
         return {{ landed: landed || focused, tag: el.localName, type: el.localName === 'input' ? el.type : '' }};
     }}"#
     );
@@ -504,46 +568,139 @@ async fn focus_target(
     Ok(())
 }
 
-/// Empties the control so the next insert replaces its content: an input is
-/// cleared, an editable region has its content selected and deleted. A field
-/// that turned readonly on focus is refused with its value kept.
-async fn clear_control(control: &mut impl FormControl, verb: &str) -> Result<(), CallError> {
-    let js = r#"function() {
-        /*EDITOR*/
-        if (!isEditor(this) && this.readOnly) {
-            return { refuse: 'read_only', tag: this.localName, type: this.localName === 'input' ? this.type : '' };
+/// Selects the control's full contents so the next browser insert or delete
+/// replaces them with trusted input events (preserving framework value
+/// trackers such as React's). A field that turned readonly on focus is refused
+/// with its value kept. Returns whether the control currently holds content to
+/// delete.
+async fn select_control(control: &mut impl FormControl, verb: &str) -> Result<bool, CallError> {
+    let js = concat!(
+        "function() {",
+        editor_js!(),
+        selection_js!(),
+        composed_range_js!(),
+        r#"
+        let target = this;
+        while (!isEditor(target) && !target.readOnly && !isTextControl(target) && target.shadowRoot && target.shadowRoot.activeElement) {
+            target = target.shadowRoot.activeElement;
         }
-        if (isEditor(this)) {
-            const doc = this.ownerDocument;
-            const range = doc.createRange();
-            range.selectNodeContents(this);
-            const selection = doc.defaultView.getSelection();
-            selection.removeAllRanges();
-            selection.addRange(range);
-            doc.execCommand('delete');
-            return;
+        if (!isEditor(target) && target.readOnly) {
+            return { refuse: 'read_only', tag: target.localName, type: target.localName === 'input' ? target.type : '' };
         }
-        this.select && this.select();
-        this.value = '';
-        this.dispatchEvent(new Event('input', { bubbles: true }));
+        if (isEditor(target)) {
+            const { root, inShadow, sel } = selectContents(target, false);
+            const hasNodes = target.textContent !== ''
+                || Array.from(target.childNodes).some((n) => n.nodeType === 1 && n.localName !== 'br');
+            const composed = sel && inShadow ? composedRange(sel, root) : null;
+            const collapsed = sel ? (composed ? composed.collapsed : (!inShadow && sel.isCollapsed)) : false;
+            return { ok: true, hasContent: hasNodes && !collapsed };
+        }
+        if (isTextControl(target)) {
+            const hasContent = target.value !== '' || !!(target.validity && target.validity.badInput);
+            try { if (typeof target.select === 'function') target.select(); } catch (e) {}
+            return { ok: true, hasContent };
+        }
+        return { ok: true, hasContent: false };
     }"#
-    .replace("/*EDITOR*/", EDITOR_JS);
-    let Some(value) = inspect(control, &js, Vec::new()).await? else {
+    );
+    let Some(value) = inspect(control, js, Vec::new()).await? else {
+        return Ok(false);
+    };
+    if value.get("refuse").and_then(Value::as_str) == Some("read_only") {
+        let field = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or("");
+        let (code, reason) = refusal("read_only", verb);
+        return Err(CallError::Failed(form_error(
+            code,
+            format!(
+                "Element {} ({}) {reason}",
+                control.target(),
+                describe_target(field("tag"), field("type"))
+            ),
+        )));
+    }
+    Ok(value
+        .get("hasContent")
+        .and_then(Value::as_bool)
+        .unwrap_or(false))
+}
+
+/// Moves a collapsed caret to the end of the focused control so `type` appends
+/// instead of prepending where `focus()` placed the caret. Preserves any
+/// non-collapsed selection created by the page's `focus` handler.
+async fn move_caret_to_end(control: &mut impl FormControl) -> Result<(), CallError> {
+    let js = concat!(
+        "function() {",
+        editor_js!(),
+        selection_js!(),
+        composed_range_js!(),
+        r#"
+        const doc = this.ownerDocument;
+        let active = doc && doc.activeElement;
+        while (active && active.shadowRoot && active.shadowRoot.activeElement) active = active.shadowRoot.activeElement;
+        // Follow focus when a focus handler redirected it (e.g. a readonly
+        // trigger or shadow host with delegatesFocus), but keep `this` when
+        // targeting a nested element inside an editing host.
+        const target = (active
+            && active !== this
+            && active !== doc.body
+            && active !== doc.documentElement
+            && !(typeof active.contains === 'function' && active.contains(this)))
+            ? active
+            : this;
+        if (isEditor(target)) {
+            const { root, inShadow, sel } = selectionFor(target);
+            if (sel) {
+                const composed = inShadow ? composedRange(sel, root) : null;
+                let inside = false;
+                let collapsed = true;
+                if (composed) {
+                    inside = target.contains(composed.startContainer) && target.contains(composed.endContainer);
+                    collapsed = composed.collapsed;
+                } else if (sel.rangeCount > 0) {
+                    const range = sel.getRangeAt(0);
+                    inside = target.contains(range.commonAncestorContainer);
+                    collapsed = sel.isCollapsed && range.collapsed;
+                }
+                if (!inside || collapsed) selectContents(target, true);
+            }
+            return { needsCollapse: false };
+        }
+        if (isTextControl(target)) {
+            if (target.readOnly) return { needsCollapse: false };
+            let selectable = false;
+            try {
+                selectable = typeof target.selectionStart === 'number' && typeof target.selectionEnd === 'number';
+                if (selectable && target.selectionStart === target.selectionEnd) {
+                    target.setSelectionRange(target.value.length, target.value.length);
+                }
+            } catch (e) {}
+            if (selectable) return { needsCollapse: false };
+            // Input types such as `email` and `number` do not support
+            // `setSelectionRange`, so select all and let the engine collapse
+            // the selection to the end with a right-arrow key event unless
+            // a selection is already active (e.g. from a focus handler).
+            const hasContent = target.value !== '' || !!(target.validity && target.validity.badInput);
+            if (hasContent && typeof target.select === 'function') {
+                const { sel } = selectionFor(target);
+                const hasSelection = !!(sel && (sel.type === 'Range' || sel.toString() !== ''));
+                if (!hasSelection) {
+                    try {
+                        target.select();
+                        return { needsCollapse: true };
+                    } catch (e) {}
+                }
+            }
+        }
+        return { needsCollapse: false };
+    }"#
+    );
+    let Some(value) = inspect(control, js, Vec::new()).await? else {
         return Ok(());
     };
-    if value.get("refuse").and_then(Value::as_str) != Some("read_only") {
-        return Ok(());
+    if value.get("needsCollapse").and_then(Value::as_bool) == Some(true) {
+        control.collapse_selection_to_end().await?;
     }
-    let field = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or("");
-    let (code, reason) = refusal("read_only", verb);
-    Err(CallError::Failed(form_error(
-        code,
-        format!(
-            "Element {} ({}) {reason}",
-            control.target(),
-            describe_target(field("tag"), field("type"))
-        ),
-    )))
+    Ok(())
 }
 
 /// Refuses `fill` or `type` on a target that cannot take the text, before
@@ -751,8 +908,8 @@ async fn bind_control(control: &mut impl FormControl) -> Result<(), CallError> {
 }
 
 /// Replaces the control's value with `value`: a date, time, color or range
-/// input is set directly, anything else is focused, emptied and given the
-/// text as one insert.
+/// input is set directly; anything else is focused, selected, and replaced via
+/// real browser text insertion (or deletion when `value` is empty).
 pub(crate) async fn fill(
     control: &mut impl FormControl,
     value: &str,
@@ -785,8 +942,14 @@ async fn fill_steps(control: &mut impl FormControl, value: &str) -> Result<FormO
     }
 
     focus_target(control, "filled", true).await?;
-    clear_control(control, "filled").await?;
-    control.insert_text(value).await?;
+    let has_content = select_control(control, "filled").await?;
+    if value.is_empty() {
+        if has_content {
+            control.delete_selection().await?;
+        }
+    } else {
+        control.insert_text(value).await?;
+    }
 
     let read = read_after(probe(control)).await?;
     let warning = match &read {
@@ -836,7 +999,12 @@ async fn type_steps(
     };
     focus_target(control, verb, clear || !keys_only).await?;
     if clear {
-        clear_control(control, verb).await?;
+        let has_content = select_control(control, verb).await?;
+        if has_content {
+            control.delete_selection().await?;
+        }
+    } else if !keys_only && !text.is_empty() {
+        move_caret_to_end(control).await?;
     }
 
     // A field may select its content on focus; that content is replaced by
@@ -1757,6 +1925,12 @@ mod tests {
         through_label: bool,
         dom_clicks: usize,
         label_presses: usize,
+        select_reply: Value,
+        caret_reply: Value,
+        inserted: Vec<String>,
+        typed: Vec<String>,
+        deletes: usize,
+        collapses: usize,
     }
 
     impl FakeControl {
@@ -1769,7 +1943,24 @@ mod tests {
                 through_label: false,
                 dom_clicks: 0,
                 label_presses: 0,
+                select_reply: json!({ "ok": true, "hasContent": false }),
+                caret_reply: json!({ "needsCollapse": false }),
+                inserted: Vec::new(),
+                typed: Vec::new(),
+                deletes: 0,
+                collapses: 0,
             }
+        }
+
+        fn text(probes: &[&str]) -> Self {
+            let mut control = Self::new(None);
+            control.target = "#field".to_string();
+            for value in probes {
+                control.probes.push_back(
+                    json!({ "tag": "input", "type": "text", "maxLength": -1, "value": value }),
+                );
+            }
+            control
         }
     }
 
@@ -1785,6 +1976,15 @@ mod tests {
                     .pop_front()
                     .unwrap_or_else(|| probe_json(false, self.clickable)));
             }
+            if js.contains("landed:") {
+                return Ok(json!({ "landed": true, "tag": "input", "type": "text" }));
+            }
+            if js.contains("needsCollapse") {
+                return Ok(self.caret_reply.clone());
+            }
+            if js.contains("hasContent") {
+                return Ok(self.select_reply.clone());
+            }
             if js == DOM_CLICK_JS {
                 self.dom_clicks += 1;
             }
@@ -1799,15 +1999,23 @@ mod tests {
             Ok(())
         }
 
-        async fn insert_text(&mut self, _text: &str) -> Result<(), CallError> {
+        async fn insert_text(&mut self, text: &str) -> Result<(), CallError> {
+            self.inserted.push(text.to_string());
             Ok(())
         }
 
-        async fn type_text(
-            &mut self,
-            _text: &str,
-            _delay_ms: Option<u64>,
-        ) -> Result<(), CallError> {
+        async fn delete_selection(&mut self) -> Result<(), CallError> {
+            self.deletes += 1;
+            Ok(())
+        }
+
+        async fn collapse_selection_to_end(&mut self) -> Result<(), CallError> {
+            self.collapses += 1;
+            Ok(())
+        }
+
+        async fn type_text(&mut self, text: &str, _delay_ms: Option<u64>) -> Result<(), CallError> {
+            self.typed.push(text.to_string());
             Ok(())
         }
 
@@ -1826,6 +2034,68 @@ mod tests {
         fn pressed_through_label(&self) -> bool {
             self.through_label
         }
+    }
+
+    #[tokio::test]
+    async fn fill_selects_replaces_deletes_and_refuses_readonly() {
+        let mut non_empty = FakeControl::text(&["old", "new"]);
+        non_empty.select_reply = json!({ "ok": true, "hasContent": true });
+        assert!(fill(&mut non_empty, "new").await.unwrap().warning.is_none());
+        assert_eq!(non_empty.inserted, vec!["new"]);
+        assert_eq!(non_empty.deletes, 0);
+
+        let mut cleared = FakeControl::text(&["old", ""]);
+        cleared.select_reply = json!({ "ok": true, "hasContent": true });
+        assert!(fill(&mut cleared, "").await.unwrap().warning.is_none());
+        assert_eq!(cleared.deletes, 1);
+        assert!(cleared.inserted.is_empty());
+
+        // An already-empty control does not send a stray delete key.
+        let mut empty = FakeControl::text(&["", ""]);
+        assert!(fill(&mut empty, "").await.unwrap().warning.is_none());
+        assert_eq!(empty.deletes, 0);
+        assert!(empty.inserted.is_empty());
+
+        let mut ro = FakeControl::text(&["kept"]);
+        ro.select_reply = json!({ "refuse": "read_only", "tag": "input", "type": "text" });
+        let err = fill(&mut ro, "new").await.unwrap_err();
+        assert_eq!(form_error_code(&err), Some("read_only"), "{err}");
+        assert_eq!(ro.deletes, 0);
+        assert!(ro.inserted.is_empty());
+    }
+
+    #[tokio::test]
+    async fn type_moves_caret_to_end_collapses_when_needed_and_clears() {
+        let mut plain = FakeControl::text(&["old", "old", "old more"]);
+        assert!(type_text(&mut plain, " more", false, None)
+            .await
+            .unwrap()
+            .warning
+            .is_none());
+        assert_eq!(plain.typed, vec![" more"]);
+        assert_eq!(plain.collapses, 0);
+        assert_eq!(plain.deletes, 0);
+
+        let mut non_selectable = FakeControl::text(&["a@b.com", "a@b.com", "a@b.com.uk"]);
+        non_selectable.caret_reply = json!({ "needsCollapse": true });
+        assert!(type_text(&mut non_selectable, ".uk", false, None)
+            .await
+            .unwrap()
+            .warning
+            .is_none());
+        assert_eq!(non_selectable.collapses, 1);
+        assert_eq!(non_selectable.typed, vec![".uk"]);
+
+        let mut cleared = FakeControl::text(&["old", "", "fresh"]);
+        cleared.select_reply = json!({ "ok": true, "hasContent": true });
+        assert!(type_text(&mut cleared, "fresh", true, None)
+            .await
+            .unwrap()
+            .warning
+            .is_none());
+        assert_eq!(cleared.deletes, 1);
+        assert_eq!(cleared.collapses, 0);
+        assert_eq!(cleared.typed, vec!["fresh"]);
     }
 
     #[tokio::test]
