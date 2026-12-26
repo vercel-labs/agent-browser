@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { getRequestedSession, selectActivePort } from "../src/lib/session-select.ts";
+import { getRequestedSession, getStreamPort, selectActivePort } from "../src/lib/session-select.ts";
 
 const sessions = [
   { session: "alpha", port: 1000 },
@@ -36,4 +36,11 @@ test("without a requested session the active one is kept, or the first one selec
   assert.equal(selectActivePort(sessions, 1001, null), 1001);
   assert.equal(selectActivePort(sessions, 0, null), 1000);
   assert.equal(selectActivePort([], 1001, null), 1001);
+});
+
+test("a port from the URL is not streamed until it is known to be the requested session", () => {
+  assert.equal(getStreamPort(1000, "", "beta"), 0);
+  assert.equal(getStreamPort(1000, "alpha", "beta"), 0);
+  assert.equal(getStreamPort(1001, "beta", "beta"), 1001);
+  assert.equal(getStreamPort(1000, "", null), 1000);
 });

@@ -17,7 +17,7 @@ import { getSessionStreamUrl, initializeDashboardAccessToken } from "@/lib/dashb
 import { buildMouseInputMessage, cdpModifiers } from "@/lib/input";
 import { buildKeyboardInputMessage } from "@/lib/viewport-keyboard";
 import { decideFollow, type FollowCandidate } from "@/lib/pip-follow";
-import { getRequestedSession } from "@/lib/session-select";
+import { getRequestedSession, getStreamPort } from "@/lib/session-select";
 import type { ActivityEvent, CommandMessage } from "@/types";
 
 const CHROME_VISIBLE_MS = 2000;
@@ -162,14 +162,14 @@ function useFollowMostActiveSession(pinned: boolean) {
 
 export default function PipPage() {
   initializeDashboardAccessToken();
-  const port = useAtomValue(activePortAtom);
+  const session = useAtomValue(activeSessionNameAtom);
+  const port = getStreamPort(useAtomValue(activePortAtom), session, REQUESTED_SESSION);
   useStreamSync(port);
   useSessionsSync(2000, REQUESTED_SESSION);
 
   const frame = useAtomValue(currentFrameAtom);
   const streamConnected = useAtomValue(streamConnectedAtom);
   const browserConnected = useAtomValue(browserConnectedAtom);
-  const session = useAtomValue(activeSessionNameAtom);
   const events = useAtomValue(streamEventsAtom);
   const pointer = useAtomValue(pointerAtom);
   const frameMetadata = useAtomValue(frameMetadataAtom);

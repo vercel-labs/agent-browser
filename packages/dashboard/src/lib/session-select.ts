@@ -26,3 +26,16 @@ export function selectActivePort(
   }
   return activePort;
 }
+
+/**
+ * The port a view may stream. A `?port=` in the URL is active before the first
+ * session poll, so a view tied to a session waits until the session list
+ * confirms that the active port belongs to it.
+ */
+export function getStreamPort(
+  activePort: number,
+  activeSession: string,
+  requestedSession: string | null,
+): number {
+  return requestedSession === null || activeSession === requestedSession ? activePort : 0;
+}
