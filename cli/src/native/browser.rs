@@ -791,6 +791,16 @@ impl BrowserProcess {
         }
     }
 
+    /// The process group the browser tree runs in, so a teardown that overruns
+    /// its budget can still stop the whole tree from outside.
+    pub fn process_group(&self) -> Option<i32> {
+        match self {
+            BrowserProcess::Chrome(p) => p.process_group(),
+            BrowserProcess::Lightpanda(p) => p.process_group(),
+            BrowserProcess::Obscura(p) => p.process_group(),
+        }
+    }
+
     /// Non-blocking check whether the browser process has exited.
     pub fn has_exited(&mut self) -> bool {
         match self {
@@ -2552,6 +2562,14 @@ impl BrowserManager {
         }
 
         Ok(())
+    }
+
+    /// The process group of a browser this daemon launched; `None` for a
+    /// browser it only attached to, which is never killed.
+    pub(crate) fn owned_process_group(&self) -> Option<i32> {
+        self.browser_process
+            .as_ref()
+            .and_then(BrowserProcess::process_group)
     }
 
     pub fn has_pages(&self) -> bool {

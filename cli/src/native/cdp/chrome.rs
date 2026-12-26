@@ -224,6 +224,18 @@ impl ChromeProcess {
         let _ = self.child.wait();
     }
 
+    /// The process group the Chrome tree runs in, when it got its own.
+    pub fn process_group(&self) -> Option<i32> {
+        #[cfg(unix)]
+        {
+            self.pgid
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
     /// Returns the OS process ID of the Chrome child process.
     pub fn id(&self) -> u32 {
         self.child.id()

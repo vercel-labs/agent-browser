@@ -2371,17 +2371,19 @@ pub async fn stop_recording_task(state: &mut RecordingState) -> Result<(), Strin
     let late = state.shared_late_frame_count.take();
     let contact_sheet = state.shared_contact_sheet_count.take();
     let screenshot_capture = state.shared_screenshot_capture.take();
-    let handle = state.capture_task.take();
-
-    let result = if let Some(h) = handle {
-        match h.await {
+    // Join the task in place instead of taking the handle: a stop that is cut
+    // while the encoder drains must leave the task joinable, so the next stop
+    // finishes the file instead of losing its trailer to a detached task.
+    let result = match state.capture_task.as_mut() {
+        Some(handle) => match handle.await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(e),
             Err(e) => Err(format!("Recording task panicked: {}", e)),
-        }
-    } else {
-        Ok(())
+        },
+        None => Ok(()),
     };
+    // The join has returned, so the handle has nothing left to join.
+    state.capture_task = None;
 
     if let Some(c) = counter {
         state.frame_count = c.load(Ordering::Relaxed);

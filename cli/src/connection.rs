@@ -1594,6 +1594,19 @@ fn has_os_error(error: &str, code: u32) -> bool {
 /// Covers the version probe and IPC overhead that follow a cold-starting action.
 pub(crate) const COLD_START_MARGIN: Duration = Duration::from_secs(5);
 
+/// How long `close` and the internal shutdown may spend tearing the session
+/// down once the daemon has admitted them. The client waits this long on top
+/// of the ordinary budget, which covers the wait for admission, and the daemon
+/// enforces the same bound, so the two never disagree about when a teardown
+/// has failed.
+pub(crate) const TEARDOWN_BUDGET: Duration = Duration::from_secs(20);
+
+/// Whether `action` tears the session down: `close`, or the internal shutdown a
+/// restart sends.
+pub(crate) fn ends_the_session(action: &str) -> bool {
+    matches!(action, "close" | INTERNAL_DAEMON_SHUTDOWN_ACTION)
+}
+
 /// Whether the daemon can start a browser while handling `action`. `confirm`
 /// replays a parked command, so it can launch even though its own spec cannot.
 fn cold_starts_browser(action: &str) -> bool {
@@ -1629,6 +1642,13 @@ pub(crate) fn read_timeout_for(cmd: &Value, session: &str) -> Duration {
     let mut budget = Duration::from_millis(op_ms.saturating_add(10_000).max(30_000));
     if cold_starts_browser(action) {
         budget = budget.max(cold_start_budget(cmd, session, op_ms));
+    }
+    if ends_the_session(action) {
+        // The daemon admits the teardown within the ordinary budget and then
+        // owns it for at most TEARDOWN_BUDGET, killing the browser tree it
+        // launched if the graceful close runs long, so the reply always comes
+        // before this read gives up and falls back to killing only the daemon.
+        return budget + TEARDOWN_BUDGET;
     }
     if cmd.get("observe").and_then(Value::as_bool) == Some(true) {
         // The observation takes its own bounded snapshot after the action, so
@@ -2107,11 +2127,26 @@ mod tests {
                 "{action} can start a browser"
             );
         }
-        for action in ["close", "deny", "auth_list", "unknown_future_action"] {
+        for action in ["deny", "auth_list", "unknown_future_action"] {
             assert_eq!(
                 read_timeout_for(&json!({ "action": action }), "cold-start-budget"),
                 Duration::from_secs(30),
                 "{action} never starts a browser"
+            );
+        }
+    }
+
+    /// `close` and the internal shutdown wait the ordinary budget for the
+    /// daemon to admit them plus the teardown budget the daemon enforces, so a
+    /// slow browser shutdown is answered instead of the client giving up and
+    /// killing only the daemon while the browser lives on.
+    #[test]
+    fn test_teardown_commands_wait_for_admission_plus_the_teardown_budget() {
+        for action in ["close", INTERNAL_DAEMON_SHUTDOWN_ACTION] {
+            assert_eq!(
+                read_timeout_for(&json!({ "action": action }), "teardown-budget"),
+                Duration::from_secs(30) + TEARDOWN_BUDGET,
+                "{action}"
             );
         }
     }
