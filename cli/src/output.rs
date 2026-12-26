@@ -1535,13 +1535,15 @@ fn format_a11y_target(target: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// Render a recording's capture rate as a trailing " (30 fps)", or nothing
-/// when the payload predates the field.
+/// Show the output rate and, for screenshot takes, the average capture rate.
 fn recording_fps_suffix(data: &serde_json::Value) -> String {
-    data.get("fps")
-        .and_then(|v| v.as_u64())
-        .map(|fps| format!(" ({} fps)", fps))
-        .unwrap_or_default()
+    let Some(fps) = data.get("fps").and_then(|v| v.as_u64()) else {
+        return String::new();
+    };
+    match data.get("captureFps").and_then(|v| v.as_f64()) {
+        Some(rate) => format!(" ({fps} fps output, {rate:.1} captures/s via screenshots)"),
+        None => format!(" ({fps} fps)"),
+    }
 }
 
 /// Success line for a started action. Tracing, profiling, HAR, and screen
@@ -4841,7 +4843,8 @@ removed on stop. Screenshots taken while recording include the overlay.
 Frames come from Chrome's screencast, which captures at the window's real
 device scale. When the page's scale is emulated (`set viewport <w> <h> 2`),
 recording switches to full-density screenshots, which can capture fewer frames
-on busy pages; `record stop` reports "capture": "screenshots". Launching with
+on busy pages. For these takes, `record stop` shows the output fps and average
+captures per second of video (`captureFps` in JSON). Launching with
 --args "--force-device-scale-factor=2" keeps the screencast at full density.
 
 Operations:
@@ -6943,6 +6946,19 @@ mod tests {
             format_auth_result_text(None, &json!({ "saved": true, "name": "demo" })).as_deref(),
             Some("Auth profile 'demo' saved")
         );
+    }
+
+    #[test]
+    fn recording_rate_distinguishes_screenshot_capture_from_output() {
+        use super::recording_fps_suffix;
+
+        let take = json!({ "fps": 60, "capture": "screenshots", "captureFps": 12.0 });
+        assert_eq!(
+            recording_fps_suffix(&take),
+            " (60 fps output, 12.0 captures/s via screenshots)"
+        );
+        assert_eq!(recording_fps_suffix(&json!({ "fps": 60 })), " (60 fps)");
+        assert_eq!(recording_fps_suffix(&json!({})), "");
     }
 
     #[test]

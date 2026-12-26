@@ -92,6 +92,8 @@ agent-browser record start ./soak.webm --fps 5
 
 The video uses the requested frame rate and holds the latest Chrome frame between repaints. `record stop --json` reports `frames` (written), `capturedFrames` (distinct frames from Chrome), and `lateFrames`. When a busy machine stalls the encoder, the video holds the last image through the stall instead of failing the take, and `lateFrames` counts the frames written more than 500 ms after their slot.
 
+When the recorder switches to screenshots, `record stop` also shows the average number of captures per second of video (`captureFps` in JSON). For example, 60 captures across 300 output frames at 60 fps average 12 captures per second. The video repeats frames to fill the remaining slots.
+
 ## Smooth Scrolling
 
 agent-browser launches browsers with smooth scrolling disabled, so pages that animate scrolling, including CSS `scroll-behavior: smooth`, jump to their destination and the recording shows a single frame at the end of the jump. Pass `--smooth-scrolling` when a take needs the page's own scroll animation; a launched browser picks it up at launch, and an attached browser takes it in place without reconnecting. `scroll` and `scrollintoview` follow the page's CSS `scroll-behavior`, so they animate only on pages that ask for it, while `mouse wheel` uses the browser's native smooth scrolling on any page:

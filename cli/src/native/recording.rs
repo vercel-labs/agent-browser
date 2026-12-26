@@ -714,6 +714,10 @@ pub fn recording_stop(state: &mut RecordingState) -> Result<Value, String> {
     if state.screenshot_capture {
         result["capture"] = json!("screenshots");
         result["deviceScaleFactor"] = json!(state.device_scale);
+        // Average captures per second of output video, including the initial
+        // frame. Chrome can supply fewer images than the encoder writes.
+        result["captureFps"] =
+            json!(state.captured_count as f64 * state.fps as f64 / state.frame_count as f64);
     }
     Ok(result)
 }
@@ -3503,13 +3507,17 @@ mod tests {
     #[test]
     fn test_recording_stop_reports_screenshot_capture() {
         let mut state = RecordingState::new();
-        recording_start(&mut state, "/tmp/test.webm", options(None)).unwrap();
-        state.frame_count = 30;
+        recording_start(&mut state, "/tmp/test.webm", options(Some(60))).unwrap();
+        state.frame_count = 300;
+        state.captured_count = 60;
         state.device_scale = 2.0;
         state.screenshot_capture = true;
         let result = recording_stop(&mut state).unwrap();
         assert_eq!(result["capture"], "screenshots");
         assert_eq!(result["deviceScaleFactor"], 2.0);
+        assert_eq!(result["fps"], 60);
+        assert_eq!(result["captureFps"], 12.0);
+        assert_eq!(result["lateFrames"], 0);
     }
 
     #[test]
@@ -3521,6 +3529,7 @@ mod tests {
         let result = recording_stop(&mut state).unwrap();
         assert!(result.get("capture").is_none());
         assert!(result.get("deviceScaleFactor").is_none());
+        assert!(result.get("captureFps").is_none());
     }
 
     #[test]
