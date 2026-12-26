@@ -791,13 +791,13 @@ impl BrowserProcess {
         }
     }
 
-    /// The process group the browser tree runs in, so a teardown that overruns
-    /// its budget can still stop the whole tree from outside.
-    pub fn process_group(&self) -> Option<i32> {
+    /// Kills the browser tree from outside this handle, so a teardown that
+    /// overruns its budget can still stop the whole tree.
+    pub(crate) fn tree_killer(&self) -> Option<super::browser_process::TreeKiller> {
         match self {
-            BrowserProcess::Chrome(p) => p.process_group(),
-            BrowserProcess::Lightpanda(p) => p.process_group(),
-            BrowserProcess::Obscura(p) => p.process_group(),
+            BrowserProcess::Chrome(p) => p.tree_killer(),
+            BrowserProcess::Lightpanda(p) => p.tree_killer(),
+            BrowserProcess::Obscura(p) => p.tree_killer(),
         }
     }
 
@@ -2564,12 +2564,12 @@ impl BrowserManager {
         Ok(())
     }
 
-    /// The process group of a browser this daemon launched; `None` for a
-    /// browser it only attached to, which is never killed.
-    pub(crate) fn owned_process_group(&self) -> Option<i32> {
+    /// Kills the tree of a browser this daemon launched from outside the
+    /// session; `None` for a browser it only attached to, which is never killed.
+    pub(crate) fn owned_tree_killer(&self) -> Option<super::browser_process::TreeKiller> {
         self.browser_process
             .as_ref()
-            .and_then(BrowserProcess::process_group)
+            .and_then(BrowserProcess::tree_killer)
     }
 
     pub fn has_pages(&self) -> bool {

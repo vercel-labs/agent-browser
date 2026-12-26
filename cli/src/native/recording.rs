@@ -2366,14 +2366,11 @@ pub async fn stop_recording_task(state: &mut RecordingState) -> Result<(), Strin
         cursor.enabled = false;
     }
 
-    let counter = state.shared_frame_count.take();
-    let captured = state.shared_captured_count.take();
-    let late = state.shared_late_frame_count.take();
-    let contact_sheet = state.shared_contact_sheet_count.take();
-    let screenshot_capture = state.shared_screenshot_capture.take();
     // Join the task in place instead of taking the handle: a stop that is cut
     // while the encoder drains must leave the task joinable, so the next stop
-    // finishes the file instead of losing its trailer to a detached task.
+    // finishes the file instead of losing its trailer to a detached task. The
+    // shared counters stay in the state until the join returns for the same
+    // reason: a cut stop must leave them for the next stop to read.
     let result = match state.capture_task.as_mut() {
         Some(handle) => match handle.await {
             Ok(Ok(())) => Ok(()),
@@ -2385,6 +2382,11 @@ pub async fn stop_recording_task(state: &mut RecordingState) -> Result<(), Strin
     // The join has returned, so the handle has nothing left to join.
     state.capture_task = None;
 
+    let counter = state.shared_frame_count.take();
+    let captured = state.shared_captured_count.take();
+    let late = state.shared_late_frame_count.take();
+    let contact_sheet = state.shared_contact_sheet_count.take();
+    let screenshot_capture = state.shared_screenshot_capture.take();
     if let Some(c) = counter {
         state.frame_count = c.load(Ordering::Relaxed);
     }
@@ -2412,6 +2414,45 @@ pub async fn stop_recording_task(state: &mut RecordingState) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stop cut while it joins the capture task keeps the shared counters, so
+    /// the next stop joins the task and still reports the frames it captured
+    /// instead of `No frames captured`.
+    #[tokio::test]
+    async fn a_stop_cut_while_joining_keeps_the_counters_for_the_next_stop() {
+        let mut state = RecordingState::new();
+        let frames = Arc::new(AtomicU64::new(7));
+        let captured = Arc::new(AtomicU64::new(9));
+        let screenshot = Arc::new(AtomicBool::new(true));
+        state.shared_frame_count = Some(frames.clone());
+        state.shared_captured_count = Some(captured.clone());
+        state.shared_screenshot_capture = Some(screenshot.clone());
+        let (finish_tx, finish_rx) = oneshot::channel::<()>();
+        state.capture_task = Some(tokio::spawn(async move {
+            let _ = finish_rx.await;
+            Ok(())
+        }));
+
+        let cut = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            stop_recording_task(&mut state),
+        )
+        .await;
+        assert!(cut.is_err(), "the encoder is still draining");
+        assert!(state.capture_task.is_some(), "the task stays joinable");
+        assert!(
+            state.shared_frame_count.is_some(),
+            "a cut stop must not drop the frame counter"
+        );
+
+        let _ = finish_tx.send(());
+        stop_recording_task(&mut state).await.unwrap();
+        assert_eq!(state.frame_count, 7);
+        assert_eq!(state.captured_count, 9);
+        assert!(state.screenshot_capture);
+        assert!(state.capture_task.is_none());
+        assert!(state.shared_frame_count.is_none());
+    }
 
     #[test]
     fn cursor_history_only_collects_during_cursor_recordings() {

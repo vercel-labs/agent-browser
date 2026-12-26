@@ -9,9 +9,10 @@
 //! behind it, which is how a wedged tab turned into a wedged session.
 //!
 //! A cut still owes the session the recovery it interrupted, so the run is
-//! checked all the way through: the cut command reports the deadline, a command
-//! sent after it runs, the same read works again once the browser answers, and
-//! the session closes.
+//! checked all the way through: the cut command reports the deadline, the
+//! first command sent after it gets the recovery's `page_wedged` report, the
+//! one after that runs, the same read works again once the browser answers,
+//! and the session closes.
 //!
 //! The browser here is Obscura, stopped with SIGSTOP so it answers nothing:
 //! a real CDP endpoint that goes silent mid-session, without a wedged Chrome
@@ -19,6 +20,9 @@
 //!
 //!   OBSCURA_BIN=/absolute/path/to/obscura cargo test --test command_deadline \
 //!       -- --ignored --test-threads=1
+//!
+//! The test name starts with `e2e` so CI's native E2E job, which runs the
+//! ignored tests matching `test(e2e)` with `OBSCURA_BIN` set, runs it too.
 
 #![cfg(unix)]
 
@@ -262,7 +266,7 @@ impl Client {
 
 #[test]
 #[ignore = "needs OBSCURA_BIN: starts a real browser and silences it"]
-fn command_that_outlives_the_client_read_timeout_frees_the_session() {
+fn e2e_command_that_outlives_the_client_read_timeout_frees_the_session() {
     let browser = Browser::start();
     let daemon = Daemon::start();
 
@@ -313,14 +317,27 @@ fn command_that_outlives_the_client_read_timeout_frees_the_session() {
         "the stuck command must be cut at the daemon's deadline, inside the client's read timeout: answered after {waited:?}"
     );
 
-    // The session is free: a command sent after the cut runs, and so does the
-    // same read once the browser answers again.
+    // The session is free. The recovery the cut interrupted ran on its own
+    // and found the page still silent; the first command after the cut gets
+    // that report even though it carries a new id, instead of a warning on
+    // some later reply.
     let mut after = Client::open(&daemon);
     after.send(json!({ "id": "after", "action": "session_info" }));
-    let info = after.reply(CLIENT_READ_TIMEOUT);
+    let wedged = after.reply(CLIENT_READ_TIMEOUT);
+    assert_eq!(
+        wedged["code"], "page_wedged",
+        "the first command after the cut must get the wedge report: {wedged}"
+    );
+    assert_eq!(wedged["id"], "after", "{wedged}");
+
+    // Only that command: the next one runs, and so does the same read once the
+    // browser answers again.
+    let mut next = Client::open(&daemon);
+    next.send(json!({ "id": "next", "action": "session_info" }));
+    let info = next.reply(CLIENT_READ_TIMEOUT);
     assert_eq!(
         info["success"], true,
-        "a command sent after the cut must run: {info}"
+        "a command after the wedge report must run: {info}"
     );
 
     browser.revive();
