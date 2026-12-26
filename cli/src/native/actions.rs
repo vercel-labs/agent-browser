@@ -2569,6 +2569,11 @@ impl DaemonState {
             return;
         }
 
+        // Page.getFrameTree waits on a modal renderer. Rebuild the scope
+        // when its dialog closes instead of blocking the tab switch.
+        if self.has_pending_dialog_for_session(&top_session_id) {
+            return;
+        }
         let client = browser.client.clone();
         let iframe_sessions = self.iframe_sessions.clone();
         self.active_iframe_sessions =
@@ -3158,7 +3163,11 @@ impl DaemonState {
             &drained,
             active_session_changed,
             detached_from_active_scope,
-        ) {
+        ) || drained
+            .closed_dialog_sessions
+            .iter()
+            .any(|closed| session_matches(previous_active_session.as_deref(), closed.as_deref()))
+        {
             self.refresh_active_iframe_sessions().await;
             for (sid, method, params) in &drained.early_iframe_console_events {
                 if self.active_iframe_sessions.contains(sid) {
@@ -3414,6 +3423,16 @@ impl DaemonState {
                             // Recorded before the active-tab filter: a dialog
                             // that closes in a background tab still frees the
                             // releases its own press owes there.
+                            // A dialog may have been resolved externally while
+                            // its tab was in the background. Retire only its
+                            // own block, before filtering for the active tab.
+                            if self
+                                .pending_dialog
+                                .as_ref()
+                                .is_some_and(|dialog| dialog.session_id == event.session_id)
+                            {
+                                self.pending_dialog = None;
+                            }
                             closed_dialog_sessions.push(event.session_id.clone());
                         }
                         "Page.javascriptDialogOpening" => {
@@ -4006,9 +4025,6 @@ impl DaemonState {
                                     });
                                 }
                             }
-                        }
-                        "Page.javascriptDialogClosed" => {
-                            self.pending_dialog = None;
                         }
                         // Fetch.requestPaused is handled by the background
                         // fetch_handler_task — no need to collect here.
@@ -7358,9 +7374,15 @@ pub(super) async fn ensure_browser_auto_attach(state: &mut DaemonState) -> Resul
     Ok(())
 }
 
+enum NetworkControlPass {
+    Install,
+    TabChange,
+}
+
 async fn install_active_network_controls(
     state: &mut DaemonState,
     handle_auth_requests: bool,
+    pass: NetworkControlPass,
 ) -> Result<(), String> {
     let filter = state.domain_filter.read().await.clone();
     if !network_controls_required(filter.as_ref(), handle_auth_requests) {
@@ -7396,6 +7418,18 @@ async fn install_active_network_controls(
     let session_ids = network_control_session_ids(mgr)?;
 
     for session_id in session_ids {
+        // Tab changes refresh an existing policy. The session that opened
+        // the dialog already has its controls; reinstalling them waits on
+        // the paused renderer. Never skip initial setup or a new session.
+        if matches!(pass, NetworkControlPass::TabChange)
+            && state
+                .pending_dialog
+                .as_ref()
+                .and_then(|d| d.session_id.as_deref())
+                == Some(session_id.as_str())
+        {
+            continue;
+        }
         mgr.prepare_domains_pub(&session_id).await?;
         install_network_controls_for_session(
             &mgr.client,
@@ -7434,7 +7468,8 @@ pub(super) async fn adopt_replacement_tab(
         .to_string();
     let has_proxy_creds = state.proxy_credentials.read().await.is_some();
     apply_session_setup(state, &session_id).await?;
-    install_network_controls_or_close(state, has_proxy_creds).await?;
+    install_network_controls_or_close(state, has_proxy_creds, NetworkControlPass::TabChange)
+        .await?;
     state.drain_cdp_events_background().await?;
     state.refresh_active_iframe_sessions().await;
     Ok(())
@@ -7523,8 +7558,9 @@ fn append_warning(resp: &mut Value, warning: &str) {
 async fn install_network_controls_or_close(
     state: &mut DaemonState,
     handle_auth_requests: bool,
+    pass: NetworkControlPass,
 ) -> Result<(), String> {
-    if let Err(error) = install_active_network_controls(state, handle_auth_requests).await {
+    if let Err(error) = install_active_network_controls(state, handle_auth_requests, pass).await {
         return close_after_network_control_failure(state, error).await;
     }
     Ok(())
@@ -7537,7 +7573,8 @@ async fn install_network_controls_or_resume_prepared_session(
 ) -> Result<(), String> {
     let filter = state.domain_filter.read().await.clone();
     if network_controls_required(filter.as_ref(), handle_auth_requests) {
-        install_network_controls_or_close(state, handle_auth_requests).await
+        install_network_controls_or_close(state, handle_auth_requests, NetworkControlPass::Install)
+            .await
     } else {
         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
         mgr.resume_if_waiting_pub(session_id).await
@@ -8225,7 +8262,8 @@ async fn launch_browser_from_settings(
         state.start_dialog_handler();
         apply_tab_binding_on_attach_or_rollback(state).await?;
         state.update_stream_client().await;
-        install_network_controls_or_close(state, has_proxy_auth).await?;
+        install_network_controls_or_close(state, has_proxy_auth, NetworkControlPass::Install)
+            .await?;
         apply_launch_init_scripts(state, &enable_features, &init_script_paths).await;
         try_auto_restore_state(state).await;
         load_storage_state_for_launch(state, &storage_state_path, strict_state).await?;
@@ -8257,7 +8295,8 @@ async fn launch_browser_from_settings(
         state.start_fetch_handler();
         state.start_dialog_handler();
         state.update_stream_client().await;
-        install_network_controls_or_close(state, has_proxy_auth).await?;
+        install_network_controls_or_close(state, has_proxy_auth, NetworkControlPass::Install)
+            .await?;
         apply_launch_init_scripts(state, &enable_features, &init_script_paths).await;
         try_auto_restore_state(state).await;
         load_storage_state_for_launch(state, &storage_state_path, strict_state).await?;
@@ -8345,7 +8384,12 @@ async fn launch_browser_from_settings(
                     state.start_dialog_handler();
                     state.update_stream_client().await;
                     write_provider_file(&state.session_id, &p);
-                    install_network_controls_or_close(state, has_proxy_auth).await?;
+                    install_network_controls_or_close(
+                        state,
+                        has_proxy_auth,
+                        NetworkControlPass::Install,
+                    )
+                    .await?;
                     apply_launch_init_scripts(state, &enable_features, &init_script_paths).await;
                     try_auto_restore_state(state).await;
                     load_storage_state_for_launch(state, &storage_state_path, strict_state).await?;
@@ -8437,7 +8481,8 @@ async fn launch_browser_from_settings(
     // The carried setup is kept only when every step after the launch
     // succeeds, like the launch settings.
     let result = async {
-        install_network_controls_or_close(state, has_proxy_auth).await?;
+        install_network_controls_or_close(state, has_proxy_auth, NetworkControlPass::Install)
+            .await?;
 
         let replay_warning = replay_session_setup_after_launch(state).await;
 
@@ -12845,7 +12890,12 @@ async fn handle_click(
             };
 
             apply_session_setup(state, &new_session_id).await?;
-            install_network_controls_or_close(state, has_proxy_creds).await?;
+            install_network_controls_or_close(
+                state,
+                has_proxy_creds,
+                NetworkControlPass::TabChange,
+            )
+            .await?;
             state.drain_cdp_events_background().await?;
 
             if defer_url {
@@ -14988,7 +15038,8 @@ async fn handle_tab_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
     state.reset_active_page_scope(previous_session.as_deref());
 
     apply_session_setup(state, &new_session_id).await?;
-    install_network_controls_or_close(state, has_proxy_creds).await?;
+    install_network_controls_or_close(state, has_proxy_creds, NetworkControlPass::TabChange)
+        .await?;
     state.drain_cdp_events_background().await?;
 
     if defer_url {
@@ -15044,7 +15095,8 @@ async fn handle_tab_switch(cmd: &Value, state: &mut DaemonState) -> Result<Value
     state.reset_active_page_scope(previous_session.as_deref());
 
     let has_proxy_creds = state.proxy_credentials.read().await.is_some();
-    install_network_controls_or_close(state, has_proxy_creds).await?;
+    install_network_controls_or_close(state, has_proxy_creds, NetworkControlPass::TabChange)
+        .await?;
     state.refresh_active_iframe_sessions().await;
 
     // A dialog-blocked tab's renderer is paused and cannot answer an eval, so
@@ -25702,6 +25754,38 @@ pub(crate) mod tests {
             })
             .map(|(method, command_session, _)| format!("{method} on {command_session}"))
             .collect()
+    }
+
+    #[tokio::test]
+    async fn switching_or_closing_onto_a_dialog_does_not_query_its_renderer() {
+        for action in ["tab_switch", "tab_close"] {
+            let (_isolated, mut state, recorded) = tab_close_state(MockBrowser {
+                targets: &["T1", "T2"],
+                active: 0,
+                close_reply: CloseReply::Accepted,
+                destroyed_events: &[],
+                detached_events: &[],
+            })
+            .await;
+            seed_active_scope(&mut state, "S-T1");
+            closed_tab_state(&mut state, "S-T2");
+            let cmd = if action == "tab_switch" {
+                json!({ "action": action, "tabId": "t2" })
+            } else {
+                json!({ "action": action })
+            };
+            let resp = execute_command(&cmd, &mut state).await;
+            assert_eq!(resp["success"], true, "{resp}");
+            assert_eq!(state.active_tab_id(), Some(2));
+            if action == "tab_switch" {
+                assert_eq!(resp["data"]["dialogBlocked"], true, "{resp}");
+            }
+            assert!(state.has_pending_dialog_for_session("S-T2"));
+            assert_eq!(
+                commands_touching(&recorded, "S-T2", "T2"),
+                Vec::<String>::new()
+            );
+        }
     }
 
     /// Closing a background tab must leave the active tab's refs, frame scope,
