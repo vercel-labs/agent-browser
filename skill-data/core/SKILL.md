@@ -273,7 +273,7 @@ Run `agent-browser doctor` before anything else when a command fails unexpectedl
 - **Fill or type has no effect**: a custom input is intercepting key events. Run `focus @e1`, then `keyboard inserttext "text"` (or `keyboard type "text"` for raw keystrokes).
 - **Cross-origin iframe missing from the snapshot**: it blocks accessibility access. Select it with `frame "#iframe"`; element commands and `eval` then run inside it.
 - **WebGPU page screenshots black**: relaunch with `--webgpu`, wait for the first rendered frame, then capture. Load `references/webgpu.md` for Linux and Windows.
-- **"No running Chrome instance found" from `--auto-connect` while Chrome is open**: Chrome answers CDP discovery only for a browser instance that allows remote debugging. Enable **Allow remote debugging for this browser instance** at `chrome://inspect/#remote-debugging` in that Chrome window and retry. If Chrome was started without a debugging port, restart it with `--remote-debugging-port=9222` or pass `--cdp`.
+- **"No running Chrome instance found" from `--auto-connect` while Chrome is open**: Chrome answers CDP discovery only for a browser instance that allows remote debugging. Enable **Allow remote debugging for this browser instance** at `chrome://inspect/#remote-debugging` in that Chrome window and retry. If Chrome was started without a debugging port, restart it with `--remote-debugging-port=9222` and a separate `--user-data-dir`: Chrome 136+ ignores the port on the default profile, so nothing listens for `--cdp` to attach to.
 
 ## Working safely
 
