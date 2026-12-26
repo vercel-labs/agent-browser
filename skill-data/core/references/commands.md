@@ -127,7 +127,7 @@ Firefox cancels an HTTP auth challenge that the session has no credentials for, 
 
 Pointer commands inside an iframe that has a CSS transform can miss their target.
 
-`type` focuses the element without clearing its current value. Printable characters are inserted as text; Enter, Tab, and line breaks use key events. Use `fill` to replace the current value.
+`type` focuses the element without clearing its current value. Printable characters are inserted as text, or sent as key events when the focus does not take inserted text (a canvas app, or the page body); Enter, Tab, and line breaks use key events. Use `fill` to replace the current value.
 
 On Firefox, `fill`, `type`, `check`, `uncheck`, and `select` run the same prechecks, refusal codes, and warnings as Chrome, and `select --by value|label` restricts matching. `check` and `uncheck` target the checkbox control itself rather than its label or wrapper, refuse covered checkboxes, and use a DOM click for hidden native checkboxes. `fill` and `type` return `dialogOpened: true` when interrupted by a page dialog. `press`, `clipboard copy`, and `clipboard paste` do the same, and release the keys they still owe once the dialog closes. `keydown`, `keyup`, `keyboard type`, and `keyboard inserttext` do not wait for a dialog.
 
@@ -337,6 +337,10 @@ agent-browser flow run <name> --where field=value --fields a,b.c --limit 5  # Re
 agent-browser flow list [--origin <host>]             # Saved flows, with params and verified state
 ```
 
+A local Chrome session also records passively, without `--capture flow`, and saves the flow it describes on `close` (`autoSavedFlow` in the close response, `provenance: "auto"`). It keeps only first-party JSON requests the page makes after you act on it, at most 200 entries and 4 MB of bodies, and nothing from `open` or `snapshot` alone. Auto flows are named after the page and the request they answer (`table-rows`), at most 20 per origin, and a flow you saved by hand is never overwritten (the automatic save moves to `<name>-auto`). Nothing is saved from a session that typed a secret, met a password field, ran a login, cookie, storage, credential, header, or `state load` command, saved a flow by hand, or outgrew the budget, and a flow with no params or whose typed value reached no saved request is skipped.
+
+`AGENT_BROWSER_FLOW_AUTO` controls it: unset records a local anonymous session, `1`/`true`/`on`/`yes` also records a session with a profile, state, restore key, or credentials, `read` saves no flow that writes, and `0`/`false`/`off`/`no` or any other value turns it off. A recording also ends at the first cookie the browser sets or sends, or a credential header a request carries, so a site that sets an anonymous session cookie on its first page saves nothing. The value is read on every command, so a running session can be turned off without closing it.
+
 `flow save` waits for first-party requests the range's last step started that have no response yet, up to the command timeout (`--timeout` to wait less); a response whose body gets no bytes for 500 ms after its headers (a long poll) is not waited on. Requests left out are reported as `still loading at save`, also in the error when nothing else was recorded.
 
 `--capture flow` starts recording in the browser the session already drives, in place and without relaunching it; a session with no browser yet starts capturing when its next command launches one, and later commands that repeat or omit it change nothing. The command that enables capture is recorded as its first step, so secrets typed in it are scrubbed, while values entered before capture started are outside the recorder's knowledge. It needs a Chrome DevTools Protocol session; Firefox, Safari, Ladybird, iOS, and WebDriver sessions are not supported. A `network har start` recording that is still open blocks it with a `har_in_use` error; stop it with `network har stop` first. Every recorded command returns `recorded: {seq}` in JSON. Failed commands stay in the recording with `ok: false`. Saving does not stop the capture, so one session can save several flows; by default `flow save` starts at the last navigation after the previous save. `close` reports `unsaved: {steps: N}` when steps after the last save exist. `har stop` is unavailable while capture is on; use `flow save`.
@@ -545,6 +549,16 @@ agent-browser dashboard stop
 
 The dashboard runs on port 4848 by default, independent of browser sessions. It can also be opened through a proxied or forwarded URL such as `https://dashboard.agent-browser.localhost`; stay on the dashboard origin, because session tabs, status, and stream traffic are proxied internally and session ports do not need to be exposed. Loopback origins are allowed by default over IPv4 and IPv6 without an access token. Set `--allowed-origins` or `AGENT_BROWSER_DASHBOARD_ALLOWED_ORIGINS` to a comma-separated list of exact HTTPS reverse-proxied origins. Every origin must be valid, and custom ports must be integers from 1 to 65535. Unknown options, missing values, invalid ports, and malformed origins fail without starting the server. The command prints private tokenized access URLs only for external origins; open the matching URL once to establish the browser session and do not share it. The URL's token is carried in the initial fragment, then stored in a Secure, host-bound, same-site cookie for dashboard API and stream requests. Configure the reverse proxy to redact cookies from logs. The dashboard rejects requests with missing or cross-origin browser provenance. Open `http://localhost:<port>` directly for local access. Repeated starts reuse the running dashboard only when the port and allowed origins match; stop it before changing either setting.
 
+## PiP window
+
+```bash
+agent-browser pip                 # open the floating window (starts the dashboard if needed)
+agent-browser pip --port 8080     # dashboard port to start when none is running
+agent-browser pip stop            # close the window; the dashboard keeps running
+```
+
+Opens a small always-on-top window on the user's screen that streams the session whose agent acted most recently, with the last action, its target, and a marker where it clicked; command arguments such as typed text are not shown. The user can click the frame to take over mouse and keyboard and press Esc to hand control back. Running `pip` again while the window is open reports it as already open. The window only opens for a dashboard the CLI started and verified at `127.0.0.1`; if another process already holds the port, `pip` fails instead of displaying the page. The window is a macOS helper that ships next to the CLI binary; on other platforms the command fails with the dashboard URL to open in a browser (`http://127.0.0.1:<port>/pip`). From a source checkout, build the helper with `pnpm build:pip`.
+
 ## Browser installation
 
 `agent-browser install` downloads Chrome for Testing. On macOS versions below 13, the command stops before the download and prints instructions to update macOS or install Chrome manually. If `sw_vers -productVersion` is unavailable, exits with an error, returns no version, or returns a malformed version, the command reports a detection error and stops before making a network request. On Linux, `--with-deps` also installs system dependencies and exits nonzero if the package manager cannot install every required browser library.
@@ -588,7 +602,7 @@ Profiles:
 - `core` - Default. Navigation, snapshots, interaction, waits, reads, screenshots, JavaScript eval, JavaScript dialog recovery, close, tab basics, and profile discovery
 - `network` - Network routes, request inspection, HAR, headers, credentials, offline
 - `state` - Cookies, storage, auth, saved state, sessions, profiles, skills
-- `debug` - Console/errors, tracing, profiling, recording, a11y audit, clipboard, plugins, doctor, dashboard, install, upgrade, chat, diff, batch, confirm/deny
+- `debug` - Console/errors, tracing, profiling, recording, a11y audit, clipboard, plugins, doctor, dashboard, pip, install, upgrade, chat, diff, batch, confirm/deny
 - `tabs` - Back/forward/reload, tabs, windows, frames, dialogs
 - `react` - React tree/inspect/renders/suspense, vitals, pushstate
 - `mobile` - Viewport/device/geolocation/media, touch, swipe, mouse, keyboard
