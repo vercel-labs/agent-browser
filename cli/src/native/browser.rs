@@ -1173,7 +1173,7 @@ impl BrowserManager {
                 tab_keep: HashMap::new(),
                 observed_control_sessions: HashMap::new(),
                 active_page_index: 0,
-                download_path: download_path.clone(),
+                download_path: None,
                 ignore_https_errors,
                 visited_origins: HashSet::new(),
                 next_tab_id: 1,
@@ -1195,6 +1195,7 @@ impl BrowserManager {
             }
             manager
         };
+        manager.download_path = download_path;
 
         let session_id = match manager.active_session_id() {
             Ok(session_id) => session_id.to_string(),
