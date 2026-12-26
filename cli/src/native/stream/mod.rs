@@ -24,6 +24,40 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex, Notify, RwLock};
 use super::cdp::client::CdpClient;
 use crate::session_settings::IdleTimeout;
 
+/// `tab keep live` and the viewer-scoped stream override both drive
+/// `Emulation.setFocusEmulationEnabled` on the same CDP page session. CDP has no
+/// getter, so the stream cannot read whether a tab is already live. The daemon
+/// registers the page sessions whose focus it owns so the stream can avoid
+/// releasing focus it did not take.
+///
+/// This is best effort. Registrations arrive through command responses, so a
+/// `tab keep live` issued in the narrow window before the stream enables focus
+/// is overwritten until the stream releases. The only robust fix is a daemon-side
+/// owner/refcount, which the stream server does not have access to.
+#[derive(Default)]
+pub struct FocusPreserve {
+    sessions: Vec<String>,
+}
+
+impl FocusPreserve {
+    pub fn add(&mut self, session_id: &str) {
+        let session_id = session_id.to_string();
+        if !self.sessions.contains(&session_id) {
+            self.sessions.push(session_id);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.sessions.clear();
+    }
+
+    /// Whether another owner holds focus for this page session. Page sessions
+    /// are unique per tab, so a match means the stream must not release it.
+    pub fn holds(&self, session_id: &str) -> bool {
+        self.sessions.iter().any(|s| s == session_id)
+    }
+}
+
 /// Screencast encoding for the live stream, from `AGENT_BROWSER_STREAM_*`.
 ///
 /// Invariant: `max_width` and `max_height` are overrides, so `None` keeps the
@@ -260,6 +294,9 @@ pub struct StreamServer {
     frame_watch: watch::Sender<Option<Arc<StreamFrame>>>,
     client_count: Arc<Mutex<usize>>,
     client_slot: Arc<RwLock<Option<Arc<CdpClient>>>>,
+    /// Connections whose own `tab keep live` policy the stream must not switch
+    /// off when it releases viewer-scoped focus emulation.
+    focus_preserve: Arc<Mutex<FocusPreserve>>,
     firefox_live: Arc<RwLock<Option<FirefoxLive>>>,
     /// The active CDP page session ID (from Target.attachToTarget).
     cdp_session_id: Arc<RwLock<Option<String>>>,
@@ -381,6 +418,17 @@ impl StreamServer {
         self.last_tabs.read().await.clone()
     }
 
+    /// Replace the page sessions whose own `tab keep live` holds focus, so
+    /// viewer-scoped cleanup does not switch them off. Replaces atomically under
+    /// one lock so the stream loop never sees a momentarily empty set.
+    pub async fn set_focus_preserve(&self, sessions: impl IntoIterator<Item = String>) {
+        let mut guard = self.focus_preserve.lock().await;
+        guard.clear();
+        for session in sessions {
+            guard.add(&session);
+        }
+    }
+
     /// Check whether the server currently has active screencast running.
     pub async fn is_screencasting(&self) -> bool {
         *self.screencasting.lock().await
@@ -466,6 +514,7 @@ impl StreamServer {
         let (frame_watch_tx, frame_watch_rx) = watch::channel::<Option<Arc<StreamFrame>>>(None);
         let screencast_config = Arc::new(ScreencastConfig::from_env());
         let client_count = Arc::new(Mutex::new(0usize));
+        let focus_preserve = Arc::new(Mutex::new(FocusPreserve::default()));
         let client_notify = Arc::new(Notify::new());
         let screencasting = Arc::new(Mutex::new(false));
         let cdp_session_id = Arc::new(RwLock::new(None::<String>));
@@ -533,6 +582,7 @@ impl StreamServer {
         let recording_bg = recording.clone();
         let frame_watch_bg = frame_watch_tx.clone();
         let screencast_cfg_bg = screencast_config.clone();
+        let focus_preserve_bg = focus_preserve.clone();
         let cdp_task = tokio::spawn(async move {
             cdp_loop::cdp_event_loop(
                 frame_tx_bg,
@@ -542,6 +592,7 @@ impl StreamServer {
                 client_notify_bg,
                 screencasting_bg,
                 client_count_bg,
+                focus_preserve_bg,
                 cdp_session_bg,
                 vw_bg,
                 vh_bg,
@@ -562,6 +613,7 @@ impl StreamServer {
                 screencast_config,
                 client_count,
                 client_slot: client_slot.clone(),
+                focus_preserve,
                 firefox_live,
                 cdp_session_id,
                 client_notify,

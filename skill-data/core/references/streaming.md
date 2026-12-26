@@ -8,6 +8,7 @@ Stream a session's viewport over WebSocket and drive it with remote input. This 
 
 - [Enabling the stream](#enabling-the-stream)
 - [Connecting](#connecting)
+- [Chrome focus and visibility](#chrome-focus-and-visibility)
 - [Messages from the server](#messages-from-the-server)
 - [Messages from the client](#messages-from-the-client)
 - [Frame rate and staleness](#frame-rate-and-staleness)
@@ -42,6 +43,12 @@ Read the port from `stream status --json` rather than assuming one; the OS-assig
 Connect a WebSocket client to `ws://127.0.0.1:<port>`. Frame delivery starts automatically once a client attaches, so there is no subscribe message. Browser clients are checked by the `Origin` and `Host` of the upgrade: the `Origin` host and port must equal the `Host` the client connected to, on `localhost`, `127.0.0.1` or `[::1]` (the server itself listens on 127.0.0.1). A page on another port, a `file://` page (`Origin: null`) and any other origin get a 403. A custom viewer works when its page and the WebSocket share one authority (a reverse proxy that forwards the original `Host`); a proxy that rewrites `Host` fails. Clients that send no `Origin`, such as a server-side WebSocket client, are not restricted.
 
 The same port serves the preview UI and `/api/` JSON routes (`tabs`, `status`, `sessions`, `models`, `chat`, `command`). They are same-origin only: a `GET` may omit `Origin` and `Referer` when `Host` is loopback, while every `POST` needs a loopback-matching `Origin` or `Referer`. Anything else gets a 403 with no CORS headers.
+
+## Chrome focus and visibility
+
+A hidden Chrome page can accept input while its streamed image stops repainting. When the aggregate stream viewer count is greater than zero, the daemon requests `Emulation.setFocusEmulationEnabled(true)` on the active bound Chrome CDP session before starting the screencast. It retains the request across viewport-driven screencast restarts and viewer-count changes on the same page. On the last viewer's disconnect, a binding move to another page, or stream shutdown, it attempts `Emulation.setFocusEmulationEnabled(false)` on the exact old binding, not a replacement target. A tab whose own `tab keep live` already holds focus is left alone instead of released.
+
+Focus emulation can trigger page focus/visibility handlers and background work. It is best effort: an unsupported method does not stop streaming, cleanup may fail, and the page is not guaranteed to remain visible. Other engines are unchanged. CLI/MCP sessions and the dashboard share this native implementation; there is no new flag, environment variable, WebSocket message, or dedicated MCP tool. Existing binding-epoch input protections and the navigation/held-key limitations below still apply.
 
 ## Messages from the server
 
