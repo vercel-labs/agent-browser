@@ -379,6 +379,7 @@ async fn run_socket_server(
     // instead of calling process::exit() which skips destructors and can
     // leave Chrome processes orphaned (issue #1113).
     let close = Arc::new(CloseHandshake::default());
+    let cut_recoveries = Arc::new(CutRecoveries::default());
     let mut closed_by_command = false;
 
     let mut drain_interval = tokio::time::interval(Duration::from_millis(100));
@@ -398,8 +399,18 @@ async fn run_socket_server(
                         let state = state.clone();
                         let idle_activity = idle_activity.clone();
                         let close = close.clone();
+                        let cut_recoveries = cut_recoveries.clone();
+                        let session = session.to_string();
                         tokio::spawn(async move {
-                            handle_connection(stream, state, idle_activity, close).await;
+                            handle_connection(
+                                stream,
+                                &session,
+                                state,
+                                idle_activity,
+                                close,
+                                cut_recoveries,
+                            )
+                            .await;
                         });
                     }
                     Err(e) => {
@@ -529,6 +540,7 @@ async fn run_socket_server(
         )));
 
     let close = Arc::new(CloseHandshake::default());
+    let cut_recoveries = Arc::new(CutRecoveries::default());
     let mut closed_by_command = false;
 
     let idle_sleep = idle_timeout_ms.map(|ms| tokio::time::sleep(Duration::from_millis(ms)));
@@ -551,8 +563,18 @@ async fn run_socket_server(
                         let state = state.clone();
                         let idle_activity = idle_activity.clone();
                         let close = close.clone();
+                        let cut_recoveries = cut_recoveries.clone();
+                        let session = session.to_string();
                         tokio::spawn(async move {
-                            handle_connection(stream, state, idle_activity, close).await;
+                            handle_connection(
+                                stream,
+                                &session,
+                                state,
+                                idle_activity,
+                                close,
+                                cut_recoveries,
+                            )
+                            .await;
                         });
                     }
                     Err(e) => {
@@ -703,11 +725,424 @@ impl CloseHandshake {
     }
 }
 
+/// The margin between a command's deadline and the client's socket read
+/// timeout. The daemon answers first, so the client receives that answer instead
+/// of an EAGAIN that leaves the session held by a command nobody is waiting for
+/// any more (#1713).
+const COMMAND_DEADLINE_MARGIN: Duration = Duration::from_secs(1);
+
+/// How long a renderer-bound CDP command must have waited for its reply when a
+/// command is cut for the cut to count as a renderer that stopped answering.
+/// A reply that is merely in flight is younger than this.
+const RENDERER_WAIT_EVIDENCE: Duration = Duration::from_secs(1);
+
+/// Time the recovery a cut command never reached may take afterwards: the
+/// renderer probe and, for a browser the daemon launched, the tab replacement.
+const CUT_RECOVERY_BUDGET: Duration = Duration::from_secs(15);
+
+/// Part of the teardown budget kept for the teardown to finish after the
+/// daemon has killed a browser tree whose graceful close ran long. Killing it
+/// closes the CDP socket, which fails every call still waiting on it, so the
+/// rest of the teardown runs without waiting on the browser.
+const TEARDOWN_KILL_RESERVE: Duration = Duration::from_secs(5);
+
+/// Whether `action` ends the session (`close`, or the internal shutdown).
+fn ends_the_session(action: &str) -> bool {
+    crate::connection::ends_the_session(action)
+}
+
+/// How long the session gives one command: one second under the client's socket
+/// read timeout.
+///
+/// The client's timeout grows with the command (an operation `timeout`, a cold
+/// start, an observation) and this reads that same budget, so a command that is
+/// legitimately slow keeps its whole budget and only a command that runs past it
+/// is cut short. It covers the wait for the state lock too, because that wait
+/// comes out of the client's budget as well. For a command that ends the
+/// session the client waits `TEARDOWN_BUDGET` longer, and the daemon splits the
+/// deadline the same way (see `run_teardown`).
+fn command_deadline(cmd: &Value, session: &str) -> Duration {
+    crate::connection::read_timeout_for(cmd, session).saturating_sub(COMMAND_DEADLINE_MARGIN)
+}
+
+/// The bounds one command runs under. Production reads them from the client's
+/// budget (`Deadlines::for_command`); tests shrink them.
+#[derive(Clone, Copy, Debug)]
+struct Deadlines {
+    /// The whole command, from its arrival: `command_deadline`.
+    command: Duration,
+    /// What a teardown may take once admitted. The client waits this much on
+    /// top of the ordinary budget.
+    teardown: Duration,
+    /// The end of the teardown budget kept for after a forced kill.
+    kill_reserve: Duration,
+}
+
+impl Deadlines {
+    fn for_command(cmd: &Value, session: &str) -> Self {
+        Self {
+            command: command_deadline(cmd, session),
+            teardown: crate::connection::TEARDOWN_BUDGET,
+            kill_reserve: TEARDOWN_KILL_RESERVE,
+        }
+    }
+}
+
+fn action_of(cmd: &Value) -> &str {
+    cmd.get("action")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+/// The reply for a command that used up its deadline and was dropped.
+fn command_timeout_response(cmd: &Value, deadline: Duration) -> Value {
+    let action = action_of(cmd);
+    deadline_response(
+        cmd,
+        deadline,
+        format!(
+            "command_timeout: '{}' did not finish within {} ms and was dropped, so the session is free for the next command; the page may be wedged",
+            action,
+            deadline.as_millis()
+        ),
+    )
+}
+
+/// The reply for a `close` or shutdown that could not start within its
+/// deadline because another command still held the session. Nothing was torn
+/// down, so the caller can retry.
+fn teardown_not_admitted_response(cmd: &Value, deadline: Duration) -> Value {
+    let action = action_of(cmd);
+    deadline_response(
+        cmd,
+        deadline,
+        format!(
+            "command_timeout: '{}' could not start within {} ms because another command still held the session; nothing was closed, retry it",
+            action,
+            deadline.as_millis()
+        ),
+    )
+}
+
+/// The reply for an admitted teardown that did not finish within its budget.
+/// The browser tree this daemon launched was killed at the budget, so nothing
+/// it started outlives the reply; the rest of the teardown keeps running and
+/// releases the session when it ends.
+fn teardown_overran_response(cmd: &Value, budget: Duration, killed: bool) -> Value {
+    let action = action_of(cmd);
+    let browser = if killed {
+        "the browser this session launched was killed"
+    } else {
+        "no browser this session launched was left to kill"
+    };
+    deadline_response(
+        cmd,
+        budget,
+        format!(
+            "command_timeout: '{}' did not finish its teardown within {} ms; {}, and the rest of the teardown continues in the background",
+            action,
+            budget.as_millis(),
+            browser
+        ),
+    )
+}
+
+fn deadline_response(cmd: &Value, deadline: Duration, error: String) -> Value {
+    let id = cmd.get("id").and_then(Value::as_str).unwrap_or("1");
+    serde_json::json!({
+        "id": id,
+        "success": false,
+        "error": error,
+        "code": "command_timeout",
+        "data": { "action": action_of(cmd), "deadlineMs": deadline.as_millis() as u64 },
+    })
+}
+
+/// The tabs that have a cut recovery scheduled or running, keyed by page
+/// session. Several commands cut while one tab is stuck would otherwise each
+/// queue a probe, and on a launched browser each strike counts toward replacing
+/// the tab: one recovery per tab at a time is enough.
+#[derive(Default)]
+struct CutRecoveries {
+    sessions: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl CutRecoveries {
+    /// Claims the recovery for `session`; false when one is already scheduled.
+    fn claim(&self, session: &str) -> bool {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session.to_string())
+    }
+
+    fn release(&self, session: &str) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session);
+    }
+}
+
+/// The evidence a cut command leaves that it was waiting on a renderer: it held
+/// the session (`client` is the browser connection it acted through, `None`
+/// when it never got the lock or had no browser) and that connection still has
+/// a renderer-bound command on a page session that has waited at least
+/// `RENDERER_WAIT_EVIDENCE`. Must be read before the command is dropped, since
+/// dropping it removes its pending CDP commands.
+async fn cut_evidence(client: Option<Arc<CdpClient>>) -> Option<super::actions::CutEvidence> {
+    let client = client?;
+    let session_id = client
+        .sessions_awaiting_renderer(RENDERER_WAIT_EVIDENCE)
+        .await
+        .into_iter()
+        .next()?;
+    Some(super::actions::CutEvidence { client, session_id })
+}
+
+/// The session lock, held for one top-level command. However the command ends,
+/// returning or being dropped at its deadline, dropping this undoes what the
+/// command lent itself for its own duration (`settle_interrupted_command`)
+/// before the lock is released, so the next command never inherits it.
+struct CommandSession(tokio::sync::OwnedMutexGuard<DaemonState>);
+
+impl std::ops::Deref for CommandSession {
+    type Target = DaemonState;
+    fn deref(&self) -> &DaemonState {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for CommandSession {
+    fn deref_mut(&mut self) -> &mut DaemonState {
+        &mut self.0
+    }
+}
+
+impl Drop for CommandSession {
+    fn drop(&mut self) {
+        super::actions::settle_interrupted_command(&mut self.0);
+    }
+}
+
+/// Whether the command about to run tears the session down: `close`, the
+/// internal shutdown, or a `confirm` whose parked command is one of them.
+fn tears_down(cmd: &Value, state: &DaemonState) -> bool {
+    let action = action_of(cmd);
+    ends_the_session(action)
+        || (action == "confirm"
+            && state
+                .pending_confirmation
+                .as_ref()
+                .is_some_and(|pending| ends_the_session(&pending.action)))
+}
+
+/// Runs one command under the session's lock and returns its reply, dropping the
+/// command at `deadline`.
+///
+/// The command first waits for the lock. A command that ends the session waits
+/// at most `deadline` less `TEARDOWN_BUDGET`, any other at most `deadline`; one
+/// that cannot get the lock in time never ran, and answers `command_timeout`.
+///
+/// Cancellation safety: dropping the command's future is what frees the session,
+/// and it leaves behind only work that was already sent. The state lock is
+/// released with its guard, after `CommandSession` has undone the command's
+/// own grants (a `confirm` replay's approvals, a flow run's suspended
+/// recording) and marked a cut launch transition so the next command closes the
+/// browser it left behind; a flow replay's HAR changes are undone when its
+/// wiring drops; a CDP command whose answer
+/// never came removes its pending entry (the guard #1528 added); and the fields
+/// a command sets before the cut are either recomputed by the next command
+/// (`follow_opened_tabs`, `error_data`) or are the true record of what reached
+/// the browser (a click that landed, a navigation that started, a settled tab
+/// binding). Two things outlive the command: the browser keeps executing what
+/// it was told, and a `recording_stop` cut while the encoder drains keeps its
+/// capture task joinable for the next stop. Work that blocks inside the
+/// command cannot be preempted, so a synchronous parse loop keeps its worker
+/// busy until it returns: this bounds waits on other processes, not CPU.
+///
+/// A teardown is never dropped once it holds the lock (see `run_teardown`).
+///
+/// A cut while waiting on a renderer also costs the command the recovery it was
+/// about to run, the renderer probe and tab replacement that follow a CDP
+/// timeout. That recovery runs afterwards on its own, bounded and once per tab,
+/// so the session still heals for the next command. A command cut while it
+/// waited for the lock, or on anything but a renderer, gets no recovery: there
+/// is no evidence the tab is stuck, and a probe would strike whichever tab is
+/// active by then.
+async fn run_command(
+    cmd: &Value,
+    state: &std::sync::Arc<tokio::sync::Mutex<DaemonState>>,
+    idle_activity: &IdleActivity,
+    cut_recoveries: &Arc<CutRecoveries>,
+    close: &Arc<CloseHandshake>,
+    deadlines: Deadlines,
+) -> Value {
+    let started = tokio::time::Instant::now();
+    let deadline = deadlines.command;
+    let ends_session = ends_the_session(action_of(cmd));
+    let admission = deadline.saturating_sub(deadlines.teardown);
+    let lock_wait = if ends_session { admission } else { deadline };
+    let Ok(guard) = tokio::time::timeout(lock_wait, state.clone().lock_owned()).await else {
+        idle_activity.mark();
+        return if ends_session {
+            teardown_not_admitted_response(cmd, admission)
+        } else {
+            command_timeout_response(cmd, deadline)
+        };
+    };
+    let session = CommandSession(guard);
+    let remaining = deadline.saturating_sub(started.elapsed());
+    if tears_down(cmd, &session) {
+        // A `confirm` only shows it replays a teardown once it holds the
+        // session, so it waited for the lock like any command. Admit it on the
+        // same terms as `close`: with the whole teardown budget left, or not
+        // at all, leaving the parked command for a retry.
+        if !ends_session && remaining < deadlines.teardown {
+            drop(session);
+            idle_activity.mark();
+            return teardown_not_admitted_response(cmd, admission);
+        }
+        let budget = remaining.min(deadlines.teardown);
+        let response = run_teardown(cmd, session, budget, deadlines.kill_reserve, close).await;
+        idle_activity.mark();
+        return response;
+    }
+
+    // The browser connection the command acts through, to read what it was
+    // waiting on if it is cut.
+    let client = session.browser.as_ref().map(|mgr| mgr.client.clone());
+    let mut command = Box::pin(async move {
+        let mut session = session;
+        let response = execute_command(cmd, &mut session).await;
+        // Refresh while the state lock is still held. An idle timer waiting on
+        // this command will observe the updated clock as soon as it acquires
+        // the lock.
+        idle_activity.mark();
+        response
+    });
+    if let Ok(response) = tokio::time::timeout(remaining, &mut command).await {
+        return response;
+    }
+    // Read what the command was waiting on before dropping it: the drop
+    // removes its pending CDP commands.
+    let evidence = cut_evidence(client).await;
+    // Dropping the command settles and releases the session; mark it active so
+    // the idle timer does not treat the dropped command as silence.
+    drop(command);
+    idle_activity.mark();
+    if let Some(evidence) = evidence {
+        schedule_cut_recovery(state, cut_recoveries, evidence);
+    }
+    command_timeout_response(cmd, deadline)
+}
+
+/// Spawns the bounded recovery for a cut that was waiting on a renderer, unless
+/// one for the same tab is already scheduled.
+fn schedule_cut_recovery(
+    state: &std::sync::Arc<tokio::sync::Mutex<DaemonState>>,
+    cut_recoveries: &Arc<CutRecoveries>,
+    evidence: super::actions::CutEvidence,
+) -> bool {
+    if !cut_recoveries.claim(&evidence.session_id) {
+        return false;
+    }
+    let state = state.clone();
+    let cut_recoveries = cut_recoveries.clone();
+    tokio::spawn(async move {
+        let recovery = async {
+            let mut s = state.lock().await;
+            super::actions::recover_after_a_cut(&mut s, &evidence).await;
+        };
+        let _ = tokio::time::timeout(CUT_RECOVERY_BUDGET, recovery).await;
+        cut_recoveries.release(&evidence.session_id);
+    });
+    true
+}
+
+/// Runs an admitted teardown (`close`, the internal shutdown, or a `confirm`
+/// replaying one) within `budget`, which the client waits out as well
+/// (`connection::TEARDOWN_BUDGET`).
+///
+/// The teardown is never dropped: dropping it halfway would lose a browser it
+/// had already taken out of the session. It runs as its own task holding the
+/// session, and the daemon waits for its reply. A graceful close that is still
+/// running when the kill reserve begins, such as one waiting on a browser that
+/// stopped answering, gets the browser tree this daemon launched killed from
+/// here (its process group on Unix, its job on Windows); that closes the CDP
+/// socket and fails the calls still waiting on it, so the teardown can finish
+/// within the reserve. Either way the browser is gone before the client's read
+/// timeout, so a restart never falls back to killing only the daemon while the
+/// browser lives on. A browser the session only attached to is never killed.
+///
+/// The reserve is `kill_reserve`, but never more than half of `budget`, so a
+/// teardown admitted with little budget left still gets a graceful close before
+/// anything is killed.
+///
+/// When the reply is not ready in time, the teardown task finishes on its own.
+/// If it then closes the session, it completes the close handshake itself, so
+/// the daemon still exits and removes its socket, pid, and session files even
+/// though the client already got `command_timeout`.
+async fn run_teardown(
+    cmd: &Value,
+    session: CommandSession,
+    budget: Duration,
+    kill_reserve: Duration,
+    close: &Arc<CloseHandshake>,
+) -> Value {
+    let tree_killer = session
+        .browser
+        .as_ref()
+        .and_then(|mgr| mgr.owned_tree_killer());
+    let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
+    let teardown_cmd = cmd.clone();
+    let close = close.clone();
+    tokio::spawn(async move {
+        let mut session = session;
+        let response = execute_command(&teardown_cmd, &mut session).await;
+        drop(session);
+        if let Err(unanswered) = reply_tx.send(response) {
+            // Nobody waits for this reply any more: the client was told the
+            // teardown overran. Finish what its connection would have done.
+            if close_completed_response(action_of(&teardown_cmd), &unanswered) {
+                close.requested.notify_one();
+            }
+        }
+    });
+    let graceful = graceful_share(budget, kill_reserve);
+    match tokio::time::timeout(graceful, &mut reply_rx).await {
+        Ok(Ok(response)) => return response,
+        Ok(Err(_)) => return teardown_overran_response(cmd, budget, false),
+        Err(_) => {}
+    }
+    let killed = tree_killer.as_ref().is_some_and(|tree| tree.kill());
+    match tokio::time::timeout(budget.saturating_sub(graceful), &mut reply_rx).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(_)) => teardown_overran_response(cmd, budget, killed),
+        Err(_) => {
+            // Refuse any later reply, so the teardown task knows to finish the
+            // close handshake itself, and keep one that arrived just now.
+            reply_rx.close();
+            reply_rx
+                .try_recv()
+                .unwrap_or_else(|_| teardown_overran_response(cmd, budget, killed))
+        }
+    }
+}
+
+/// The part of a teardown `budget` left for the graceful close: everything but
+/// the kill reserve, and never less than half the budget.
+fn graceful_share(budget: Duration, kill_reserve: Duration) -> Duration {
+    budget.saturating_sub(kill_reserve.min(budget / 2))
+}
+
 async fn handle_connection<S>(
     stream: S,
+    session: &str,
     state: std::sync::Arc<tokio::sync::Mutex<DaemonState>>,
     idle_activity: Arc<IdleActivity>,
     close: Arc<CloseHandshake>,
+    cut_recoveries: Arc<CutRecoveries>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -751,15 +1186,16 @@ async fn handle_connection<S>(
                     .unwrap_or_default()
                     .to_string();
 
-                let response = {
-                    let mut s = state.lock().await;
-                    let response = execute_command(&cmd, &mut s).await;
-                    // Refresh while the state lock is still held. An idle
-                    // timer waiting on this command will observe the updated
-                    // clock as soon as it acquires the lock.
-                    idle_activity.mark();
-                    response
-                };
+                let deadlines = Deadlines::for_command(&cmd, session);
+                let response = run_command(
+                    &cmd,
+                    &state,
+                    &idle_activity,
+                    &cut_recoveries,
+                    &close,
+                    deadlines,
+                )
+                .await;
 
                 let closing = close_completed_response(&action, &response);
                 if closing {
@@ -884,6 +1320,7 @@ mod tests {
     #[allow(unused_imports)]
     use super::*;
     use crate::session_settings::{resolve_idle_timeout, IdleTimeout, MemStore};
+    use serde_json::json;
 
     #[cfg(unix)]
     #[tokio::test]
@@ -1126,6 +1563,560 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(1), state.lock())
             .await
             .expect("background tick should release the state lock");
+    }
+
+    /// The deadline is the client's own budget less one second, so the reply
+    /// reaches a client that is still waiting.
+    #[test]
+    fn test_an_ordinary_command_answers_one_second_under_the_client_timeout() {
+        let read = json!({ "id": "1", "action": "read" });
+        assert_eq!(
+            command_deadline(&read, "command-deadline-unit"),
+            Duration::from_secs(29)
+        );
+    }
+
+    /// A command that can cold-start a browser keeps the longer budget the
+    /// client waits out, so a slow launch is not cut short.
+    #[test]
+    fn test_a_cold_start_keeps_the_client_cold_start_budget() {
+        let snapshot = json!({ "id": "1", "action": "snapshot" });
+        assert_eq!(
+            command_deadline(&snapshot, "command-deadline-unit"),
+            crate::native::cdp::chrome::CHROME_STARTUP_BUDGET
+                + Duration::from_millis(crate::session_settings::DEFAULT_TIMEOUT_MS)
+                + crate::connection::COLD_START_MARGIN
+                - COMMAND_DEADLINE_MARGIN
+        );
+    }
+
+    /// A command that carries its own operation timeout is cut one second under
+    /// that timeout plus the client's margin, not at the ordinary floor.
+    #[test]
+    fn test_an_operation_timeout_moves_the_deadline() {
+        let wait = json!({ "id": "1", "action": "wait", "selector": "#x", "timeout": 60_000 });
+        let deadline = command_deadline(&wait, "command-deadline-unit");
+        assert!(
+            deadline > Duration::from_secs(60),
+            "60s of waiting plus the margin: {deadline:?}"
+        );
+    }
+
+    /// Close and the internal shutdown share one budget with the client: the
+    /// client waits the ordinary budget plus `TEARDOWN_BUDGET`, the daemon
+    /// admits them within the ordinary budget less its margin and then keeps
+    /// `TEARDOWN_BUDGET` for the teardown, so its reply arrives first.
+    #[test]
+    fn test_the_commands_that_end_the_session_split_the_client_budget() {
+        for action in ["close", INTERNAL_DAEMON_SHUTDOWN_ACTION] {
+            let cmd = json!({ "id": "1", "action": action });
+            let client = crate::connection::read_timeout_for(&cmd, "command-deadline-unit");
+            let deadline = command_deadline(&cmd, "command-deadline-unit");
+            assert_eq!(deadline, client - COMMAND_DEADLINE_MARGIN, "{action}");
+            assert_eq!(
+                deadline - crate::connection::TEARDOWN_BUDGET,
+                Duration::from_secs(29),
+                "{action} is admitted within the ordinary budget"
+            );
+        }
+    }
+
+    /// A close handshake no accept loop listens to.
+    fn no_close() -> Arc<CloseHandshake> {
+        Arc::new(CloseHandshake::default())
+    }
+
+    /// The production teardown split around a test-sized command deadline.
+    fn ordinary(command: Duration) -> Deadlines {
+        Deadlines {
+            command,
+            teardown: crate::connection::TEARDOWN_BUDGET,
+            kill_reserve: TEARDOWN_KILL_RESERVE,
+        }
+    }
+
+    /// A `confirm` cut at its deadline while its replay waits on the browser
+    /// must not leave the approvals it lent the replay in the session: the
+    /// next, unrelated command would otherwise run as already approved.
+    #[tokio::test]
+    async fn test_a_confirm_cut_at_its_deadline_leaves_no_approvals_behind() {
+        let (_isolated, mut daemon) = super::super::actions::tests::isolated_state();
+        daemon.policy = None;
+        daemon.confirm_actions = None;
+        daemon.browser = Some(super::super::browser::BrowserManager::for_test(
+            silent_cdp().await,
+            "ws://silent".to_string(),
+        ));
+        daemon.browser.as_mut().unwrap().seed_page("S-CONFIRM");
+        daemon.pending_confirmation = Some(super::super::actions::PendingConfirmation::for_test(
+            "evaluate",
+            json!({ "id": "parked", "action": "evaluate", "script": "1" }),
+            vec!["navigate".to_string()],
+        ));
+        let state = Arc::new(tokio::sync::Mutex::new(daemon));
+        let activity = IdleActivity::new();
+        let recoveries = Arc::new(CutRecoveries::default());
+
+        let response = run_command(
+            &json!({ "id": "confirm", "action": "confirm" }),
+            &state,
+            &activity,
+            &recoveries,
+            &no_close(),
+            ordinary(Duration::from_millis(300)),
+        )
+        .await;
+        assert_eq!(response["code"], "command_timeout", "{response}");
+
+        let after = state.lock().await;
+        assert!(
+            after.pending_confirmation.is_none(),
+            "the confirm took the parked command before it was cut"
+        );
+        assert!(
+            after.confirmed_policy_actions().is_empty(),
+            "a cut replay left its approvals for the next command: {:?}",
+            after.confirmed_policy_actions()
+        );
+    }
+
+    /// A browser tree in its own process group, standing in for a launched
+    /// Chrome, plus the group id.
+    #[cfg(unix)]
+    fn owned_browser_process() -> (super::super::browser::BrowserProcess, i32) {
+        use std::os::unix::process::CommandExt;
+        let child = std::process::Command::new("sleep")
+            .arg("300")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = child.id() as i32;
+        (
+            super::super::browser::BrowserProcess::Chrome(
+                super::super::cdp::chrome::ChromeProcess::for_test_in_group(child, Some(pgid)),
+            ),
+            pgid,
+        )
+    }
+
+    /// Whether the process is gone or only a zombie waiting to be reaped.
+    #[cfg(unix)]
+    fn process_is_dead(pid: i32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => true,
+            Ok(stat) => stat
+                .rsplit_once(')')
+                .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+        }
+    }
+
+    /// A teardown admitted late, whose graceful close then waits on a browser
+    /// that never answers, still kills the browser tree it launched and answers
+    /// within the budget the client waits, for `close` and the internal
+    /// shutdown alike. Before, the client gave up at 30s first and a restart
+    /// killed only the daemon, leaving the browser running.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_a_slow_teardown_admitted_late_kills_the_browser_within_the_client_budget() {
+        for action in ["close", INTERNAL_DAEMON_SHUTDOWN_ACTION] {
+            let (_isolated, mut daemon) = super::super::actions::tests::isolated_state();
+            let (process, pgid) = owned_browser_process();
+            daemon.browser = Some(
+                super::super::browser::BrowserManager::for_test_with_process(
+                    silent_cdp().await,
+                    "ws://silent".to_string(),
+                    process,
+                ),
+            );
+            let state = Arc::new(tokio::sync::Mutex::new(daemon));
+            let activity = IdleActivity::new();
+            let recoveries = Arc::new(CutRecoveries::default());
+            let deadlines = Deadlines {
+                command: Duration::from_millis(2_500),
+                teardown: Duration::from_millis(1_500),
+                kill_reserve: Duration::from_millis(700),
+            };
+
+            // Another command holds the session for most of the admission window.
+            let holder = state.clone().lock_owned().await;
+            let release = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                drop(holder);
+            });
+            let started = std::time::Instant::now();
+            let response = run_command(
+                &json!({ "id": "c", "action": action }),
+                &state,
+                &activity,
+                &recoveries,
+                &no_close(),
+                deadlines,
+            )
+            .await;
+            let waited = started.elapsed();
+            release.await.unwrap();
+
+            assert!(
+                waited < deadlines.command + Duration::from_millis(300),
+                "{action} answered after {waited:?}, past the budget the client waits"
+            );
+            assert!(
+                process_is_dead(pgid),
+                "{action} left the launched browser running: {response}"
+            );
+            assert_eq!(response["code"], "command_timeout", "{action}: {response}");
+            assert!(
+                response["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("was killed")),
+                "{action}: {response}"
+            );
+            // Clean up whatever the background teardown has not reaped yet.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+
+    /// A teardown that finishes in time is answered with its own reply and
+    /// kills nothing from outside.
+    #[tokio::test]
+    async fn test_a_teardown_that_finishes_in_time_answers_with_its_own_reply() {
+        let (_isolated, daemon) = super::super::actions::tests::isolated_state();
+        let state = Arc::new(tokio::sync::Mutex::new(daemon));
+        let response = run_command(
+            &json!({ "id": "c", "action": "close" }),
+            &state,
+            &IdleActivity::new(),
+            &Arc::new(CutRecoveries::default()),
+            &no_close(),
+            Deadlines {
+                command: Duration::from_secs(10),
+                teardown: Duration::from_secs(5),
+                kill_reserve: Duration::from_secs(1),
+            },
+        )
+        .await;
+        assert_eq!(response["success"], true, "{response}");
+        assert_eq!(response["data"]["closed"], true, "{response}");
+    }
+
+    /// A close that cannot get the session before its deadline answers
+    /// `command_timeout` and tears nothing down, instead of a reply that never
+    /// reaches the client because it waited past the client's own budget.
+    #[tokio::test]
+    async fn test_a_close_that_cannot_start_in_time_tears_nothing_down() {
+        let state = Arc::new(tokio::sync::Mutex::new(DaemonState::new()));
+        let activity = IdleActivity::new();
+        let recoveries = Arc::new(CutRecoveries::default());
+        let held = state.lock().await;
+        let response = run_command(
+            &json!({ "id": "c", "action": "close" }),
+            &state,
+            &activity,
+            &recoveries,
+            &no_close(),
+            ordinary(Duration::from_millis(50)),
+        )
+        .await;
+        drop(held);
+        assert_eq!(response["code"], "command_timeout", "{response}");
+        assert!(
+            response["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("nothing was closed")),
+            "{response}"
+        );
+    }
+
+    /// A teardown admitted with less budget than the kill reserve still gets a
+    /// graceful close first, instead of having its browser killed at once.
+    #[test]
+    fn test_the_kill_reserve_never_takes_the_whole_teardown_budget() {
+        assert_eq!(
+            graceful_share(crate::connection::TEARDOWN_BUDGET, TEARDOWN_KILL_RESERVE),
+            crate::connection::TEARDOWN_BUDGET - TEARDOWN_KILL_RESERVE
+        );
+        assert_eq!(
+            graceful_share(Duration::from_secs(2), TEARDOWN_KILL_RESERVE),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            graceful_share(Duration::ZERO, TEARDOWN_KILL_RESERVE),
+            Duration::ZERO
+        );
+    }
+
+    /// A `confirm` that replays `close` is admitted on the same terms as
+    /// `close`: when it gets the session with less than the teardown budget
+    /// left, it tears nothing down and keeps the parked command for a retry.
+    #[tokio::test]
+    async fn test_a_confirm_replaying_close_needs_the_whole_teardown_budget() {
+        let (_isolated, mut daemon) = super::super::actions::tests::isolated_state();
+        daemon.pending_confirmation = Some(super::super::actions::PendingConfirmation::for_test(
+            "close",
+            json!({ "id": "parked", "action": "close" }),
+            Vec::new(),
+        ));
+        let state = Arc::new(tokio::sync::Mutex::new(daemon));
+        let holder = state.clone().lock_owned().await;
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(holder);
+        });
+        let response = run_command(
+            &json!({ "id": "confirm", "action": "confirm" }),
+            &state,
+            &IdleActivity::new(),
+            &Arc::new(CutRecoveries::default()),
+            &no_close(),
+            Deadlines {
+                command: Duration::from_millis(1_000),
+                teardown: Duration::from_millis(800),
+                kill_reserve: Duration::from_millis(200),
+            },
+        )
+        .await;
+        release.await.unwrap();
+        assert_eq!(response["code"], "command_timeout", "{response}");
+        assert!(
+            response["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("nothing was closed")),
+            "{response}"
+        );
+        assert!(
+            state.lock().await.pending_confirmation.is_some(),
+            "the parked close stays for a retry"
+        );
+    }
+
+    /// A close that overruns its budget answers `command_timeout`, and when the
+    /// teardown then finishes in the background it completes the close
+    /// handshake, so the daemon still exits and removes its files.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_an_overrun_close_still_completes_the_close_handshake() {
+        let (_isolated, mut daemon) = super::super::actions::tests::isolated_state();
+        let (process, pgid) = owned_browser_process();
+        daemon.browser = Some(
+            super::super::browser::BrowserManager::for_test_with_process(
+                slow_cdp(Duration::from_millis(600)).await,
+                "ws://slow".to_string(),
+                process,
+            ),
+        );
+        let state = Arc::new(tokio::sync::Mutex::new(daemon));
+        let close = no_close();
+        let response = run_command(
+            &json!({ "id": "c", "action": "close" }),
+            &state,
+            &IdleActivity::new(),
+            &Arc::new(CutRecoveries::default()),
+            &close,
+            Deadlines {
+                command: Duration::from_millis(1_000),
+                teardown: Duration::from_millis(400),
+                kill_reserve: Duration::from_millis(100),
+            },
+        )
+        .await;
+        assert_eq!(response["code"], "command_timeout", "{response}");
+        tokio::time::timeout(Duration::from_secs(20), close.requested.notified())
+            .await
+            .expect("the background teardown completes the close handshake");
+        assert!(
+            state.lock().await.browser.is_none(),
+            "the browser was closed"
+        );
+        // Clean up whatever the teardown has not reaped yet.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+
+    /// Answers every request after `delay`, like a browser that is slow to
+    /// shut down.
+    async fn slow_cdp(delay: Duration) -> CdpClient {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            let (mut tx, mut rx) = ws.split();
+            while let Some(Ok(message)) = rx.next().await {
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                let Some(id) = serde_json::from_str::<Value>(&text)
+                    .ok()
+                    .and_then(|cmd| cmd["id"].as_u64())
+                else {
+                    continue;
+                };
+                tokio::time::sleep(delay).await;
+                let reply = json!({ "id": id, "result": {} }).to_string();
+                if tx.send(Message::Text(reply)).await.is_err() {
+                    return;
+                }
+            }
+        });
+        CdpClient::connect(&url).await.unwrap()
+    }
+
+    /// Records every request and never answers, like a renderer that stopped.
+    async fn silent_cdp() -> CdpClient {
+        use futures_util::StreamExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+        CdpClient::connect(&url).await.unwrap()
+    }
+
+    /// A renderer-bound command that waited past the evidence threshold is
+    /// evidence for its session; a young one, or a browser-level command, is
+    /// not, and a command that never held the lock has no evidence at all.
+    #[tokio::test]
+    async fn test_only_a_waited_renderer_command_is_evidence_for_a_recovery() {
+        assert!(cut_evidence(None).await.is_none(), "queued only");
+
+        let client = Arc::new(silent_cdp().await);
+        let browser_level = client.clone();
+        tokio::spawn(async move {
+            let _ = browser_level
+                .send_command("Target.getTargets", None, None)
+                .await;
+        });
+        let renderer = client.clone();
+        tokio::spawn(async move {
+            let _ = renderer
+                .send_command(
+                    "Runtime.evaluate",
+                    Some(json!({ "expression": "1" })),
+                    Some("S-STUCK"),
+                )
+                .await;
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            cut_evidence(Some(client.clone())).await.is_none(),
+            "a reply in flight is not a stuck renderer"
+        );
+        tokio::time::sleep(RENDERER_WAIT_EVIDENCE).await;
+        let evidence = cut_evidence(Some(client))
+            .await
+            .expect("the renderer has not answered");
+        assert_eq!(evidence.session_id, "S-STUCK");
+    }
+
+    /// A command that times out while another holds the session never ran, so
+    /// it gets no recovery, even when the browser has a renderer that has not
+    /// answered: a probe then would strike whichever tab is active by the time
+    /// the lock frees, which is how a queued `session_info` used to earn a
+    /// false `page_wedged`.
+    #[tokio::test]
+    async fn test_a_command_cut_while_queued_schedules_no_recovery() {
+        let client = silent_cdp().await;
+        let mut daemon = DaemonState::new();
+        daemon.browser = Some(super::super::browser::BrowserManager::for_test(
+            client,
+            "ws://silent".to_string(),
+        ));
+        let waiting = daemon.browser.as_ref().unwrap().client.clone();
+        tokio::spawn(async move {
+            let _ = waiting
+                .send_command(
+                    "Runtime.evaluate",
+                    Some(json!({ "expression": "1" })),
+                    Some("S-BUSY"),
+                )
+                .await;
+        });
+        tokio::time::sleep(RENDERER_WAIT_EVIDENCE + Duration::from_millis(100)).await;
+
+        let state = Arc::new(tokio::sync::Mutex::new(daemon));
+        let activity = IdleActivity::new();
+        let recoveries = Arc::new(CutRecoveries::default());
+        let held = state.lock().await;
+        let response = run_command(
+            &json!({ "id": "q", "action": "session_info" }),
+            &state,
+            &activity,
+            &recoveries,
+            &no_close(),
+            ordinary(Duration::from_millis(50)),
+        )
+        .await;
+        assert_eq!(response["code"], "command_timeout", "{response}");
+        assert!(
+            recoveries.sessions.lock().unwrap().is_empty(),
+            "a command that never held the session schedules no recovery"
+        );
+        drop(held);
+        assert!(state.lock().await.wedge_after_cut.is_none());
+    }
+
+    /// Commands cut while the same tab is stuck share one recovery, so they do
+    /// not stack strikes toward replacing it; once it finishes, a later cut
+    /// can schedule another.
+    #[tokio::test]
+    async fn test_cut_recoveries_are_coalesced_per_tab() {
+        let state = Arc::new(tokio::sync::Mutex::new(DaemonState::new()));
+        let recoveries = Arc::new(CutRecoveries::default());
+        let client = Arc::new(silent_cdp().await);
+        let evidence = |session: &str| super::super::actions::CutEvidence {
+            client: client.clone(),
+            session_id: session.to_string(),
+        };
+        let held = state.lock().await;
+        assert!(schedule_cut_recovery(&state, &recoveries, evidence("S-A")));
+        assert!(
+            !schedule_cut_recovery(&state, &recoveries, evidence("S-A")),
+            "the same tab already has a recovery scheduled"
+        );
+        assert!(
+            schedule_cut_recovery(&state, &recoveries, evidence("S-B")),
+            "another tab gets its own"
+        );
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !recoveries.sessions.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the recoveries finish and release their tabs");
+        assert!(schedule_cut_recovery(&state, &recoveries, evidence("S-A")));
+    }
+
+    #[test]
+    fn test_the_deadline_reply_carries_the_code_and_the_command() {
+        let response = command_timeout_response(
+            &json!({ "id": "7", "action": "snapshot" }),
+            Duration::from_secs(29),
+        );
+        assert_eq!(response["id"], "7");
+        assert_eq!(response["success"], false);
+        assert_eq!(response["code"], "command_timeout");
+        assert_eq!(response["data"]["action"], "snapshot");
+        assert_eq!(response["data"]["deadlineMs"], 29_000);
+        assert!(response["error"]
+            .as_str()
+            .is_some_and(|error| error.starts_with("command_timeout: ")));
     }
 
     /// Guard against re-introducing `waitpid(-1)` in daemon code.

@@ -118,6 +118,19 @@ pub struct PendingConfirmation {
     flow: Option<Box<super::flow::Flow>>,
 }
 
+#[cfg(test)]
+impl PendingConfirmation {
+    /// A parked command, as the policy check would leave it.
+    pub(crate) fn for_test(action: &str, cmd: Value, approved_actions: Vec<String>) -> Self {
+        Self {
+            action: action.to_string(),
+            cmd,
+            approved_actions,
+            flow: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ActiveProviderSession {
     session: providers::ProviderSession,
@@ -829,6 +842,37 @@ pub(crate) struct ObservationCheckpoint {
     firefox: Option<super::bidi::snapshot::SnapshotCheckpoint>,
 }
 
+/// A tab that became active before the session adopted it: the command that
+/// made it active was cut, so the session scope, the network controls the tab
+/// needs, and the iframe sessions still name the tab that was active before.
+#[derive(Clone, Debug, Default)]
+pub struct TabScopeChange {
+    /// The session that was active before the tab changed. The next command
+    /// adopts nothing when it is still the active one: the cut came before the
+    /// browser committed the change.
+    pub previous_session: Option<String>,
+    /// Whether the session side of the adoption (refs, frame selection, iframe
+    /// scope) already ran. The next command does it first, before anything
+    /// reads that scope, and finishes the browser side once any launch is done.
+    pub scope_reset: bool,
+    /// Whether the tab is one the daemon created (`tab new`, `click
+    /// --new-tab`) and still needs the session setup replayed onto it: UA,
+    /// emulation, init scripts, headers, and routes.
+    pub needs_session_setup: bool,
+    /// The tab a cut `tab close` was closing, so the next command retires its
+    /// session state once the browser has closed it.
+    pub closing: Option<ClosingTab>,
+}
+
+/// A tab a `tab close` was closing when it was cut.
+#[derive(Clone, Debug)]
+pub struct ClosingTab {
+    pub session: Option<String>,
+    pub target: Option<String>,
+    /// Whether it was the active tab when the close began.
+    pub was_active: bool,
+}
+
 pub struct DaemonState {
     pub browser: Option<BrowserManager>,
     pub webdriver: Option<WebDriverSession>,
@@ -992,6 +1036,17 @@ pub struct DaemonState {
     /// the daemon finishes replacing the tab, so a retry of the same request
     /// gets the report instead of running on the blank replacement tab.
     pub undelivered_wedge: Option<(String, WedgeReport)>,
+    /// A `page_wedged` report from the recovery that runs after a command was
+    /// cut at its deadline. That command was already answered with
+    /// `command_timeout` and the client's next request carries a new id, so
+    /// the next command gets the report whatever its id, instead of running on
+    /// the blank replacement tab.
+    pub wedge_after_cut: Option<WedgeReport>,
+    /// A tab that a switch or `tab new` made active in a command that was cut
+    /// before the session adopted it. The next command finishes the adoption,
+    /// so a cut switch never leaves the session acting through the previous
+    /// tab's scope.
+    pub pending_tab_scope: Option<TabScopeChange>,
     /// Warning set by a handler for the response of the current command.
     /// Drained once when the response is assembled; never read from `data`.
     pending_action_warning: Option<String>,
@@ -1054,6 +1109,23 @@ pub struct DaemonState {
     browser_product: Option<String>,
     /// Actions already approved while replaying a confirmed command.
     confirmed_policy_actions: HashSet<String>,
+    /// The approvals each `confirm` replay in progress replaced, innermost
+    /// last. A replay restores its entry when it returns; a replay cut at the
+    /// command deadline never returns, so `settle_interrupted_command` restores
+    /// the outermost entry before the session lock is released.
+    confirm_replays: Vec<HashSet<String>>,
+    /// How many `execute_command` calls are running, nested ones included. A
+    /// command cut at its deadline never unwinds this, so a nonzero count when
+    /// the session lock is released means the command did not return.
+    command_depth: usize,
+    /// Launch settings were committed while the session still held a browser
+    /// started under the previous ones, and the launch that replaces it has not
+    /// finished yet. Cleared when the outermost command returns.
+    launch_transition_open: bool,
+    /// A launch transition was cut before the replacement browser was up with
+    /// its controls installed. Whatever browser the session still holds may run
+    /// without them, so the next command closes it before anything reuses it.
+    launch_transition_cut: bool,
     /// Strict session-to-tab binding (`--pin-tab` / AGENT_BROWSER_PIN_TAB).
     /// Sticky per session: persisted in the binding file so later commands
     /// and daemon restarts keep the strict semantics.
@@ -1504,6 +1576,8 @@ impl DaemonState {
             input_mode: "instant".to_string(),
             pending_dialog: None,
             undelivered_wedge: None,
+            wedge_after_cut: None,
+            pending_tab_scope: None,
             pending_action_warning: None,
             pending_pointer_release: None,
             pending_key_releases: Vec::new(),
@@ -1525,6 +1599,10 @@ impl DaemonState {
             browser_security_checked: None,
             browser_product: None,
             confirmed_policy_actions: HashSet::new(),
+            confirm_replays: Vec::new(),
+            command_depth: 0,
+            launch_transition_open: false,
+            launch_transition_cut: false,
             pin_tab,
             last_persisted_binding: None,
             active_capabilities: None,
@@ -2214,6 +2292,13 @@ impl DaemonState {
         client: Arc<CdpClient>,
         session_id: String,
     ) -> Result<(), String> {
+        // Activate only once the capture task exists. Every start (recording
+        // start, restart, and video start) prepares the state first and calls
+        // this, and nothing reads the flag while the command holds the session
+        // lock, so a start that is cut in the handshake (initial frame, capture
+        // session, cursor overlays) leaves a session that is not recording
+        // rather than one that says it is and refuses every later start.
+        self.recording_state.active = false;
         let initial_frame = match recording::capture_initial_image(&client, &session_id).await {
             Ok(frame) => frame,
             Err(error) => {
@@ -2286,6 +2371,7 @@ impl DaemonState {
         self.recording_state.shared_contact_sheet_count = Some(shared_contact_sheet_count);
         self.recording_state.shared_screenshot_capture = Some(shared_screenshot_capture);
         self.recording_state.cancel_tx = Some(cancel_tx);
+        self.recording_state.active = true;
         Ok(())
     }
 
@@ -2514,6 +2600,13 @@ impl DaemonState {
     ) -> Result<(), String> {
         let drained = self.drain_cdp_events_filtered(Some(session_id));
         self.apply_drained_events(drained).await
+    }
+
+    /// The approvals a `confirm` replay lent the session, for tests that check
+    /// none outlive it.
+    #[cfg(test)]
+    pub(crate) fn confirmed_policy_actions(&self) -> &HashSet<String> {
+        &self.confirmed_policy_actions
     }
 
     fn reset_active_page_scope(&mut self, previous_session: Option<&str>) {
@@ -4457,6 +4550,8 @@ pub(super) async fn reset_browser_scoped_state(state: &mut DaemonState) {
     state.webmcp.clear_all();
     state.screencasting = false;
     state.pending_dialog = None;
+    state.pending_tab_scope = None;
+    state.wedge_after_cut = None;
     state.reset_input_state();
     state.update_stream_client().await;
 }
@@ -4677,6 +4772,169 @@ fn skip_launch_action(action: &str) -> bool {
         || action == INTERNAL_DAEMON_SHUTDOWN_ACTION
         || action == "launch"
         || !command_spec::launches_browser(action)
+}
+
+/// Adopts the tab a command made active: the session scope for the tab that was
+/// active before, the network controls the tab needs, and its iframe sessions.
+///
+/// A browser commits a new active tab before the session can follow, so this is
+/// the second half of every switch and `tab new`, and the next command finishes
+/// it when the first half was cut (`DaemonState::pending_tab_scope`).
+async fn adopt_active_tab(
+    state: &mut DaemonState,
+    previous_session: Option<&str>,
+) -> Result<(), String> {
+    state.reset_active_page_scope(previous_session);
+    mark_tab_scope_reset(state);
+    adopt_active_tab_in_browser(state).await
+}
+
+/// Records that the session side of a pending adoption already ran, so a cut
+/// after it leaves the next command only the browser side.
+fn mark_tab_scope_reset(state: &mut DaemonState) {
+    if let Some(change) = state.pending_tab_scope.as_mut() {
+        change.scope_reset = true;
+    }
+}
+
+/// The browser side of adopting the active tab: its network controls and its
+/// iframe sessions.
+async fn adopt_active_tab_in_browser(state: &mut DaemonState) -> Result<(), String> {
+    if state.browser.is_none() {
+        return Ok(());
+    }
+    let has_proxy_creds = state.proxy_credentials.read().await.is_some();
+    install_network_controls_or_close(state, has_proxy_creds).await?;
+    state.drain_cdp_events_background().await?;
+    state.refresh_active_iframe_sessions().await;
+    Ok(())
+}
+
+/// The session side of finishing a tab adoption a cut command left behind:
+/// drops the previous tab's refs, frame selection, and iframe scope. It runs
+/// before the command records its flow step or mirrors the frame selection for
+/// selector resolution, so the first command after the cut never resolves
+/// through the previous tab's frame. Runs once per pending change.
+fn adopt_pending_tab_scope(state: &mut DaemonState) {
+    let Some(change) = state.pending_tab_scope.clone() else {
+        return;
+    };
+    if !change.scope_reset {
+        if let Some(closing) = change.closing.as_ref() {
+            let closed = closing.target.as_deref().is_some_and(|target| {
+                state
+                    .browser
+                    .as_ref()
+                    .is_some_and(|mgr| mgr.session_id_for_target(target).is_none())
+            });
+            if closed {
+                retire_closed_tab(
+                    state,
+                    closing.session.as_deref(),
+                    closing.target.as_deref(),
+                    closing.was_active,
+                );
+            }
+        }
+    }
+    let active_session = state
+        .browser
+        .as_ref()
+        .and_then(|mgr| mgr.active_session_id().ok())
+        .map(str::to_string);
+    if active_session == change.previous_session {
+        // The cut came before the browser changed the active tab, so the
+        // session scope still describes the active tab: keep it, and adopt
+        // nothing.
+        state.pending_tab_scope = None;
+        return;
+    }
+    if change.scope_reset {
+        return;
+    }
+    // A closed tab's page is already forgotten; start a fresh snapshot scope
+    // the way a completed `tab close` does.
+    let leaving = if change.closing.is_some() {
+        None
+    } else {
+        change.previous_session.as_deref()
+    };
+    state.reset_active_page_scope(leaving);
+    mark_tab_scope_reset(state);
+}
+
+/// Finishes adopting a tab that a command was cut before it could adopt, so the
+/// command about to run never acts through the previous tab's scope. A no-op
+/// when nothing is pending, and safe to repeat.
+async fn adopt_pending_tab(state: &mut DaemonState) -> Result<(), String> {
+    if state.pending_tab_scope.is_none() {
+        return Ok(());
+    }
+    adopt_pending_tab_scope(state);
+    let Some(change) = state.pending_tab_scope.clone() else {
+        // Nothing changed hands.
+        return Ok(());
+    };
+    if change.needs_session_setup {
+        let new_session = state
+            .browser
+            .as_ref()
+            .and_then(|mgr| mgr.active_session_id().ok())
+            .map(str::to_string);
+        if let Some(new_session) = new_session {
+            apply_session_setup(state, &new_session).await?;
+        }
+    }
+    adopt_active_tab_in_browser(state).await?;
+    state.pending_tab_scope = None;
+    Ok(())
+}
+
+/// Marks the tab change as unfinished before the browser commits it, so a cut
+/// in between leaves the adoption to the next command instead of a session
+/// acting through the previous tab's scope. Callers fill in what else the
+/// change needs.
+fn mark_tab_scope_pending(
+    state: &mut DaemonState,
+    previous_session: Option<String>,
+) -> &mut TabScopeChange {
+    state.pending_tab_scope.insert(TabScopeChange {
+        previous_session,
+        ..TabScopeChange::default()
+    })
+}
+
+/// Retires the session state of a tab the browser closed: its refs, WebMCP
+/// tools, key releases, frame contexts, iframe sessions, and a dialog it held.
+/// `Target.targetDestroyed` can no longer attribute the session once the close
+/// committed, so `tab close`, or the command after one that was cut, does it.
+fn retire_closed_tab(
+    state: &mut DaemonState,
+    closed_session: Option<&str>,
+    closed_target: Option<&str>,
+    closing_active: bool,
+) {
+    state.clear_key_releases_for(closed_session, closed_target);
+    let Some(closed_session) = closed_session else {
+        return;
+    };
+    state.ref_map.forget_page(closed_session);
+    if closing_active {
+        state.webmcp.clear_page_scope(closed_session);
+    } else {
+        state.webmcp.clear_page_tools(closed_session);
+    }
+    state.webmcp.observations.remove(closed_session);
+    state.touch_sessions.remove(closed_session);
+    state.frame_contexts.retain(|(s, _), _| s != closed_session);
+    state.iframe_sessions.retain(|_, s| s != closed_session);
+    if state
+        .pending_dialog
+        .as_ref()
+        .is_some_and(|d| d.session_id.as_deref() == Some(closed_session))
+    {
+        state.pending_dialog = None;
+    }
 }
 
 fn should_validate_restore_after_action(action: &str) -> bool {
@@ -5337,6 +5595,9 @@ pub(crate) const ENVELOPE_KEYS: &[&str] = &[
 ];
 
 pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
+    if state.command_depth == 0 {
+        close_browser_left_by_cut_launch(state).await;
+    }
     // A failed join whose browser could not be confirmed dead quarantines the
     // session: no command reaches the browser until the kill succeeds.
     if let Err(error) = resolve_poppy_quarantine(state).await {
@@ -5345,7 +5606,36 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
         resp["code"] = json!("browser_quarantine");
         return resp;
     }
-    execute_command_flow(cmd, state).await
+    state.command_depth += 1;
+    let resp = execute_command_flow(cmd, state).await;
+    state.command_depth = state.command_depth.saturating_sub(1);
+    if state.command_depth == 0 {
+        // The command returned, so any launch it began either finished with
+        // the replacement browser in place or rolled back.
+        state.launch_transition_open = false;
+    }
+    resp
+}
+
+/// Closes the browser a cut launch transition left behind. The settings it
+/// committed may restrict what the browser may reach, but a browser started
+/// before them has none of the controls that enforce that, so it is closed
+/// before any command can reuse it. The next command that needs a browser
+/// launches one under the committed settings.
+async fn close_browser_left_by_cut_launch(state: &mut DaemonState) {
+    if !state.launch_transition_cut {
+        return;
+    }
+    // A close that fails still takes every backend out of the session, and a
+    // browser this daemon launched is killed when its handle drops. A close
+    // that is itself cut leaves the mark set, so the next command tries again.
+    if let Err(error) = close_all_browser_backends(state).await {
+        state.push_action_warning(&format!(
+            "the browser an interrupted launch left running did not close cleanly: {error}"
+        ));
+    }
+    state.ref_map.invalidate_all_documents();
+    state.launch_transition_cut = false;
 }
 
 async fn execute_command_flow(cmd: &Value, state: &mut DaemonState) -> Value {
@@ -5398,6 +5688,69 @@ async fn execute_command_flow(cmd: &Value, state: &mut DaemonState) -> Value {
     }
     state.sync_firefox_live().await;
     resp
+}
+
+/// What a command cut at its deadline was waiting on when it was cut: a
+/// renderer-bound CDP command on `session_id`, sent through `client`. Only a cut
+/// with this evidence gets the recovery the command never reached.
+pub(crate) struct CutEvidence {
+    /// The CDP connection the command was using, to tell a browser that was
+    /// replaced since from the one that was waiting.
+    pub client: Arc<CdpClient>,
+    /// The page session whose renderer had not answered.
+    pub session_id: String,
+}
+
+/// Runs the recovery a command cut at its deadline never reached: the renderer
+/// probe that decides whether the active tab is wedged, and the tab replacement
+/// a launched browser gets on a second strike.
+///
+/// The daemon calls this after it has sent `command_timeout`, and only for a cut
+/// that was waiting on a renderer (`CutEvidence`). It runs once the lock is free
+/// again, so it first checks the session still acts on the same browser and the
+/// same tab session the cut command was waiting on: a tab switch, a relaunch,
+/// or a replacement in between means the evidence no longer describes the
+/// active tab, and nothing is probed or replaced. It holds the state lock for a
+/// bounded time, and the caller bounds it again.
+pub(crate) async fn recover_after_a_cut(state: &mut DaemonState, evidence: &CutEvidence) {
+    if state.launch_transition_cut {
+        // The next command closes this browser; it is not worth healing.
+        return;
+    }
+    let same_target = state.browser.as_ref().is_some_and(|mgr| {
+        Arc::ptr_eq(&mgr.client, &evidence.client)
+            && mgr.active_session_id().ok() == Some(evidence.session_id.as_str())
+    });
+    if !same_target {
+        return;
+    }
+    let _ = state.drain_cdp_events_background().await;
+    let dialog_session = state
+        .pending_dialog
+        .as_ref()
+        .and_then(|d| d.session_id.clone());
+    let may_replace = may_replace_wedged_tab(state);
+    let wedge = match state.browser.as_mut() {
+        // The drain can apply a detach or a target swap: check again.
+        Some(mgr) if mgr.active_session_id().ok() == Some(evidence.session_id.as_str()) => {
+            mgr.handle_command_timeout(dialog_session.as_deref(), may_replace)
+                .await
+        }
+        _ => None,
+    };
+    let Some(report) = wedge else {
+        return;
+    };
+    let replaced_from = report
+        .replacement_target_id
+        .as_ref()
+        .map(|_| report.session_id.clone());
+    if let Some(old_session_id) = replaced_from {
+        if adopt_replacement_tab(state, &old_session_id).await.is_err() {
+            return;
+        }
+    }
+    state.wedge_after_cut = Some(report);
 }
 
 /// Replaces the observation tap with one on the browser the command will act on.
@@ -5528,6 +5881,15 @@ async fn execute_command_inner(
         resp["data"] = report.data();
         return resp;
     }
+    // The same for the first command after a cut whose recovery found the tab
+    // wedged, whatever its id. A teardown still runs: it ends the tab anyway.
+    if !crate::connection::ends_the_session(action) {
+        if let Some(report) = state.wedge_after_cut.take() {
+            let mut resp = error_response(&id, &report.error_message());
+            resp["data"] = report.data();
+            return resp;
+        }
+    }
 
     // Invalid inputs are rejected before expensive setup: an unsupported
     // `find` action must fail here, not after a browser launch and a locator
@@ -5564,6 +5926,12 @@ async fn execute_command_inner(
     if let Err(e) = state.drain_cdp_events_background().await {
         return error_response(&id, &super::browser::to_ai_friendly_error(&e));
     }
+
+    // A tab an interrupted command made active drops the previous tab's refs
+    // and frame selection before anything below reads them: the flow step, the
+    // frame mirror, and the action. The browser side of the adoption waits
+    // until any launch below has finished.
+    adopt_pending_tab_scope(state);
 
     // After the drain, so late requests from the previous command keep its tag.
     begin_flow_step(action, cmd, state).await;
@@ -6070,6 +6438,19 @@ async fn execute_command_inner(
     // The action is about to run, and any implicit launch, relaunch, or page
     // creation has finished.
     subscribe_observation_tap(cmd, state, observe_tap);
+
+    // A tab an interrupted command made active finishes its adoption here,
+    // before the action runs, rather than acting through the previous tab's
+    // network controls and iframe sessions. The frame mirror is refreshed
+    // after it, so selector resolution reads the adopted scope.
+    if state.pending_tab_scope.is_some() {
+        if let Err(error) = adopt_pending_tab(state).await {
+            let mut resp = error_response(&id, &error);
+            attach_settings_outcome(&mut resp, &settings_outcome);
+            return resp;
+        }
+        super::element::set_active_frame(state.active_frame_id.as_deref());
+    }
 
     if let Some(mgr) = state.browser.as_mut() {
         let session = &state.session_id;
@@ -7728,6 +8109,11 @@ async fn apply_session_setup_reporting(
     }
 
     for (index, script) in setup.init_scripts.iter().enumerate() {
+        // A replay onto a tab whose setup was cut partway (see
+        // `adopt_pending_tab`) must not register a script twice.
+        if script.session_identifiers.contains_key(session_id) {
+            continue;
+        }
         let result = client
             .send_command(
                 "Page.addScriptToEvaluateOnNewDocument",
@@ -7949,7 +8335,14 @@ async fn auto_launch_inner(
             std::mem::take(&mut state.touch_sessions),
         )
     });
+    // The browser joins the session before its network controls are
+    // installed; a cut in between must not leave it for the next command.
+    state.launch_transition_open = true;
     let result = launch_browser_from_settings(state, plugins, cmd, strict_state, prepared).await;
+    if result.is_ok() {
+        // The browser now runs with the controls the settings call for.
+        state.launch_transition_open = false;
+    }
     if let (Err(_), Some((setup, touch))) = (&result, saved) {
         state.session_setup = setup;
         state.touch_sessions = touch;
@@ -11368,6 +11761,12 @@ async fn apply_settings_patch_with_engine(
             return Err(message);
         }
     }
+    if will_launch && has_active_browser_session(state) {
+        // From here the session holds settings for a browser it has not
+        // launched yet, next to one started without them. Until the launch
+        // below replaces it, a cut must not leave that browser for reuse.
+        state.launch_transition_open = true;
+    }
 
     let relaunched_browser = plan.relaunch && had_browser;
     let mut changes: Vec<Value> = plan
@@ -12833,15 +13232,30 @@ async fn handle_click(
             // `tab new`, so it must use the same pre-navigation setup path.
             let defer_url = defer_url_until_controls || session_setup_pending(state).await;
 
+            let previous_session = Some(session_id.clone());
             state.ref_map.begin_snapshot();
             state.active_iframe_sessions.clear();
             state.active_frame_id = None;
             state.webmcp.clear_invocations();
+            // As with `tab new`: a cut after the browser opened the tab leaves
+            // its setup and adoption to the next command. The page scope above
+            // is already reset.
+            let change = mark_tab_scope_pending(state, previous_session);
+            change.needs_session_setup = true;
+            change.scope_reset = true;
             let new_session_id = {
                 let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
-                mgr.tab_new(if defer_url { None } else { Some(&href) }, None)
-                    .await?;
-                mgr.active_session_id()?.to_string()
+                let opened = mgr
+                    .tab_new(if defer_url { None } else { Some(&href) }, None)
+                    .await
+                    .and_then(|_| mgr.active_session_id().map(str::to_string));
+                match opened {
+                    Ok(new_session_id) => new_session_id,
+                    Err(error) => {
+                        state.pending_tab_scope = None;
+                        return Err(error);
+                    }
+                }
             };
 
             apply_session_setup(state, &new_session_id).await?;
@@ -12855,6 +13269,7 @@ async fn handle_click(
             }
 
             state.refresh_active_iframe_sessions().await;
+            state.pending_tab_scope = None;
 
             return Ok(json!({ "clicked": selector, "newTab": true, "url": href }));
         }
@@ -14977,15 +15392,24 @@ async fn handle_tab_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
         .as_ref()
         .and_then(|mgr| mgr.active_session_id().ok())
         .map(str::to_string);
+    // The browser makes the new tab active before the session can adopt it: a
+    // cut in between leaves that adoption, session setup included, to the next
+    // command.
+    mark_tab_scope_pending(state, previous_session.clone()).needs_session_setup = true;
     let (mut result, new_session_id) = {
         let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
-        let result = mgr
-            .tab_new(if defer_url { None } else { url }, label)
-            .await?;
-        (result, mgr.active_session_id()?.to_string())
+        match mgr.tab_new(if defer_url { None } else { url }, label).await {
+            Ok(result) => (result, mgr.active_session_id()?.to_string()),
+            Err(error) => {
+                // No tab changed hands, so there is nothing to adopt.
+                state.pending_tab_scope = None;
+                return Err(error);
+            }
+        }
     };
 
     state.reset_active_page_scope(previous_session.as_deref());
+    mark_tab_scope_reset(state);
 
     apply_session_setup(state, &new_session_id).await?;
     install_network_controls_or_close(state, has_proxy_creds).await?;
@@ -15010,6 +15434,7 @@ async fn handle_tab_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
     }
 
     state.refresh_active_iframe_sessions().await;
+    state.pending_tab_scope = None;
 
     Ok(result)
 }
@@ -15034,18 +15459,31 @@ async fn handle_tab_switch(cmd: &Value, state: &mut DaemonState) -> Result<Value
         .as_ref()
         .and_then(|mgr| mgr.active_session_id().ok())
         .map(str::to_string);
+    // The browser commits the new active tab and its binding before the session
+    // can follow, and the switch itself can be interrupted afterwards by the
+    // url and title reads: mark the adoption as unfinished first, so a cut
+    // leaves it to the next command instead of a session acting through the
+    // previous tab's scope.
+    mark_tab_scope_pending(state, previous_session.clone());
     let result = {
         let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
-        mgr.tab_switch_by_id(tab_id, dialog_session.as_deref())
-            .await?
+        match mgr
+            .tab_switch_by_id(tab_id, dialog_session.as_deref())
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                // The switch failed before it committed: the old tab is still
+                // active, so there is nothing to adopt.
+                state.pending_tab_scope = None;
+                return Err(error);
+            }
+        }
     };
     // Clear only after the switch commits, so a failed switch does not strand
     // the user on the old tab with dead refs and frame scope.
-    state.reset_active_page_scope(previous_session.as_deref());
-
-    let has_proxy_creds = state.proxy_credentials.read().await.is_some();
-    install_network_controls_or_close(state, has_proxy_creds).await?;
-    state.refresh_active_iframe_sessions().await;
+    adopt_active_tab(state, previous_session.as_deref()).await?;
+    state.pending_tab_scope = None;
 
     // A dialog-blocked tab's renderer is paused and cannot answer an eval, so
     // skip the viewport sync; it would otherwise stall on the CDP timeout. The
@@ -15113,35 +15551,40 @@ async fn handle_tab_close(cmd: &Value, state: &mut DaemonState) -> Result<Value,
             target.is_some() && target == active_target,
         )
     };
+    // The browser retires the tab, and picks a successor when it was the
+    // active one, before the session can follow: a cut in between leaves the
+    // retirement and the adoption of the successor to the next command, so it
+    // never acts through the closed tab's frame scope.
+    let previous_session = state
+        .browser
+        .as_ref()
+        .and_then(|mgr| mgr.active_session_id().ok())
+        .map(str::to_string);
+    mark_tab_scope_pending(state, previous_session).closing = Some(ClosingTab {
+        session: closed_session.clone(),
+        target: closed_target.clone(),
+        was_active: closing_active,
+    });
     let result = {
         let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
-        mgr.tab_close_by_id(tab_id, dialog_session.as_deref())
-            .await?
+        match mgr.tab_close_by_id(tab_id, dialog_session.as_deref()).await {
+            Ok(result) => result,
+            Err(error) => {
+                state.pending_tab_scope = None;
+                return Err(error);
+            }
+        }
     };
     // The close committed, so `Target.targetDestroyed` can no longer attribute
     // this session. Retire it here, mirroring that handler. A rejected close
     // returns before this point and keeps every entry, and an observed
     // (peer-pinned) tab has no session of its own to retire.
-    state.clear_key_releases_for(closed_session.as_deref(), closed_target.as_deref());
-    if let Some(closed_session) = closed_session.as_deref() {
-        state.ref_map.forget_page(closed_session);
-        if closing_active {
-            state.webmcp.clear_page_scope(closed_session);
-        } else {
-            state.webmcp.clear_page_tools(closed_session);
-        }
-        state.webmcp.observations.remove(closed_session);
-        state.touch_sessions.remove(closed_session);
-        state.frame_contexts.retain(|(s, _), _| s != closed_session);
-        state.iframe_sessions.retain(|_, s| s != closed_session);
-        if state
-            .pending_dialog
-            .as_ref()
-            .is_some_and(|d| d.session_id.as_deref() == Some(closed_session))
-        {
-            state.pending_dialog = None;
-        }
-    }
+    retire_closed_tab(
+        state,
+        closed_session.as_deref(),
+        closed_target.as_deref(),
+        closing_active,
+    );
     let new_active_target = state
         .browser
         .as_ref()
@@ -15160,8 +15603,15 @@ async fn handle_tab_close(cmd: &Value, state: &mut DaemonState) -> Result<Value,
         state.active_iframe_sessions.clear();
         state.webmcp.clear_invocations();
         state.active_frame_id = None;
+        // Only the iframe refresh is left: a cut in it leaves the next command
+        // the browser side of the adoption, not a second retirement.
+        if let Some(change) = state.pending_tab_scope.as_mut() {
+            change.scope_reset = true;
+            change.closing = None;
+        }
         state.refresh_active_iframe_sessions().await;
     }
+    state.pending_tab_scope = None;
     Ok(result)
 }
 
@@ -15673,6 +16123,7 @@ async fn handle_recording_start(cmd: &Value, state: &mut DaemonState) -> Result<
     };
 
     let result = recording::recording_start(&mut state.recording_state, path, options)?;
+    // Activates the recording only once its capture task exists.
     state.start_recording_task(client, session_id).await?;
 
     if let Some(ref server) = state.stream_server {
@@ -15749,6 +16200,8 @@ async fn handle_recording_restart(cmd: &Value, state: &mut DaemonState) -> Resul
     recording::recording_start(&mut state.recording_state, path, options)?;
 
     if let Some((client, session_id)) = recording_target {
+        // Activates the replacement only once its capture task exists, so a
+        // restart cut in the handshake leaves nothing that claims to record.
         state.start_recording_task(client, session_id).await?;
     }
 
@@ -19900,6 +20353,8 @@ struct FlowWiring<'a> {
     /// needed bodies the mode would not keep.
     restore_content: Option<HarContentMode>,
     mark: usize,
+    /// A capture began and its HAR changes are not undone yet.
+    capturing: bool,
     /// This run launched the browser it is sending from.
     launched: bool,
 }
@@ -19912,8 +20367,57 @@ impl<'a> FlowWiring<'a> {
             started_har: false,
             restore_content: None,
             mark: 0,
+            capturing: false,
             launched: false,
         }
+    }
+
+    /// Undoes what a capture changed in the session's HAR: the content mode
+    /// goes back, bodies kept only for the replay are dropped from the entries
+    /// that predate it, entries the replay added are removed, and a recording
+    /// the capture started itself is stopped and cleared. It does not wait on
+    /// anything, so a run dropped at its deadline undoes it the same way.
+    fn release_capture(&mut self) {
+        if !std::mem::take(&mut self.capturing) {
+            return;
+        }
+        let state = &mut *self.state;
+        if let Some(mode) = self.restore_content.take() {
+            // Entries from before the replay keep the no-body mode they had.
+            let keep = self.mark.min(state.har_entries.len());
+            for e in &mut state.har_entries[..keep] {
+                let size = e.response_body.take().map_or(0, |b| b.len());
+                e.response_body_base64 = false;
+                state.har_body_total_bytes = state.har_body_total_bytes.saturating_sub(size);
+            }
+            state.har_content_mode = mode;
+        }
+        if self.started_har {
+            state.har_recording = false;
+            state.har_entries.clear();
+            state.har_progress.clear();
+            state.har_body_total_bytes = 0;
+        } else {
+            // The session's own capture keeps only what it held before the run.
+            let keep = self.mark.min(state.har_entries.len());
+            let dropped: usize = state.har_entries[keep..]
+                .iter()
+                .map(|e| {
+                    e.response_body.as_ref().map_or(0, |b| b.len())
+                        + e.post_data.as_ref().map_or(0, |b| b.len())
+                })
+                .sum();
+            state.har_entries.truncate(keep);
+            state.har_body_total_bytes = state.har_body_total_bytes.saturating_sub(dropped);
+        }
+    }
+}
+
+impl Drop for FlowWiring<'_> {
+    /// A run cut at its deadline never reaches `end_capture`, so the HAR
+    /// changes it made are undone here, before the session lock is released.
+    fn drop(&mut self) {
+        self.release_capture();
     }
 }
 
@@ -19956,6 +20460,10 @@ impl super::flow::Browser for FlowWiring<'_> {
     }
 
     async fn begin_capture(&mut self) -> Result<usize, String> {
+        // Set before the first await: a cut anywhere from here is undone on
+        // drop. Until the mark below is taken, every entry is the session's.
+        self.capturing = true;
+        self.mark = usize::MAX;
         self.started_har = !self.state.har_recording;
         if self.started_har {
             handle_har_start(&json!({}), self.state).await?;
@@ -19984,36 +20492,12 @@ impl super::flow::Browser for FlowWiring<'_> {
     }
 
     async fn end_capture(&mut self) {
-        let _ = self.state.drain_cdp_events_background().await;
-        if let Some(mode) = self.restore_content.take() {
-            // Entries from before the replay keep the no-body mode they had.
-            let keep = self.mark.min(self.state.har_entries.len());
-            for e in &mut self.state.har_entries[..keep] {
-                let size = e.response_body.take().map_or(0, |b| b.len());
-                e.response_body_base64 = false;
-                self.state.har_body_total_bytes =
-                    self.state.har_body_total_bytes.saturating_sub(size);
-            }
-            self.state.har_content_mode = mode;
+        if self.capturing {
+            // Responses still queued land before the capture is undone. A cut
+            // during this drain leaves the undo to `Drop`.
+            let _ = self.state.drain_cdp_events_background().await;
         }
-        if self.started_har {
-            self.state.har_recording = false;
-            self.state.har_entries.clear();
-            self.state.har_body_total_bytes = 0;
-        } else {
-            // The session's own capture keeps only what it held before the run.
-            let keep = self.mark.min(self.state.har_entries.len());
-            let dropped: usize = self.state.har_entries[keep..]
-                .iter()
-                .map(|e| {
-                    e.response_body.as_ref().map_or(0, |b| b.len())
-                        + e.post_data.as_ref().map_or(0, |b| b.len())
-                })
-                .sum();
-            self.state.har_entries.truncate(keep);
-            self.state.har_body_total_bytes =
-                self.state.har_body_total_bytes.saturating_sub(dropped);
-        }
+        self.release_capture();
     }
 
     fn write_approved(&self, write: &super::flow::Write) -> Result<(), String> {
@@ -22502,17 +22986,55 @@ pub(crate) async fn handle_confirm(_cmd: &Value, state: &mut DaemonState) -> Res
     if !approved_actions.iter().any(|a| a == &pending.action) {
         approved_actions.push(pending.action.clone());
     }
+    // The approvals and the preloaded flow belong to this replay only. They
+    // are restored when it returns, and `settle_interrupted_command` restores
+    // them when the daemon cuts the replay at its deadline, so a later,
+    // unrelated command never runs with them.
     let previous_confirmed = std::mem::replace(
         &mut state.confirmed_policy_actions,
         approved_actions.into_iter().collect(),
     );
+    state.confirm_replays.push(previous_confirmed);
     state.preloaded_flow = pending.flow.clone();
     let replay = confirmation_replay_command(&pending.cmd);
     let result = Box::pin(execute_command(&replay, state)).await;
     state.preloaded_flow = None;
-    state.confirmed_policy_actions = previous_confirmed;
+    if let Some(previous_confirmed) = state.confirm_replays.pop() {
+        state.confirmed_policy_actions = previous_confirmed;
+    }
 
     Ok(json!({ "confirmed": true, "action": pending.action, "result": result }))
+}
+
+/// Undoes what a top-level command lent to itself for its own duration when it
+/// stopped without returning, because the daemon cut it at its deadline: the
+/// approvals and the preloaded flow of a `confirm` replay, and the recording a
+/// flow run suspended. A launch transition it cut is marked so the next command
+/// closes the browser it left behind. The daemon calls this
+/// while it still holds the session lock, before any other command can run, and
+/// after every command; it does nothing when the command returned normally.
+pub(crate) fn settle_interrupted_command(state: &mut DaemonState) {
+    if state.command_depth > 0 {
+        // The command was cut: nothing after its last await ran.
+        state.command_depth = 0;
+        if std::mem::take(&mut state.launch_transition_open) {
+            // Settings for a new browser are committed, but the old browser
+            // may still be running without the controls they call for. Fail
+            // closed: the next command closes it before anything can use it.
+            state.launch_transition_cut = true;
+        }
+        // A flow run suspends recording for the commands it sends itself;
+        // later commands are the user's again.
+        state.flow.set_suspended(false);
+    }
+    if state.confirm_replays.is_empty() {
+        return;
+    }
+    // The outermost entry is what the session held before the first replay.
+    if let Some(before_any_replay) = state.confirm_replays.drain(..).next() {
+        state.confirmed_policy_actions = before_any_replay;
+    }
+    state.preloaded_flow = None;
 }
 
 /// The parked command as `confirm` replays it: without its action policy and
@@ -24453,6 +24975,7 @@ pub(crate) mod tests {
             "the replay needs bodies to read its answers"
         );
         wiring.end_capture().await;
+        drop(wiring);
         assert_eq!(state.har_content_mode, HarContentMode::None);
         assert!(state.har_recording, "the user's HAR keeps running");
     }
@@ -24498,9 +25021,219 @@ pub(crate) mod tests {
         wiring.state.har_entries.push(entry("during", Some("{}")));
         assert_eq!(mark, 1);
         wiring.end_capture().await;
+        drop(wiring);
         assert_eq!(state.har_entries.len(), 1);
         assert_eq!(state.har_entries[0].response_body, None);
         assert_eq!(state.har_body_total_bytes, 0);
+    }
+
+    fn replay_har_entry(id: &str, body: Option<&str>) -> HarEntry {
+        HarEntry {
+            request_id: id.to_string(),
+            wall_time: 0.0,
+            method: "GET".to_string(),
+            url: "https://example.com/".to_string(),
+            request_headers: Vec::new(),
+            post_data: None,
+            request_body_size: 0,
+            resource_type: "Fetch".to_string(),
+            status: Some(200),
+            status_text: "OK".to_string(),
+            error: None,
+            http_version: "HTTP/2.0".to_string(),
+            response_headers: Vec::new(),
+            mime_type: "application/json".to_string(),
+            redirect_url: String::new(),
+            response_body_size: 2,
+            cdp_timing: None,
+            response_started_timestamp: None,
+            response_completed_timestamp: None,
+            loading_finished_timestamp: Some(1.0),
+            response_body: body.map(String::from),
+            response_body_base64: false,
+            remote_addr: None,
+        }
+    }
+
+    /// A replay dropped at the command deadline never reaches `end_capture`.
+    /// The user's content-none HAR must still get its mode back and lose what
+    /// the replay put in it, or later responses would land with bodies.
+    #[tokio::test]
+    async fn a_replay_cut_before_end_capture_restores_a_content_none_har() {
+        use crate::native::flow::Browser;
+        let mut state = DaemonState::new();
+        state.har_recording = true;
+        state.har_content_mode = HarContentMode::None;
+        state.har_entries.push(replay_har_entry("before", None));
+        let allow = crate::native::flow::AllowWrite::default();
+        let mut wiring = FlowWiring::new(&mut state, &allow);
+        wiring.begin_capture().await.unwrap();
+        wiring.state.har_entries[0].response_body = Some("{}".to_string());
+        wiring
+            .state
+            .har_entries
+            .push(replay_har_entry("during", Some("{}")));
+        wiring.state.har_body_total_bytes = 4;
+        // The cut: the run's future, and the wiring in it, is dropped.
+        drop(wiring);
+        assert_eq!(state.har_content_mode, HarContentMode::None);
+        assert!(state.har_recording, "the user's HAR keeps running");
+        assert_eq!(state.har_entries.len(), 1, "the replay's entry is gone");
+        assert_eq!(state.har_entries[0].response_body, None);
+        assert_eq!(state.har_body_total_bytes, 0);
+    }
+
+    /// A cut that lands while `end_capture` drains pending responses drops
+    /// that call before it undoes anything; the drop undoes it instead.
+    #[tokio::test]
+    async fn a_replay_cut_inside_end_capture_still_restores_the_har() {
+        use crate::native::flow::Browser;
+        let mut state = DaemonState::new();
+        state.har_recording = true;
+        state.har_content_mode = HarContentMode::None;
+        let allow = crate::native::flow::AllowWrite::default();
+        let mut wiring = FlowWiring::new(&mut state, &allow);
+        wiring.begin_capture().await.unwrap();
+        wiring
+            .state
+            .har_entries
+            .push(replay_har_entry("during", Some("{}")));
+        wiring.state.har_body_total_bytes = 2;
+        drop(wiring.end_capture());
+        drop(wiring);
+        assert_eq!(state.har_content_mode, HarContentMode::None);
+        assert!(state.har_entries.is_empty());
+        assert_eq!(state.har_body_total_bytes, 0);
+    }
+
+    /// A recording the replay started for itself does not outlive a cut run.
+    #[tokio::test]
+    async fn a_replay_cut_stops_the_har_recording_it_started() {
+        use crate::native::flow::Browser;
+        let mut state = state_with_working_screenshot().await;
+        assert!(!state.har_recording);
+        let allow = crate::native::flow::AllowWrite::default();
+        let mut wiring = FlowWiring::new(&mut state, &allow);
+        wiring.begin_capture().await.unwrap();
+        assert!(
+            wiring.state.har_recording,
+            "the replay records its requests"
+        );
+        wiring
+            .state
+            .har_entries
+            .push(replay_har_entry("during", Some("{}")));
+        wiring.state.har_body_total_bytes = 2;
+        drop(wiring);
+        assert!(!state.har_recording, "the replay's own recording stopped");
+        assert!(state.har_entries.is_empty());
+        assert_eq!(state.har_body_total_bytes, 0);
+    }
+
+    /// A flow run suspends recording for the commands it sends; a run cut at
+    /// its deadline must hand recording back to the user's commands.
+    #[test]
+    fn a_cut_command_resumes_a_suspended_flow_recording() {
+        let mut state = DaemonState::new();
+        state.flow.set_suspended(true);
+        state.command_depth = 1;
+        settle_interrupted_command(&mut state);
+        assert_eq!(state.command_depth, 0);
+        assert!(!state.flow.suspended());
+    }
+
+    /// A browser on a CDP endpoint that accepts commands and never answers
+    /// them, like a page that stopped responding.
+    async fn unanswering_browser() -> BrowserManager {
+        use futures_util::StreamExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut browser = BrowserManager::for_test(client, url);
+        browser.add_page(super::super::browser::PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "page".to_string(),
+            session_id: "session".to_string(),
+            url: "about:blank".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        browser
+    }
+
+    /// A launch that adds an allowlist commits it, then saves the old
+    /// browser's restore state before closing it. A cut during that save
+    /// leaves the old browser, which has no interception for the allowlist,
+    /// in the session: the next command must close it rather than reuse it.
+    #[tokio::test]
+    async fn a_launch_transition_cut_while_saving_state_never_reuses_the_old_browser() {
+        let (_env, mut state) = isolated_state();
+        state.settings = Running::defaults();
+        state.browser = Some(unanswering_browser().await);
+        state.session_name = Some("cut-transition".to_string());
+        state.restore_save = "auto".to_string();
+        assert!(state.domain_filter.read().await.is_none());
+
+        // What `execute_command` holds while the command runs.
+        state.command_depth = 1;
+        let cut = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            apply_settings_patch(
+                &mut state,
+                &patch_with(vec![set_to(Key::AllowedDomains, json!(["a.test"]))]),
+                SettingsPass::Launch,
+            ),
+        )
+        .await;
+        assert!(cut.is_err(), "the restore-state save never finishes");
+        assert!(
+            state.domain_filter.read().await.is_some(),
+            "the allowlist was committed before the cut"
+        );
+        assert!(state.browser.is_some(), "the old browser is still held");
+
+        // The daemon settles the session as it releases it.
+        settle_interrupted_command(&mut state);
+        assert!(state.launch_transition_cut);
+
+        // The next command finds no browser to reuse.
+        let resp = execute_command(&json!({ "id": "next", "action": "cdp_url" }), &mut state).await;
+        assert_eq!(resp["success"], false, "{resp}");
+        assert_eq!(resp["error"], "Browser not launched", "{resp}");
+        assert!(state.browser.is_none());
+        assert!(!state.launch_transition_cut);
+    }
+
+    /// The browser joins the session before its network controls are
+    /// installed; a launch cut in between leaves it marked the same way.
+    #[test]
+    fn a_launch_cut_before_its_controls_are_installed_is_marked_for_closing() {
+        let mut state = DaemonState::new();
+        state.command_depth = 2;
+        state.launch_transition_open = true;
+        settle_interrupted_command(&mut state);
+        assert!(state.launch_transition_cut);
+        assert!(!state.launch_transition_open);
+    }
+
+    /// A command that returns leaves nothing marked, so a later cut command
+    /// does not close a browser whose launch had finished.
+    #[tokio::test]
+    async fn a_command_that_returns_closes_its_launch_transition() {
+        let mut state = DaemonState::new();
+        state.launch_transition_open = true;
+        let _ = execute_command(&json!({ "id": "1", "action": "cdp_url" }), &mut state).await;
+        assert_eq!(state.command_depth, 0);
+        assert!(!state.launch_transition_open);
+        settle_interrupted_command(&mut state);
+        assert!(!state.launch_transition_cut);
     }
 
     #[test]
@@ -24530,6 +25263,361 @@ pub(crate) mod tests {
             categories: ["tab_close".to_string()].into_iter().collect(),
         });
         assert!(!may_replace_wedged_tab(&state));
+    }
+
+    /// A tab change a cut command never adopted is adopted by the next command,
+    /// which clears it; adopting with no browser only clears the page scope.
+    #[tokio::test]
+    async fn adopting_a_pending_tab_change_finishes_it_once() {
+        let mut state = DaemonState::new();
+        assert!(
+            adopt_pending_tab(&mut state).await.is_ok(),
+            "nothing pending"
+        );
+        state.pending_tab_scope = Some(TabScopeChange {
+            previous_session: Some("S".to_string()),
+            ..TabScopeChange::default()
+        });
+        assert!(adopt_pending_tab(&mut state).await.is_ok());
+        assert!(
+            state.pending_tab_scope.is_none(),
+            "the next command adopted the tab"
+        );
+        assert!(
+            adopt_pending_tab(&mut state).await.is_ok(),
+            "repeating is a no-op"
+        );
+    }
+
+    /// The first command after a `tab switch` that was cut before the session
+    /// adopted the new tab must resolve selectors without the previous tab's
+    /// frame selection. The frame mirror element resolution reads is set before
+    /// the command dispatches, so the adoption has to reach it first, not only
+    /// `DaemonState::active_frame_id`.
+    #[tokio::test]
+    async fn the_first_command_after_a_cut_tab_switch_resolves_without_the_old_frame() {
+        let (_isolated, mut state, _recorded) = tab_close_state(MockBrowser {
+            targets: &["T1", "T2"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &[],
+            detached_events: &[],
+        })
+        .await;
+        seed_active_scope(&mut state, "S-T1");
+        // A frame id no other test uses, since the mirror is process wide.
+        const OLD_FRAME: &str = "FRAME-BEFORE-CUT-TAB-SWITCH";
+        state.active_frame_id = Some(OLD_FRAME.to_string());
+        super::super::element::set_active_frame(Some(OLD_FRAME));
+
+        // What a `tab switch` to T2 leaves when it is cut after the browser
+        // committed the switch and before the session adopted the tab.
+        mark_tab_scope_pending(&mut state, Some("S-T1".to_string()));
+        state
+            .browser
+            .as_mut()
+            .unwrap()
+            .tab_switch_by_id(2, None)
+            .await
+            .expect("the browser commits the switch");
+
+        let url = execute_command(&json!({ "id": "first", "action": "url" }), &mut state).await;
+        assert_eq!(url["success"], true, "{url}");
+        assert_ne!(
+            super::super::element::active_frame().as_deref(),
+            Some(OLD_FRAME),
+            "the first command after the cut resolved through the previous tab's frame"
+        );
+        assert!(state.active_frame_id.is_none());
+        assert!(state.active_iframe_sessions.is_empty());
+        assert!(
+            state.pending_tab_scope.is_none(),
+            "the first command finished the adoption"
+        );
+    }
+
+    /// The session side of a pending adoption runs once: a command that fails
+    /// after it must not clear a frame the user selects on the adopted tab
+    /// before the browser side finishes.
+    #[test]
+    fn the_session_side_of_a_pending_adoption_runs_once() {
+        let mut state = DaemonState::new();
+        state.active_frame_id = Some("OLD".to_string());
+        mark_tab_scope_pending(&mut state, Some("S-OLD".to_string()));
+        adopt_pending_tab_scope(&mut state);
+        assert!(state.active_frame_id.is_none());
+        state.active_frame_id = Some("NEW".to_string());
+        adopt_pending_tab_scope(&mut state);
+        assert_eq!(state.active_frame_id.as_deref(), Some("NEW"));
+        assert!(state
+            .pending_tab_scope
+            .as_ref()
+            .is_some_and(|change| change.scope_reset));
+    }
+
+    /// A `tab switch` cut before the browser committed it leaves the same tab
+    /// active, so the next command keeps that tab's refs and frame selection
+    /// instead of wiping them for a switch that never happened.
+    #[tokio::test]
+    async fn a_tab_switch_cut_before_it_committed_keeps_the_active_scope() {
+        let (_isolated, mut state, _recorded) = tab_close_state(MockBrowser {
+            targets: &["T1", "T2"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &[],
+            detached_events: &[],
+        })
+        .await;
+        seed_active_scope(&mut state, "S-T1");
+        // What `tab switch` leaves when it is cut in the renderer probe, before
+        // the browser makes the new tab active.
+        mark_tab_scope_pending(&mut state, Some("S-T1".to_string()));
+
+        let url = execute_command(&json!({ "id": "next", "action": "url" }), &mut state).await;
+        assert_eq!(url["success"], true, "{url}");
+        assert_eq!(state.active_frame_id.as_deref(), Some("FRAME-A"));
+        assert!(state.active_iframe_sessions.contains("IFRAME-A"));
+        assert!(state.pending_tab_scope.is_none());
+    }
+
+    /// A `tab close` of the active tab cut after the browser closed it and
+    /// selected its successor: the next command retires the closed tab's state
+    /// and resolves without its frame selection.
+    #[tokio::test]
+    async fn the_first_command_after_a_cut_active_tab_close_drops_its_frame_scope() {
+        let (_isolated, mut state, _recorded) = tab_close_state(MockBrowser {
+            targets: &["T1", "T2"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &[],
+            detached_events: &[],
+        })
+        .await;
+        seed_active_scope(&mut state, "S-T1");
+        const OLD_FRAME: &str = "FRAME-BEFORE-CUT-TAB-CLOSE";
+        state.active_frame_id = Some(OLD_FRAME.to_string());
+        super::super::element::set_active_frame(Some(OLD_FRAME));
+        state
+            .frame_contexts
+            .insert(("S-T1".to_string(), "F1".to_string()), 7);
+
+        // What `tab close` leaves when it is cut after the browser committed.
+        mark_tab_scope_pending(&mut state, Some("S-T1".to_string())).closing = Some(ClosingTab {
+            session: Some("S-T1".to_string()),
+            target: Some("T1".to_string()),
+            was_active: true,
+        });
+        state
+            .browser
+            .as_mut()
+            .unwrap()
+            .tab_close_by_id(None, None)
+            .await
+            .expect("the browser commits the close");
+
+        let url = execute_command(&json!({ "id": "next", "action": "url" }), &mut state).await;
+        assert_eq!(url["success"], true, "{url}");
+        assert_ne!(
+            super::super::element::active_frame().as_deref(),
+            Some(OLD_FRAME),
+            "the first command after the cut resolved through the closed tab's frame"
+        );
+        assert!(state.active_frame_id.is_none());
+        assert!(state.active_iframe_sessions.is_empty());
+        assert!(
+            !state.frame_contexts.keys().any(|(s, _)| s == "S-T1"),
+            "the closed tab's frame contexts were retired"
+        );
+        assert!(state.pending_tab_scope.is_none());
+    }
+
+    /// A `tab close` that completes leaves nothing for the next command.
+    #[tokio::test]
+    async fn a_completed_tab_close_leaves_no_pending_adoption() {
+        let (_isolated, mut state, _recorded) = tab_close_state(MockBrowser {
+            targets: &["T1", "T2"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &[],
+            detached_events: &[],
+        })
+        .await;
+        let closed = handle_tab_close(&json!({ "action": "tab_close" }), &mut state).await;
+        assert!(closed.is_ok(), "{closed:?}");
+        assert!(state.pending_tab_scope.is_none());
+    }
+
+    /// A `tab new` cut while the session setup was replayed onto the new tab:
+    /// the next command replays it, so the tab gets the session's UA, and an
+    /// init script already registered there is not registered twice.
+    #[tokio::test]
+    async fn the_first_command_after_a_cut_tab_new_replays_the_session_setup() {
+        let (_isolated, mut state, recorded) = tab_close_state(MockBrowser {
+            targets: &["T1", "T2"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &[],
+            detached_events: &[],
+        })
+        .await;
+        state.session_setup.user_agent = Some("UA-AFTER-CUT".to_string());
+        state.session_setup.init_scripts.push(InitScriptSetup {
+            identifier: "1".to_string(),
+            source: "window.__x = 1".to_string(),
+            session_identifiers: HashMap::from([("S-T2".to_string(), "9".to_string())]),
+            launch_owned: false,
+        });
+        // What `tab new` leaves when the browser made the new tab (T2) active
+        // and the setup replay onto it was cut.
+        mark_tab_scope_pending(&mut state, Some("S-T1".to_string())).needs_session_setup = true;
+        state
+            .browser
+            .as_mut()
+            .unwrap()
+            .tab_switch_by_id(2, None)
+            .await
+            .expect("the new tab is active");
+        recorded.lock().unwrap().clear();
+
+        let url = execute_command(&json!({ "id": "next", "action": "url" }), &mut state).await;
+        assert_eq!(url["success"], true, "{url}");
+        let sent: Vec<(String, String)> = recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(method, session, _)| (method.clone(), session.clone()))
+            .collect();
+        assert!(
+            sent.contains(&(
+                "Emulation.setUserAgentOverride".to_string(),
+                "S-T2".to_string()
+            )),
+            "the new tab never got the session's UA: {sent:?}"
+        );
+        assert!(
+            !sent
+                .iter()
+                .any(|(method, _)| method == "Page.addScriptToEvaluateOnNewDocument"),
+            "an init script already on the tab was registered again: {sent:?}"
+        );
+        assert!(state.pending_tab_scope.is_none());
+    }
+
+    /// The recovery after a cut reports a wedged tab to the next command,
+    /// whatever its id: the cut command was already answered, and the client's
+    /// next request is a new one. Only that command gets it.
+    #[tokio::test]
+    async fn a_wedge_found_after_a_cut_reaches_the_next_command() {
+        let (_isolated, mut state, _recorded) = tab_close_state(MockBrowser {
+            targets: &["T1"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &[],
+            detached_events: &[],
+        })
+        .await;
+        state.wedge_after_cut = Some(super::super::browser::WedgeReport {
+            target_id: "T1".to_string(),
+            session_id: "S-T1".to_string(),
+            last_url: "https://t1.test/".to_string(),
+            replacement_target_id: Some("T9".to_string()),
+            kept: false,
+        });
+
+        let first = execute_command(&json!({ "id": "fresh", "action": "url" }), &mut state).await;
+        assert_eq!(first["success"], false, "{first}");
+        assert_eq!(first["code"], "page_wedged", "{first}");
+        assert_eq!(first["id"], "fresh");
+
+        let second = execute_command(&json!({ "id": "later", "action": "url" }), &mut state).await;
+        assert_eq!(second["success"], true, "{second}");
+    }
+
+    /// A start, restart, or video start that is cut while its capture handshake
+    /// waits on the browser leaves a session that is not recording, even though
+    /// `recording_start` already marked it active.
+    #[tokio::test]
+    async fn a_recording_start_cut_in_the_handshake_is_not_active() {
+        let (url, _seen) = silent_key_server().await;
+        let client = Arc::new(CdpClient::connect(&url).await.unwrap());
+        let mut state = DaemonState::new();
+        let dir = tempfile::tempdir().unwrap();
+        recording::recording_start(
+            &mut state.recording_state,
+            dir.path().join("cut.webm").to_str().unwrap(),
+            recording::RecordingOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            state.recording_state.active,
+            "the prepared state says active"
+        );
+        let cut = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            state.start_recording_task(client, "S-CUT".to_string()),
+        )
+        .await;
+        assert!(cut.is_err(), "the silent browser holds the handshake");
+        assert!(
+            !state.recording_state.active,
+            "a cut start must not leave the session claiming to record"
+        );
+        assert!(state.recording_state.capture_task.is_none());
+    }
+
+    /// A cut's recovery acts only on the tab the cut command was waiting on,
+    /// through the same browser connection: after a switch or a reconnect the
+    /// evidence describes a tab that is no longer active, and nothing is probed.
+    #[tokio::test]
+    async fn a_cut_recovery_revalidates_the_target_before_probing() {
+        let (_isolated, mut state, recorded) = tab_close_state(MockBrowser {
+            targets: &["T1", "T2"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &[],
+            detached_events: &[],
+        })
+        .await;
+        let client = state.browser.as_ref().unwrap().client.clone();
+        let probes = |recorded: &Recorder| {
+            recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(method, _, _)| method == "Runtime.evaluate")
+                .count()
+        };
+
+        // Another tab is active by the time the recovery holds the lock.
+        let other_tab = CutEvidence {
+            client: client.clone(),
+            session_id: "S-T2".to_string(),
+        };
+        recover_after_a_cut(&mut state, &other_tab).await;
+        assert_eq!(probes(&recorded), 0, "a different tab is never probed");
+
+        // The browser connection was replaced since the cut.
+        let (url, _seen) = silent_key_server().await;
+        let other_client = CutEvidence {
+            client: Arc::new(CdpClient::connect(&url).await.unwrap()),
+            session_id: "S-T1".to_string(),
+        };
+        recover_after_a_cut(&mut state, &other_client).await;
+        assert_eq!(
+            probes(&recorded),
+            0,
+            "another browser's evidence is ignored"
+        );
+
+        // The same tab through the same connection is probed, and a renderer
+        // that answers is not reported as wedged.
+        let same = CutEvidence {
+            client,
+            session_id: "S-T1".to_string(),
+        };
+        recover_after_a_cut(&mut state, &same).await;
+        assert_eq!(probes(&recorded), 1, "the waited-on tab is probed once");
+        assert!(state.wedge_after_cut.is_none());
     }
 
     #[test]
@@ -41516,7 +42604,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
 
     /// A daemon state built from defaults, holding the env lock with every
     /// AGENT_BROWSER_* variable cleared so no other test's settings leak in.
-    fn isolated_state() -> (IsolatedEnv, DaemonState) {
+    pub(crate) fn isolated_state() -> (IsolatedEnv, DaemonState) {
         let mut names: Vec<String> = std::env::vars()
             .map(|(name, _)| name)
             .filter(|name| name.starts_with("AGENT_BROWSER_"))
@@ -41542,7 +42630,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         )
     }
 
-    struct IsolatedEnv {
+    pub(crate) struct IsolatedEnv {
         // Restores the environment after the directory is gone.
         _guard: EnvGuard<'static>,
         _dir: tempfile::TempDir,

@@ -224,6 +224,22 @@ impl ChromeProcess {
         let _ = self.child.wait();
     }
 
+    /// Kills the Chrome tree from outside this handle: its process group on
+    /// Unix, when it got its own, and its job object on Windows.
+    pub(crate) fn tree_killer(&self) -> Option<crate::native::browser_process::TreeKiller> {
+        #[cfg(unix)]
+        {
+            self.pgid
+                .map(crate::native::browser_process::TreeKiller::Group)
+        }
+        #[cfg(windows)]
+        {
+            super::windows_process::TreeKiller::for_job(&self.child)
+                .ok()
+                .map(crate::native::browser_process::TreeKiller::Handle)
+        }
+    }
+
     /// Returns the OS process ID of the Chrome child process.
     pub fn id(&self) -> u32 {
         self.child.id()

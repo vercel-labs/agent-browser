@@ -791,6 +791,16 @@ impl BrowserProcess {
         }
     }
 
+    /// Kills the browser tree from outside this handle, so a teardown that
+    /// overruns its budget can still stop the whole tree.
+    pub(crate) fn tree_killer(&self) -> Option<super::browser_process::TreeKiller> {
+        match self {
+            BrowserProcess::Chrome(p) => p.tree_killer(),
+            BrowserProcess::Lightpanda(p) => p.tree_killer(),
+            BrowserProcess::Obscura(p) => p.tree_killer(),
+        }
+    }
+
     /// Non-blocking check whether the browser process has exited.
     pub fn has_exited(&mut self) -> bool {
         match self {
@@ -2552,6 +2562,14 @@ impl BrowserManager {
         }
 
         Ok(())
+    }
+
+    /// Kills the tree of a browser this daemon launched from outside the
+    /// session; `None` for a browser it only attached to, which is never killed.
+    pub(crate) fn owned_tree_killer(&self) -> Option<super::browser_process::TreeKiller> {
+        self.browser_process
+            .as_ref()
+            .and_then(BrowserProcess::tree_killer)
     }
 
     pub fn has_pages(&self) -> bool {

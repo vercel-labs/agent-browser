@@ -394,6 +394,12 @@ impl FlowRecorder {
         self.suspended = suspended;
     }
 
+    /// Whether a flow run has recording suspended.
+    #[cfg(test)]
+    pub fn suspended(&self) -> bool {
+        self.suspended
+    }
+
     /// Record a command and return its sequence number. The step counts as
     /// failed until `finish_command` says otherwise.
     pub fn records(&self, action: &str) -> bool {

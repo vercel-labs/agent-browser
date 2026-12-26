@@ -41,6 +41,9 @@ pub(crate) fn cdp_command_timeout() -> Duration {
 struct CommandRoute {
     session_id: Option<String>,
     needs_renderer: bool,
+    /// When the command was sent, so a caller can tell a reply that is merely
+    /// in flight from a renderer that stopped answering.
+    sent_at: std::time::Instant,
 }
 
 struct PendingCommand<T> {
@@ -1310,6 +1313,38 @@ impl CdpClient {
         self.close_complete.store(true, Ordering::SeqCst);
     }
 
+    /// The page sessions that have a renderer-bound command still waiting for
+    /// its reply after at least `min_wait`, the longest waiting first. A
+    /// command the daemon cuts at its deadline drops its own pending entries,
+    /// so the daemon reads this first: it is the evidence that the cut command
+    /// was waiting on a renderer, and on which one, rather than on the session
+    /// lock or on browser-level work.
+    pub async fn sessions_awaiting_renderer(&self, min_wait: std::time::Duration) -> Vec<String> {
+        let mut waiting: Vec<(std::time::Instant, String)> = Vec::new();
+        let mut note = |route: &CommandRoute| {
+            if !route.needs_renderer || route.sent_at.elapsed() < min_wait {
+                return;
+            }
+            if let Some(session) = route.session_id.as_ref() {
+                waiting.push((route.sent_at, session.clone()));
+            }
+        };
+        for command in self.pending.lock().await.values() {
+            note(&command.route);
+        }
+        for command in self.raw_pending.lock().await.values() {
+            note(&command.route);
+        }
+        waiting.sort_by_key(|(sent_at, _)| *sent_at);
+        let mut sessions: Vec<String> = Vec::new();
+        for (_, session) in waiting {
+            if !sessions.contains(&session) {
+                sessions.push(session);
+            }
+        }
+        sessions
+    }
+
     pub async fn send_command(
         &self,
         method: &str,
@@ -1319,6 +1354,7 @@ impl CdpClient {
         let route = CommandRoute {
             session_id: session_id.filter(|s| !s.is_empty()).map(|s| s.to_string()),
             needs_renderer: needs_renderer(method),
+            sent_at: std::time::Instant::now(),
         };
         self.ensure_answerable(method, &route)?;
         let mut screenshot_guard = self.acquire_screenshot_gate(method).await;
@@ -1566,6 +1602,7 @@ impl CdpClient {
         let route = CommandRoute {
             session_id: session_id.filter(|s| !s.is_empty()).map(|s| s.to_string()),
             needs_renderer: needs_renderer(method),
+            sent_at: std::time::Instant::now(),
         };
         self.ensure_answerable(method, &route)?;
         let _screenshot_guard = self.acquire_screenshot_gate(method).await;
