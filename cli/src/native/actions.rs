@@ -17040,8 +17040,9 @@ pub(crate) fn normalize_ws(s: &str) -> String {
 /// after AX-to-ARIA normalization; accessible names are whitespace-normalized on
 /// both sides, then non-exact matching is a case-insensitive substring check and
 /// exact matching is a case-sensitive whole-name comparison. Continues past AX
-/// nodes without a backendDOMNodeId (virtual nodes) so a later actionable match
-/// still wins.
+/// nodes without a backendDOMNodeId (virtual nodes) so a single actionable match
+/// still wins; returns an ambiguity error when `index` is `None` and more than
+/// one actionable match exists.
 pub(crate) fn find_ax_node_by_role(
     nodes: &[super::cdp::types::AXNode],
     role: &str,
@@ -17110,8 +17111,55 @@ pub(crate) fn find_ax_node_by_role(
             if let Some(found) = matches[resolved as usize].as_ref() {
                 return Ok(found.clone());
             }
-        } else if let Some(found) = matches.iter().flatten().next() {
-            return Ok(found.clone());
+        } else {
+            let actionable: Vec<&(i64, String)> = matches.iter().flatten().collect();
+            match actionable.as_slice() {
+                [single] => return Ok((*single).clone()),
+                [_, _, ..] => {
+                    let mut matched_names: Vec<&str> = Vec::new();
+                    let mut seen_matched: HashSet<&str> = HashSet::new();
+                    for (_, node_name) in &actionable {
+                        if seen_matched.insert(node_name.as_str()) {
+                            matched_names.push(node_name.as_str());
+                        }
+                    }
+                    let shown: Vec<String> = matched_names
+                        .iter()
+                        .take(5)
+                        .map(|n| format!("\"{}\"", n))
+                        .collect();
+                    let list_end = if matched_names.len() > 5 {
+                        ", ..."
+                    } else {
+                        "."
+                    };
+                    let count = actionable.len();
+                    let target_desc = match name {
+                        Some(target_name) if exact => {
+                            format!("role \"{role}\" and exact name \"{target_name}\"")
+                        }
+                        Some(target_name) => {
+                            format!("role \"{role}\" and name \"{target_name}\"")
+                        }
+                        None => format!("role \"{role}\""),
+                    };
+                    let guidance = match name {
+                        Some(_) if !exact => {
+                            "Use --exact, a more specific --name, or run snapshot and act on a @ref."
+                        }
+                        Some(_) => "Run snapshot and act on a @ref.",
+                        None if matched_names.iter().any(|n| !n.is_empty()) => {
+                            "Pass --name to narrow the match, or run snapshot and act on a @ref."
+                        }
+                        None => "Run snapshot and act on a @ref.",
+                    };
+                    return Err(format!(
+                        "Ambiguous match: {count} elements match {target_desc}. Matched names: {shown}{list_end} {guidance}",
+                        shown = shown.join(", "),
+                    ));
+                }
+                [] => {}
+            }
         }
     }
 
@@ -25884,11 +25932,13 @@ pub(crate) mod tests {
         let nodes = vec![
             ax_node("link", "Services", None, false),
             ax_node("link", "Services", Some(42), false),
+            ax_node("link", "Services", None, false),
         ];
 
         let (backend_id, actual_name) =
-            find_ax_node_by_role(&nodes, "link", Some("Services"), true, None)
-                .expect("lookup should continue past matching virtual AX nodes");
+            find_ax_node_by_role(&nodes, "link", Some("Services"), true, None).expect(
+                "lookup should ignore matching virtual AX nodes when one actionable match exists",
+            );
         assert_eq!(backend_id, 42);
         assert_eq!(actual_name, "Services");
     }
@@ -25902,18 +25952,129 @@ pub(crate) mod tests {
         ];
 
         let (backend_id, _) =
+            find_ax_node_by_role(&nodes, "button", Some("Delete"), true, Some(0)).unwrap();
+        assert_eq!(backend_id, 41);
+        let (backend_id, _) =
             find_ax_node_by_role(&nodes, "button", Some("Delete"), true, Some(1)).unwrap();
         assert_eq!(backend_id, 42);
         let (backend_id, _) =
             find_ax_node_by_role(&nodes, "button", Some("Delete"), true, Some(-1)).unwrap();
         assert_eq!(backend_id, 43);
-        let (backend_id, _) =
-            find_ax_node_by_role(&nodes, "button", Some("Delete"), true, None).unwrap();
-        assert_eq!(backend_id, 41);
+
+        let err = find_ax_node_by_role(&nodes, "button", Some("Delete"), true, None).unwrap_err();
+        assert!(
+            err.contains("3 elements match role \"button\" and exact name \"Delete\""),
+            "{err}"
+        );
+        assert!(err.contains("Matched names: \"Delete\""), "{err}");
+        assert!(!err.contains("--exact"), "{err}");
+        assert!(err.contains("snapshot") && err.contains("@ref"), "{err}");
 
         let err =
             find_ax_node_by_role(&nodes, "button", Some("Delete"), true, Some(3)).unwrap_err();
         assert!(err.contains("No element at index 3"), "{err}");
+    }
+
+    #[test]
+    fn find_ax_node_by_role_rejects_ambiguous_substring_matches() {
+        let nodes = vec![
+            ax_node("button", "Send later", Some(11), false),
+            ax_node("button", "Send", Some(12), false),
+        ];
+
+        let err = find_ax_node_by_role(&nodes, "button", Some("Send"), false, None)
+            .expect_err("substring collision must fail instead of acting on the first match");
+        assert!(err.contains("Ambiguous match"), "{err}");
+        assert!(
+            err.contains("2 elements match role \"button\" and name \"Send\""),
+            "{err}"
+        );
+        assert!(
+            err.contains("Matched names: \"Send later\", \"Send\""),
+            "{err}"
+        );
+        assert!(err.contains("--exact"), "{err}");
+        assert!(err.contains("--name"), "{err}");
+        assert!(err.contains("snapshot") && err.contains("@ref"), "{err}");
+
+        let (backend_id, actual_name) =
+            find_ax_node_by_role(&nodes, "button", Some("Send"), true, None)
+                .expect("exact matching should disambiguate the exact button");
+        assert_eq!(backend_id, 12);
+        assert_eq!(actual_name, "Send");
+    }
+
+    #[test]
+    fn find_ax_node_by_role_rejects_ambiguous_exact_duplicates() {
+        let nodes = vec![
+            ax_node("button", "Delete", None, false),
+            ax_node("button", "Delete", Some(21), false),
+            ax_node("button", "Delete", Some(22), false),
+        ];
+
+        let err = find_ax_node_by_role(&nodes, "button", Some("Delete"), true, None)
+            .expect_err("duplicate exact matches must fail when index is None");
+        assert!(err.contains("Ambiguous match"), "{err}");
+        assert!(
+            err.contains("2 elements match role \"button\" and exact name \"Delete\""),
+            "count must reflect actionable matches, got: {err}"
+        );
+        assert!(err.contains("Matched names: \"Delete\""), "{err}");
+        assert!(
+            !err.contains("--exact"),
+            "already-exact query must not suggest --exact: {err}"
+        );
+        assert!(err.contains("snapshot") && err.contains("@ref"), "{err}");
+    }
+
+    #[test]
+    fn find_ax_node_by_role_rejects_multiple_matches_without_name() {
+        let named = vec![
+            ax_node("button", "Save", Some(31), false),
+            ax_node("button", "Cancel", Some(32), false),
+        ];
+        let err = find_ax_node_by_role(&named, "button", None, false, None)
+            .expect_err("role-only lookup with multiple matches must fail");
+        assert!(err.contains("Ambiguous match"), "{err}");
+        assert!(err.contains("2 elements match role \"button\""), "{err}");
+        assert!(err.contains("Matched names: \"Save\", \"Cancel\""), "{err}");
+        assert!(err.contains("--name"), "{err}");
+        assert!(err.contains("snapshot") && err.contains("@ref"), "{err}");
+
+        let unnamed = vec![
+            ax_node("button", "", Some(33), false),
+            ax_node("button", "", Some(34), false),
+        ];
+        let err = find_ax_node_by_role(&unnamed, "button", None, false, None)
+            .expect_err("unnamed role-only lookup with multiple matches must fail");
+        assert!(err.contains("2 elements match role \"button\""), "{err}");
+        assert!(
+            !err.contains("--name"),
+            "unnamed matches should not suggest --name: {err}"
+        );
+        assert!(err.contains("snapshot") && err.contains("@ref"), "{err}");
+    }
+
+    #[test]
+    fn find_ax_node_by_role_bounds_ambiguous_matched_names_list() {
+        let nodes: Vec<_> = (1..=7)
+            .map(|i| ax_node("button", &format!("Action {i}"), Some(100 + i), false))
+            .collect();
+
+        let err = find_ax_node_by_role(&nodes, "button", Some("Action"), false, None)
+            .expect_err("seven matching buttons must fail as ambiguous");
+        assert!(
+            err.contains("7 elements match role \"button\" and name \"Action\""),
+            "{err}"
+        );
+        assert!(
+            err.contains(
+                "Matched names: \"Action 1\", \"Action 2\", \"Action 3\", \"Action 4\", \"Action 5\", ... "
+            ),
+            "{err}"
+        );
+        assert!(!err.contains("Action 6"), "{err}");
+        assert!(!err.contains("...."), "{err}");
     }
 
     #[test]

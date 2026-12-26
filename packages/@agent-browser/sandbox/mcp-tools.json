@@ -1305,7 +1305,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Find an element with semantic locators and optionally act on it.",
+      "description": "Find an element with semantic locators and optionally act on it. For the role locator, matching more than one element returns an error listing the matched names instead of acting on the first match; narrow with name or exact, or run snapshot and act on a @ref.",
       "inputSchema": {
         "properties": {
           "action": {

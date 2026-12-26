@@ -262,6 +262,8 @@ agent-browser find last ".item" click
 agent-browser find nth 2 "a" hover
 ```
 
+When `find role` matches more than one element, it returns an ambiguity error listing the matched names instead of acting on the first match. Narrow the match with `--name` or `--exact`, or run `snapshot` and act on a `@ref`.
+
 An action policy or `--confirm-actions` rule for `click`, `fill`, `check`, `hover`, or `gettext` also applies to the `find` action that runs it (`text` counts as `gettext`).
 
 ## Browser Settings

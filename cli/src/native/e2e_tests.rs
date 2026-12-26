@@ -27284,8 +27284,23 @@ async fn e2e_firefox_role_selector_semantics() {
     let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
     firefox_open(&mut state, &url).await;
 
+    let ambiguous = firefox_command(
+        &mut state,
+        json!({
+            "id": "ambiguous", "action": "getbyrole", "role": "button", "name": "save",
+            "exact": false, "subaction": "text"
+        }),
+    )
+    .await;
+    assert_eq!(ambiguous["success"], false, "{ambiguous}");
+    let ambiguous_error = ambiguous["error"].as_str().unwrap_or("");
+    assert!(
+        ambiguous_error.contains("Ambiguous match") && ambiguous_error.contains("--exact"),
+        "{ambiguous_error}"
+    );
+
     for (id, name, exact, expected) in [
-        ("substring", "save", false, "Save changes"),
+        ("substring", "changes", false, "Save changes"),
         ("exact", "Save", true, "Save"),
     ] {
         let resp = firefox_command(
