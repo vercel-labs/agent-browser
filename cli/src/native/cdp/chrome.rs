@@ -1196,9 +1196,12 @@ fn try_launch_chrome_with_seed(
         prepare_profile_preferences(&user_data_dir, &args);
     }
 
-    // Mitigate stale DevToolsActivePort risk (e.g., previous crash left it behind).
-    // Puppeteer does similar cleanup before spawning.
-    let _ = std::fs::remove_file(user_data_dir.join("DevToolsActivePort"));
+    // Mitigate stale DevToolsActivePort risk (e.g., previous crash left it behind),
+    // but never unlink a DevToolsActivePort whose port is still listening.
+    if let Err(error) = clear_stale_devtools_active_port(&user_data_dir) {
+        cleanup_temp_dir(&temp_user_data_dir);
+        return Err(error);
+    }
 
     #[cfg(target_os = "linux")]
     let temp_nss_home = match resolve_prepared_nss_home(options) {
@@ -1737,12 +1740,58 @@ pub fn read_devtools_active_port(user_data_dir: &Path) -> Option<(u16, String)> 
     Some((port, ws_path))
 }
 
+/// Returns `true` when `127.0.0.1:port` actively refuses TCP connections
+/// (`ConnectionRefused`), confirming no process is listening on it.
+fn is_loopback_port_refused_sync(port: u16) -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    matches!(
+        std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)),
+        Err(ref e) if e.kind() == std::io::ErrorKind::ConnectionRefused
+    )
+}
+
+/// Removes a stale `DevToolsActivePort` file from `user_data_dir` before
+/// spawning Chrome, only when its recorded port refuses TCP connections
+/// (`ConnectionRefused`) or the file is malformed. If a process is still
+/// listening on the recorded port, preserves the file and returns an error.
+fn clear_stale_devtools_active_port(user_data_dir: &Path) -> Result<(), String> {
+    let path = user_data_dir.join("DevToolsActivePort");
+    if let Some((port, _)) = read_devtools_active_port(user_data_dir) {
+        if !is_loopback_port_refused_sync(port) {
+            return Err(format!(
+                "Profile directory {} already has an active DevToolsActivePort on port {}. Close the running Chrome instance or connect with --auto-connect or --cdp.",
+                user_data_dir.display(),
+                port
+            ));
+        }
+        let _ = std::fs::remove_file(&path);
+    } else if path.exists() {
+        let _ = std::fs::remove_file(&path);
+    }
+    Ok(())
+}
+
 pub async fn auto_connect_cdp() -> Result<String, String> {
     let user_data_dirs = get_chrome_user_data_dirs();
+    auto_connect_cdp_with_dirs(
+        &user_data_dirs,
+        &[9222, 9229],
+        AUTO_CONNECT_WS_VERIFY_TIMEOUT,
+    )
+    .await
+}
 
-    for dir in &user_data_dirs {
+async fn auto_connect_cdp_with_dirs(
+    user_data_dirs: &[PathBuf],
+    fallback_ports: &[u16],
+    ws_verify_timeout: Duration,
+) -> Result<String, String> {
+    let mut live_error: Option<String> = None;
+    let mut skipped_fallback_ports: Vec<u16> = Vec::new();
+
+    for dir in user_data_dirs {
         if let Some((port, ws_path)) = read_devtools_active_port(dir) {
-            match resolve_cdp_from_active_port(port, &ws_path).await {
+            match resolve_cdp_from_active_port_within(port, &ws_path, ws_verify_timeout).await {
                 Ok(ws_url) => return Ok(ws_url),
                 // Chrome is alive and still showing the permission prompt.
                 // Probing further would open another prompt (#1365).
@@ -1752,19 +1801,47 @@ pub async fn auto_connect_cdp() -> Result<String, String> {
                         port
                     ));
                 }
-                Err(ActivePortError::Unreachable(_)) => {}
+                // Chrome is alive and accepting TCP connections on this port,
+                // but closed or rejected the handshake (for example, no Chrome
+                // window is open to show the approval prompt, or the prompt was
+                // denied). Never delete DevToolsActivePort while the port is
+                // live (#2947).
+                Err(ActivePortError::Rejected(msg)) => {
+                    skipped_fallback_ports.push(port);
+                    if live_error.is_none() {
+                        live_error = Some(msg);
+                    }
+                }
+                // TCP connect failed without ConnectionRefused; cannot prove
+                // the port is stale, so preserve DevToolsActivePort.
+                Err(ActivePortError::ConnectFailed(msg)) => {
+                    skipped_fallback_ports.push(port);
+                    if live_error.is_none() {
+                        live_error = Some(msg);
+                    }
+                }
+                // Port actively refused TCP connections (ConnectionRefused):
+                // Chrome is dead, so remove the stale file so future runs skip it.
+                Err(ActivePortError::Unreachable(_)) => {
+                    let stale = dir.join("DevToolsActivePort");
+                    let _ = std::fs::remove_file(&stale);
+                }
             }
-            // Port is dead — remove the stale file so future runs skip it.
-            let stale = dir.join("DevToolsActivePort");
-            let _ = std::fs::remove_file(&stale);
         }
     }
 
-    // Fallback: probe common ports
-    for port in [9222u16, 9229] {
+    // Fallback: probe common ports, skipping any already seen as live above.
+    for &port in fallback_ports {
+        if skipped_fallback_ports.contains(&port) {
+            continue;
+        }
         if let Ok(ws_url) = discover_cdp_url("127.0.0.1", port, None).await {
             return Ok(ws_url);
         }
+    }
+
+    if let Some(msg) = live_error {
+        return Err(msg);
     }
 
     Err("No running Chrome instance found. Launch Chrome with --remote-debugging-port or use --cdp.".to_string())
@@ -1785,6 +1862,16 @@ enum ActivePortError {
     /// The handshake stayed open past the timeout: Chrome is holding it for
     /// the remote-debugging permission prompt.
     AwaitingApproval,
+    /// A process is actively accepting TCP connections on the port, but
+    /// rejected or closed the CDP connection (for example, Chrome has no open
+    /// window to show the approval prompt, or the prompt was denied).
+    /// `DevToolsActivePort` must not be removed.
+    Rejected(String),
+    /// TCP connect failed without `ConnectionRefused`. Since the port is not
+    /// proven dead, `DevToolsActivePort` must not be removed.
+    ConnectFailed(String),
+    /// TCP connect returned `ConnectionRefused`: nothing is listening on the
+    /// port, so `DevToolsActivePort` is stale and safe to remove.
     Unreachable(String),
 }
 
@@ -1794,21 +1881,36 @@ async fn resolve_cdp_from_active_port_within(
     timeout: Duration,
 ) -> Result<String, ActivePortError> {
     let ws_url = format!("ws://127.0.0.1:{}{}", port, ws_path);
-    match verify_ws_endpoint(&ws_url, timeout).await {
+    match verify_ws_endpoint(port, &ws_url, timeout).await {
         WsVerify::Live => return Ok(ws_url),
         WsVerify::TimedOut => return Err(ActivePortError::AwaitingApproval),
-        WsVerify::Failed => {}
+        WsVerify::ConnectionRefused => {
+            return Err(ActivePortError::Unreachable(format!(
+                "Cannot connect to Chrome on port {}: connection refused",
+                port
+            )));
+        }
+        WsVerify::Rejected => {
+            // Pre-M144 fallback: HTTP endpoints (/json/version, /json/list, etc.)
+            if let Ok(ws_url) = discover_cdp_url("127.0.0.1", port, None).await {
+                return Ok(ws_url);
+            }
+            return Err(ActivePortError::Rejected(format!(
+                "Chrome is listening on port {}, but did not accept the remote-debugging connection. Open a Chrome window so Chrome can show the approval prompt, or approve the prompt and retry.",
+                port
+            )));
+        }
+        WsVerify::ConnectError(reason) => {
+            // Pre-M144 fallback in case discovery succeeds.
+            if let Ok(ws_url) = discover_cdp_url("127.0.0.1", port, None).await {
+                return Ok(ws_url);
+            }
+            return Err(ActivePortError::ConnectFailed(format!(
+                "Cannot connect to Chrome on port {}: {}",
+                port, reason
+            )));
+        }
     }
-
-    // Pre-M144 fallback: HTTP endpoints (/json/version, /json/list, etc.)
-    if let Ok(ws_url) = discover_cdp_url("127.0.0.1", port, None).await {
-        return Ok(ws_url);
-    }
-
-    Err(ActivePortError::Unreachable(format!(
-        "Cannot connect to Chrome on port {}: both direct WebSocket and HTTP discovery failed",
-        port
-    )))
 }
 
 /// How long `--auto-connect` keeps the direct WebSocket handshake open.
@@ -1821,37 +1923,55 @@ const AUTO_CONNECT_WS_VERIFY_TIMEOUT: Duration = Duration::from_secs(20);
 enum WsVerify {
     Live,
     TimedOut,
-    Failed,
+    /// TCP connection succeeded, but the WebSocket handshake or CDP
+    /// `Browser.getVersion` probe failed or was closed.
+    Rejected,
+    /// TCP connect returned `ConnectionRefused`: nothing is listening.
+    ConnectionRefused,
+    /// TCP connect failed with a non-`ConnectionRefused` error.
+    ConnectError(String),
 }
 
-/// Verify that a WebSocket endpoint is a live CDP server by sending
-/// `Browser.getVersion` and checking for a valid response.
-async fn verify_ws_endpoint(ws_url: &str, timeout: Duration) -> WsVerify {
+/// Verify that a WebSocket endpoint is a live CDP server by establishing TCP,
+/// upgrading to WebSocket, and sending `Browser.getVersion`.
+///
+/// Establishing TCP explicitly separates a dead port (`ConnectionRefused`,
+/// safe to clean up as a stale `DevToolsActivePort`) from a live Chrome
+/// listener that rejects or immediately closes the handshake (for example
+/// when Chrome is running with no open window to show the approval prompt).
+async fn verify_ws_endpoint(port: u16, ws_url: &str, timeout: Duration) -> WsVerify {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
 
     let result = tokio::time::timeout(timeout, async {
-        let (mut ws, _) = tokio_tungstenite::connect_async(ws_url).await.ok()?;
+        let stream = match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+            Ok(stream) => stream,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                return WsVerify::ConnectionRefused;
+            }
+            Err(e) => return WsVerify::ConnectError(e.to_string()),
+        };
+        let Ok((mut ws, _)) = tokio_tungstenite::client_async(ws_url, stream).await else {
+            return WsVerify::Rejected;
+        };
         let cmd = r#"{"id":1,"method":"Browser.getVersion"}"#;
-        ws.send(Message::Text(cmd.into())).await.ok()?;
+        if ws.send(Message::Text(cmd.into())).await.is_err() {
+            return WsVerify::Rejected;
+        }
         while let Some(Ok(msg)) = ws.next().await {
             if let Message::Text(text) = msg {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
                     if v.get("id").and_then(|id| id.as_u64()) == Some(1) {
                         let _ = ws.close(None).await;
-                        return Some(());
+                        return WsVerify::Live;
                     }
                 }
             }
         }
-        None
+        WsVerify::Rejected
     })
     .await;
-    match result {
-        Ok(Some(())) => WsVerify::Live,
-        Ok(None) => WsVerify::Failed,
-        Err(_) => WsVerify::TimedOut,
-    }
+    result.unwrap_or(WsVerify::TimedOut)
 }
 
 /// Returns the default Chrome user-data directory paths for the current platform.
@@ -4709,6 +4829,324 @@ exec sleep 60
         let client_floor =
             crate::connection::read_timeout_for(&serde_json::json!({}), "auto-connect-floor");
         assert!(AUTO_CONNECT_WS_VERIFY_TIMEOUT < client_floor);
+    }
+
+    /// Simulates a live Chrome with zero open windows (#2947): the port accepts
+    /// TCP connections and immediately closes them without showing a prompt.
+    /// `auto_connect_cdp` must preserve `DevToolsActivePort` and return an
+    /// actionable error explaining Chrome is listening on that port.
+    #[tokio::test]
+    async fn test_auto_connect_preserves_active_port_when_listener_closes_immediately() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let port_file = dir.path().join("DevToolsActivePort");
+        let content = format!("{}\n/devtools/browser/live-no-window\n", port);
+        std::fs::write(&port_file, &content).unwrap();
+
+        let resolve_err = resolve_cdp_from_active_port_within(
+            port,
+            "/devtools/browser/live-no-window",
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(
+            matches!(resolve_err, Err(ActivePortError::Rejected(_))),
+            "live listener closing immediately should classify as Rejected, got: {:?}",
+            resolve_err
+        );
+
+        let err =
+            auto_connect_cdp_with_dirs(&[dir.path().to_path_buf()], &[], Duration::from_secs(2))
+                .await
+                .expect_err("should fail when Chrome rejects the connection");
+
+        server.abort();
+
+        assert!(
+            port_file.exists(),
+            "DevToolsActivePort must NOT be deleted while Chrome is still listening"
+        );
+        assert_eq!(std::fs::read_to_string(&port_file).unwrap(), content);
+        assert!(
+            err.contains(&port.to_string()),
+            "error should mention the listening port {}, got: {}",
+            port,
+            err
+        );
+        assert!(
+            err.contains("listening") && err.contains("window"),
+            "error should explain Chrome is listening and needs an open window, got: {}",
+            err
+        );
+    }
+
+    /// When a live listener accepts TCP and responds with HTTP 403 or 404
+    /// (rejecting the WebSocket upgrade / HTTP probe), `DevToolsActivePort`
+    /// must be preserved.
+    #[tokio::test]
+    async fn test_auto_connect_preserves_active_port_on_http_403_and_404() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for (status, reason) in [(403, "Forbidden"), (404, "Not Found")] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let resp = format!(
+                "HTTP/1.1 {} {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                status, reason
+            );
+            let server = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+
+            let dir = tempfile::tempdir().unwrap();
+            let port_file = dir.path().join("DevToolsActivePort");
+            let content = format!("{}\n/devtools/browser/http-{}\n", port, status);
+            std::fs::write(&port_file, &content).unwrap();
+
+            let err = auto_connect_cdp_with_dirs(
+                &[dir.path().to_path_buf()],
+                &[],
+                Duration::from_secs(2),
+            )
+            .await
+            .expect_err("HTTP rejection should fail");
+
+            server.abort();
+
+            assert!(
+                port_file.exists(),
+                "DevToolsActivePort must be preserved on HTTP {}, error: {}",
+                status,
+                err
+            );
+            assert_eq!(std::fs::read_to_string(&port_file).unwrap(), content);
+            assert!(
+                err.contains(&port.to_string()),
+                "error should reference port {}, got: {}",
+                port,
+                err
+            );
+        }
+    }
+
+    /// When a live listener completes the WebSocket upgrade and closes before
+    /// answering `Browser.getVersion`, `DevToolsActivePort` must be preserved.
+    #[tokio::test]
+    async fn test_auto_connect_preserves_active_port_when_ws_closes_after_handshake() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            // 1st accept: complete WS handshake then close without replying
+            if let Ok((stream, _)) = listener.accept().await {
+                if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                    let _ = ws.close(None).await;
+                }
+            }
+            // Subsequent accepts from HTTP fallback: close immediately
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let port_file = dir.path().join("DevToolsActivePort");
+        let content = format!("{}\n/devtools/browser/ws-close\n", port);
+        std::fs::write(&port_file, &content).unwrap();
+
+        let err =
+            auto_connect_cdp_with_dirs(&[dir.path().to_path_buf()], &[], Duration::from_secs(2))
+                .await
+                .expect_err("closed WS probe should fail");
+
+        server.abort();
+
+        assert!(
+            port_file.exists(),
+            "DevToolsActivePort must be preserved when WS closes after handshake"
+        );
+        assert!(err.contains(&port.to_string()), "got: {}", err);
+    }
+
+    /// When Chrome holds the handshake open past the timeout (`AwaitingApproval`),
+    /// `DevToolsActivePort` must be preserved and the approval message returned.
+    #[tokio::test]
+    async fn test_auto_connect_preserves_active_port_while_awaiting_approval() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (held, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            drop(held);
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let port_file = dir.path().join("DevToolsActivePort");
+        let content = format!("{}\n/devtools/browser/awaiting\n", port);
+        std::fs::write(&port_file, &content).unwrap();
+
+        let err = auto_connect_cdp_with_dirs(
+            &[dir.path().to_path_buf()],
+            &[],
+            Duration::from_millis(250),
+        )
+        .await
+        .expect_err("timed-out approval handshake should fail");
+
+        server.abort();
+
+        assert!(
+            port_file.exists(),
+            "DevToolsActivePort must be preserved while awaiting approval"
+        );
+        assert!(
+            err.contains("approval") && err.contains(&port.to_string()),
+            "expected approval error mentioning port {}, got: {}",
+            port,
+            err
+        );
+    }
+
+    /// When nothing is listening on the port (`ConnectionRefused`), the stale
+    /// `DevToolsActivePort` file is removed so future runs skip it.
+    #[tokio::test]
+    async fn test_auto_connect_removes_stale_active_port_on_connection_refused() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let dir = tempfile::tempdir().unwrap();
+        let port_file = dir.path().join("DevToolsActivePort");
+        std::fs::write(&port_file, format!("{}\n/devtools/browser/stale\n", port)).unwrap();
+
+        let err =
+            auto_connect_cdp_with_dirs(&[dir.path().to_path_buf()], &[], Duration::from_secs(2))
+                .await
+                .expect_err("dead port should fail");
+
+        assert!(
+            !port_file.exists(),
+            "stale DevToolsActivePort must be removed when TCP gets ConnectionRefused"
+        );
+        assert!(
+            err.contains("No running Chrome instance found"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    /// If the first profile's Chrome has no open window (port listening but
+    /// rejecting connections) and a second profile has a connectable Chrome,
+    /// auto-connect succeeds on the second while preserving the first profile's
+    /// `DevToolsActivePort`.
+    #[tokio::test]
+    async fn test_auto_connect_preserves_rejected_dir_and_connects_to_second_dir() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+        // Dir 1: live listener that rejects immediately (no open window)
+        let listener1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port1 = listener1.local_addr().unwrap().port();
+        let server1 = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener1.accept().await {
+                drop(stream);
+            }
+        });
+
+        // Dir 2: live CDP server that answers Browser.getVersion
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let ws_path2 = "/devtools/browser/canary-ok".to_string();
+        let server2 = tokio::spawn(async move {
+            let (stream, _) = listener2.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            if let Some(Ok(WsMsg::Text(text))) = ws.next().await {
+                let req: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let id = req.get("id").unwrap();
+                let reply = format!(
+                    r#"{{"id":{},"result":{{"protocolVersion":"1.3","product":"Chrome/148"}}}}"#,
+                    id
+                );
+                ws.send(WsMsg::Text(reply)).await.unwrap();
+            }
+            let _ = ws.close(None).await;
+        });
+
+        let dir1 = tempfile::tempdir().unwrap();
+        let port_file1 = dir1.path().join("DevToolsActivePort");
+        std::fs::write(
+            &port_file1,
+            format!("{}\n/devtools/browser/closed-win\n", port1),
+        )
+        .unwrap();
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let port_file2 = dir2.path().join("DevToolsActivePort");
+        std::fs::write(&port_file2, format!("{}\n{}\n", port2, ws_path2)).unwrap();
+
+        let url = auto_connect_cdp_with_dirs(
+            &[dir1.path().to_path_buf(), dir2.path().to_path_buf()],
+            &[port1],
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("should connect to the second live Chrome");
+
+        server1.abort();
+        server2.await.unwrap();
+
+        assert_eq!(url, format!("ws://127.0.0.1:{}{}", port2, ws_path2));
+        assert!(
+            port_file1.exists(),
+            "first profile's live DevToolsActivePort must remain intact"
+        );
+        assert!(
+            port_file2.exists(),
+            "second profile's DevToolsActivePort must remain intact"
+        );
+    }
+
+    /// Launching Chrome must never unlink a `DevToolsActivePort` whose port is
+    /// still accepting TCP connections, while still cleaning up stale files
+    /// whose port returns `ConnectionRefused`.
+    #[test]
+    fn test_clear_stale_devtools_active_port_preserves_live_and_removes_dead() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_port = listener.local_addr().unwrap().port();
+
+        let live_dir = tempfile::tempdir().unwrap();
+        let live_file = live_dir.path().join("DevToolsActivePort");
+        let live_content = format!("{}\n/devtools/browser/live\n", live_port);
+        std::fs::write(&live_file, &live_content).unwrap();
+
+        let err = clear_stale_devtools_active_port(live_dir.path())
+            .expect_err("must refuse to delete live DevToolsActivePort");
+        assert!(err.contains(&live_port.to_string()), "got: {}", err);
+        assert!(
+            live_file.exists(),
+            "live DevToolsActivePort must not be removed"
+        );
+        assert_eq!(std::fs::read_to_string(&live_file).unwrap(), live_content);
+
+        // Now drop the listener so the port refuses connections (dead Chrome).
+        drop(listener);
+        clear_stale_devtools_active_port(live_dir.path())
+            .expect("stale DevToolsActivePort should be removed once port refuses connections");
+        assert!(
+            !live_file.exists(),
+            "stale DevToolsActivePort should be removed on ConnectionRefused"
+        );
     }
 
     #[cfg(unix)]
