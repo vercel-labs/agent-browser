@@ -91,6 +91,7 @@ pub(crate) fn full_flags() -> Flags {
     f.engine = Some("chrome".to_string());
     f.idle_timeout = Some("120000".to_string());
     f.default_timeout = Some(7000);
+    f.connect_timeout = Some(45_000);
     f.no_auto_dialog = true;
     f.plugins = vec![serde_json::from_value(json!({"name": "p", "path": "/p"})).unwrap()];
     f
@@ -157,6 +158,7 @@ fn launch_class_is_what_changes_the_browser() {
     }
     for key in [
         Key::DefaultTimeout,
+        Key::ConnectTimeout,
         Key::IdleTimeout,
         Key::PinTab,
         Key::NoAutoDialog,
@@ -249,6 +251,7 @@ fn patch_carries_every_daemon_options_field() {
     assert_eq!(set(&p, Key::PinTab), json!(true)); // pin_tab
     assert_eq!(set(&p, Key::IdleTimeout), json!("120000")); // idle_timeout
     assert_eq!(set(&p, Key::DefaultTimeout), json!(7000)); // default_timeout
+    assert_eq!(set(&p, Key::ConnectTimeout), json!(45_000)); // connect_timeout
     assert_eq!(set(&p, Key::Cdp), json!("ws://127.0.0.1:9333/devtools")); // cdp
     assert_eq!(
         set(&p, Key::CdpHeaders),
@@ -775,6 +778,32 @@ fn timeout_views() {
     assert_eq!(
         seeded(&[("AGENT_BROWSER_DEFAULT_TIMEOUT", "soon")]).default_timeout_ms(),
         25_000
+    );
+    assert_eq!(
+        seeded(&[("AGENT_BROWSER_CONNECT_TIMEOUT", "60000")]).connect_timeout_ms(),
+        Some(60_000)
+    );
+    assert_eq!(
+        seeded(&[("AGENT_BROWSER_CONNECT_TIMEOUT", "0")]).connect_timeout_ms(),
+        None
+    );
+    assert_eq!(
+        seeded(&[("AGENT_BROWSER_CONNECT_TIMEOUT", "soon")]).connect_timeout_ms(),
+        None
+    );
+    assert!(matches!(
+        Patch::from_wire(Some(&json!({"connect-timeout": 0}))),
+        Err(SettingsError::Invalid(Key::ConnectTimeout, _))
+    ));
+    assert!(matches!(
+        Patch::from_wire(Some(&json!({"connect-timeout": -1}))),
+        Err(SettingsError::Invalid(Key::ConnectTimeout, _))
+    ));
+    assert_eq!(
+        Patch::from_wire(Some(&json!({"connect-timeout": 45_000})))
+            .unwrap()
+            .value(Key::ConnectTimeout),
+        Some(&json!(45_000))
     );
     assert_eq!(
         seeded(&[]).idle_timeout(),

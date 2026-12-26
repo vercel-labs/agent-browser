@@ -6,10 +6,12 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::types::BrowserVersionInfo;
 use crate::native::browser_process::{self, ChildOutput, LaunchFailure};
-use crate::native::connect::{format_transport_error, is_tls_failure, read_bounded_body};
+use crate::native::connect::{
+    format_transport_error, is_tls_failure, read_bounded_body, remaining_budget,
+};
 
 /// Default timeout for CDP discovery HTTP requests.
-const DEFAULT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const DEFAULT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Largest discovery response body that is read before failing.
 const MAX_DISCOVERY_BODY: usize = 2 * 1024 * 1024;
@@ -74,38 +76,7 @@ pub async fn discover_cdp_url_with_headers_and_tls(
     secure: bool,
     trust: &crate::tls::TrustOptions,
 ) -> Result<String, String> {
-    discover(
-        host,
-        port,
-        query,
-        DEFAULT_DISCOVERY_TIMEOUT,
-        headers,
-        secure,
-        trust,
-        true,
-    )
-    .await
-}
-
-pub(crate) async fn discover_cdp_target_with_tls(
-    host: &str,
-    port: u16,
-    query: Option<&str>,
-    headers: &[(String, String)],
-    secure: bool,
-    trust: &crate::tls::TrustOptions,
-) -> Result<String, String> {
-    discover(
-        host,
-        port,
-        query,
-        DEFAULT_DISCOVERY_TIMEOUT,
-        headers,
-        secure,
-        trust,
-        false,
-    )
-    .await
+    discover(host, port, query, None, headers, secure, trust, true).await
 }
 
 /// Like [`discover_cdp_url`] but with a custom request timeout.
@@ -119,7 +90,7 @@ pub async fn discover_cdp_url_with_timeout(
         host,
         port,
         query,
-        timeout,
+        Some(timeout),
         &[],
         false,
         &crate::tls::TrustOptions::default(),
@@ -139,34 +110,43 @@ fn discovery_schemes(secure: bool) -> (&'static str, &'static str) {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn discover(
+pub(crate) async fn discover(
     host: &str,
     port: u16,
     query: Option<&str>,
-    timeout: Duration,
+    connect_timeout: Option<Duration>,
     headers: &[(String, String)],
     secure: bool,
     trust: &crate::tls::TrustOptions,
     probe_fallback: bool,
 ) -> Result<String, String> {
+    let deadline = connect_timeout.map(|budget| Instant::now() + budget);
+
     // Primary: /json/version (standard path)
-    let version_err = match fetch_cdp_info(host, port, timeout, headers, secure, trust).await {
-        Ok(info) => {
-            if let Some(ws_url) = info.web_socket_debugger_url {
-                let pinned = rewrite_ws_host(&ws_url, host, port, secure)?;
-                return Ok(append_query(&pinned, query));
-            }
-            format!(
-                "No webSocketDebuggerUrl in /json/version at {}:{}",
-                host, port
-            )
-        }
-        Err(e) if is_terminal_error(&e) => return Err(e),
-        Err(e) => e,
+    let Some(version_timeout) = remaining_budget(deadline, DEFAULT_DISCOVERY_TIMEOUT) else {
+        return Err(format!("Timeout connecting to CDP at {}:{}", host, port));
     };
+    let version_err =
+        match fetch_cdp_info(host, port, version_timeout, headers, secure, trust).await {
+            Ok(info) => {
+                if let Some(ws_url) = info.web_socket_debugger_url {
+                    let pinned = rewrite_ws_host(&ws_url, host, port, secure)?;
+                    return Ok(append_query(&pinned, query));
+                }
+                format!(
+                    "No webSocketDebuggerUrl in /json/version at {}:{}",
+                    host, port
+                )
+            }
+            Err(e) if is_terminal_error(&e) => return Err(e),
+            Err(e) => e,
+        };
 
     // Fallback: /json/list (returns target list; look for the browser target)
-    let list_err = match fetch_cdp_list(host, port, timeout, headers, secure, trust).await {
+    let Some(list_timeout) = remaining_budget(deadline, DEFAULT_DISCOVERY_TIMEOUT) else {
+        return Err(version_err);
+    };
+    let list_err = match fetch_cdp_list(host, port, list_timeout, headers, secure, trust).await {
         Ok(ws_url) => {
             let pinned = rewrite_ws_host(&ws_url, host, port, secure)?;
             return Ok(append_query(&pinned, query));
@@ -189,7 +169,13 @@ async fn discover(
     // Final fallback: direct WebSocket at /devtools/browser.
     // Chrome 136+ with UI-based remote debugging (chrome://inspect) exposes
     // CDP over WebSocket but does not serve HTTP discovery endpoints.
-    match discover_cdp_ws(host, port, timeout, headers, secure, trust).await {
+    let Some(ws_timeout) = remaining_budget(deadline, DEFAULT_DISCOVERY_TIMEOUT) else {
+        return Err(format!(
+            "All CDP discovery methods failed for {}:{}: /json/version: {}; /json/list: {}; WebSocket: timeout",
+            host, port, version_err, list_err
+        ));
+    };
+    match discover_cdp_ws(host, port, ws_timeout, headers, secure, trust).await {
         Ok(ws_url) => Ok(append_query(&ws_url, query)),
         Err(ws_err) if is_terminal_error(&ws_err) => Err(ws_err),
         Err(ws_err) => Err(format!(
@@ -1096,5 +1082,54 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("SOCKS proxy"), "{error}");
         assert!(!error.contains("s3cret"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn discovery_honors_custom_connect_timeout_against_slow_server() {
+        async fn spawn_delayed_version_server(
+            delay: Duration,
+        ) -> (u16, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    tokio::time::sleep(delay).await;
+                    let body = format!(
+                        r#"{{"webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/browser/slow"}}"#
+                    );
+                    let _ = socket.write_all(http_200(&body).as_bytes()).await;
+                }
+            });
+            (port, handle)
+        }
+
+        // Short timeout fails while the slow server is still starting up.
+        let (short_port, short_handle) =
+            spawn_delayed_version_server(Duration::from_millis(400)).await;
+        let err = discover_cdp_url_with_timeout(
+            "127.0.0.1",
+            short_port,
+            None,
+            Duration::from_millis(120),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("Timeout"), "{err}");
+        let _ = short_handle.await;
+
+        // Raised timeout waits out the startup delay and resolves the WebSocket URL.
+        let (long_port, long_handle) =
+            spawn_delayed_version_server(Duration::from_millis(350)).await;
+        let ws_url =
+            discover_cdp_url_with_timeout("127.0.0.1", long_port, None, Duration::from_secs(2))
+                .await
+                .unwrap();
+        assert_eq!(
+            ws_url,
+            format!("ws://127.0.0.1:{long_port}/devtools/browser/slow")
+        );
+        long_handle.await.unwrap();
     }
 }

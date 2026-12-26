@@ -71,7 +71,7 @@
       },
       {
         "from": "--cdp <port|url>         # Connect via CDP; root WebSocket query slash is optional\n--auto-connect",
-        "to": "--cdp <port|url>         # Connect via CDP; root WebSocket query slash is optional\n--cdp-headers <json>     # Headers for CDP discovery, WebSocket handshakes, and WebDriver HTTP requests; never cross-origin (or AGENT_BROWSER_CDP_HEADERS env)\n--capabilities <json>    # W3C WebDriver capabilities for a WebDriver server, such as Selenium Grid or Appium\n--auto-connect"
+        "to": "--cdp <port|url>         # Connect via CDP; root WebSocket query slash is optional\n--cdp-headers <json>     # Headers for CDP discovery, WebSocket handshakes, and WebDriver HTTP requests; never cross-origin (or AGENT_BROWSER_CDP_HEADERS env)\n--connect-timeout <ms>   # Max wait in ms for --cdp discovery/probe and --auto-connect approval (or AGENT_BROWSER_CONNECT_TIMEOUT env)\n--capabilities <json>    # W3C WebDriver capabilities for a WebDriver server, such as Selenium Grid or Appium\n--auto-connect"
       },
       {
         "from": "agent-browser connect <port|url>      # Connect to browser via CDP",
@@ -486,6 +486,10 @@
       {
         "from": "A full WebSocket URL (e.g., wss://... or ws://...) for remote browser services",
         "to": "A WebSocket URL (ws:// or wss://) for remote browser services"
+      },
+      {
+        "from": "Chrome 144+ shows a remote-debugging permission prompt on the first connection. Auto-connect waits up to 20 seconds for approval. If the prompt is still open after that, the command fails with a message asking you to approve it and retry, without opening a second prompt.",
+        "to": "Chrome 144+ shows a remote-debugging permission prompt on the first connection. Auto-connect keeps a single WebSocket handshake open and waits up to 20 seconds by default for approval."
       }
     ],
     "/engines/chrome": [
@@ -775,8 +779,8 @@
   },
   "resources": {
     "/schema.json": {
-      "size": 10264,
-      "sha256": "c980fc46e7a4f121e93ac7ce2ec08c5c3a91512e1fbf89b9212dab3b14ff6883"
+      "size": 10500,
+      "sha256": "06ea2004d6f8b3449e3c04c6318ec69c834fb5cff0210e3a5d45ed5d8049da66"
     }
   }
 }

@@ -233,6 +233,17 @@ impl Running {
             .unwrap_or(DEFAULT_TIMEOUT_MS)
     }
 
+    pub fn connect_timeout_ms(&self) -> Option<u64> {
+        self.get(Key::ConnectTimeout)
+            .and_then(Value::as_u64)
+            .filter(|&ms| ms > 0)
+    }
+
+    pub fn connect_timeout(&self) -> Option<std::time::Duration> {
+        self.connect_timeout_ms()
+            .map(std::time::Duration::from_millis)
+    }
+
     pub fn idle_timeout(&self) -> Option<IdleTimeout> {
         resolve_idle_timeout(self.str(Key::IdleTimeout))
     }

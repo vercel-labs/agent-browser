@@ -24,9 +24,21 @@ use super::types::{CdpCommand, CdpError, CdpEvent, CdpMessage};
 
 pub(crate) const DEFAULT_CDP_COMMAND_TIMEOUT_SECS: u64 = 30;
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Per-task override for [`cdp_command_timeout`] so async unit tests can
+    /// compress the 30s default without mutating process-global env vars.
+    pub(crate) static TEST_CDP_COMMAND_TIMEOUT: Duration;
+}
+
 /// Returns the timeout for a single CDP command, honoring the test-only
-/// `AGENT_BROWSER_TEST_CDP_TIMEOUT_MS` override when running tests.
+/// `TEST_CDP_COMMAND_TIMEOUT` task-local and `AGENT_BROWSER_TEST_CDP_TIMEOUT_MS`
+/// override when running tests.
 pub(crate) fn cdp_command_timeout() -> Duration {
+    #[cfg(test)]
+    if let Ok(timeout) = TEST_CDP_COMMAND_TIMEOUT.try_with(|timeout| *timeout) {
+        return timeout;
+    }
     #[cfg(test)]
     if let Ok(raw) = std::env::var("AGENT_BROWSER_TEST_CDP_TIMEOUT_MS") {
         if let Ok(ms) = raw.trim().parse::<u64>() {
@@ -1316,6 +1328,21 @@ impl CdpClient {
         params: Option<Value>,
         session_id: Option<&str>,
     ) -> Result<Value, String> {
+        self.send_command_with_timeout(method, params, session_id, Some(cdp_command_timeout()))
+            .await
+    }
+
+    /// Sends a CDP command with an optional internal response timeout. Pass
+    /// `None` only when the caller bounds the entire future with an outer
+    /// timeout (such as `tokio::time::timeout`), relying on [`PendingGuard`]
+    /// to clean up the pending entry if that timeout fires.
+    pub(crate) async fn send_command_with_timeout(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        session_id: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> Result<Value, String> {
         let route = CommandRoute {
             session_id: session_id.filter(|s| !s.is_empty()).map(|s| s.to_string()),
             needs_renderer: needs_renderer(method),
@@ -1363,7 +1390,8 @@ impl CdpClient {
                 }
                 guard.done = true;
                 flight.id = id;
-                flight.deadline = tokio::time::Instant::now() + cdp_command_timeout();
+                flight.deadline =
+                    tokio::time::Instant::now() + timeout.unwrap_or_else(cdp_command_timeout);
                 flight.rx = command_rx.take();
                 if let Err(error) = ws_tx.start_send_unpin(Message::Text(json)) {
                     self.pending.lock().await.remove(&id);
@@ -1407,19 +1435,25 @@ impl CdpClient {
             }
         } else {
             let rx = command_rx.take().expect("command response waiter");
-            match tokio::time::timeout(cdp_command_timeout(), rx).await {
-                Ok(Ok(resp)) => {
+            let received = match timeout {
+                Some(limit) => match tokio::time::timeout(limit, rx).await {
+                    Ok(received) => received,
+                    Err(_) => {
+                        guard.done = true;
+                        self.pending.lock().await.remove(&id);
+                        return Err(format!("CDP command timed out: {}", method));
+                    }
+                },
+                None => rx.await,
+            };
+            match received {
+                Ok(resp) => {
                     guard.done = true;
                     resp
                 }
-                Ok(Err(_)) => {
-                    guard.done = true;
-                    return Err("CDP response channel closed".to_string());
-                }
                 Err(_) => {
                     guard.done = true;
-                    self.pending.lock().await.remove(&id);
-                    return Err(format!("CDP command timed out: {}", method));
+                    return Err("CDP response channel closed".to_string());
                 }
             }
         };

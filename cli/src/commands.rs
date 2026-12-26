@@ -5323,6 +5323,7 @@ mod tests {
             screenshot_format: None,
             idle_timeout: None,
             default_timeout: None,
+            connect_timeout: None,
             no_auto_dialog: false,
             relaunch: false,
             model: None,
