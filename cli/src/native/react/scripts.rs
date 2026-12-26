@@ -390,18 +390,20 @@ pub const RENDERS_INIT: &str = r#"
     }
   }
 
-  function walkSiblings(start) {
-    for (let fiber = start; fiber; fiber = fiber.sibling) {
+  function walkFiber(fiber) {
+    const siblings = [];
+    while (fiber) {
       const tag = fiber.tag;
       if (tag === 0 || tag === 1 || tag === 2 || tag === 11 || tag === 15) {
         if (didWork(fiber)) recordComponent(fiber);
       }
-      if (descendantsDidWork(fiber)) walkSiblings(fiber.child);
+      if (fiber.child && descendantsDidWork(fiber)) {
+        if (fiber.sibling) siblings.push(fiber.sibling);
+        fiber = fiber.child;
+      } else {
+        fiber = fiber.sibling || siblings.pop();
+      }
     }
-  }
-
-  function walkFiber(fiber) {
-    walkSiblings(fiber);
   }
 })()
 "#;
