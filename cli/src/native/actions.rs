@@ -13026,7 +13026,7 @@ async fn handle_press(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         held_modifiers,
         target_id,
         interaction::PressOptions {
-            target_macos,
+            mac_edit: target_macos.then_some(interaction::MacEditCommand::SelectAll),
             auto_dialog,
         },
     )
@@ -16488,9 +16488,6 @@ async fn handle_clipboard(cmd: &Value, state: &mut DaemonState) -> Result<Value,
         )
     };
 
-    // cfg! is compile-time; assumes the browser runs on the same OS as the CLI binary.
-    let modifier: i32 = if cfg!(target_os = "macos") { 4 } else { 2 };
-
     match action {
         "write" => {
             let text = cmd
@@ -16511,11 +16508,13 @@ async fn handle_clipboard(cmd: &Value, state: &mut DaemonState) -> Result<Value,
             Ok(json!({ "written": text }))
         }
         "copy" | "paste" => {
-            let (key, field) = if action == "copy" {
-                ("c", "copied")
+            let (key, field, edit) = if action == "copy" {
+                ("c", "copied", interaction::MacEditCommand::Copy)
             } else {
-                ("v", "pasted")
+                ("v", "pasted", interaction::MacEditCommand::Paste)
             };
+            let target_macos = target_is_macos(state).await;
+            let modifier = if target_macos { 4 } else { 2 };
             // The shortcut goes through the same dialog race as `press`; its
             // outcome is kept, never dropped, so the daemon knows what it owes.
             let outcome = interaction::press_key_with_chord_and_held(
@@ -16526,7 +16525,7 @@ async fn handle_clipboard(cmd: &Value, state: &mut DaemonState) -> Result<Value,
                 0,
                 target_id,
                 interaction::PressOptions {
-                    target_macos: false,
+                    mac_edit: target_macos.then_some(edit),
                     auto_dialog,
                 },
             )
@@ -28424,7 +28423,7 @@ pub(crate) mod tests {
                 0,
                 Some("T-PAGE".to_string()),
                 interaction::PressOptions {
-                    target_macos: false,
+                    mac_edit: None,
                     auto_dialog: true,
                 },
             ),
@@ -28930,11 +28929,11 @@ pub(crate) mod tests {
     }
 
     /// Answers `Browser.getVersion` with `user_agent`, or never answers at all
-    /// when `answer` is false, on every connection, recording the methods sent.
+    /// when `answer` is false, on every connection, recording the requests sent.
     async fn platform_server(
         user_agent: &'static str,
         answer: bool,
-    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    ) -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message;
 
@@ -28951,17 +28950,14 @@ pub(crate) mod tests {
                     };
                     while let Some(Ok(Message::Text(text))) = ws.next().await {
                         let request: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-                        recorded
-                            .lock()
-                            .unwrap()
-                            .push(request["method"].as_str().unwrap_or("").to_string());
-                        if !answer {
-                            continue;
-                        }
                         let reply = json!({
                             "id": request["id"],
                             "result": { "product": "Chrome/130.0.0.0", "userAgent": user_agent },
                         });
+                        recorded.lock().unwrap().push(request);
+                        if !answer {
+                            continue;
+                        }
                         if ws.send(Message::Text(reply.to_string())).await.is_err() {
                             return;
                         }
@@ -28972,12 +28968,69 @@ pub(crate) mod tests {
         (url, seen)
     }
 
-    fn platform_probes(seen: &Arc<std::sync::Mutex<Vec<String>>>) -> usize {
+    fn platform_probes(seen: &Arc<std::sync::Mutex<Vec<Value>>>) -> usize {
         seen.lock()
             .unwrap()
             .iter()
-            .filter(|method| *method == "Browser.getVersion")
+            .filter(|request| request["method"] == "Browser.getVersion")
             .count()
+    }
+
+    #[tokio::test]
+    async fn clipboard_shortcuts_follow_the_target_platform() {
+        for (agent, modifier, mask) in [
+            ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", "Meta", 4),
+            ("Mozilla/5.0 (X11; Linux x86_64)", "Control", 2),
+        ] {
+            let (url, seen) = platform_server(agent, true).await;
+            let mut state = DaemonState::new();
+            let mut browser =
+                BrowserManager::for_test(CdpClient::connect(&url).await.unwrap(), url);
+            browser.add_page(super::super::browser::PageInfo {
+                tab_id: 1,
+                label: None,
+                target_id: "T-PAGE".to_string(),
+                session_id: "S-PAGE".to_string(),
+                url: "https://example.test/".to_string(),
+                title: String::new(),
+                target_type: "page".to_string(),
+            });
+            state.browser = Some(browser);
+
+            let shortcuts = [("copy", "c"), ("paste", "v")];
+            for (operation, _) in shortcuts {
+                handle_clipboard(&json!({ "operation": operation }), &mut state)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(platform_probes(&seen), 1);
+            let requests = seen.lock().unwrap();
+            let mut events = requests
+                .iter()
+                .filter(|request| request["method"] == "Input.dispatchKeyEvent");
+            for (operation, key) in shortcuts {
+                for (kind, name) in [
+                    ("keyDown", modifier),
+                    ("keyDown", key),
+                    ("keyUp", key),
+                    ("keyUp", modifier),
+                ] {
+                    let params = &events.next().expect("missing shortcut event")["params"];
+                    assert_eq!(params["type"], kind);
+                    assert_eq!(params["key"], name);
+                    assert!(params.get("text").is_none());
+                    if name == key {
+                        assert_eq!(params["modifiers"], mask);
+                    }
+                    if modifier == "Meta" && kind == "keyDown" && name == key {
+                        assert_eq!(params["commands"], json!([operation]));
+                    } else {
+                        assert!(params.get("commands").is_none());
+                    }
+                }
+            }
+            assert!(events.next().is_none());
+        }
     }
 
     #[tokio::test]
@@ -28995,6 +29048,8 @@ pub(crate) mod tests {
 
         // An ordinary key never asks the browser what platform it runs on.
         assert!(!meta_select_all_target_macos(&mut state, "Enter", 0, 0).await);
+        assert!(!meta_select_all_target_macos(&mut state, "c", 4, 0).await);
+        assert!(!meta_select_all_target_macos(&mut state, "v", 0, 4).await);
         assert_eq!(platform_probes(&seen), 0);
 
         // The one press that depends on macOS asks once and caches the answer.
