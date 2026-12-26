@@ -1198,7 +1198,7 @@ fn is_recordable(action: &str) -> bool {
         || action.starts_with("har_")
         || action.starts_with("auth_")
         || action.starts_with("credentials")
-        || matches!(action, "cookies_set" | "storage_set")
+        || matches!(action, "cookies_set" | "storage_set" | "download")
         || matches!(
             action,
             "launch" | "close" | "session_info" | "requests" | "request_detail" | "cookies_get"
@@ -1324,6 +1324,12 @@ mod tests {
 
         let dead = json!({ "action": "text", "selector": "@e1" });
         assert_eq!(stable_command("text", &dead, &refs), dead);
+    }
+
+    #[test]
+    fn download_is_not_recorded_because_a_replay_cannot_send_it() {
+        assert!(!is_recordable("download"));
+        assert!(is_recordable("click"));
     }
 
     #[test]
