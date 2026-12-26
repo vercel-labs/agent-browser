@@ -703,7 +703,7 @@
     "/snapshots": [
       {
         "from": "<td>Scope to CSS selector</td>",
-        "to": "<td>Scope to CSS selector (every match)</td>"
+        "to": "<td>Scope to CSS selector (every match) or to the subtree of a ref</td>"
       },
       {
         "from": "Re-snapshot after interactions to observe changes, and always after navigation:",

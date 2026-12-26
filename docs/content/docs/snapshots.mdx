@@ -31,9 +31,11 @@ agent-browser snapshot -i -c -d 5         # Combine options
     <tr><td><code>-u, --urls</code></td><td>Include href URLs for link elements</td></tr>
     <tr><td><code>-c, --compact</code></td><td>Remove empty structural elements</td></tr>
     <tr><td><code>-d, --depth</code></td><td>Limit tree depth</td></tr>
-    <tr><td><code>-s, --selector</code></td><td>Scope to CSS selector (every match)</td></tr>
+    <tr><td><code>-s, --selector</code></td><td>Scope to CSS selector (every match) or to the subtree of a ref</td></tr>
   </tbody>
 </table>
+
+A ref from an earlier snapshot scopes to that element's subtree, so `snapshot -s @e4 -i` prints one card's heading, links, and buttons instead of the whole page. The scope reaches into iframes and closed shadow roots, keeps the refs you already hold, and leaves refs outside it valid. A ref whose element is gone or hidden fails with <code>"code": "stale_ref"</code>; take a new snapshot.
 
 ## Output format
 

@@ -93,6 +93,7 @@ agent-browser snapshot                    # full tree
 agent-browser snapshot -i -u              # include link hrefs
 agent-browser snapshot -i -c              # compact: drop empty structural nodes
 agent-browser snapshot -s "#main"         # scope to a CSS selector
+agent-browser snapshot -s @e4 -i          # only the subtree of a ref you already have
 agent-browser snapshot -i --delta         # full state once, then only changes
 agent-browser snapshot -i --json          # machine-readable
 ```
