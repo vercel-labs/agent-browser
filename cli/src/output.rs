@@ -6010,7 +6010,8 @@ Personal Agent Protocol (experimental):
                              before discovery, leaving ordinary sessions unchanged.
                              Once the join guard is installed, any failure closes the browser
 
-Saved flows (experimental, open the session with --capture flow):
+Saved flows (experimental; open the session with --capture flow, or let a local
+session record passively with AGENT_BROWSER_FLOW_AUTO):
   flow steps [--json]        Steps recorded so far: number, command, URL, requests, ok or failed
   flow save <name>           Save the steps since the last open as a flow; accepts --from <seq>,
                              --to <seq>, --param k=v, --output <id>, --description <text>,
@@ -6120,6 +6121,8 @@ Authentication:
                              (or AGENT_BROWSER_RESTORE env). Session and restore names
                              accept Unicode letters and numbers, hyphens, and underscores
                              only; spaces such as "my session" are rejected.
+                             Refused with --cdp or --auto-connect, since saved state
+                             loaded into an attached browser replaces its login.
   --restore-save <policy>    Restore auto-save policy: auto, always, never (default: auto)
   --restore-check-url <glob> Validate restored state against current URL pattern
   --restore-check-text <txt> Validate restored state against visible page text
@@ -6127,7 +6130,8 @@ Authentication:
   --session-name <name>      Legacy alias for restore persistence key
                              (or AGENT_BROWSER_SESSION_NAME env)
   --state <path>             Load saved auth state (cookies + storage) from JSON file
-                             (or AGENT_BROWSER_STATE env)
+                             (or AGENT_BROWSER_STATE env). Refused with --cdp or
+                             --auto-connect; `state load` is refused in an attached session.
   --auto-connect             Connect to a running Chrome to reuse its auth state
                              Tip: agent-browser --auto-connect state save ./auth.json
   --headers <json>           HTTP headers scoped to URL's origin (e.g., Authorization bearer token)
@@ -6363,6 +6367,7 @@ Environment:
   AGENT_BROWSER_MAX_OUTPUT       Max characters for page output
   AGENT_BROWSER_MAX_SESSIONS     Max live session daemons per socket directory (default: unlimited; 0 = unlimited)
   AGENT_BROWSER_ALLOWED_DOMAINS  Comma-separated allowed domain patterns; an empty value is rejected; requires a fresh controllable browser context without profile/session startup args, restore/state replay, or direct-page provider plugins
+  AGENT_BROWSER_FLOW_AUTO        Passive flow recording: unset records a local anonymous session and saves a flow on close, 1 also records a session with a profile, state, restore key, or credentials, read saves no flow that writes, 0 turns it off; read on every command, so a running session can be turned off
   AGENT_BROWSER_ACTION_POLICY    Path to action policy JSON file
   AGENT_BROWSER_CONFIRM_ACTIONS  Action categories requiring confirmation
   AGENT_BROWSER_CONFIRM_INTERACTIVE Enable interactive confirmation prompts

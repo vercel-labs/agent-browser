@@ -166,6 +166,10 @@ fn non_public_v6(ip: Ipv6Addr) -> bool {
         || (s[0] == 0x100 && s[1..4] == [0; 3])
 }
 
+pub fn is_non_public_ip(ip: IpAddr) -> bool {
+    is_non_public(ip.to_canonical())
+}
+
 /// `host` when the browser reached it only at non-public addresses that the
 /// name still resolves to now, on the URL's own port, and the name resolves
 /// to nothing else. Through any proxy (launch flag, system setting, an
@@ -198,13 +202,20 @@ pub enum RecordedReach {
     Unconfirmed(String),
 }
 
+/// Whether a start host is local by its name: `localhost` and `*.localhost`
+/// reach only this machine, so a flow recorded against one runs against
+/// loopback addresses whatever the recording shows.
+pub fn is_local_by_name(host: &str) -> bool {
+    host == "localhost" || host.ends_with(".localhost")
+}
+
 pub fn recorded_reach_of(
     host: &str,
     port: u16,
     recorded: &[SocketAddr],
     resolved: &[IpAddr],
 ) -> RecordedReach {
-    let local_by_name = host == "localhost" || host.ends_with(".localhost");
+    let local_by_name = is_local_by_name(host);
     let resolves_locally =
         !resolved.is_empty() && resolved.iter().all(|ip| is_non_public(ip.to_canonical()));
     if local_by_name || !resolves_locally {

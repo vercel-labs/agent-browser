@@ -288,7 +288,7 @@ async fn tabs_for_request(
     refresher.request().await.unwrap_or(cached)
 }
 
-fn find_header_end(buf: &[u8]) -> Option<usize> {
+pub(super) fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4)
         .position(|w| w == b"\r\n\r\n")
         .map(|p| p + 4)
