@@ -5338,6 +5338,15 @@ mod tests {
         s.split_whitespace().map(String::from).collect()
     }
 
+    #[test]
+    fn test_state_rename_sends_session_names() {
+        let cmd = parse_command(&args("state rename alpha beta"), &default_flags()).unwrap();
+        assert_eq!(cmd["action"], "state_rename");
+        assert_eq!(cmd["oldName"], "alpha");
+        assert_eq!(cmd["newName"], "beta");
+        assert!(cmd.get("path").is_none());
+    }
+
     // === Cookies Tests ===
 
     #[test]

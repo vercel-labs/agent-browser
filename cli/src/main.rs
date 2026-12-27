@@ -313,8 +313,11 @@ fn absolutize_state_paths(cmd: &mut serde_json::Value) {
     let Some(action) = cmd.get("action").and_then(serde_json::Value::as_str) else {
         return;
     };
+    // Copy the name before the loop writes the map. A borrowed action would
+    // still point at `cmd` when a later key is updated.
+    let action = action.to_string();
     if !matches!(
-        action,
+        action.as_str(),
         "state_show" | "state_save" | "state_load" | "state_clear" | "state_rename"
     ) {
         return;
@@ -326,6 +329,15 @@ fn absolutize_state_paths(cmd: &mut serde_json::Value) {
         let Some(value) = cmd.get(key).and_then(serde_json::Value::as_str) else {
             continue;
         };
+        // `state rename` stores the session name in `path` only for an older
+        // payload. Joining that name onto the caller's directory would look
+        // for a file that was never saved there.
+        if action == "state_rename"
+            && key == "path"
+            && validation::is_valid_session_name(value)
+        {
+            continue;
+        }
         let path = std::path::Path::new(value);
         if path.is_relative() {
             cmd[key] = json!(joined_state_path(&cwd, path));
