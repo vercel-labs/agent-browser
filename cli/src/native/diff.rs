@@ -113,7 +113,13 @@ pub fn diff_screenshot(
     }
 
     let total = (wa as u64) * (ha as u64);
-    let max_color_distance = threshold * 255.0 * (3.0_f64).sqrt();
+    // At full scale, 255 * sqrt(3) rounds just below sqrt(3 * 255²).
+    // Use the same calculation as the pixel loop at that endpoint.
+    let max_color_distance = if threshold == 1.0 {
+        (3.0_f64 * 255.0 * 255.0).sqrt()
+    } else {
+        threshold * 255.0 * (3.0_f64).sqrt()
+    };
     let mut different = 0u64;
     // Render into the encoder's RGBA buffer directly, which drops a bounds
     // check per pixel compared with writing through `RgbaImage`.
