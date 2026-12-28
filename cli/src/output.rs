@@ -6230,10 +6230,12 @@ Options:
   --no-pin-tab               Disable a sticky pin previously enabled with --pin-tab
   --background               Open and switch tabs without bringing them to the front
                              (or AGENT_BROWSER_BACKGROUND). Tabs this session creates stay
-                             hidden in Chrome and keep running through focus emulation, so
-                             clicks, eval, and screenshots work while the user's own tab keeps
-                             the foreground. Sticky for the daemon session; pass --no-background
-                             to turn it off. Bring a tab forward with `agent-browser bringtofront`.
+                             hidden and keep running: Chrome keeps them live through focus
+                             emulation so clicks, eval, and screenshots work while the user's
+                             own tab keeps the foreground, and Firefox opens them hidden
+                             without activating them. WebDriver sessions still raise tabs.
+                             Sticky for the daemon session; pass --no-background to turn it
+                             off. Bring a tab forward with `agent-browser bringtofront`.
   --no-background            Disable a sticky background mode previously enabled with --background
   --color-scheme <scheme>    Color scheme: dark, light, no-preference (or AGENT_BROWSER_COLOR_SCHEME)
   --download-path <path>     Default download directory (or AGENT_BROWSER_DOWNLOAD_PATH)

@@ -416,7 +416,11 @@ agent-browser tab new https://docs.example.com   # opens hidden, the user's tab 
 agent-browser bringtofront                       # show the session's active tab when needed
 ```
 
-The setting is sticky for the daemon's session (a daemon restart forgets it); pass `--no-background` to turn it off. `bringtofront` raises the session's active tab and its window. A tab that was created before background mode was turned on stays throttled until you run `tab keep live` on it, and a background tab's animation frames run at the rate of the attached browser's background throttling unless that browser was started with `--disable-renderer-backgrounding`.
+The setting is sticky for the daemon's session; pass `--no-background` to turn it off. `bringtofront` raises the session's active tab and its window. A tab that was created before background mode was turned on stays throttled until you run `tab keep live` on it, and a background tab's animation frames run at the rate of the attached browser's background throttling unless that browser was started with `--disable-renderer-backgrounding`.
+
+Firefox works the same way: `tab new` sends WebDriver BiDi `browsingContext.create` with `background: true`, and `tab switch` never calls `browsingContext.activate`, so Firefox keeps its foreground tab. Firefox has no focus emulation, so a hidden tab stays throttled and reports `document.visibilityState === "hidden"`; clicks, `eval`, snapshots, and screenshots still work on it.
+
+WebDriver Classic (Safari, iOS, Ladybird) can only drive the current window, so `tab new`, `tab switch`, and `window new` return a warning that background mode is not supported there and the tab comes to the front.
 
 ### Snapshot deltas
 

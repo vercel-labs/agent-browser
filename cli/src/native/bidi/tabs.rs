@@ -27,13 +27,18 @@ pub async fn tab_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         state.ensure_navigation_allowed(url).await?;
     }
 
+    let background = state.settings.background();
     let ff = session(state)?;
     let user_context = ff
         .contexts
         .user_context(ff.contexts.active())
         .map(str::to_string);
-    let (context, tab_id) = create_tab(ff, "tab", user_context.as_deref()).await?;
-    activate(state, &context).await?;
+    let (context, tab_id) = create_tab(ff, "tab", user_context.as_deref(), background).await?;
+    if background {
+        enter_tab(state, &context).await?;
+    } else {
+        activate(state, &context).await?;
+    }
     if let Some(label) = label {
         session(state)?.contexts.set_label(&context, label);
     }
@@ -75,10 +80,14 @@ async fn create_tab(
     ff: &mut BidiSession,
     kind: &str,
     user_context: Option<&str>,
+    background: bool,
 ) -> Result<(String, u32), String> {
     let mut info = json!({"type": kind});
     if let Some(user_context) = user_context {
         info["userContext"] = json!(user_context);
+    }
+    if background {
+        info["background"] = json!(true);
     }
     let created = ff.bidi.send("browsingContext.create", info.clone()).await?;
     info["context"] = created["context"].clone();
@@ -120,11 +129,16 @@ fn validate_tab_label(ff: &BidiSession, label: &str) -> Result<(), String> {
 /// Makes `context` the active tab, drops the page state that belonged to the old one, and replays
 /// the stored emulation, so every switch reaches it through this one path.
 async fn activate(state: &mut DaemonState, context: &str) -> Result<(), String> {
-    let ff = session(state)?;
-    ff.bidi
+    session(state)?
+        .bidi
         .send("browsingContext.activate", json!({"context": context}))
         .await?;
-    ff.contexts.activate(context);
+    enter_tab(state, context).await
+}
+
+/// Makes `context` the session's active tab without asking Firefox to focus it.
+async fn enter_tab(state: &mut DaemonState, context: &str) -> Result<(), String> {
+    session(state)?.contexts.activate(context);
     reset_page(state);
     emulation::apply_to_context(session(state)?, context).await
 }
@@ -282,7 +296,11 @@ pub async fn tab_switch(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
         .cloned()
         .unwrap_or(Value::Null);
 
-    activate(state, &context).await?;
+    if state.settings.background() {
+        enter_tab(state, &context).await?;
+    } else {
+        activate(state, &context).await?;
+    }
 
     Ok(json!({
         "tabId": tab["tabId"],
@@ -328,7 +346,11 @@ pub async fn tab_close(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
     if was_active && !pinned_gone {
         match successor {
             Some(successor) => {
-                let _ = activate(state, &successor).await;
+                let _ = if state.settings.background() {
+                    enter_tab(state, &successor).await
+                } else {
+                    activate(state, &successor).await
+                };
             }
             None => reset_page(state),
         }
@@ -354,14 +376,19 @@ pub async fn window_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
         .and_then(Value::as_str)
         .ok_or("Firefox did not return a user context for the new window")?
         .to_string();
+    let background = state.settings.background();
     let ff = session(state)?;
     ff.contexts.own_user_context(&user_context);
-    let created = create_tab(ff, "window", Some(&user_context)).await;
+    let created = create_tab(ff, "window", Some(&user_context), background).await;
     if created.is_err() {
         ff.release_unused_user_contexts().await;
     }
     let (context, tab_id) = created?;
-    activate(state, &context).await?;
+    if background {
+        enter_tab(state, &context).await?;
+    } else {
+        activate(state, &context).await?;
+    }
     if let Some(viewport) = cmd.get("viewport") {
         super::emulation::set_context_viewport(viewport, state, &context).await?;
     }
@@ -706,6 +733,59 @@ mod tests {
             "{:?}",
             calls.lock().unwrap()
         );
+    }
+
+    /// Background mode creates Firefox tabs with `background: true` and never asks
+    /// Firefox to activate them, on a new tab or a switch.
+    #[tokio::test]
+    async fn background_mode_creates_and_switches_tabs_without_activating() {
+        use crate::native::bidi::session::tests::FakeReply;
+        use std::sync::{Arc, Mutex};
+
+        let tree = json!({"contexts": [
+            {"context": "ctx-active", "url": "about:blank"},
+            {"context": "ctx-new", "url": "https://example.com/"}
+        ]});
+        let created = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen = Arc::clone(&created);
+        let (ff, _events, calls) =
+            super::super::session::tests::fake_session_with_replies(move |v| {
+                match v["method"].as_str() {
+                    Some("browsingContext.create") => {
+                        seen.lock().unwrap().push(v["params"].clone());
+                        FakeReply::Result(json!({"context": "ctx-new"}))
+                    }
+                    Some("browsingContext.getTree") => FakeReply::Result(tree.clone()),
+                    _ => FakeReply::Result(json!({})),
+                }
+            })
+            .await;
+        let mut state = DaemonState::new();
+        state
+            .settings
+            .set(crate::session_settings::Key::Background, json!(true));
+        state.bidi = Some(ff);
+
+        tab_new(&json!({"url": "https://example.com/"}), &mut state)
+            .await
+            .unwrap();
+        assert_eq!(created.lock().unwrap()[0]["background"], true);
+        let methods = calls.lock().unwrap().clone();
+        assert!(
+            !methods.iter().any(|m| m == "browsingContext.activate"),
+            "{methods:?}"
+        );
+
+        calls.lock().unwrap().clear();
+        tab_switch(&json!({"tabId": "t1"}), &mut state)
+            .await
+            .unwrap();
+        let methods = calls.lock().unwrap().clone();
+        assert!(
+            !methods.iter().any(|m| m == "browsingContext.activate"),
+            "{methods:?}"
+        );
+        assert_eq!(state.bidi.as_ref().unwrap().contexts.active(), "ctx-active");
     }
 
     #[tokio::test]
