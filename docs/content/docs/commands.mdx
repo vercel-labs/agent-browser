@@ -406,6 +406,18 @@ In a browser that agent-browser didn't launch (`--cdp` or `--auto-connect`), a l
 
 `tab list` marks a tab with `(live)` or `(frozen)`, and `tab list --json` reports `"keep": "live" | "throttled" | "frozen"` for every tab. `tab keep` uses the Chrome DevTools Protocol, so it isn't available on the WebDriver backend (Safari, iOS, Ladybird).
 
+### Background mode
+
+Pass `--background` (or set `AGENT_BROWSER_BACKGROUND=1`, or `"background": true` in config) when the session shares a browser with a person. Tabs the session creates stay in the background (`Target.createTarget` with `background: true`), switching tabs does not call `Page.bringToFront`, and the attach-time tab is created without taking the foreground. Each tab the session creates is also set to `tab keep live` automatically, so it keeps running and its clicks, `eval`, and screenshots work while another tab stays in front.
+
+```bash
+agent-browser --cdp 9222 --background open https://app.example.com
+agent-browser tab new https://docs.example.com   # opens hidden, the user's tab stays in front
+agent-browser bringtofront                       # show the session's active tab when needed
+```
+
+The setting is sticky for the daemon's session (a daemon restart forgets it); pass `--no-background` to turn it off. `bringtofront` raises the session's active tab and its window. A tab that was created before background mode was turned on stays throttled until you run `tab keep live` on it, and a background tab's animation frames run at the rate of the attached browser's background throttling unless that browser was started with `--disable-renderer-backgrounding`.
+
 ### Snapshot deltas
 
 ```bash

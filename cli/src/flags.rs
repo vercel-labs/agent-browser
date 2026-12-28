@@ -343,6 +343,7 @@ pub struct Config {
     pub capabilities: Option<String>,
     pub auto_connect: Option<bool>,
     pub pin_tab: Option<bool>,
+    pub background: Option<bool>,
     pub headers: Option<String>,
     pub annotate: Option<bool>,
     pub color_scheme: Option<String>,
@@ -436,6 +437,7 @@ impl Config {
             capabilities: other.capabilities.or(self.capabilities),
             auto_connect: other.auto_connect.or(self.auto_connect),
             pin_tab: other.pin_tab.or(self.pin_tab),
+            background: other.background.or(self.background),
             headers: other.headers.or(self.headers),
             annotate: other.annotate.or(self.annotate),
             color_scheme: other.color_scheme.or(self.color_scheme),
@@ -739,6 +741,7 @@ pub struct Flags {
     pub device: Option<String>,
     pub auto_connect: bool,
     pub pin_tab: bool,
+    pub background: bool,
     pub session_name: Option<String>,
     pub annotate: bool,
     pub color_scheme: Option<String>,
@@ -815,6 +818,9 @@ pub struct Flags {
     /// an explicit disable can be sent to the daemon (a bare `pin_tab: false`
     /// just means "absent" and must not override a sticky pin).
     pub cli_pin_tab: bool,
+    /// True when --background / --no-background was passed on the command line,
+    /// so an explicit `--no-background` can turn the setting off again.
+    pub cli_background: bool,
     /// True when `--input-mode` was explicitly passed, including `instant`.
     pub cli_input_mode: bool,
 }
@@ -1095,6 +1101,8 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         auto_connect: env_var_is_truthy("AGENT_BROWSER_AUTO_CONNECT")
             || config.auto_connect.unwrap_or(false),
         pin_tab: env_var_is_truthy("AGENT_BROWSER_PIN_TAB") || config.pin_tab.unwrap_or(false),
+        background: env_var_is_truthy("AGENT_BROWSER_BACKGROUND")
+            || config.background.unwrap_or(false),
         session_name: env::var("AGENT_BROWSER_SESSION_NAME")
             .ok()
             .or(config.session_name),
@@ -1190,6 +1198,7 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         cli_provider: false,
         no_auto_connect: false,
         cli_pin_tab: false,
+        cli_background: false,
         cli_input_mode: false,
     };
 
@@ -1559,6 +1568,22 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
                     i += 1;
                 }
             }
+            "--background" => {
+                let (val, consumed) = parse_bool_arg(args, i);
+                flags.background = val;
+                flags.cli_background = true;
+                if consumed {
+                    i += 1;
+                }
+            }
+            "--no-background" => {
+                let (val, consumed) = parse_bool_arg(args, i);
+                flags.background = !val;
+                flags.cli_background = true;
+                if consumed {
+                    i += 1;
+                }
+            }
             "--session-name" => {
                 if let Some(s) = args.get(i + 1) {
                     flags.session_name = Some(s.clone());
@@ -1810,6 +1835,8 @@ pub(crate) const GLOBAL_BOOL_FLAGS: &[&str] = &[
     "--no-auto-connect",
     "--pin-tab",
     "--no-pin-tab",
+    "--background",
+    "--no-background",
     "--no-ca-cert",
     "--use-system-ca",
     "--annotate",
@@ -3236,6 +3263,32 @@ mod tests {
         let flags = parse_flags(&args("--smooth-scrolling false open example.com"));
         assert!(!flags.smooth_scrolling);
         assert!(flags.cli_smooth_scrolling);
+    }
+
+    #[test]
+    fn test_background_flags_and_env() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_BACKGROUND"]);
+        guard.remove("AGENT_BROWSER_BACKGROUND");
+        let flags = parse_flags(&args("open example.com"));
+        assert!(!flags.background);
+        assert!(!flags.cli_background);
+
+        let flags = parse_flags(&args("--background open example.com"));
+        assert!(flags.background);
+        assert!(flags.cli_background);
+
+        let flags = parse_flags(&args("--background false open example.com"));
+        assert!(!flags.background);
+        assert!(flags.cli_background);
+
+        guard.set("AGENT_BROWSER_BACKGROUND", "1");
+        let flags = parse_flags(&args("open example.com"));
+        assert!(flags.background);
+        assert!(!flags.cli_background);
+
+        let flags = parse_flags(&args("--no-background open example.com"));
+        assert!(!flags.background);
+        assert!(flags.cli_background);
     }
 
     #[test]

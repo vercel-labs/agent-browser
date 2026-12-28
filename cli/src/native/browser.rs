@@ -886,6 +886,7 @@ pub struct BrowserManager {
     pages: Vec<PageInfo>,
     /// Background mode per CDP target id. A tab without an entry is throttled.
     tab_keep: HashMap<String, TabKeep>,
+    background: bool,
     /// CDP sessions retained for observed pages so network controls (domain
     /// filter, proxy auth) can run on a peer-pinned tab without adopting it.
     /// Keyed by target id. A session is only reused when the peer releases the
@@ -1171,6 +1172,7 @@ impl BrowserManager {
                 ws_url,
                 pages: Vec::new(),
                 tab_keep: HashMap::new(),
+                background: false,
                 observed_control_sessions: HashMap::new(),
                 active_page_index: 0,
                 download_path: download_path.clone(),
@@ -1468,6 +1470,7 @@ impl BrowserManager {
             ws_url,
             pages: Vec::new(),
             tab_keep: HashMap::new(),
+            background: false,
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
             download_path: None,
@@ -1865,10 +1868,7 @@ impl BrowserManager {
             .client
             .send_command_typed(
                 "Target.createTarget",
-                &CreateTargetParams {
-                    url: "about:blank".to_string(),
-                    ..Default::default()
-                },
+                &self.target_params("about:blank"),
                 None,
             )
             .await?;
@@ -2039,6 +2039,37 @@ impl BrowserManager {
     /// tab now, so a runtime toggle enforces on the live tab rather than
     /// waiting for a restart to re-derive it. Disabling clears any pending
     /// `tab_gone` state so the session falls back to legacy selection.
+    pub fn set_background(&mut self, on: bool) {
+        self.background = on;
+    }
+
+    pub fn background(&self) -> bool {
+        self.background
+    }
+
+    fn target_params(&self, url: &str) -> CreateTargetParams {
+        CreateTargetParams {
+            url: url.to_string(),
+            background: self.background.then_some(true),
+            ..Default::default()
+        }
+    }
+
+    /// Keeps a tab this session created running while it is hidden behind the
+    /// user's tab. Only background mode calls this.
+    pub async fn enter_background_tab(&mut self, target_id: &str, session_id: &str) {
+        if !self.background {
+            return;
+        }
+        if self
+            .apply_keep(session_id, TabKeep::Live, true)
+            .await
+            .is_ok()
+        {
+            self.tab_keep.insert(target_id.to_string(), TabKeep::Live);
+        }
+    }
+
     pub fn set_pin_tab(&mut self, pin: bool) {
         self.pin_tab = pin;
         if pin {
@@ -2635,6 +2666,7 @@ impl BrowserManager {
             ws_url,
             pages: Vec::new(),
             tab_keep: HashMap::new(),
+            background: false,
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
             download_path: None,
@@ -2756,10 +2788,7 @@ impl BrowserManager {
             .client
             .send_command_typed(
                 "Target.createTarget",
-                &CreateTargetParams {
-                    url: "about:blank".to_string(),
-                    ..Default::default()
-                },
+                &self.target_params("about:blank"),
                 None,
             )
             .await?;
@@ -2781,7 +2810,7 @@ impl BrowserManager {
         self.pages.push(PageInfo {
             tab_id,
             label: None,
-            target_id: result.target_id,
+            target_id: result.target_id.clone(),
             session_id: attach_result.session_id.clone(),
             url: "about:blank".to_string(),
             title: String::new(),
@@ -2791,6 +2820,8 @@ impl BrowserManager {
         self.active_page_index = index;
         self.bind_active_target();
         self.enable_domains(&attach_result.session_id).await?;
+        self.enter_background_tab(&result.target_id, &attach_result.session_id)
+            .await;
 
         Ok(())
     }
@@ -3150,14 +3181,7 @@ impl BrowserManager {
 
         let result: CreateTargetResult = self
             .client
-            .send_command_typed(
-                "Target.createTarget",
-                &CreateTargetParams {
-                    url: target_url.to_string(),
-                    ..Default::default()
-                },
-                None,
-            )
+            .send_command_typed("Target.createTarget", &self.target_params(target_url), None)
             .await?;
 
         let attach: AttachToTargetResult = self
@@ -3173,6 +3197,8 @@ impl BrowserManager {
             .await?;
 
         self.enable_domains(&attach.session_id).await?;
+        self.enter_background_tab(&result.target_id, &attach.session_id)
+            .await;
 
         let tab_id = self.next_tab_id;
         self.next_tab_id += 1;
@@ -3245,10 +3271,12 @@ impl BrowserManager {
         self.bind_active_target();
 
         // Bring tab to front
-        let _ = self
-            .client
-            .send_command("Page.bringToFront", None, Some(&session_id))
-            .await;
+        if !self.background {
+            let _ = self
+                .client
+                .send_command("Page.bringToFront", None, Some(&session_id))
+                .await;
+        }
 
         // A dialog-blocked tab cannot answer script evaluation until the dialog
         // is resolved, so fall back to the last known url/title instead of
@@ -4237,6 +4265,7 @@ async fn initialize_lightpanda_manager(
             ws_url: ws_url.clone(),
             pages: Vec::new(),
             tab_keep: HashMap::new(),
+            background: false,
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
             download_path: None,
@@ -4367,6 +4396,7 @@ async fn initialize_obscura_manager(
             ws_url: ws_url.clone(),
             pages: Vec::new(),
             tab_keep: HashMap::new(),
+            background: false,
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
             download_path: None,
@@ -6323,6 +6353,7 @@ mod tests {
             ws_url,
             pages,
             tab_keep: HashMap::new(),
+            background: false,
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
             download_path: None,
@@ -6386,6 +6417,7 @@ mod tests {
             ws_url: format!("ws://{}", addr),
             pages: Vec::new(),
             tab_keep: HashMap::new(),
+            background: false,
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
             download_path: None,

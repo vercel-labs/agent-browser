@@ -76,6 +76,8 @@ pub(crate) fn full_flags() -> Flags {
     f.cli_auto_connect = true;
     f.pin_tab = true;
     f.cli_pin_tab = true;
+    f.background = true;
+    f.cli_background = true;
     f.restore = Some("work".to_string());
     f.restore_save = Some("always".to_string());
     f.restore_check_url = Some("https://x.test/".to_string());
@@ -159,6 +161,7 @@ fn launch_class_is_what_changes_the_browser() {
         Key::DefaultTimeout,
         Key::IdleTimeout,
         Key::PinTab,
+        Key::Background,
         Key::NoAutoDialog,
     ] {
         assert_eq!(spec(key).effect, Effect::Live, "{:?}", key);
@@ -247,6 +250,7 @@ fn patch_carries_every_daemon_options_field() {
     assert_eq!(set(&p, Key::Engine), json!("chrome")); // engine
     assert_eq!(set(&p, Key::AutoConnect), json!(true)); // auto_connect
     assert_eq!(set(&p, Key::PinTab), json!(true)); // pin_tab
+    assert_eq!(set(&p, Key::Background), json!(true)); // background
     assert_eq!(set(&p, Key::IdleTimeout), json!("120000")); // idle_timeout
     assert_eq!(set(&p, Key::DefaultTimeout), json!(7000)); // default_timeout
     assert_eq!(set(&p, Key::Cdp), json!("ws://127.0.0.1:9333/devtools")); // cdp
@@ -509,6 +513,11 @@ fn only_explicit_booleans_are_sent() {
     g.cli_pin_tab = true;
     assert_eq!(set(&Patch::from_flags(&g), Key::PinTab), json!(false));
 
+    // An explicit --no-background reaches a session started with --background.
+    let mut bg = blank_flags();
+    bg.cli_background = true;
+    assert_eq!(set(&Patch::from_flags(&bg), Key::Background), json!(false));
+
     // A bare false flag is absence, not a request.
     let mut h = blank_flags();
     h.ignore_https_errors = false;
@@ -595,6 +604,7 @@ fn defaults_view() {
     assert_eq!(r.default_timeout_ms(), 25_000);
     assert_eq!(r.engine(), None);
     assert!(!r.pin_tab());
+    assert!(!r.background());
     assert!(!r.no_auto_dialog());
     assert_eq!(r.security(), SecurityView::default());
     assert_eq!(r.restore().save, "auto");

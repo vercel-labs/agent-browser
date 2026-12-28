@@ -6055,6 +6055,7 @@ async fn execute_command_inner(
 
         if !auth_login_no_navigate {
             if let Some(ref mut mgr) = state.browser {
+                mgr.set_background(state.settings.background());
                 if !mgr.has_controlled_page() {
                     // ensure_page itself skips creation for a pinned tab_gone
                     // session, so a closed sole tab stays tab_gone instead of
@@ -6512,6 +6513,7 @@ async fn apply_tab_binding_on_attach(state: &mut DaemonState) -> Result<bool, St
     }
     if let Some(ref mut mgr) = state.browser {
         mgr.set_pin_tab(pin);
+        mgr.set_background(state.settings.background());
     }
     let established = match binding {
         Some(b) => {
@@ -6598,11 +6600,13 @@ async fn open_fresh_tab_for_auto_connect(state: &mut DaemonState) -> Result<(), 
         return Ok(());
     };
     mgr.tab_new(None, None).await?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let _ = mgr
-        .client
-        .send_command("Page.bringToFront", None, Some(&session_id))
-        .await;
+    if !mgr.background() {
+        let session_id = mgr.active_session_id()?.to_string();
+        let _ = mgr
+            .client
+            .send_command("Page.bringToFront", None, Some(&session_id))
+            .await;
+    }
     // Best effort: a failed write is retried after the next command.
     let _ = maybe_persist_tab_binding(state);
     Ok(())
@@ -11565,6 +11569,9 @@ async fn apply_settings_patch_with_engine(
         }
     }
     state.settings = next;
+    if let Some(mgr) = state.browser.as_mut() {
+        mgr.set_background(state.settings.background());
+    }
     let mut outcome = SettingsOutcome {
         changes,
         awaiting_engine,
@@ -19030,13 +19037,13 @@ async fn handle_window_new(cmd: &Value, state: &mut DaemonState) -> Result<Value
             .ok_or("Failed to create browser context")?
             .to_string();
 
+        let mut create_params = json!({ "url": "about:blank", "browserContextId": context_id });
+        if mgr.background() {
+            create_params["background"] = json!(true);
+        }
         let create_result: super::cdp::types::CreateTargetResult = mgr
             .client
-            .send_command_typed(
-                "Target.createTarget",
-                &json!({ "url": "about:blank", "browserContextId": context_id }),
-                None,
-            )
+            .send_command_typed("Target.createTarget", &create_params, None)
             .await?;
 
         let attach: super::cdp::types::AttachToTargetResult = mgr
@@ -19054,6 +19061,7 @@ async fn handle_window_new(cmd: &Value, state: &mut DaemonState) -> Result<Value
         mgr.prepare_domains_pub(&attach.session_id).await?;
 
         let tab_id = mgr.assign_tab_id();
+        let target_id = create_result.target_id.clone();
         mgr.add_page(super::browser::PageInfo {
             tab_id,
             label: None,
@@ -19063,6 +19071,8 @@ async fn handle_window_new(cmd: &Value, state: &mut DaemonState) -> Result<Value
             title: String::new(),
             target_type: "page".to_string(),
         });
+        mgr.enter_background_tab(&target_id, &attach.session_id)
+            .await;
         (tab_id, attach.session_id)
     };
 

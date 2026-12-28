@@ -38,7 +38,7 @@ keys! {
     // Security.
     AllowedDomains, ActionPolicy, ConfirmActions,
     // Lifetimes and per-session behaviour.
-    IdleTimeout, DefaultTimeout, NoAutoDialog, PinTab, Debug, FlowAuto,
+    IdleTimeout, DefaultTimeout, NoAutoDialog, PinTab, Background, Debug, FlowAuto,
     RestoreKey, RestoreSave, RestoreCheckUrl, RestoreCheckText, RestoreCheckFn,
 }
 
@@ -366,6 +366,10 @@ fn read_no_auto_dialog(f: &Flags) -> Option<Requested> {
 fn read_pin_tab(f: &Flags) -> Option<Requested> {
     // An explicit disable has to reach a session that was pinned earlier.
     (f.pin_tab || f.cli_pin_tab).then_some(Requested::Set(Value::Bool(f.pin_tab)))
+}
+fn read_background(f: &Flags) -> Option<Requested> {
+    // An explicit disable has to reach a session started with --background.
+    (f.background || f.cli_background).then_some(Requested::Set(Value::Bool(f.background)))
 }
 fn read_debug(f: &Flags) -> Option<Requested> {
     on(f.debug)
@@ -781,6 +785,16 @@ pub static SPECS: &[Spec] = &[
         false,
         Bool,
         read_pin_tab
+    ),
+    row!(
+        Background,
+        "background",
+        "--background",
+        Live,
+        Memory,
+        false,
+        Bool,
+        read_background
     ),
     row!(Debug, "debug", "--debug", Live, Memory, false, Bool, read_debug),
     row!(
