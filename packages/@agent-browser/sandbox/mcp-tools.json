@@ -198,6 +198,10 @@
       "description": "Navigate back in history. Reports whether prior refs remain valid after a BFCache restore or same-document navigation. BFCache ref preservation is Chrome CDP only; BiDi and WebDriver Classic report refsValid: false.",
       "inputSchema": {
         "properties": {
+          "background": {
+            "description": "Open and switch tabs without bringing them to the front (--background / --no-background). Tabs this session creates stay hidden and keep running through focus emulation. Sticky for the session; omitted leaves the current setting.",
+            "type": "boolean"
+          },
           "observe": {
             "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
             "type": "boolean"
@@ -276,6 +280,10 @@
       "description": "Bring the active tab's window to the front. With background mode, tabs open and switch without taking the foreground; use this when a person needs to see the tab the session is driving.",
       "inputSchema": {
         "properties": {
+          "background": {
+            "description": "Open and switch tabs without bringing them to the front (--background / --no-background). Tabs this session creates stay hidden and keep running through focus emulation. Sticky for the session; omitted leaves the current setting.",
+            "type": "boolean"
+          },
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
             "type": "string"
@@ -570,6 +578,10 @@
       "description": "Connect to any browser endpoint: CDP over ws:// or http(s)://, WebDriver BiDi over ws(s)://, or a W3C WebDriver http(s):// endpoint. An explicit WebSocket URL is classified on the wire; an http(s):// URL or bare port probes CDP, then W3C WebDriver /status (upgrading to BiDi when webSocketUrl is negotiated), then direct WebDriver BiDi. Connect headers for the endpoint go in headers. W3C WebDriver launch capabilities (--capabilities) are intentionally excluded from MCP alongside --executable-path and --args so MCP callers cannot supply vendor binary or argument options; configure them in trusted server environment or config instead. With pinTab on a Chrome CDP session, the session is strictly bound to its own tab: it re-binds by target id after restarts and fails with a tab_gone error instead of adopting another tab. The pinTab binding and its tab_gone guarantee are enforced on CDP and on owned launches; attached BiDi and WebDriver sessions reject pinTab. Structured errors include code=tab_gone, data.targetId, and optional sanitized data.lastUrl. Pass pinTab: false to explicitly disable a sticky pin; omit it to keep the current state. The session stays attached until agent_browser_close, so later tools without a connection target use the same browser; after the daemon restarts those tools fail with code=attach_required instead of launching a local browser, so call this tool again with the same target (or pass --cdp, --auto-connect, or --provider on the CLI) to reconnect, or close the session first.",
       "inputSchema": {
         "properties": {
+          "background": {
+            "description": "Open and switch tabs without bringing them to the front (--background / --no-background). Tabs this session creates stay hidden and keep running through focus emulation. Sticky for the session; omitted leaves the current setting.",
+            "type": "boolean"
+          },
           "headers": {
             "description": "Connect headers for the endpoint, as an object or a JSON object string. Forwarded as --cdp-headers.",
             "type": [
@@ -927,6 +939,10 @@
       "description": "Accept a JavaScript dialog.",
       "inputSchema": {
         "properties": {
+          "background": {
+            "description": "Open and switch tabs without bringing them to the front (--background / --no-background). Tabs this session creates stay hidden and keep running through focus emulation. Sticky for the session; omitted leaves the current setting.",
+            "type": "boolean"
+          },
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
             "type": "string"
@@ -952,6 +968,10 @@
       "description": "Dismiss a JavaScript dialog.",
       "inputSchema": {
         "properties": {
+          "background": {
+            "description": "Open and switch tabs without bringing them to the front (--background / --no-background). Tabs this session creates stay hidden and keep running through focus emulation. Sticky for the session; omitted leaves the current setting.",
+            "type": "boolean"
+          },
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
             "type": "string"
@@ -974,6 +994,10 @@
       "description": "Show pending JavaScript dialog status.",
       "inputSchema": {
         "properties": {
+          "background": {
+            "description": "Open and switch tabs without bringing them to the front (--background / --no-background). Tabs this session creates stay hidden and keep running through focus emulation. Sticky for the session; omitted leaves the current setting.",
+            "type": "boolean"
+          },
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
             "type": "string"
@@ -1584,6 +1608,10 @@
       "description": "Navigate forward in history. Reports whether prior refs remain valid after a BFCache restore or same-document navigation. BFCache ref preservation is Chrome CDP only; BiDi and WebDriver Classic report refsValid: false.",
       "inputSchema": {
         "properties": {
+          "background": {
+            "description": "Open and switch tabs without bringing them to the front (--background / --no-background). Tabs this session creates stay hidden and keep running through focus emulation. Sticky for the session; omitted leaves the current setting.",
+            "type": "boolean"
+          },
           "observe": {
             "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
             "type": "boolean"
@@ -1616,6 +1644,10 @@
       "description": "Switch to the main frame.",
       "inputSchema": {
         "properties": {
+          "background": {
+            "description": "Open and switch tabs without bringing them to the front (--background / --no-background). Tabs this session creates stay hidden and keep running through focus emulation. Sticky for the session; omitted leaves the current setting.",
+            "type": "boolean"
+          },
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
             "type": "string"
@@ -1637,6 +1669,10 @@
       "description": "Switch frame by selector, ref, or id.",
       "inputSchema": {
         "properties": {
+          "background": {
+            "description": "Open and switch tabs without bringing them to the front (--background / --no-background). Tabs this session creates stay hidden and keep running through focus emulation. Sticky for the session; omitted leaves the current setting.",
+            "type": "boolean"
+          },
           "frame": {
             "type": "string"
           },
@@ -2554,6 +2590,10 @@
             "minItems": 1,
             "type": "array"
           },
+          "background": {
+            "description": "Open and switch tabs without bringing them to the front (--background / --no-background). Tabs this session creates stay hidden and keep running through focus emulation. Sticky for the session; omitted leaves the current setting.",
+            "type": "boolean"
+          },
           "capture": {
             "description": "Record the session so flow steps and flow save can turn it into a reusable flow. On a running CDP session it starts capture in place without relaunching the browser. Requires a Chrome DevTools Protocol session; Firefox, Safari, Ladybird, iOS, and WebDriver sessions are not supported.",
             "items": {
@@ -3304,6 +3344,10 @@
       "description": "Reload the page.",
       "inputSchema": {
         "properties": {
+          "background": {
+            "description": "Open and switch tabs without bringing them to the front (--background / --no-background). Tabs this session creates stay hidden and keep running through focus emulation. Sticky for the session; omitted leaves the current setting.",
+            "type": "boolean"
+          },
           "observe": {
             "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
             "type": "boolean"
@@ -4407,6 +4451,10 @@
       "description": "Close a tab by id (t1), label, or CDP target id. Omit to close the current tab.",
       "inputSchema": {
         "properties": {
+          "background": {
+            "description": "Open and switch tabs without bringing them to the front (--background / --no-background). Tabs this session creates stay hidden and keep running through focus emulation. Sticky for the session; omitted leaves the current setting.",
+            "type": "boolean"
+          },
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
             "type": "string"
@@ -4433,6 +4481,10 @@
       "description": "Set how a tab runs while it is in the background. live keeps it at full speed and makes the page report visible and focused. throttled is the browser default. frozen pauses it until you switch to it. Omit tab for the current tab, which cannot be frozen.",
       "inputSchema": {
         "properties": {
+          "background": {
+            "description": "Open and switch tabs without bringing them to the front (--background / --no-background). Tabs this session creates stay hidden and keep running through focus emulation. Sticky for the session; omitted leaves the current setting.",
+            "type": "boolean"
+          },
           "keep": {
             "enum": [
               "live",
@@ -4469,6 +4521,10 @@
       "description": "List tabs.",
       "inputSchema": {
         "properties": {
+          "background": {
+            "description": "Open and switch tabs without bringing them to the front (--background / --no-background). Tabs this session creates stay hidden and keep running through focus emulation. Sticky for the session; omitted leaves the current setting.",
+            "type": "boolean"
+          },
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
             "type": "string"
@@ -4498,6 +4554,10 @@
             },
             "minItems": 1,
             "type": "array"
+          },
+          "background": {
+            "description": "Open and switch tabs without bringing them to the front (--background / --no-background). Tabs this session creates stay hidden and keep running through focus emulation. Sticky for the session; omitted leaves the current setting.",
+            "type": "boolean"
           },
           "capture": {
             "description": "Record the session so flow steps and flow save can turn it into a reusable flow. On a running CDP session it starts capture in place without relaunching the browser. Requires a Chrome DevTools Protocol session; Firefox, Safari, Ladybird, iOS, and WebDriver sessions are not supported.",
@@ -4567,6 +4627,10 @@
       "description": "Switch to a tab by id (t1), label, or CDP target id. Switching also binds the session to that tab.",
       "inputSchema": {
         "properties": {
+          "background": {
+            "description": "Open and switch tabs without bringing them to the front (--background / --no-background). Tabs this session creates stay hidden and keep running through focus emulation. Sticky for the session; omitted leaves the current setting.",
+            "type": "boolean"
+          },
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
             "type": "string"
@@ -5284,6 +5348,10 @@
       "description": "Open a new browser window.",
       "inputSchema": {
         "properties": {
+          "background": {
+            "description": "Open and switch tabs without bringing them to the front (--background / --no-background). Tabs this session creates stay hidden and keep running through focus emulation. Sticky for the session; omitted leaves the current setting.",
+            "type": "boolean"
+          },
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
             "type": "string"

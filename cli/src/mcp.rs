@@ -2189,6 +2189,7 @@ const SHARED_ARGUMENTS: &[&str] = &[
     "idleTimeout",
     "relaunch",
     "observe",
+    "background",
     "extraArgs",
     "timeoutMs",
 ];
@@ -2270,6 +2271,9 @@ fn advertised_shared_arguments(name: &str) -> Vec<&'static str> {
     if OBSERVABLE_TOOLS.contains(&name) {
         keys.push("observe");
     }
+    if launches || name == TOOL_CONNECT || TABS_PROFILE_TOOLS.contains(&name) {
+        keys.push("background");
+    }
     keys
 }
 
@@ -2313,11 +2317,15 @@ fn shared_property(key: &str) -> Value {
             "type": "boolean",
             "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set."
         }),
+        "background" => json!({
+            "type": "boolean",
+            "description": "Open and switch tabs without bringing them to the front (--background / --no-background). Tabs this session creates stay hidden and keep running through focus emulation. Sticky for the session; omitted leaves the current setting."
+        }),
         _ => unreachable!("shared argument {key} is not advertised"),
     }
 }
 
-const SHARED_ARGUMENTS_INSTRUCTIONS: &str = "Every tool accepts these optional arguments even when its schema does not list them: session (isolated browser session name), restore (true or a key; restores and auto-saves browser state when the call launches the browser; Firefox auto-save includes active iframe origins and preserves saved origins it cannot read), allowedDomains (domain patterns that restrict browser and read traffic when the call launches the browser; also disables RTCPeerConnection in Chromium sessions, and is rejected when the server environment or config already sets allowed domains), capture (set to flow to record the session so flow steps and flow save can turn it into a reusable flow; on a running CDP session it starts capture in place without relaunching the browser, and flow capture requires a Chrome DevTools Protocol session, so Firefox, Safari, Ladybird, iOS, and WebDriver sessions are not supported), extraArgs (extra CLI arguments such as --engine; global flags that change network, file, policy, or host access, such as --allowed-domains, --executable-path, --args, and --config, are rejected, so set those in the MCP server environment or config), timeoutMs (positive integer, maximum milliseconds to wait for the tool call), namespace (isolates daemon sockets and restore-state directories; refused when the server enforces a session cap, because a namespace keeps its own sessions), restoreSave (auto, always, or never), restoreCheckUrl, restoreCheckText, and restoreCheckFn (conditions restored state must satisfy), caCert (path to a CA certificate or PEM bundle for the CLI's HTTPS requests and locally launched Chromium on Linux), useSystemCa (boolean, use the OS trust store for the CLI's HTTPS requests), clearCaCert (boolean, clear CA trust retained by the session; cannot be combined with caCert), idleTimeout (such as 30s, 5m, 1h, or milliseconds; defaults to 1h, 0 disables idle shutdown), relaunch (boolean, relaunch the session's browser even when no setting changed), and observe (boolean, attach a post-action delta snapshot via --observe; set false to suppress when AGENT_BROWSER_OBSERVE=1 is set). Owned Firefox launches work on macOS, Linux, and Windows.";
+const SHARED_ARGUMENTS_INSTRUCTIONS: &str = "Every tool accepts these optional arguments even when its schema does not list them: session (isolated browser session name), restore (true or a key; restores and auto-saves browser state when the call launches the browser; Firefox auto-save includes active iframe origins and preserves saved origins it cannot read), allowedDomains (domain patterns that restrict browser and read traffic when the call launches the browser; also disables RTCPeerConnection in Chromium sessions, and is rejected when the server environment or config already sets allowed domains), capture (set to flow to record the session so flow steps and flow save can turn it into a reusable flow; on a running CDP session it starts capture in place without relaunching the browser, and flow capture requires a Chrome DevTools Protocol session, so Firefox, Safari, Ladybird, iOS, and WebDriver sessions are not supported), extraArgs (extra CLI arguments such as --engine; global flags that change network, file, policy, or host access, such as --allowed-domains, --executable-path, --args, and --config, are rejected, so set those in the MCP server environment or config), timeoutMs (positive integer, maximum milliseconds to wait for the tool call), namespace (isolates daemon sockets and restore-state directories; refused when the server enforces a session cap, because a namespace keeps its own sessions), restoreSave (auto, always, or never), restoreCheckUrl, restoreCheckText, and restoreCheckFn (conditions restored state must satisfy), caCert (path to a CA certificate or PEM bundle for the CLI's HTTPS requests and locally launched Chromium on Linux), useSystemCa (boolean, use the OS trust store for the CLI's HTTPS requests), clearCaCert (boolean, clear CA trust retained by the session; cannot be combined with caCert), idleTimeout (such as 30s, 5m, 1h, or milliseconds; defaults to 1h, 0 disables idle shutdown), relaunch (boolean, relaunch the session's browser even when no setting changed), observe (boolean, attach a post-action delta snapshot via --observe; set false to suppress when AGENT_BROWSER_OBSERVE=1 is set), and background (boolean, open and switch tabs without bringing them to the front; sticky for the session, set false to turn it off). Owned Firefox launches work on macOS, Linux, and Windows.";
 
 /// Levenshtein distance, for suggesting a close argument name.
 fn edit_distance(a: &str, b: &str) -> usize {
@@ -3062,6 +3070,8 @@ const MCP_EXTRA_ARGS_GLOBALS: &[&str] = &[
     "--annotate",
     "--pin-tab",
     "--no-pin-tab",
+    "--background",
+    "--no-background",
     "-v",
     "--verbose",
     "-q",
@@ -5154,6 +5164,14 @@ fn append_common_global_args(
 
     if let Some(observe) = optional_bool(arguments, "observe")? {
         args.push(format!("--observe={observe}"));
+    }
+
+    if let Some(background) = optional_bool(arguments, "background")? {
+        args.push(if background {
+            "--background".to_string()
+        } else {
+            "--no-background".to_string()
+        });
     }
 
     if let Some(restore) = arguments.get("restore") {
@@ -7582,6 +7600,27 @@ mod tests {
         let command = crate::commands::parse_command(&args, &flags).unwrap();
         assert_eq!(command["action"], "bringtofront");
         assert!(tools().iter().any(|t| t["name"] == TOOL_BRING_TO_FRONT));
+    }
+
+    #[test]
+    fn background_shared_argument_maps_to_cli_flags() {
+        let on = cli_tool_args(
+            &json!({ "background": true }),
+            vec!["tab".into(), "new".into()],
+            None,
+        )
+        .unwrap();
+        assert!(on.contains(&"--background".to_string()));
+        assert!(crate::flags::parse_flags(&on).background);
+
+        let off = cli_tool_args(
+            &json!({ "background": false }),
+            vec!["tab".into(), "new".into()],
+            None,
+        )
+        .unwrap();
+        assert!(off.contains(&"--no-background".to_string()));
+        assert!(crate::flags::parse_flags(&off).cli_background);
     }
 
     #[test]
