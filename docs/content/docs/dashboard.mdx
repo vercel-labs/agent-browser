@@ -24,7 +24,7 @@ All sessions automatically stream to the dashboard. Local loopback origins are a
 
 ### Serve under a path prefix
 
-The dashboard loads its assets, API, and stream from URLs relative to the page, so a reverse proxy can mount it under a path such as `https://tools.example.com/agent-browser/`. Strip the prefix before forwarding requests to the dashboard server, forward WebSocket upgrades, and keep the trailing slash in the dashboard URL. Pass only the origin to `--allowed-origins`, then open the printed access URL with the path inserted before the fragment, for example `https://tools.example.com/agent-browser/#dashboard-access-token=<token>`.
+The dashboard loads its assets, API, and stream from URLs relative to the page, so a reverse proxy can mount it under a path such as `https://tools.example.com/agent-browser/`. Strip the prefix before forwarding requests to the dashboard server, forward WebSocket upgrades, and keep the trailing slash in the dashboard URL. The [PiP view](#pip-window) is at `https://tools.example.com/agent-browser/pip`, without a trailing slash. Pass only the origin to `--allowed-origins`, then open the printed access URL with the path inserted before the fragment, for example `https://tools.example.com/agent-browser/#dashboard-access-token=<token>`.
 
 ### Custom stream port
 
