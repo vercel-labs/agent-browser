@@ -256,6 +256,16 @@ fn build_tab_list(
         .collect()
 }
 
+/// Brings the active tab's window to the front, matching Chrome's `bringtofront`.
+pub async fn bring_to_front(state: &mut DaemonState) -> Result<Value, String> {
+    let context = session(state)?.contexts.active().to_string();
+    session(state)?
+        .bidi
+        .send("browsingContext.activate", json!({"context": context}))
+        .await?;
+    Ok(json!({ "broughtToFront": true }))
+}
+
 /// Switches the active tab by `t<N>` id, label, or context UUID. Must return what Chrome's
 /// `handle_tab_switch` returns and drop refs and frame scope along with the switch.
 pub async fn tab_switch(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -675,6 +685,27 @@ mod tests {
         state.drain_cdp_events_background().await.unwrap();
         assert_eq!(next_tabs(&mut ws, Value::is_array).await, json!([]));
         server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bring_to_front_activates_the_active_tab() {
+        let (ff, _events, calls) = super::super::session::tests::fake_session().await;
+        let mut state = DaemonState::new();
+        state.bidi = Some(ff);
+        tab_list(&mut state).await.unwrap();
+        calls.lock().unwrap().clear();
+
+        let result = bring_to_front(&mut state).await.unwrap();
+        assert_eq!(result["broughtToFront"], true);
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|method| method == "browsingContext.activate"),
+            "{:?}",
+            calls.lock().unwrap()
+        );
     }
 
     #[tokio::test]

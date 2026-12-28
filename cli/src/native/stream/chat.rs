@@ -408,6 +408,7 @@ const ALLOWED_COMMANDS: &[&str] = &[
     "cookies",
     "storage",
     "window",
+    "bringtofront",
     "frame",
     "dialog",
     "trace",

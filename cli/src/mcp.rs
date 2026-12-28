@@ -102,6 +102,7 @@ const TOOL_TAB_LIST: &str = "agent_browser_tab_list";
 const TOOL_TAB_SWITCH: &str = "agent_browser_tab_switch";
 const TOOL_TAB_CLOSE: &str = "agent_browser_tab_close";
 const TOOL_TAB_KEEP: &str = "agent_browser_tab_keep";
+const TOOL_BRING_TO_FRONT: &str = "agent_browser_bringtofront";
 const TOOL_WINDOW_NEW: &str = "agent_browser_window_new";
 const TOOL_FRAME_SWITCH: &str = "agent_browser_frame_switch";
 const TOOL_FRAME_MAIN: &str = "agent_browser_frame_main";
@@ -488,6 +489,7 @@ const TABS_PROFILE_TOOLS: &[&str] = &[
     TOOL_TAB_SWITCH,
     TOOL_TAB_CLOSE,
     TOOL_TAB_KEEP,
+    TOOL_BRING_TO_FRONT,
     TOOL_WINDOW_NEW,
     TOOL_FRAME_SWITCH,
     TOOL_FRAME_MAIN,
@@ -1493,6 +1495,13 @@ fn parity_tools() -> Vec<Value> {
                 "tab": { "type": "string", "description": "Tab id (t1), label, or CDP target id." }
             }),
             &["keep"],
+        ),
+        tool(
+            TOOL_BRING_TO_FRONT,
+            "Bring to front",
+            "Bring the active tab's window to the front. With background mode, tabs open and switch without taking the foreground; use this when a person needs to see the tab the session is driving.",
+            json!({}),
+            &[],
         ),
         tool(
             TOOL_WINDOW_NEW,
@@ -2708,6 +2717,7 @@ fn call_tool(params: Option<&Value>, config: &McpConfig) -> Result<Value, Protoc
             let (args, literal_start) = tab_keep_command_args(arguments)?;
             call_cli_tool_at(arguments, args, literal_start, None)
         }
+        TOOL_BRING_TO_FRONT => call_literal(arguments, &["bringtofront"]),
         TOOL_WINDOW_NEW => call_literal(arguments, &["window", "new"]),
         TOOL_FRAME_SWITCH => call_frame_switch(arguments),
         TOOL_FRAME_MAIN => call_literal(arguments, &["frame", "main"]),
@@ -7563,6 +7573,15 @@ mod tests {
         assert!(listed.contains("tab"));
         assert!(err.message.contains("Did you mean tab for tabId?"));
         assert!(!listed.contains("session"));
+    }
+
+    #[test]
+    fn bringtofront_uses_canonical_cli_command() {
+        let args = vec!["bringtofront".to_string()];
+        let flags = crate::flags::parse_flags(&args);
+        let command = crate::commands::parse_command(&args, &flags).unwrap();
+        assert_eq!(command["action"], "bringtofront");
+        assert!(tools().iter().any(|t| t["name"] == TOOL_BRING_TO_FRONT));
     }
 
     #[test]

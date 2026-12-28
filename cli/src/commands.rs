@@ -137,6 +137,7 @@ pub fn is_top_level_command(value: &str) -> bool {
             | "quit"
             | "exit"
             | "inspect"
+            | "bringtofront"
             | "auth"
             | "confirm"
             | "deny"
@@ -1763,6 +1764,11 @@ fn parse_command_inner(
 
         // === Inspect ===
         "inspect" => parse_bare_command(&rest, &id, "inspect", &[], "inspect", batch_item),
+
+        // === Bring to front ===
+        "bringtofront" => {
+            parse_bare_command(&rest, &id, "bringtofront", &[], "bringtofront", batch_item)
+        }
 
         // === Authentication Vault ===
         "auth" => {
@@ -6737,6 +6743,12 @@ mod tests {
             "tab new with an unknown flag must error, got: {:?}",
             result
         );
+    }
+
+    #[test]
+    fn test_bringtofront_parses() {
+        let cmd = parse_command(&args("bringtofront"), &default_flags()).unwrap();
+        assert_eq!(cmd["action"], "bringtofront");
     }
 
     #[test]
