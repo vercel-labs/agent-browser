@@ -1126,6 +1126,10 @@ pub struct DaemonState {
     /// its controls installed. Whatever browser the session still holds may run
     /// without them, so the next command closes it before anything reuses it.
     launch_transition_cut: bool,
+    /// The session setup as it was before the outermost launch now running.
+    /// A launch that fails puts it back itself; one cut at its deadline never
+    /// gets there, so `settle_interrupted_command` puts it back instead.
+    launch_setup_rollback: Option<SessionSetup>,
     /// Strict session-to-tab binding (`--pin-tab` / AGENT_BROWSER_PIN_TAB).
     /// Sticky per session: persisted in the binding file so later commands
     /// and daemon restarts keep the strict semantics.
@@ -1603,6 +1607,7 @@ impl DaemonState {
             command_depth: 0,
             launch_transition_open: false,
             launch_transition_cut: false,
+            launch_setup_rollback: None,
             pin_tab,
             last_persisted_binding: None,
             active_capabilities: None,
@@ -5622,9 +5627,12 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
 /// before them has none of the controls that enforce that, so it is closed
 /// before any command can reuse it. The next command that needs a browser
 /// launches one under the committed settings.
-async fn close_browser_left_by_cut_launch(state: &mut DaemonState) {
+///
+/// The daemon's background tick calls this too, so the browser does not keep
+/// running until the next command arrives. Returns whether there was one.
+pub(crate) async fn close_browser_left_by_cut_launch(state: &mut DaemonState) -> bool {
     if !state.launch_transition_cut {
-        return;
+        return false;
     }
     // A close that fails still takes every backend out of the session, and a
     // browser this daemon launched is killed when its handle drops. A close
@@ -5636,6 +5644,7 @@ async fn close_browser_left_by_cut_launch(state: &mut DaemonState) {
     }
     state.ref_map.invalidate_all_documents();
     state.launch_transition_cut = false;
+    true
 }
 
 async fn execute_command_flow(cmd: &Value, state: &mut DaemonState) -> Value {
@@ -8326,6 +8335,12 @@ async fn auto_launch_inner(
     strict_state: bool,
     prepared: Option<Probe>,
 ) -> Result<Value, String> {
+    // A launch cut at its deadline leaves the setup as it was before, like a
+    // launch that fails. Only the outermost launch keeps the copy.
+    let owns_rollback = state.launch_setup_rollback.is_none();
+    if owns_rollback {
+        state.launch_setup_rollback = Some(state.session_setup.clone());
+    }
     // Only a browser agent-browser launches itself keeps its session setup
     // across a relaunch; an attached or provider browser starts without one,
     // and a failed attach leaves the previous setup in place.
@@ -8346,6 +8361,9 @@ async fn auto_launch_inner(
     if let (Err(_), Some((setup, touch))) = (&result, saved) {
         state.session_setup = setup;
         state.touch_sessions = touch;
+    }
+    if owns_rollback {
+        state.launch_setup_rollback = None;
     }
     result
 }
@@ -23010,7 +23028,8 @@ pub(crate) async fn handle_confirm(_cmd: &Value, state: &mut DaemonState) -> Res
 /// stopped without returning, because the daemon cut it at its deadline: the
 /// approvals and the preloaded flow of a `confirm` replay, and the recording a
 /// flow run suspended. A launch transition it cut is marked so the next command
-/// closes the browser it left behind. The daemon calls this
+/// closes the browser it left behind, and a launch it cut gets back the session
+/// setup it started from. The daemon calls this
 /// while it still holds the session lock, before any other command can run, and
 /// after every command; it does nothing when the command returned normally.
 pub(crate) fn settle_interrupted_command(state: &mut DaemonState) {
@@ -23022,6 +23041,11 @@ pub(crate) fn settle_interrupted_command(state: &mut DaemonState) {
             // may still be running without the controls they call for. Fail
             // closed: the next command closes it before anything can use it.
             state.launch_transition_cut = true;
+        }
+        if let Some(setup) = state.launch_setup_rollback.take() {
+            // The launch never finished: the session setup it took or
+            // replaced goes back, as when a launch fails.
+            state.session_setup = setup;
         }
         // A flow run suspends recording for the commands it sends itself;
         // later commands are the user's again.
@@ -25234,6 +25258,56 @@ pub(crate) mod tests {
         assert!(!state.launch_transition_open);
         settle_interrupted_command(&mut state);
         assert!(!state.launch_transition_cut);
+    }
+
+    /// A session whose last command was cut part-way through a launch
+    /// transition, still holding the browser that transition meant to replace.
+    pub(crate) async fn state_left_by_cut_launch() -> DaemonState {
+        let mut state = DaemonState::new();
+        state.browser = Some(unanswering_browser().await);
+        state.command_depth = 1;
+        state.launch_transition_open = true;
+        settle_interrupted_command(&mut state);
+        assert!(state.launch_transition_cut);
+        state
+    }
+
+    /// An attach takes the session setup before it connects, and a failed one
+    /// puts it back. One cut at its deadline while it connects must put it
+    /// back too, or the next browser starts without the user's emulation.
+    #[tokio::test]
+    async fn a_launch_cut_part_way_puts_the_session_setup_back() {
+        let (_env, mut state) = isolated_state();
+        // An endpoint that accepts the connection and never answers.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (_held, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        state.settings = Running::defaults();
+        apply_settings_patch(
+            &mut state,
+            &patch_with(vec![set_to(Key::Cdp, json!(port.to_string()))]),
+            SettingsPass::Launch,
+        )
+        .await
+        .unwrap();
+        state.session_setup = setup_with("Kept/1", None);
+
+        // What `execute_command` holds while the command runs.
+        state.command_depth = 1;
+        let cut = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            auto_launch_inner(&mut state, Vec::new(), &Value::Null, false, None),
+        )
+        .await;
+        assert!(cut.is_err(), "the endpoint never answers");
+        assert_eq!(state.session_setup.user_agent, None, "the attach took it");
+
+        settle_interrupted_command(&mut state);
+        assert_eq!(state.session_setup.user_agent.as_deref(), Some("Kept/1"));
+        assert!(state.launch_setup_rollback.is_none());
     }
 
     #[test]

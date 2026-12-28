@@ -12,8 +12,8 @@ use tokio::signal;
 use tokio::sync::{Notify, RwLock};
 
 use super::actions::{
-    auto_save_restore_state, close_all_browser_backends, execute_command,
-    maybe_autosave_restore_state, DaemonState,
+    auto_save_restore_state, close_all_browser_backends, close_browser_left_by_cut_launch,
+    execute_command, maybe_autosave_restore_state, DaemonState,
 };
 use super::cdp::client::CdpClient;
 use super::state;
@@ -674,6 +674,11 @@ fn spawn_background_tick_if_idle(
         return false;
     };
     tokio::spawn(async move {
+        // A browser left by a launch cut at its deadline is closed here rather
+        // than kept running, and drained, until the next command arrives.
+        if close_browser_left_by_cut_launch(&mut state).await {
+            return;
+        }
         let process_exited = state
             .browser
             .as_mut()
@@ -1563,6 +1568,25 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(1), state.lock())
             .await
             .expect("background tick should release the state lock");
+    }
+
+    /// The browser a cut launch left behind is closed by the next background
+    /// tick, without waiting for another command.
+    #[tokio::test]
+    async fn test_background_tick_closes_the_browser_a_cut_launch_left() {
+        let state = super::super::actions::tests::state_left_by_cut_launch().await;
+        let state = Arc::new(tokio::sync::Mutex::new(state));
+        assert!(spawn_background_tick_if_idle(state.clone(), 30_000));
+        let closed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if state.lock().await.browser.is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(closed.is_ok(), "the tick closes the browser");
     }
 
     /// The deadline is the client's own budget less one second, so the reply
