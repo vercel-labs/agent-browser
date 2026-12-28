@@ -783,8 +783,8 @@
   },
   "resources": {
     "/schema.json": {
-      "size": 10264,
-      "sha256": "c980fc46e7a4f121e93ac7ce2ec08c5c3a91512e1fbf89b9212dab3b14ff6883"
+      "size": 10451,
+      "sha256": "6516c01f697e56604885fa8e4e71392e03a40e55fc479bdd92d1b1a07ece2944"
     }
   }
 }
