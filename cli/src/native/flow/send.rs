@@ -111,6 +111,18 @@ pub trait Senders: Send {
     fn replay_ran(&self) -> bool;
 }
 
+/// The kind of session a run sends from: one it can read cookies from, one it
+/// cannot, or none at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionKind {
+    /// No browser session is open.
+    None,
+    /// A Chrome DevTools Protocol session: its cookies reach the request.
+    Cdp,
+    /// A session of another protocol, such as WebDriver or BiDi.
+    Other,
+}
+
 /// What the tiers need from the browser session: its cookies and routes,
 /// the active tab, and the commands a replay runs.
 #[allow(clippy::double_must_use)]
@@ -131,6 +143,19 @@ pub trait Browser: Send {
     fn write_approved(&self, write: &Write) -> Result<(), String>;
     /// The protocol of the session the replay runs in, when one is attached.
     fn protocol(&self) -> Option<crate::native::command_spec::Protocol>;
+    /// The kind of session open now, so a 401 or 403 is judged by what was
+    /// actually sent.
+    fn session_kind(&self) -> SessionKind {
+        SessionKind::Cdp
+    }
+    /// The configured way a launch would supply a session, if the user set one.
+    fn launch_identity(&self) -> Option<&'static str> {
+        None
+    }
+    /// Whether this run launched the browser it is sending from.
+    fn launched_by_run(&self) -> bool {
+        false
+    }
 }
 
 /// Send each request through its tiers. `check` runs on every request after

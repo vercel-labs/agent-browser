@@ -222,10 +222,12 @@ fn host_without_brackets(url: &Url) -> Option<String> {
 /// an address is dialled as that address, so an IPv6 literal such as `::1`
 /// never reaches a name lookup.
 async fn dial(host: &str, port: u16) -> std::io::Result<TcpStream> {
-    match host.parse::<IpAddr>() {
-        Ok(address) => TcpStream::connect(SocketAddr::new(address, port)).await,
-        Err(_) => TcpStream::connect((host, port)).await,
-    }
+    let stream = match host.parse::<IpAddr>() {
+        Ok(address) => TcpStream::connect(SocketAddr::new(address, port)).await?,
+        Err(_) => TcpStream::connect((host, port)).await?,
+    };
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
 }
 
 /// The proxy that applies to `target`, if one does. `Ok(None)` means connect

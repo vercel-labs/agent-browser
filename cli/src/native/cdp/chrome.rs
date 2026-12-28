@@ -583,6 +583,15 @@ struct ChromeArgs {
 }
 
 fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
+    build_chrome_args_in(options, is_inside_macos_sandbox())
+}
+
+/// Builds the launch argv with the macOS sandbox state passed in, so the
+/// sandbox switch can be asserted on every platform.
+fn build_chrome_args_in(
+    options: &LaunchOptions,
+    inside_macos_sandbox: bool,
+) -> Result<ChromeArgs, String> {
     // Chrome only honors the last --enable-features switch on the command
     // line, so every feature must be collected into a single flag.
     let mut enable_features: Vec<String> = vec![
@@ -752,8 +761,15 @@ fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
         );
     }
 
-    if should_disable_sandbox(&args) {
-        args.push("--no-sandbox".to_string());
+    if should_disable_sandbox_in(&args, inside_macos_sandbox) {
+        // A bare `--` ends the switches Chrome parses, so the flag has to land
+        // before it to take effect.
+        let index = args
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(args.len());
+        args.insert(index, "--no-sandbox".to_string());
+        log_no_sandbox_added(inside_macos_sandbox);
     }
 
     if should_disable_dev_shm(&args) {
@@ -1398,10 +1414,49 @@ fn wait_for_devtools_endpoint(
     }
 }
 
+/// Whether `arg` asks Chrome to run without its sandbox. Chromium accepts one or
+/// two leading dashes and a bare or valued switch, so `-no-sandbox` and
+/// `--no-sandbox=1` count as well.
+fn is_no_sandbox_switch(arg: &str) -> bool {
+    let switch = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'));
+    let Some(switch) = switch else {
+        return false;
+    };
+    let (name, _value) = switch.split_once('=').unwrap_or((switch, ""));
+    name == "no-sandbox"
+}
+
+/// Whether `args` already ask Chrome to run without its sandbox. Chrome stops
+/// parsing switches at a bare `--`, so anything after it is a positional
+/// argument and a `--no-sandbox` there leaves the sandbox on.
+fn has_no_sandbox_switch(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| is_no_sandbox_switch(arg))
+}
+
 /// Returns the Chrome binary when it was launched with its sandbox enabled,
 /// so sandbox-specific hints only apply when the sandbox could have failed.
 fn sandboxed_chrome<'a>(chrome_path: &'a Path, args: &[String]) -> Option<&'a Path> {
-    (!args.iter().any(|a| a == "--no-sandbox")).then_some(chrome_path)
+    (!has_no_sandbox_switch(args)).then_some(chrome_path)
+}
+
+/// Reports an automatic `--no-sandbox` under AGENT_BROWSER_DEBUG, so a silently
+/// disabled browser sandbox can still be traced to its cause.
+fn log_no_sandbox_added(inside_macos_sandbox: bool) {
+    if std::env::var_os("AGENT_BROWSER_DEBUG").is_none() {
+        return;
+    }
+    let reason = if inside_macos_sandbox {
+        "agent-browser runs inside a macOS sandbox, which cannot nest Chrome's own"
+    } else {
+        "the launch environment does not support Chrome's sandbox"
+    };
+    let _ = writeln!(
+        std::io::stderr(),
+        "[chrome] adding --no-sandbox: {}",
+        reason
+    );
 }
 
 fn chrome_launch_error(
@@ -2325,10 +2380,20 @@ fn copy_dir_recursive(src: &Path, dst: &Path, deadline: std::time::Instant) -> R
 }
 
 /// Returns true if Chrome's sandbox should be disabled because the environment
-/// doesn't support it (containers, VMs, CI runners, running as root).
-fn should_disable_sandbox(existing_args: &[String]) -> bool {
-    if existing_args.iter().any(|a| a == "--no-sandbox") {
+/// doesn't support it (nested macOS sandboxes, containers, VMs, CI runners,
+/// running as root). `inside_macos_sandbox` is passed in so the decision can be
+/// tested on every platform.
+fn should_disable_sandbox_in(existing_args: &[String], inside_macos_sandbox: bool) -> bool {
+    if has_no_sandbox_switch(existing_args) {
         return false; // already set by user
+    }
+
+    // macOS refuses to apply a sandbox to a process that already has one, so
+    // Chrome's helper processes cannot start while agent-browser itself runs
+    // under Seatbelt (sandbox-exec, sandbox_init, App Sandbox). The outer
+    // sandbox confines the browser, as a container does in the checks below.
+    if inside_macos_sandbox {
+        return true;
     }
 
     // CI environments (GitHub Actions, GitLab CI, etc.) often lack user namespace
@@ -2364,6 +2429,39 @@ fn should_disable_sandbox(existing_args: &[String]) -> bool {
 
     false
 }
+
+/// Returns true when this process already runs inside a macOS Seatbelt sandbox.
+#[cfg(target_os = "macos")]
+fn is_inside_macos_sandbox() -> bool {
+    // Only the kernel can answer, and only for this process. An inherited
+    // APP_SANDBOX_CONTAINER_ID proves nothing about this process (a stale marker
+    // would silently disable Chrome's sandbox), and sandbox-exec or sandbox_init
+    // profiles export no variable at all. A failed query returns a negative
+    // value, which leaves Chrome's own sandbox in place.
+    let confined = unsafe { sandbox_check(libc::getpid(), std::ptr::null(), SANDBOX_FILTER_NONE) };
+    confined > 0
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_inside_macos_sandbox() -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    /// From libsystem_sandbox, declared in `<sandbox.h>`. A null operation with
+    /// `SANDBOX_FILTER_NONE` answers whether any sandbox applies to the process.
+    fn sandbox_check(
+        pid: libc::pid_t,
+        operation: *const libc::c_char,
+        kind: libc::c_int,
+        ...
+    ) -> libc::c_int;
+}
+
+/// From `<sandbox.h>`: ask about the sandbox itself, not a filtered operation.
+#[cfg(target_os = "macos")]
+const SANDBOX_FILTER_NONE: libc::c_int = 0;
 
 #[cfg(any(target_os = "linux", test))]
 const MIN_DEV_SHM_AVAILABLE_BYTES: u64 = 256 * 1024 * 1024;
@@ -2959,7 +3057,107 @@ exec sleep 60
     #[test]
     fn test_should_disable_sandbox_skips_if_already_set() {
         let args = vec!["--headless=new".to_string(), "--no-sandbox".to_string()];
-        assert!(!should_disable_sandbox(&args));
+        assert!(!should_disable_sandbox_in(&args, true));
+    }
+
+    #[test]
+    fn test_should_disable_sandbox_recognizes_every_switch_form() {
+        for arg in ["--no-sandbox", "-no-sandbox", "--no-sandbox=1"] {
+            let args = vec!["--headless=new".to_string(), arg.to_string()];
+            assert!(
+                !should_disable_sandbox_in(&args, true),
+                "{arg} should count as an existing sandbox switch"
+            );
+        }
+    }
+
+    #[test]
+    fn test_should_disable_sandbox_inside_macos_sandbox() {
+        let args = vec!["--headless=new".to_string()];
+        assert!(should_disable_sandbox_in(&args, true));
+    }
+
+    #[test]
+    fn test_should_disable_sandbox_inside_macos_sandbox_keeps_explicit_flag() {
+        let args = vec!["--headless=new".to_string(), "--no-sandbox".to_string()];
+        assert!(!should_disable_sandbox_in(&args, true));
+    }
+
+    fn no_sandbox_count(args: &[String]) -> usize {
+        args.iter().filter(|arg| is_no_sandbox_switch(arg)).count()
+    }
+
+    #[test]
+    fn test_sandbox_switch_lands_once_when_sandboxed() {
+        let result = build_chrome_args_in(&LaunchOptions::default(), true).unwrap();
+        assert_eq!(no_sandbox_count(&result.args), 1);
+    }
+
+    #[test]
+    fn test_sandbox_switch_lands_before_user_terminator() {
+        let options = LaunchOptions {
+            args: vec!["--".to_string(), "https://example.com".to_string()],
+            ..Default::default()
+        };
+        let result = build_chrome_args_in(&options, true).unwrap();
+        let terminator = result
+            .args
+            .iter()
+            .position(|arg| arg == "--")
+            .expect("the user terminator must survive");
+        assert_eq!(result.args[terminator - 1], "--no-sandbox");
+        assert_eq!(no_sandbox_count(&result.args), 1);
+    }
+
+    #[test]
+    fn test_sandbox_switch_is_not_duplicated_when_the_user_passes_one() {
+        let options = LaunchOptions {
+            args: vec!["-no-sandbox".to_string()],
+            ..Default::default()
+        };
+        let result = build_chrome_args_in(&options, true).unwrap();
+        assert_eq!(no_sandbox_count(&result.args), 1);
+    }
+
+    #[test]
+    fn test_sandbox_switch_ignores_a_positional_after_the_terminator() {
+        // Chrome reads everything after a bare `--` as a positional argument, so
+        // a `--no-sandbox` there must not count as the switch already being set.
+        let options = LaunchOptions {
+            args: vec!["--".to_string(), "--no-sandbox".to_string()],
+            ..Default::default()
+        };
+        let result = build_chrome_args_in(&options, true).unwrap();
+        let terminator = result
+            .args
+            .iter()
+            .position(|arg| arg == "--")
+            .expect("the user terminator must survive");
+        assert_eq!(result.args[terminator - 1], "--no-sandbox");
+        let mut positionals = result.args[terminator + 1..].to_vec();
+        // Hosts with a small /dev/shm append their switch after the user's
+        // arguments, so drop only that documented trailing flag.
+        if positionals.last().map(String::as_str) == Some("--disable-dev-shm-usage") {
+            positionals.pop();
+        }
+        assert_eq!(positionals, ["--no-sandbox"]);
+        assert!(sandboxed_chrome(Path::new("/chrome"), &result.args).is_none());
+    }
+
+    #[test]
+    fn test_sandbox_environment_marker_does_not_disable_the_sandbox() {
+        // An inherited APP_SANDBOX_CONTAINER_ID, empty or stale, must not decide
+        // anything: only the kernel check counts, and it reported no sandbox here.
+        let baseline = build_chrome_args_in(&LaunchOptions::default(), false)
+            .unwrap()
+            .args;
+        let env = EnvGuard::new(&["APP_SANDBOX_CONTAINER_ID"]);
+        env.set("APP_SANDBOX_CONTAINER_ID", "");
+        let marked = build_chrome_args_in(&LaunchOptions::default(), false)
+            .unwrap()
+            .args;
+        assert_eq!(no_sandbox_count(&marked), no_sandbox_count(&baseline));
+        assert_eq!(marked.len(), baseline.len());
     }
 
     #[test]

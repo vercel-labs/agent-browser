@@ -118,6 +118,8 @@ agent-browser --args "--no-sandbox" open example.com
 
 agent-browser automatically adds `--no-sandbox` when it detects a container environment (Docker, Podman, running as root).
 
+On macOS, agent-browser also adds `--no-sandbox` when it runs inside a Seatbelt sandbox itself, such as one applied with `sandbox-exec`. macOS cannot apply a sandbox inside another sandbox, so the outer one has to hold the browser. That outer sandbox is not the same thing as Chrome's per-process sandbox: it confines what the browser can reach, but it does not give each Chrome process the isolation Chrome's own sandbox provides, so run the browser inside a sandbox only when the enclosing profile is one you trust.
+
 Separate args with newlines, or with commas before another flag. Commas inside a value stay with that flag, so list-valued Chrome flags work:
 
 ```bash

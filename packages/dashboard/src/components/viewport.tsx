@@ -52,6 +52,7 @@ import {
   type StreamFrame,
 } from "@/store/stream";
 import { activeSessionNameAtom, activePortAtom } from "@/store/sessions";
+import { buildMouseInputMessage, cdpModifiers } from "@/lib/input";
 import {
   buildKeyboardInputMessage,
   createInputQueue,
@@ -60,24 +61,6 @@ import {
 } from "@/lib/viewport-keyboard";
 
 const LIVE_VIEW_ENGINES = new Set(["chrome", "firefox"]);
-
-function cdpModifiers(e: React.MouseEvent | React.WheelEvent): number {
-  let m = 0;
-  if (e.altKey) m |= 1;
-  if (e.ctrlKey) m |= 2;
-  if (e.metaKey) m |= 4;
-  if (e.shiftKey) m |= 8;
-  return m;
-}
-
-function cdpButton(btn: number): string {
-  switch (btn) {
-    case 0: return "left";
-    case 1: return "middle";
-    case 2: return "right";
-    default: return "none";
-  }
-}
 
 const DIMENSION_PRESETS: { label: string; ratio?: [number, number] }[] = [
   { label: "1:1", ratio: [1, 1] },
@@ -370,27 +353,9 @@ export function Viewport() {
         e.button,
         Date.now(),
       );
-      const buttons = e.buttons;
-      const button =
-        eventType === "mouseMoved"
-          ? buttons & 1
-            ? "left"
-            : buttons & 2
-              ? "right"
-              : buttons & 4
-                ? "middle"
-                : "none"
-          : cdpButton(e.button);
-      enqueueInput({
-        type: "input_mouse",
-        eventType,
-        x: pos.x,
-        y: pos.y,
-        button,
-        buttons,
-        clickCount: eventType === "mousePressed" ? 1 : 0,
-        modifiers: cdpModifiers(e),
-      });
+      // `buttons` carries the held-button mask, so a drag keeps moving with the
+      // button down instead of arriving as a hover.
+      enqueueInput(buildMouseInputMessage(e, eventType, pos.x, pos.y));
     },
     [toViewport, enqueueInput],
   );
