@@ -37,9 +37,10 @@ pub struct ReadOptions {
     pub require_md: bool,
     /// Return the nearest ancestor llms.txt or llms-full.txt view.
     pub llms: Option<LlmsMode>,
-    /// Return a heading outline for the selected page content.
+    /// Return a heading outline, excluding lines inside fenced code blocks.
     pub outline: bool,
     /// Filter page sections, /llms.txt links, /llms-full.txt sections, or outline headings.
+    /// Matching sections retain their fenced code blocks.
     pub filter: Option<String>,
     /// HTTP request timeout in milliseconds.
     pub timeout_ms: u64,
@@ -316,7 +317,7 @@ async fn try_llms_link(
         return None;
     }
     let content = if is_html_content_type(&fetch.content_type) {
-        html_to_markdownish(&fetch.body)
+        html_to_markdownish(&fetch.body, options)
     } else {
         fetch.body.clone()
     };
@@ -387,7 +388,7 @@ fn content_from_fetch(
     } else if content_type_lower == "text/plain" {
         Ok(("text", fetch.body.clone()))
     } else if content_type_lower == "text/html" || content_type_lower == "application/xhtml+xml" {
-        Ok(("html-fallback", html_to_markdownish(&fetch.body)))
+        Ok(("html-fallback", html_to_markdownish(&fetch.body, options)))
     } else {
         Ok(("raw", fetch.body.clone()))
     }
@@ -441,7 +442,7 @@ pub fn read_json_from_active_html(active_url: &str, html: String, options: &Read
     let (source, content) = if options.raw {
         ("active-tab-raw", html)
     } else {
-        ("active-tab-html", html_to_markdownish(&html))
+        ("active-tab-html", html_to_markdownish(&html, options))
     };
     let content = if options.outline {
         format_page_outline(&content, active_url, options.filter.as_deref())
@@ -864,9 +865,9 @@ fn format_llms_index(body: &str, final_url: &str, filter: Option<&str>) -> Resul
     Ok(out)
 }
 
-struct Heading {
+struct Heading<'a> {
     level: usize,
-    title: String,
+    title: &'a str,
 }
 
 fn format_page_outline(content: &str, final_url: &str, filter: Option<&str>) -> String {
@@ -887,22 +888,31 @@ fn format_page_outline(content: &str, final_url: &str, filter: Option<&str>) -> 
         out.push('\n');
         out.push_str(&"  ".repeat(heading.level.saturating_sub(1)));
         out.push_str("- ");
-        out.push_str(&heading.title);
+        out.push_str(heading.title);
     }
     out
 }
 
-fn parse_markdown_headings(content: &str) -> Vec<Heading> {
-    content.lines().filter_map(parse_markdown_heading).collect()
+fn parse_markdown_headings(content: &str) -> Vec<Heading<'_>> {
+    let mut fence = None;
+    content
+        .lines()
+        .filter_map(|line| parse_markdown_heading(line, &mut fence))
+        // Empty headings delimit sections but have no outline label.
+        .filter(|heading| !heading.title.is_empty())
+        .collect()
 }
 
 fn filter_page_sections(content: &str, filter: &str) -> String {
     let needle = filter.to_ascii_lowercase();
     let lines = content.lines().collect::<Vec<_>>();
+    let mut fence = None;
     let headings = lines
         .iter()
         .enumerate()
-        .filter_map(|(index, line)| parse_markdown_heading(line).map(|heading| (index, heading)))
+        .filter_map(|(index, line)| {
+            parse_markdown_heading(line, &mut fence).map(|heading| (index, heading))
+        })
         .collect::<Vec<_>>();
 
     let mut sections = Vec::new();
@@ -927,10 +937,37 @@ fn filter_page_sections(content: &str, filter: &str) -> String {
     filter_markdown_sections(content, filter, "No matching page sections")
 }
 
-fn parse_markdown_heading(line: &str) -> Option<Heading> {
-    let trimmed = line.trim_start();
-    let level = trimmed.chars().take_while(|ch| *ch == '#').count();
-    if level == 0 || level > 6 {
+fn parse_markdown_heading<'a>(
+    line: &'a str,
+    fence: &mut Option<(u8, usize)>,
+) -> Option<Heading<'a>> {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
+
+    let marker = *trimmed.as_bytes().first()?;
+    if matches!(marker, b'`' | b'~') {
+        let width = trimmed.bytes().take_while(|&byte| byte == marker).count();
+        let suffix = &trimmed[width..];
+        if let Some((opening, min_width)) = *fence {
+            if marker == opening
+                && width >= min_width
+                && suffix.trim_matches([' ', '\t']).is_empty()
+            {
+                *fence = None;
+            }
+        } else if width >= 3 && (marker == b'~' || !suffix.contains('`')) {
+            *fence = Some((marker, width));
+        }
+        return None;
+    }
+
+    if fence.is_some() || marker != b'#' {
+        return None;
+    }
+    let level = trimmed.bytes().take_while(|&byte| byte == b'#').count();
+    if level > 6 {
         return None;
     }
     let rest = &trimmed[level..];
@@ -944,23 +981,17 @@ fn parse_markdown_heading(line: &str) -> Option<Heading> {
         return None;
     }
     let title = rest.trim().trim_end_matches('#').trim();
-    if title.is_empty() {
-        None
-    } else {
-        Some(Heading {
-            level,
-            title: title.to_string(),
-        })
-    }
+    Some(Heading { level, title })
 }
 
 fn filter_markdown_sections(body: &str, filter: &str, no_match_message: &str) -> String {
     let needle = filter.to_ascii_lowercase();
     let mut sections: Vec<String> = Vec::new();
     let mut current = String::new();
+    let mut fence = None;
 
     for line in body.lines() {
-        if line.trim_start().starts_with('#') && !current.trim().is_empty() {
+        if parse_markdown_heading(line, &mut fence).is_some() && !current.trim().is_empty() {
             if current.to_ascii_lowercase().contains(&needle) {
                 sections.push(current.trim().to_string());
             }
@@ -1266,11 +1297,13 @@ fn charset_from_meta_tag(tag: &[u8]) -> Option<String> {
     charset_from_content_type(attribute("content").unwrap_or(""))
 }
 
-fn html_to_markdownish(html: &str) -> String {
+fn html_to_markdownish(html: &str, options: &ReadOptions) -> String {
     let stripped = strip_ignored_html_blocks(html);
     let mut out = String::new();
     let mut chars = stripped.chars().peekable();
     let mut in_pre = false;
+    let split_pre = options.outline || options.filter.is_some();
+    let mut parts = Vec::new();
 
     while let Some(ch) = chars.next() {
         if ch != '<' {
@@ -1285,15 +1318,38 @@ fn html_to_markdownish(html: &str) -> String {
             }
             tag.push(next);
         }
-        handle_html_tag(&tag, &mut out, &mut in_pre);
+        let was_pre = in_pre;
+        handle_html_tag(&tag, &mut out, &mut in_pre, split_pre);
+        if split_pre && was_pre != in_pre {
+            parts.push(format_html_block(&out, was_pre));
+            out.clear();
+        }
     }
 
-    let decoded = decode_html_entities(&out);
-    if in_pre {
-        normalize_markdownish(&format!("{}\n```", decoded))
-    } else {
-        normalize_markdownish(&decoded)
+    if parts.is_empty() {
+        if in_pre {
+            out.push_str("\n```");
+        }
+        return normalize_markdownish(&decode_html_entities(&out));
     }
+    parts.push(format_html_block(&out, in_pre));
+    parts.retain(|part| !part.is_empty());
+    parts.join("\n\n")
+}
+
+fn format_html_block(raw: &str, pre: bool) -> String {
+    let text = decode_html_entities(raw);
+    if !pre {
+        return normalize_markdownish(&text);
+    }
+    // A Markdown example inside <pre> must not close its own wrapper.
+    let longest = text
+        .lines()
+        .map(|line| line.trim_start().bytes().take_while(|&b| b == b'`').count())
+        .max()
+        .unwrap_or(0);
+    let fence = "`".repeat(3.max(longest + 1));
+    format!("{fence}\n{text}\n{fence}")
 }
 
 fn strip_ignored_html_blocks(html: &str) -> String {
@@ -1345,7 +1401,7 @@ fn find_open_tag(lower: &str, tag: &str, cursor: usize) -> Option<usize> {
     None
 }
 
-fn handle_html_tag(raw: &str, out: &mut String, in_pre: &mut bool) {
+fn handle_html_tag(raw: &str, out: &mut String, in_pre: &mut bool, split_pre: bool) {
     let tag = raw.trim();
     if tag.is_empty() || tag.starts_with('!') || tag.starts_with('?') {
         return;
@@ -1359,15 +1415,18 @@ fn handle_html_tag(raw: &str, out: &mut String, in_pre: &mut bool) {
         .trim_end_matches('/')
         .to_ascii_lowercase();
 
+    if name == "pre" {
+        *in_pre = !closing;
+        if !split_pre {
+            out.push_str(if closing { "\n```\n\n" } else { "\n\n```\n" });
+        }
+        return;
+    }
     if closing {
         match name.as_str() {
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "div" | "section" | "article"
             | "main" | "header" | "footer" | "nav" | "blockquote" | "li" | "tr" | "table"
             | "ul" | "ol" => out.push_str("\n\n"),
-            "pre" => {
-                out.push_str("\n```\n\n");
-                *in_pre = false;
-            }
             _ => {}
         }
         return;
@@ -1384,10 +1443,6 @@ fn handle_html_tag(raw: &str, out: &mut String, in_pre: &mut bool) {
         "h4" => out.push_str("\n\n#### "),
         "h5" => out.push_str("\n\n##### "),
         "h6" => out.push_str("\n\n###### "),
-        "pre" => {
-            out.push_str("\n\n```\n");
-            *in_pre = true;
-        }
         _ => {}
     }
 }
@@ -1660,7 +1715,7 @@ mod tests {
           <html><head><title>Skip</title><style>.x{}</style></head>
           <body><main><h1>Docs &amp; API</h1><p>Hello <strong>world</strong>.</p><ul><li>One</li><li>Two</li></ul></main></body></html>
         "#;
-        let text = html_to_markdownish(html);
+        let text = html_to_markdownish(html, &ReadOptions::default());
         assert!(text.contains("# Docs & API"));
         assert!(text.contains("Hello world."));
         assert!(text.contains("- One"));
@@ -1675,7 +1730,7 @@ mod tests {
           <article><h1>agent-browser</h1><p>Browser automation CLI.</p></article>
           </body></html>
         "#;
-        let text = html_to_markdownish(html);
+        let text = html_to_markdownish(html, &ReadOptions::default());
         assert!(text.contains("Home"));
         assert!(text.contains("# agent-browser"));
         assert!(text.contains("Browser automation CLI."));
@@ -1725,6 +1780,149 @@ Inline [Authentication](/inline-auth) should not become a TOC item.
         assert!(filtered.contains("Use a component."));
         assert!(!filtered.contains("## Setup"));
         assert!(!filtered.contains("## Further reading"));
+    }
+
+    #[test]
+    fn filter_page_sections_ignores_hash_inside_fenced_code() {
+        let content = "# Guide\n\nIntro.\n\n## Authentication\n\nUse token.\n\n```bash\n# configure token\nexport TOKEN=abc\ncurl -H \"Authorization: Bearer\" https://example.com\n```\n\nAfter code instructions.\n\n## Other\n\nNo match.\n";
+        let filtered = filter_page_sections(content, "Authentication");
+
+        assert!(filtered.contains("## Authentication"));
+        assert!(filtered.contains("# configure token"));
+        assert!(filtered.contains("export TOKEN=abc"));
+        assert!(filtered.contains("After code instructions."));
+        assert!(!filtered.contains("## Other"));
+    }
+
+    #[test]
+    fn filter_page_sections_ignores_hash_inside_tilde_fence() {
+        let content = "# Guide\n\n## Authentication\n\nToken docs.\n\n~~~bash\n# setup token\necho hi\n~~~\n\nTrailing instructions.\n\n## Other\n\nNo match.\n";
+        let filtered = filter_page_sections(content, "Authentication");
+
+        assert!(filtered.contains("Trailing instructions."));
+        assert!(!filtered.contains("## Other"));
+    }
+
+    #[test]
+    fn format_page_outline_ignores_hash_inside_fenced_code() {
+        let content =
+            "# Guide\n\n## Authentication\n\n```bash\n# configure token\n```\n\n## Other\n";
+        let outline = format_page_outline(content, "https://example.com/docs", None);
+
+        assert!(outline.contains("Authentication"));
+        assert!(outline.contains("Other"));
+        assert!(!outline.contains("configure token"));
+    }
+
+    #[test]
+    fn filter_markdown_sections_ignores_hash_inside_fenced_code() {
+        let body = "# Intro\nWelcome.\n\n## Auth\nUse auth docs.\n\n```bash\n# not a section\necho hi\n```\n\nAfter code marker.\n\n## Other\nNo match.\n";
+        let filtered = filter_markdown_sections(body, "after code marker", "No match");
+
+        assert!(filtered.contains("## Auth"));
+        assert!(filtered.contains("After code marker."));
+        assert!(!filtered.contains("## Other"));
+    }
+
+    #[test]
+    fn invalid_backtick_info_does_not_hide_headings() {
+        let body =
+            "# Guide\n```use `token` here```\n## Authentication\n```sh\n# hidden\n```\n## Other";
+        assert_eq!(
+            filter_page_sections(body, "Authentication"),
+            "## Authentication\n```sh\n# hidden\n```"
+        );
+        assert_eq!(
+            format_page_outline(body, "https://example.com", None),
+            "# Outline\n\nSource: https://example.com\n\n- Guide\n  - Authentication\n  - Other"
+        );
+    }
+
+    #[test]
+    fn non_ascii_whitespace_does_not_close_fences() {
+        let body = "# Guide\n```text\n```\u{00a0}\n# still code\n```\n## Visible\n";
+        assert_eq!(
+            format_page_outline(body, "https://example.com", None),
+            "# Outline\n\nSource: https://example.com\n\n- Guide\n  - Visible"
+        );
+    }
+
+    #[test]
+    fn empty_headings_remain_section_boundaries() {
+        let body = "# Target\nWanted.\n#\nUnrelated.\n# Next\nOther.";
+        assert_eq!(
+            filter_markdown_sections(body, "Target", "No match"),
+            "# Target\nWanted."
+        );
+        assert_eq!(filter_page_sections(body, "Target"), "# Target\nWanted.");
+    }
+
+    #[test]
+    fn fence_closers_require_matching_markers_length_and_ascii_whitespace() {
+        for (opening, candidate, closes) in [
+            ("````", "```", false),
+            ("~~~~", "~~~", false),
+            ("```", "~~~", false),
+            ("~~~", "```", false),
+            ("```", "```text", false),
+            ("```", "```\u{00a0}", false),
+            ("~~~", "~~~\u{000c}", false),
+            ("```", "    ```", false),
+            ("~~~", "\t~~~", false),
+            ("```", "   ```", true),
+            ("```", "```` \t", true),
+            ("~~~", "~~~~\t ", true),
+        ] {
+            let body = format!("# Before\n{opening}\n# hidden\n{candidate}\n# After\n");
+            let expected = if closes {
+                "# Outline\n\nSource: https://example.com\n\n- Before\n- After"
+            } else {
+                "# Outline\n\nSource: https://example.com\n\n- Before"
+            };
+            assert_eq!(
+                format_page_outline(&body, "https://example.com", None),
+                expected,
+                "opening={opening:?}, candidate={candidate:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn section_filters_preserve_indented_fences_and_tilde_info_with_backticks() {
+        for (opening, closing) in [
+            (" ```sh", " ```"),
+            ("  ~~~sh", "~~~"),
+            ("   ```sh", "  ```"),
+            ("~~~lang`tick", "~~~"),
+        ] {
+            let body = format!("# Guide\n\n## Authentication\nUse token.\n{opening}\n# hidden\n{closing}\nAfter code marker.\n\n## Other\nNext.");
+            for filtered in [
+                filter_page_sections(&body, "Authentication"),
+                filter_page_sections(&body, "After code marker"),
+                filter_markdown_sections(&body, "After code marker", "No match"),
+            ] {
+                assert!(filtered.starts_with("## Authentication\n"), "{filtered}");
+                assert!(filtered.contains("# hidden"), "{filtered}");
+                assert!(filtered.ends_with("After code marker."), "{filtered}");
+                assert!(!filtered.contains("## Other"), "{filtered}");
+            }
+            assert_eq!(format_page_outline(&body, "https://example.com", None), "# Outline\n\nSource: https://example.com\n\n- Guide\n  - Authentication\n  - Other");
+        }
+    }
+
+    #[test]
+    fn outline_ignores_indented_code_and_empty_headings() {
+        let body = "# Guide\n\n    # code\n\t# tab code\n\n    ```\n\n#\n   ## Visible\n";
+        assert_eq!(
+            format_page_outline(body, "https://example.com", None),
+            "# Outline\n\nSource: https://example.com\n\n- Guide\n  - Visible"
+        );
+    }
+
+    #[test]
+    fn body_filter_does_not_split_on_non_heading_hash_lines() {
+        let body = "## Authentication\n#not a heading\n####### too many hashes\n    # indented code\nAfter code marker.\n\n## Other\nNext.";
+        assert_eq!(filter_markdown_sections(body, "After code marker", "No match"), "## Authentication\n#not a heading\n####### too many hashes\n    # indented code\nAfter code marker.");
     }
 
     #[test]
@@ -1786,6 +1984,34 @@ Inline [Authentication](/inline-auth) should not become a TOC item.
         assert!(content.contains("## Account"));
         assert!(content.contains("Signed in."));
         assert!(!content.contains("# Home"));
+    }
+
+    #[test]
+    fn html_pre_with_markdown_fences_keeps_the_next_section_separate() {
+        let html = "<h1>Guide</h1><pre>```sh\n# example\n```</pre><h1>Next</h1>";
+        let read = |options: ReadOptions| {
+            read_json_from_active_html("https://example.com", html.to_string(), &options)
+        };
+        let outline = read(ReadOptions {
+            outline: true,
+            ..ReadOptions::default()
+        });
+        assert_eq!(
+            outline["content"],
+            "# Outline\n\nSource: https://example.com\n\n- Guide\n- Next"
+        );
+        let filtered = read(ReadOptions {
+            filter: Some("Guide".to_string()),
+            ..ReadOptions::default()
+        });
+        assert_eq!(
+            filtered["content"],
+            "# Guide\n\n````\n```sh\n# example\n```\n````"
+        );
+        assert_eq!(
+            read(ReadOptions::default())["content"],
+            "# Guide\n\n```\n```sh\n# example\n```\n```\n\n# Next"
+        );
     }
 
     #[test]

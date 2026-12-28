@@ -3101,7 +3101,7 @@
             "type": "array"
           },
           "filter": {
-            "description": "Filter page sections, --llms links/sections, or --outline headings.",
+            "description": "Filter page sections, --llms links/sections, or --outline headings. Matching sections keep fenced code blocks intact.",
             "type": "string"
           },
           "llms": {
@@ -3113,7 +3113,7 @@
             "type": "string"
           },
           "outline": {
-            "description": "Return a heading outline for the selected page instead of the full page text.",
+            "description": "Return a page outline, ignoring headings inside fenced code blocks.",
             "type": "boolean"
           },
           "raw": {

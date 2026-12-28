@@ -3369,6 +3369,8 @@ text extracted from HTML, and print only the document content by default.
 Use --outline for a compact heading outline of a single page. Use --llms index
 or --llms full for nearest-ancestor llms files; with no URL, --llms and
 --require-md use the active tab URL because they depend on HTTP resources.
+Section filters keep fenced code blocks intact. Outlines ignore headings
+inside backtick or tilde fences.
 
 Options:
   --raw                Print the response body without HTML extraction
