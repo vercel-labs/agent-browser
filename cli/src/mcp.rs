@@ -986,7 +986,7 @@ fn tools() -> Vec<Value> {
                 "depth": { "type": "integer", "minimum": 0, "description": "Limit tree depth." },
                 "selector": { "type": "string", "description": "Scope the snapshot to every element matching a CSS selector. BiDi also accepts text= and xpath= scope selectors." },
                 "includeUrls": { "type": "boolean", "default": false, "description": "Include href URLs on links." },
-                "delta": { "type": "boolean", "default": false, "description": "Return full state once, then unchanged or bounded structural deltas. Apply changes to refs and treeChange (zero-based startLine, deleteCount, lines) to the previous tree." },
+                "delta": { "type": "boolean", "default": false, "description": "Return full state once, then unchanged or bounded structural deltas. A plain snapshot also records the baseline for the next delta. Apply changes to refs and treeChange (zero-based startLine, deleteCount, lines) to the previous tree." },
                 "full": { "type": "boolean", "default": false, "description": "Force full state while updating the delta baseline." }
             }),
             &[],

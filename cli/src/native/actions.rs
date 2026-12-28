@@ -12415,7 +12415,12 @@ pub(crate) fn snapshot_response(
             .unwrap_or(usize::MAX)
     });
 
-    if !cmd.get("delta").and_then(Value::as_bool).unwrap_or(false) {
+    let delta = cmd.get("delta").and_then(Value::as_bool).unwrap_or(false);
+    // A frame-scoped plain snapshot must not replace the tab baseline, whose
+    // revision key does not record frames. Every other snapshot the caller
+    // reads becomes the baseline, so a following `--observe` or `--delta`
+    // diffs against it instead of returning the same tree again.
+    if !delta && state.active_frame_id.is_some() {
         return Ok(
             json!({ "snapshot": tree, "origin": url, "refs": refs, "removedRefs": removed_refs }),
         );
@@ -12435,7 +12440,9 @@ pub(crate) fn snapshot_response(
         || previous
             .as_ref()
             .is_none_or(|entry| entry.url != url || entry.options != options_key);
-    let response = if force_full {
+    let response = if !delta {
+        json!({ "snapshot": tree, "origin": url, "refs": refs, "removedRefs": removed_refs })
+    } else if force_full {
         json!({
             "snapshot": { "kind": "full", "revision": revision, "tree": tree, "refs": refs },
             "origin": url,
@@ -35103,6 +35110,79 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         assert_eq!(result["snapshot"]["kind"], "unchanged");
         assert_eq!(result["snapshot"]["baseRevision"], 4);
         assert!(result["snapshot"].get("tree").is_none());
+    }
+
+    #[test]
+    fn plain_snapshot_records_the_delta_baseline() {
+        let options = SnapshotOptions {
+            interactive: true,
+            ..SnapshotOptions::default()
+        };
+        let output = || SnapshotOutput {
+            tree: "- button \"Save\" [ref=e1]".to_string(),
+            refs: vec!["e1".to_string()],
+        };
+        let mut state = DaemonState::new();
+        let plain = snapshot_response(
+            &json!({}),
+            &mut state,
+            "s".to_string(),
+            &options,
+            Default::default(),
+            output(),
+            "https://example.com".to_string(),
+        )
+        .unwrap();
+        assert_eq!(plain["snapshot"], "- button \"Save\" [ref=e1]");
+
+        // The first --observe / --delta after a plain snapshot diffs against
+        // the tree the caller just read instead of returning it again.
+        let delta = snapshot_response(
+            &json!({ "delta": true }),
+            &mut state,
+            "s".to_string(),
+            &options,
+            Default::default(),
+            output(),
+            "https://example.com".to_string(),
+        )
+        .unwrap();
+        assert_eq!(delta["snapshot"]["kind"], "unchanged", "{delta}");
+        assert_eq!(delta["snapshot"]["baseRevision"], 1, "{delta}");
+        assert_eq!(delta["snapshot"]["revision"], 2, "{delta}");
+
+        // A frame-scoped plain snapshot must not replace the tab baseline,
+        // whose revision key does not record frames.
+        state.active_frame_id = Some("frame".to_string());
+        snapshot_response(
+            &json!({}),
+            &mut state,
+            "s".to_string(),
+            &options,
+            Default::default(),
+            SnapshotOutput {
+                tree: "- button \"Inner\" [ref=e2]".to_string(),
+                refs: vec!["e2".to_string()],
+            },
+            "https://example.com".to_string(),
+        )
+        .unwrap();
+        state.active_frame_id = None;
+        let after_frame = snapshot_response(
+            &json!({ "delta": true }),
+            &mut state,
+            "s".to_string(),
+            &options,
+            Default::default(),
+            output(),
+            "https://example.com".to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            after_frame["snapshot"]["kind"], "unchanged",
+            "{after_frame}"
+        );
+        assert_eq!(after_frame["snapshot"]["baseRevision"], 2, "{after_frame}");
     }
 
     #[test]

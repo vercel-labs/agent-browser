@@ -412,7 +412,7 @@ agent-browser snapshot --delta
 agent-browser snapshot --delta --full
 ```
 
-`snapshot --delta` returns `full`, `unchanged`, or incremental updates per tab and option set. URL changes or large deltas return full state; `--full` resets the baseline. Apply a delta’s `changes` to ref metadata and `treeChange` to the previous tree: split on newlines, replace `deleteCount` lines at zero-based `startLine` with `lines`, then rejoin. Apply both to `baseRevision` before advancing to `revision`.
+`snapshot --delta` returns `full`, `unchanged`, or incremental updates per tab and option set. A plain `snapshot` records the baseline too, so the first `--observe` or `snapshot --delta` after it returns only what changed since that snapshot. URL changes or large deltas return full state; `--full` resets the baseline. Apply a delta’s `changes` to ref metadata and `treeChange` to the previous tree: split on newlines, replace `deleteCount` lines at zero-based `startLine` with `lines`, then rejoin. Apply both to `baseRevision` before advancing to `revision`.
 
 ### Post-action observations
 
