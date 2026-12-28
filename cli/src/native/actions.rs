@@ -1128,7 +1128,10 @@ pub struct DaemonState {
     launch_transition_cut: bool,
     /// The session setup as it was before the outermost launch now running.
     /// A launch that fails puts it back itself; one cut at its deadline never
-    /// gets there, so `settle_interrupted_command` puts it back instead.
+    /// gets there, so `settle_interrupted_command` puts it back instead. It
+    /// lives only as long as that launch: a Browser Use launch cut at its own
+    /// deadline drops it once it has put the setup back itself, and it never
+    /// outlasts the outermost command.
     launch_setup_rollback: Option<SessionSetup>,
     /// Strict session-to-tab binding (`--pin-tab` / AGENT_BROWSER_PIN_TAB).
     /// Sticky per session: persisted in the binding file so later commands
@@ -5616,8 +5619,10 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
     state.command_depth = state.command_depth.saturating_sub(1);
     if state.command_depth == 0 {
         // The command returned, so any launch it began either finished with
-        // the replacement browser in place or rolled back.
+        // the replacement browser in place or rolled back, and no launch is
+        // left for a setup copy to belong to.
         state.launch_transition_open = false;
+        state.launch_setup_rollback = None;
     }
     resp
 }
@@ -8295,11 +8300,33 @@ async fn auto_launch_with_settings(
         ))
         .await;
     }
+    auto_launch_browser_use(
+        state,
+        plugins,
+        cmd,
+        strict_state,
+        prepared,
+        BROWSER_USE_SETUP_DEADLINE,
+    )
+    .await
+}
+
+/// [`auto_launch_inner`] for a Browser Use session, cut at `deadline` with the
+/// configuration it changed put back.
+async fn auto_launch_browser_use(
+    state: &mut DaemonState,
+    plugins: Vec<crate::plugins::PluginConfig>,
+    cmd: &Value,
+    strict_state: bool,
+    prepared: Option<Probe>,
+    deadline: std::time::Duration,
+) -> Result<Value, String> {
     let credentials = state.proxy_credentials.read().await.clone();
     let scripts = state.plugin_init_scripts.clone();
     let setup = state.session_setup.clone();
+    let rollback = state.launch_setup_rollback.clone();
     let result = match tokio::time::timeout(
-        BROWSER_USE_SETUP_DEADLINE,
+        deadline,
         Box::pin(auto_launch_inner(
             state,
             plugins,
@@ -8318,6 +8345,10 @@ async fn auto_launch_with_settings(
         state.plugin_init_scripts = scripts;
         state.session_setup = setup;
     }
+    // The launch this call ran is over, so the copy it may have left behind
+    // belongs to no launch. It stays until here so that a cut during the
+    // cleanup above still restores the setup.
+    state.launch_setup_rollback = rollback;
     result
 }
 
@@ -10255,6 +10286,7 @@ async fn handle_launch_for_target(
     let credentials = state.proxy_credentials.read().await.clone();
     let scripts = state.plugin_init_scripts.clone();
     let setup = state.session_setup.clone();
+    let rollback = state.launch_setup_rollback.clone();
     let result = match tokio::time::timeout(
         deadline,
         Box::pin(handle_launch_inner_prepared(cmd, state, request)),
@@ -10273,6 +10305,9 @@ async fn handle_launch_for_target(
         state.plugin_init_scripts = scripts;
         state.session_setup = setup;
     }
+    // As in `auto_launch_browser_use`: the copy belongs to the launch that
+    // just ended, and is dropped only once nothing above can be cut.
+    state.launch_setup_rollback = rollback;
     result
 }
 
@@ -35727,6 +35762,182 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             });
             server.join().unwrap();
         }
+    }
+
+    /// Runs `body` with Browser Use requests sent through a proxy that accepts
+    /// every connection and never answers, so each launch and close hangs.
+    fn with_unanswering_browser_use<F>(body: F)
+    where
+        F: FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>,
+    {
+        let vars = [
+            "BROWSER_USE_API_KEY",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
+        ];
+        let guard = EnvGuard::new(&vars);
+        for name in vars {
+            guard.remove(name);
+        }
+        guard.set("BROWSER_USE_API_KEY", "test-key");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            guard.set(
+                "HTTPS_PROXY",
+                &format!("http://{}", listener.local_addr().unwrap()),
+            );
+            let server = tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((stream, _)) = listener.accept().await {
+                    held.push(stream);
+                }
+            });
+            body().await;
+            server.abort();
+        });
+    }
+
+    fn browser_use_state() -> DaemonState {
+        let mut state = DaemonState::new();
+        state.settings.set(Key::Provider, json!("browser-use"));
+        state.session_setup = setup_with("Previous/1", None);
+        // What `execute_command` holds while the command runs.
+        state.command_depth = 1;
+        state
+    }
+
+    /// The setup a later command cut at its deadline finds: the session's
+    /// current one, not what it held before an earlier launch.
+    fn assert_a_later_cut_keeps_the_current_setup(state: &mut DaemonState) {
+        assert!(state.launch_setup_rollback.is_none());
+        state.session_setup = SessionSetup::default();
+        state.command_depth = 1;
+        settle_interrupted_command(state);
+        assert_eq!(state.session_setup.user_agent, None);
+    }
+
+    /// A Browser Use launch cut at its own deadline restores the setup itself,
+    /// so the copy its launch kept does not outlive it.
+    #[test]
+    fn a_browser_use_launch_timeout_drops_the_setup_copy_of_its_launch() {
+        with_unanswering_browser_use(|| {
+            Box::pin(async {
+                let mut state = browser_use_state();
+                let result = auto_launch_browser_use(
+                    &mut state,
+                    Vec::new(),
+                    &Value::Null,
+                    false,
+                    None,
+                    std::time::Duration::from_millis(200),
+                )
+                .await;
+                assert!(result.unwrap_err().contains("setup timed out"));
+                assert_eq!(
+                    state.session_setup.user_agent.as_deref(),
+                    Some("Previous/1")
+                );
+                assert_a_later_cut_keeps_the_current_setup(&mut state);
+            })
+        });
+    }
+
+    /// The same for an explicit launch whose deadline cuts the nested launch.
+    #[test]
+    fn an_explicit_browser_use_launch_timeout_drops_the_setup_copy() {
+        with_unanswering_browser_use(|| {
+            Box::pin(async {
+                let mut state = browser_use_state();
+                let result = handle_launch_with_deadline(
+                    &json!({ "provider": "browser-use" }),
+                    &mut state,
+                    std::time::Duration::from_millis(200),
+                )
+                .await;
+                assert!(result.unwrap_err().contains("setup timed out"));
+                assert_eq!(
+                    state.session_setup.user_agent.as_deref(),
+                    Some("Previous/1")
+                );
+                assert_a_later_cut_keeps_the_current_setup(&mut state);
+            })
+        });
+    }
+
+    /// A wrapper whose launch belongs to an enclosing one leaves that launch's
+    /// copy in place.
+    #[test]
+    fn a_nested_browser_use_launch_timeout_keeps_the_enclosing_copy() {
+        with_unanswering_browser_use(|| {
+            Box::pin(async {
+                let mut state = browser_use_state();
+                state.launch_setup_rollback = Some(setup_with("Enclosing/1", None));
+                let result = auto_launch_browser_use(
+                    &mut state,
+                    Vec::new(),
+                    &Value::Null,
+                    false,
+                    None,
+                    std::time::Duration::from_millis(200),
+                )
+                .await;
+                assert!(result.is_err());
+                assert_eq!(
+                    state
+                        .launch_setup_rollback
+                        .as_ref()
+                        .and_then(|setup| setup.user_agent.as_deref()),
+                    Some("Enclosing/1")
+                );
+            })
+        });
+    }
+
+    /// A command cut while the timed-out launch is still cleaning up restores
+    /// the setup the launch took.
+    #[test]
+    fn a_cut_during_browser_use_timeout_cleanup_restores_the_setup() {
+        with_unanswering_browser_use(|| {
+            Box::pin(async {
+                let mut state = browser_use_state();
+                state.active_provider_session = Some(pending_browser_use_session());
+                state.active_provider_connection = true;
+                let cut = tokio::time::timeout(
+                    std::time::Duration::from_millis(600),
+                    auto_launch_browser_use(
+                        &mut state,
+                        Vec::new(),
+                        &Value::Null,
+                        false,
+                        None,
+                        std::time::Duration::from_millis(200),
+                    ),
+                )
+                .await;
+                assert!(cut.is_err(), "the cleanup close never finishes");
+                assert!(state.launch_setup_rollback.is_some());
+                settle_interrupted_command(&mut state);
+                assert_eq!(
+                    state.session_setup.user_agent.as_deref(),
+                    Some("Previous/1")
+                );
+                assert!(state.launch_setup_rollback.is_none());
+            })
+        });
+    }
+
+    /// A command that returns drops any copy left behind.
+    #[tokio::test]
+    async fn a_command_that_returns_drops_the_setup_copy() {
+        let mut state = DaemonState::new();
+        state.launch_setup_rollback = Some(setup_with("Stale/1", None));
+        let _ = execute_command(&json!({ "id": "1", "action": "cdp_url" }), &mut state).await;
+        assert!(state.launch_setup_rollback.is_none());
     }
 
     #[tokio::test]
