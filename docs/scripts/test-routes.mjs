@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { access } from "node:fs/promises";
-import { createServer } from "node:net";
+import { StringDecoder } from "node:string_decoder";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 
 const cwd = fileURLToPath(new URL("../", import.meta.url));
 const preview = process.argv.includes("--preview");
@@ -16,25 +17,14 @@ await access(new URL("../.next/BUILD_ID", import.meta.url)).catch(() => {
     "Missing production docs build. Run pnpm run build in docs first; this runner never starts next dev.",
   );
 });
-const socket = createServer();
-await new Promise((resolve, reject) => {
-  socket.once("error", reject);
-  socket.listen(0, "127.0.0.1", resolve);
-});
-const port = socket.address().port;
-await new Promise((resolve, reject) =>
-  socket.close((error) => (error ? reject(error) : resolve())),
-);
 const env = {
   ...process.env,
   NODE_ENV: "production",
-  PORT: String(port),
   VERCEL_ENV: preview ? "preview" : "production",
   DOCS_EXPECT_NOINDEX: preview ? "1" : "0",
-  DOCS_TEST_URL: `http://127.0.0.1:${port}`,
 };
-function launch(args) {
-  const child = spawn(process.execPath, args, { cwd, stdio: "inherit", env });
+function launch(args, stdio = "inherit") {
+  const child = spawn(process.execPath, args, { cwd, stdio, env });
   const owned = { child, done: false, exited: undefined };
   owned.exited = new Promise((resolve) => {
     child.once("error", (error) => {
@@ -49,14 +39,62 @@ function launch(args) {
   });
   return owned;
 }
-const server = launch([
-  fileURLToPath(import.meta.resolve("next/dist/bin/next")),
-  "start",
-  "--hostname",
-  "127.0.0.1",
-  "--port",
-  String(port),
-]);
+const server = launch(
+  [
+    fileURLToPath(import.meta.resolve("next/dist/bin/next")),
+    "start",
+    "--hostname",
+    "127.0.0.1",
+    "--port",
+    "0",
+  ],
+  ["ignore", "pipe", "inherit"],
+);
+/** Scans server stdout for the bound loopback URL without taking ownership of stream flow control. */
+function observeServerUrl(stdout) {
+  const decoder = new StringDecoder("utf8");
+  let pending = "";
+  let settle;
+  const promise = new Promise((resolve) => {
+    settle = resolve;
+  });
+  function matchLine(line) {
+    return stripVTControlCharacters(line).match(
+      /\bLocal:\s+(http:\/\/127\.0\.0\.1:[1-9]\d*)\s*$/,
+    )?.[1];
+  }
+  function finish(url) {
+    stdout.off("data", onData);
+    stdout.off("end", onEnd);
+    stdout.off("close", onClose);
+    pending = "";
+    settle(url);
+  }
+  function onData(chunk) {
+    pending += decoder.write(chunk);
+    const lines = pending.split(/\r?\n/);
+    pending = lines.pop() ?? "";
+    for (const line of lines) {
+      const url = matchLine(line);
+      if (url) {
+        finish(url);
+        return;
+      }
+    }
+  }
+  function onEnd() {
+    finish(matchLine(pending + decoder.end()));
+  }
+  function onClose() {
+    finish(undefined);
+  }
+  stdout.on("data", onData);
+  stdout.once("end", onEnd);
+  stdout.once("close", onClose);
+  return { promise, cancel: () => finish(undefined) };
+}
+server.child.stdout.pipe(process.stdout, { end: false });
+const serverUrl = observeServerUrl(server.child.stdout);
 let tests;
 let shutdown;
 let stopping = false;
@@ -86,6 +124,21 @@ for (const [signal, code] of [
 }
 try {
   const deadline = Date.now() + 60000;
+  const startup = setTimeout(serverUrl.cancel, deadline - Date.now());
+  try {
+    const url = await Promise.race([
+      serverUrl.promise,
+      server.exited.then((code) => {
+        throw new Error(`Production docs server exited with ${code}`);
+      }),
+    ]);
+    if (url === undefined)
+      throw new Error("Production docs server did not report a loopback URL");
+    env.DOCS_TEST_URL = url;
+  } finally {
+    clearTimeout(startup);
+    serverUrl.cancel();
+  }
   let ready = false;
   while (Date.now() < deadline && !stopping) {
     if (server.done)

@@ -1,6 +1,7 @@
 use std::io::Write as _;
 use std::process::exit;
 
+use futures_util::StreamExt as _;
 use serde_json::{json, Value};
 
 use crate::color;
@@ -312,21 +313,26 @@ async fn run_chat_turn(
             return false;
         }
 
-        let (text_chunks, tool_calls) =
-            parse_gateway_stream(gw_response, verbosity, json_mode).await;
+        // Separate the reply from tool calls printed by earlier steps. Any
+        // iteration after the first one follows executed tool calls, since the
+        // loop breaks as soon as a response carries none.
+        let separator_before_text =
+            !json_mode && verbosity != Verbosity::Quiet && !all_tool_calls.is_empty();
+        let chunk_stream = gw_response
+            .bytes_stream()
+            .map(|chunk| chunk.unwrap_or_default().to_vec());
+        let (text_chunks, tool_calls) = parse_gateway_stream(
+            chunk_stream,
+            json_mode,
+            separator_before_text,
+            std::io::stdout(),
+        )
+        .await;
 
         if !text_chunks.is_empty() {
             let text = text_chunks.join("");
             all_text.push_str(&text);
-            if !json_mode {
-                if !had_text && verbosity != Verbosity::Quiet {
-                    // Add blank line before text if we showed tool calls
-                    if !all_tool_calls.is_empty() {
-                        println!();
-                    }
-                }
-                had_text = true;
-            }
+            had_text = true;
 
             let mut content = json!(text);
             if let Some(last) = openai_messages.last() {
@@ -411,7 +417,7 @@ async fn run_chat_turn(
                 "tool_calls": all_tool_calls
             })
         );
-    } else if !had_text && !json_mode {
+    } else if !had_text && verbosity != Verbosity::Quiet {
         // Model returned only tool calls with no final text; print newline for clean output
         println!();
     }
@@ -419,27 +425,25 @@ async fn run_chat_turn(
     true
 }
 
-/// Parses the SSE stream from the AI gateway, printing text deltas to stdout in
+/// Parses the SSE stream from the AI gateway, writing text deltas to `out` in
 /// real-time. Returns (collected_text_chunks, tool_calls).
-async fn parse_gateway_stream(
-    gw_response: reqwest::Response,
-    verbosity: Verbosity,
+async fn parse_gateway_stream<S, W>(
+    chunk_stream: S,
     json_mode: bool,
-) -> (Vec<String>, Vec<(String, String, String)>) {
-    use futures_util::StreamExt as _;
-
+    mut separator_before_text: bool,
+    mut out: W,
+) -> (Vec<String>, Vec<(String, String, String)>)
+where
+    S: futures_util::Stream<Item = Vec<u8>> + Unpin,
+    W: std::io::Write,
+{
     let mut text_chunks: Vec<String> = Vec::new();
     let mut tool_call_args: std::collections::HashMap<usize, (String, String, String)> =
         std::collections::HashMap::new();
-    let mut byte_stream = gw_response.bytes_stream();
+    let mut byte_stream = chunk_stream;
     let mut buffer = String::new();
 
-    while let Some(chunk_result) = byte_stream.next().await {
-        let chunk = match chunk_result {
-            Ok(c) => c,
-            Err(_) => break,
-        };
-
+    'stream: while let Some(chunk) = byte_stream.next().await {
         buffer.push_str(&String::from_utf8_lossy(&chunk));
 
         while let Some(newline_pos) = buffer.find('\n') {
@@ -453,12 +457,7 @@ async fn parse_gateway_stream(
                 continue;
             };
             if data == "[DONE]" {
-                let tool_calls = collect_tool_calls(&mut tool_call_args);
-                if !json_mode && !text_chunks.is_empty() {
-                    // End the streamed text line
-                    let _ = std::io::stdout().flush();
-                }
-                return (text_chunks, tool_calls);
+                break 'stream;
             }
             let Ok(sse_json) = serde_json::from_str::<Value>(data) else {
                 continue;
@@ -472,9 +471,14 @@ async fn parse_gateway_stream(
             if let Some(text) = delta.get("content").and_then(|c| c.as_str()) {
                 if !text.is_empty() {
                     text_chunks.push(text.to_string());
-                    if !json_mode && verbosity != Verbosity::Quiet {
-                        print!("{}", text);
-                        let _ = std::io::stdout().flush();
+                    if !json_mode {
+                        if separator_before_text {
+                            // Blank line between the printed tool calls and the reply.
+                            let _ = writeln!(out);
+                            separator_before_text = false;
+                        }
+                        let _ = write!(out, "{}", text);
+                        let _ = out.flush();
                     }
                 }
             }
@@ -511,7 +515,9 @@ async fn parse_gateway_stream(
     }
 
     if !json_mode && !text_chunks.is_empty() {
-        let _ = std::io::stdout().flush();
+        // End the streamed reply on its own line.
+        let _ = writeln!(out);
+        let _ = out.flush();
     }
     let tool_calls = collect_tool_calls(&mut tool_call_args);
     (text_chunks, tool_calls)
@@ -526,4 +532,62 @@ fn collect_tool_calls(
         .into_iter()
         .filter_map(|idx| map.remove(&idx))
         .collect()
+}
+
+#[cfg(test)]
+mod gateway_stream_tests {
+    use super::parse_gateway_stream;
+    use futures_util::stream;
+
+    const REPLY: &str =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\ndata: [DONE]\n\n";
+
+    async fn render(
+        payload: &str,
+        json_mode: bool,
+        separator_before_text: bool,
+    ) -> (String, Vec<String>) {
+        let chunks_stream = stream::iter(vec![payload.as_bytes().to_vec()]);
+        let mut out: Vec<u8> = Vec::new();
+        let (chunks, _calls) =
+            parse_gateway_stream(chunks_stream, json_mode, separator_before_text, &mut out).await;
+        (String::from_utf8(out).unwrap(), chunks)
+    }
+
+    #[tokio::test]
+    async fn text_response_is_written_to_the_sink() {
+        let (printed, chunks) = render(REPLY, false, false).await;
+        assert_eq!(printed, "Hello\n");
+        assert_eq!(chunks, vec!["Hello".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn separator_line_precedes_the_first_text_chunk() {
+        let (printed, _) = render(REPLY, false, true).await;
+        assert_eq!(printed, "\nHello\n");
+    }
+
+    #[tokio::test]
+    async fn separator_line_is_printed_only_once() {
+        let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n\
+                       data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n\
+                       data: [DONE]\n\n";
+        let (printed, _) = render(payload, false, true).await;
+        assert_eq!(printed, "\nHello\n");
+    }
+
+    #[tokio::test]
+    async fn json_mode_writes_no_text_to_the_sink() {
+        let (printed, chunks) = render(REPLY, true, false).await;
+        assert_eq!(printed, "");
+        assert_eq!(chunks, vec!["Hello".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn tool_call_deltas_write_nothing_to_the_sink() {
+        let payload = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\
+                       \"function\":{\"name\":\"run\",\"arguments\":\"{}\"}}]}}]}\n\ndata: [DONE]\n\n";
+        let (printed, _) = render(payload, false, false).await;
+        assert_eq!(printed, "");
+    }
 }

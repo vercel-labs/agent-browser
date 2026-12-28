@@ -640,6 +640,9 @@ pub async fn state_load(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
         .get("path")
         .and_then(Value::as_str)
         .ok_or("Missing 'path' parameter")?;
+    // Firefox dispatch reaches this handler instead of `handle_state_load`, so
+    // the ownership refusal has to run here too (#2988).
+    crate::native::actions::ensure_state_load_target_is_owned(state)?;
     crate::native::actions::ensure_state_replay_supported_by_active_domain_filter(
         state,
         "state load",
@@ -886,6 +889,9 @@ mod tests {
         let mut state = DaemonState::new();
         let (ff, _tx, _) = super::super::session::tests::fake_session().await;
         state.bidi = Some(ff);
+        // A browser agent-browser launched keeps `state load`; the attached
+        // refusal is covered by `test_state_load_refuses_an_attached_bidi_browser`.
+        state.bidi.as_mut().unwrap().mark_owned();
         state.session_name = Some("test".into());
         state.restore_load_failed = true;
         state.restore_status = "failed".into();

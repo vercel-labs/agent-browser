@@ -732,7 +732,7 @@ fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 /// Device pixels per CSS pixel in an encoded frame, when both are known.
 fn frame_scale(image_data: &[u8], css_width: f64) -> Option<f64> {
     let (width, _) = png_dimensions(image_data)?;
-    (css_width.is_finite() && css_width > 0.0).then(|| width as f64 / css_width)
+    (css_width.is_finite() && css_width > 0.0).then_some(width as f64 / css_width)
 }
 
 fn ffmpeg_command() -> tokio::process::Command {
