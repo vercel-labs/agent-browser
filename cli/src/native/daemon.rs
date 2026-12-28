@@ -676,7 +676,7 @@ fn spawn_background_tick_if_idle(
     tokio::spawn(async move {
         // A browser left by a launch cut at its deadline is closed here rather
         // than kept running, and drained, until the next command arrives.
-        if close_browser_left_by_cut_launch(&mut state).await {
+        if close_cut_launch_browser(&mut state, CUT_LAUNCH_CLOSE_BUDGET).await {
             return;
         }
         let process_exited = state
@@ -744,6 +744,50 @@ const RENDERER_WAIT_EVIDENCE: Duration = Duration::from_secs(1);
 /// Time the recovery a cut command never reached may take afterwards: the
 /// renderer probe and, for a browser the daemon launched, the tab replacement.
 const CUT_RECOVERY_BUDGET: Duration = Duration::from_secs(15);
+
+/// How long the background tick may spend closing the browser a cut launch left
+/// behind. The tick holds the session while it closes, and a command that
+/// arrives meanwhile waits that long before it starts, so this stays well under
+/// the shortest command deadline: a close that has not finished by then is
+/// dropped instead of making the next command run out of its own budget.
+const CUT_LAUNCH_CLOSE_BUDGET: Duration = Duration::from_secs(5);
+
+/// The end of that budget kept for the close to finish after the tree this
+/// daemon launched has been killed.
+const CUT_LAUNCH_KILL_RESERVE: Duration = Duration::from_secs(1);
+
+/// Closes the browser a launch cut at its deadline left behind, for the
+/// background tick, and returns whether there was one.
+///
+/// The close can be waiting on a browser that stopped answering, so it is
+/// bounded rather than allowed to hold the session for as long as that takes:
+/// the tree this daemon launched is killed once the graceful share of `budget`
+/// runs out, which closes the CDP socket and fails every call still waiting on
+/// the browser, and the close is dropped at the end of the budget. A dropped
+/// close has already taken the backends out of the session, and it leaves the
+/// mark set, so the next tick or command tries again. A browser the session
+/// only attached to is never killed.
+async fn close_cut_launch_browser(state: &mut DaemonState, budget: Duration) -> bool {
+    let tree_killer = state
+        .browser
+        .as_ref()
+        .and_then(|mgr| mgr.owned_tree_killer());
+    let graceful = graceful_share(budget, CUT_LAUNCH_KILL_RESERVE);
+    let closed = tokio::time::timeout(graceful, close_browser_left_by_cut_launch(state)).await;
+    if let Ok(closed) = closed {
+        return closed;
+    }
+    // The graceful close is still waiting on the browser: kill what this daemon
+    // launched so every call still pending on it fails, then let the close
+    // finish with what is left of the budget.
+    let _ = tree_killer.as_ref().is_some_and(|tree| tree.kill());
+    tokio::time::timeout(
+        budget.saturating_sub(graceful),
+        close_browser_left_by_cut_launch(state),
+    )
+    .await
+    .unwrap_or(true)
+}
 
 /// Part of the teardown budget kept for the teardown to finish after the
 /// daemon has killed a browser tree whose graceful close ran long. Killing it
@@ -953,12 +997,12 @@ fn tears_down(cmd: &Value, state: &DaemonState) -> bool {
 /// and it leaves behind only work that was already sent. The state lock is
 /// released with its guard, after `CommandSession` has undone the command's
 /// own grants (a `confirm` replay's approvals, a flow run's suspended
-/// recording) and marked a cut launch transition so the next command closes the
-/// browser it left behind; a flow replay's HAR changes are undone when its
-/// wiring drops; a CDP command whose answer
-/// never came removes its pending entry (the guard #1528 added); and the fields
-/// a command sets before the cut are either recomputed by the next command
-/// (`follow_opened_tabs`, `error_data`) or are the true record of what reached
+/// recording, the popup-following a `click` turned on) and marked a cut launch
+/// transition so the next command closes the browser it left behind; a flow
+/// replay's HAR changes are undone when its wiring drops; a CDP command whose
+/// answer never came removes its pending entry (the guard #1528 added); and the
+/// fields a command sets before the cut are either recomputed by the next
+/// command (`error_data`) or are the true record of what reached
 /// the browser (a click that landed, a navigation that started, a settled tab
 /// binding). Two things outlive the command: the browser keeps executing what
 /// it was told, and a `recording_stop` cut while the encoder drains keeps its
@@ -1587,6 +1631,41 @@ mod tests {
         })
         .await;
         assert!(closed.is_ok(), "the tick closes the browser");
+    }
+
+    /// The browser a cut launch left behind can be one that stopped answering,
+    /// and the tick holds the session while it closes it. The close is bounded,
+    /// so the session is free again within the budget instead of the next
+    /// command exhausting its deadline on the lock: the tree this daemon
+    /// launched is killed at the graceful share of the budget, which fails the
+    /// calls still waiting on the browser so the close can finish.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_a_silent_browser_does_not_hold_the_session_past_the_close_budget() {
+        let (process, pgid) = owned_browser_process();
+        let mut daemon = super::super::actions::tests::state_left_by_cut_launch_holding(
+            super::super::browser::BrowserManager::for_test_with_process(
+                silent_cdp().await,
+                "ws://silent".to_string(),
+                process,
+            ),
+        );
+
+        let budget = Duration::from_millis(600);
+        let started = std::time::Instant::now();
+        let closed = close_cut_launch_browser(&mut daemon, budget).await;
+
+        assert!(closed, "there was a browser to close");
+        assert!(
+            started.elapsed() < budget * 2,
+            "the close gives up on a browser that stopped answering"
+        );
+        assert!(daemon.browser.is_none());
+        assert!(process_is_dead(pgid), "the tree it launched was killed");
+        assert!(
+            !close_browser_left_by_cut_launch(&mut daemon).await,
+            "the close finished, so nothing is left marked for the next command"
+        );
     }
 
     /// The deadline is the client's own budget less one second, so the reply

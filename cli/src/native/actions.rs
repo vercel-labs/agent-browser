@@ -976,6 +976,13 @@ pub struct DaemonState {
     pub request_tracking: bool,
     pub active_frame_id: Option<String>,
     follow_opened_tabs: bool,
+    /// Popup-following as the session had it before the outermost command now
+    /// running. A command enables it for its own duration and puts it back when
+    /// it returns; one cut at its deadline never gets there, so
+    /// `settle_interrupted_command` puts it back instead. A cut `click` or
+    /// `evaluate` that left it on would make a popup the page opens later, while
+    /// the daemon drains events in the background, replace the active tab.
+    follow_rollback: Option<bool>,
     tab_notices: Vec<TabNotice>,
     /// Cross-origin iframe frame_id → dedicated CDP session_id.
     /// Populated by Target.attachedToTarget events from Target.setAutoAttach.
@@ -1564,6 +1571,7 @@ impl DaemonState {
             request_tracking: false,
             active_frame_id: None,
             follow_opened_tabs: false,
+            follow_rollback: None,
             tab_notices: Vec::new(),
             iframe_sessions: HashMap::new(),
             frame_contexts: HashMap::new(),
@@ -5655,12 +5663,23 @@ pub(crate) async fn close_browser_left_by_cut_launch(state: &mut DaemonState) ->
 async fn execute_command_flow(cmd: &Value, state: &mut DaemonState) -> Value {
     let outer = state.flow.enter();
     let previous_follow = state.follow_opened_tabs;
+    // Only the outermost command keeps the popup-following it starts from: a
+    // nested one (a `confirm` replay, a flow step) hands it back to the command
+    // that made the call, and a cut unwinds all of them at once.
+    if state.command_depth == 1 {
+        state.follow_rollback = Some(previous_follow);
+    }
     // Opened once, by the command itself, after any launch or relaunch has
     // produced the final browser and before the action runs. It drops with this
     // call, so the observation sees the requests the action itself started.
     let mut observe_tap = None;
     let mut resp = Box::pin(execute_command_inner(cmd, state, &mut observe_tap)).await;
     state.set_follow_opened_tabs(previous_follow);
+    if state.command_depth == 1 {
+        // Following is back, whether or not a cut reaches
+        // `settle_interrupted_command` from here on.
+        state.follow_rollback = None;
+    }
     flush_tab_notices(state, &mut resp);
     if let Some(seq) = state.flow.exit(outer) {
         let ok = resp.get("success") == Some(&json!(true));
@@ -23061,8 +23080,9 @@ pub(crate) async fn handle_confirm(_cmd: &Value, state: &mut DaemonState) -> Res
 
 /// Undoes what a top-level command lent to itself for its own duration when it
 /// stopped without returning, because the daemon cut it at its deadline: the
-/// approvals and the preloaded flow of a `confirm` replay, and the recording a
-/// flow run suspended. A launch transition it cut is marked so the next command
+/// approvals and the preloaded flow of a `confirm` replay, the recording a
+/// flow run suspended, and the popup-following a `click` or `evaluate` turned
+/// on. A launch transition it cut is marked so the next command
 /// closes the browser it left behind, and a launch it cut gets back the session
 /// setup it started from. The daemon calls this
 /// while it still holds the session lock, before any other command can run, and
@@ -23081,6 +23101,12 @@ pub(crate) fn settle_interrupted_command(state: &mut DaemonState) {
             // The launch never finished: the session setup it took or
             // replaced goes back, as when a launch fails.
             state.session_setup = setup;
+        }
+        if let Some(follow) = state.follow_rollback.take() {
+            // A cut `click` or `evaluate` would otherwise leave popups opened
+            // later followed, and a background drain would make one of them the
+            // active tab without any command asking for it.
+            state.set_follow_opened_tabs(follow);
         }
         // A flow run suspends recording for the commands it sends itself;
         // later commands are the user's again.
@@ -25201,6 +25227,66 @@ pub(crate) mod tests {
         assert!(!state.flow.suspended());
     }
 
+    /// A `click` follows the popups it opens for its own duration. One cut at
+    /// its deadline must stop following them: the daemon keeps draining the
+    /// browser in the background, and a popup opened there would otherwise
+    /// replace the session's active tab without any command asking for it.
+    #[tokio::test]
+    async fn a_click_cut_at_its_deadline_stops_following_opened_tabs() {
+        let (_env, mut state) = isolated_state();
+        state.browser = Some(browser_whose_click_never_answers().await);
+        assert!(!state.follow_opened_tabs);
+
+        // The daemon drops the command at its deadline, before it returns.
+        let cut = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            execute_command(
+                &json!({ "id": "cut", "action": "click", "selector": "#go" }),
+                &mut state,
+            ),
+        )
+        .await;
+        assert!(cut.is_err(), "the page never answers the click");
+        assert_eq!(state.command_depth, 1, "the cut command never unwound");
+        assert!(state.follow_opened_tabs, "the click turned following on");
+        assert_eq!(state.follow_rollback, Some(false));
+
+        settle_interrupted_command(&mut state);
+        assert_eq!(state.command_depth, 0);
+        assert!(!state.follow_opened_tabs, "a cut click follows nothing");
+        assert!(state.follow_rollback.is_none());
+    }
+
+    /// A browser that answers the daemon's own calls but never the page calls
+    /// a click makes, like a renderer that stopped responding.
+    async fn browser_whose_click_never_answers() -> BrowserManager {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let command: Value = serde_json::from_str(&text).unwrap();
+                let method = command["method"].as_str().unwrap_or_default();
+                if method.starts_with("Runtime.") || method.starts_with("DOM.") {
+                    // What reached the renderer and never came back.
+                    continue;
+                }
+                let reply = json!({ "id": command["id"], "result": {} });
+                if ws.send(Message::Text(reply.to_string())).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut browser = BrowserManager::for_test(client, url);
+        browser.seed_page("page");
+        browser
+    }
+
     /// A browser on a CDP endpoint that accepts commands and never answers
     /// them, like a page that stopped responding.
     async fn unanswering_browser() -> BrowserManager {
@@ -25298,8 +25384,14 @@ pub(crate) mod tests {
     /// A session whose last command was cut part-way through a launch
     /// transition, still holding the browser that transition meant to replace.
     pub(crate) async fn state_left_by_cut_launch() -> DaemonState {
+        state_left_by_cut_launch_holding(unanswering_browser().await)
+    }
+
+    /// The same session, still holding `browser`: one whose close never
+    /// returns, or one this daemon launched and can kill from outside.
+    pub(crate) fn state_left_by_cut_launch_holding(browser: BrowserManager) -> DaemonState {
         let mut state = DaemonState::new();
-        state.browser = Some(unanswering_browser().await);
+        state.browser = Some(browser);
         state.command_depth = 1;
         state.launch_transition_open = true;
         settle_interrupted_command(&mut state);
