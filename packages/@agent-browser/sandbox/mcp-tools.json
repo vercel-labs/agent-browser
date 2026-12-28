@@ -3781,6 +3781,51 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
+      "description": "Throttle network speed using a preset (slow-3g, fast-3g, slow-4g, fast-4g), custom latency/downloadKbps/uploadKbps values, or off to disable throttling.",
+      "inputSchema": {
+        "properties": {
+          "downloadKbps": {
+            "type": "number"
+          },
+          "latency": {
+            "type": "number"
+          },
+          "noCache": {
+            "description": "Disable the browser HTTP cache while throttling is active.",
+            "type": "boolean"
+          },
+          "preset": {
+            "description": "Named throttling preset or 'off' to restore full speed.",
+            "enum": [
+              "slow-3g",
+              "fast-3g",
+              "slow-4g",
+              "fast-4g",
+              "off"
+            ],
+            "type": "string"
+          },
+          "session": {
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "type": "string"
+          },
+          "uploadKbps": {
+            "type": "number"
+          }
+        },
+        "type": "object"
+      },
+      "name": "agent_browser_set_network",
+      "profiles": [
+        "network"
+      ],
+      "title": "Set network throttling"
+    },
+    {
+      "annotations": {
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
       "description": "Toggle offline mode.",
       "inputSchema": {
         "properties": {

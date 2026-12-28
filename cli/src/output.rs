@@ -4345,6 +4345,10 @@ Settings:
   offline [on|off]           Toggle offline mode; blocks browser-initiated downloads
                              on every tab, popup and iframe; off restores the new-tab
                              default
+  network <preset|off|lat dl ul> [--no-cache]
+                             Throttle network speed (presets: slow-3g, fast-3g, slow-4g,
+                             fast-4g, or off; custom: <latency-ms> <download-kbps>
+                             <upload-kbps>); kept across navigations and new tabs
   headers <json>             Set extra HTTP headers; use {} to clear them for new tabs
   credentials <user> <pass>  Set HTTP authentication for current and future tabs
   media [dark|light]         Set color scheme preference
@@ -4360,6 +4364,9 @@ Examples:
   agent-browser set device "iPhone 12"
   agent-browser set geo 37.7749 -122.4194
   agent-browser set offline on
+  agent-browser set network slow-4g --no-cache
+  agent-browser set network 150 1600 750
+  agent-browser set network off
   agent-browser set headers '{"X-Custom": "value"}'
   agent-browser set credentials admin secret123
   agent-browser set media dark
@@ -5934,7 +5941,8 @@ Mouse:  agent-browser mouse <action> [args]
 
 Browser Settings:  agent-browser set <setting> [value]
   viewport <w> <h>, device <name>, geo <lat> <lng>
-  offline [on|off], headers <json>, credentials <user> <pass>
+  offline [on|off], network <preset|off|lat dl ul> [--no-cache]
+  headers <json>, credentials <user> <pass>
   media [dark|light] [reduced-motion]
 
 Network:  agent-browser network <action>

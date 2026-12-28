@@ -4694,6 +4694,7 @@ fn parse_set(rest: &[&str], id: &str) -> Result<Value, ParseError> {
         "geo",
         "geolocation",
         "offline",
+        "network",
         "headers",
         "credentials",
         "auth",
@@ -4768,6 +4769,102 @@ fn parse_set(rest: &[&str], id: &str) -> Result<Value, ParseError> {
                 .unwrap_or(true);
             Ok(json!({ "id": id, "action": "offline", "offline": off }))
         }
+        Some("network") => {
+            const USAGE: &str = "set network <slow-3g|fast-3g|slow-4g|fast-4g|off|<latency-ms> <download-kbps> <upload-kbps>> [--no-cache]";
+            let mut no_cache = false;
+            let mut positional: Vec<&str> = Vec::new();
+            for &arg in rest.get(1..).unwrap_or(&[]) {
+                if arg == "--no-cache" {
+                    no_cache = true;
+                } else if arg.starts_with("--") {
+                    return Err(ParseError::InvalidValue {
+                        message: format!("Unknown flag '{}' for set network", arg),
+                        usage: USAGE,
+                    });
+                } else {
+                    positional.push(arg);
+                }
+            }
+            match positional.as_slice() {
+                [mode]
+                    if mode.eq_ignore_ascii_case("off")
+                        || mode.eq_ignore_ascii_case("none")
+                        || mode.eq_ignore_ascii_case("reset") =>
+                {
+                    if no_cache {
+                        return Err(ParseError::InvalidValue {
+                            message: "--no-cache cannot be combined with 'set network off'"
+                                .to_string(),
+                            usage: USAGE,
+                        });
+                    }
+                    Ok(json!({ "id": id, "action": "network_conditions", "off": true }))
+                }
+                [preset] => {
+                    let normalized = preset.to_ascii_lowercase();
+                    if matches!(
+                        normalized.as_str(),
+                        "slow-3g" | "fast-3g" | "slow-4g" | "fast-4g"
+                    ) {
+                        Ok(json!({
+                            "id": id,
+                            "action": "network_conditions",
+                            "preset": normalized,
+                            "noCache": no_cache,
+                        }))
+                    } else {
+                        Err(ParseError::InvalidValue {
+                            message: format!(
+                                "Unknown network preset '{}'. Valid presets: slow-3g, fast-3g, slow-4g, fast-4g, off",
+                                preset
+                            ),
+                            usage: USAGE,
+                        })
+                    }
+                }
+                [lat_str, dl_str, ul_str] => {
+                    let latency = parse_finite_f64(lat_str, "set network latency", USAGE)?;
+                    let download = parse_finite_f64(dl_str, "set network download", USAGE)?;
+                    let upload = parse_finite_f64(ul_str, "set network upload", USAGE)?;
+                    if latency < 0.0 {
+                        return Err(ParseError::InvalidValue {
+                            message: format!("set network latency must be >= 0, got '{}'", lat_str),
+                            usage: USAGE,
+                        });
+                    }
+                    if download < 0.0 && download != -1.0 {
+                        return Err(ParseError::InvalidValue {
+                            message: format!(
+                                "set network download must be >= 0 or -1 (unlimited), got '{}'",
+                                dl_str
+                            ),
+                            usage: USAGE,
+                        });
+                    }
+                    if upload < 0.0 && upload != -1.0 {
+                        return Err(ParseError::InvalidValue {
+                            message: format!(
+                                "set network upload must be >= 0 or -1 (unlimited), got '{}'",
+                                ul_str
+                            ),
+                            usage: USAGE,
+                        });
+                    }
+                    Ok(json!({
+                        "id": id,
+                        "action": "network_conditions",
+                        "latency": latency,
+                        "downloadKbps": download,
+                        "uploadKbps": upload,
+                        "noCache": no_cache,
+                    }))
+                }
+                _ => Err(ParseError::MissingArguments {
+                    context: "set network".to_string(),
+                    usage: USAGE,
+                }),
+            }
+        }
         Some("headers") => {
             let headers_json = rest.get(1).ok_or_else(|| ParseError::MissingArguments {
                 context: "set headers".to_string(),
@@ -4817,7 +4914,7 @@ fn parse_set(rest: &[&str], id: &str) -> Result<Value, ParseError> {
         }),
         None => Err(ParseError::MissingArguments {
             context: "set".to_string(),
-            usage: "set <viewport|device|geo|offline|headers|credentials|media> [args...]",
+            usage: "set <viewport|device|geo|offline|network|headers|credentials|media> [args...]",
         }),
     }
 }
@@ -10111,5 +10208,37 @@ mod tests {
             err.contains("unknown flag '--full-page' for screenshot"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn test_parse_set_network_presets_custom_and_off() {
+        let cmd = parse_command(&args("set network slow-4g"), &default_flags()).unwrap();
+        assert_eq!(cmd["action"], "network_conditions");
+        assert_eq!(cmd["preset"], "slow-4g");
+        assert_eq!(cmd["noCache"], false);
+
+        let cmd = parse_command(&args("set network slow-3g --no-cache"), &default_flags()).unwrap();
+        assert_eq!(cmd["action"], "network_conditions");
+        assert_eq!(cmd["preset"], "slow-3g");
+        assert_eq!(cmd["noCache"], true);
+
+        let cmd = parse_command(
+            &args("set network 150 1600 750 --no-cache"),
+            &default_flags(),
+        )
+        .unwrap();
+        assert_eq!(cmd["action"], "network_conditions");
+        assert_eq!(cmd["latency"], 150.0);
+        assert_eq!(cmd["downloadKbps"], 1600.0);
+        assert_eq!(cmd["uploadKbps"], 750.0);
+        assert_eq!(cmd["noCache"], true);
+
+        let cmd = parse_command(&args("set network off"), &default_flags()).unwrap();
+        assert_eq!(cmd["action"], "network_conditions");
+        assert_eq!(cmd["off"], true);
+
+        assert!(parse_command(&args("set network invalid-preset"), &default_flags()).is_err());
+        assert!(parse_command(&args("set network -10 1600 750"), &default_flags()).is_err());
+        assert!(parse_command(&args("set network off --no-cache"), &default_flags()).is_err());
     }
 }

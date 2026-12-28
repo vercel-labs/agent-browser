@@ -698,6 +698,9 @@ pub struct SessionSetup {
     /// `DaemonState::origin_headers`.
     pub extra_headers: Option<HashMap<String, String>>,
     pub offline: Option<bool>,
+    /// Network throttling conditions from `set network`
+    /// (`Network.emulateNetworkConditions` + optional `Network.setCacheDisabled`).
+    pub network_throttle: Option<network::NetworkThrottle>,
     /// Viewport size, scale factor and mobile (touch) emulation.
     pub viewport: Option<ViewportSetup>,
     launch_seed: LaunchSeed,
@@ -781,6 +784,7 @@ impl SessionSetup {
             && self.geolocation.is_none()
             && self.extra_headers.as_ref().is_none_or(HashMap::is_empty)
             && !self.offline.unwrap_or(false)
+            && self.network_throttle.is_none()
             && self.viewport.is_none()
             && self.init_scripts.is_empty()
     }
@@ -2753,6 +2757,7 @@ impl DaemonState {
             // condition, so this tab needs its own emulation and the
             // interception that fails those downloads (#2882).
             let offline = self.offline.load(Ordering::SeqCst);
+            let throttle = self.session_setup.network_throttle.clone();
             let offline_patterns = if offline {
                 build_fetch_patterns(self).await
             } else {
@@ -2773,9 +2778,18 @@ impl DaemonState {
                         )
                         .await?;
                     }
-                    if offline && !target_is_worker_like(target_info) {
-                        network::set_offline(&mgr.client, page_sid, true).await?;
-                        if !controls_active {
+                    if (offline || throttle.is_some()) && !target_is_worker_like(target_info) {
+                        network::emulate_network_conditions(
+                            &mgr.client,
+                            page_sid,
+                            offline,
+                            throttle.as_ref(),
+                        )
+                        .await?;
+                        if throttle.as_ref().is_some_and(|t| t.disable_cache) {
+                            network::set_cache_disabled(&mgr.client, page_sid, true).await?;
+                        }
+                        if offline && !controls_active {
                             mgr.client
                                 .send_command(
                                     "Fetch.enable",
@@ -2953,6 +2967,7 @@ impl DaemonState {
             let has_proxy_creds = self.proxy_credentials.read().await.is_some();
             let controls_active = filter.is_some() || has_proxy_creds;
             let offline = self.offline.load(Ordering::SeqCst);
+            let throttle = self.session_setup.network_throttle.clone();
             let offline_patterns = if offline {
                 build_fetch_patterns(self).await
             } else {
@@ -2985,9 +3000,19 @@ impl DaemonState {
                         )
                         .await?;
                     }
-                    if offline && !target_is_worker_like(&te.target_info) {
-                        network::set_offline(&mgr.client, &attach.session_id, true).await?;
-                        if !controls_active {
+                    if (offline || throttle.is_some()) && !target_is_worker_like(&te.target_info) {
+                        network::emulate_network_conditions(
+                            &mgr.client,
+                            &attach.session_id,
+                            offline,
+                            throttle.as_ref(),
+                        )
+                        .await?;
+                        if throttle.as_ref().is_some_and(|t| t.disable_cache) {
+                            network::set_cache_disabled(&mgr.client, &attach.session_id, true)
+                                .await?;
+                        }
+                        if offline && !controls_active {
                             mgr.client
                                 .send_command(
                                     "Fetch.enable",
@@ -4785,6 +4810,7 @@ fn dispatch_cdp_action<'a>(
             "setcontent" => handle_setcontent(cmd, state).await,
             "headers" => handle_headers(cmd, state).await,
             "offline" => handle_offline(cmd, state).await,
+            "network_conditions" => handle_network_conditions(cmd, state).await,
             "console" => handle_console(cmd, state).await,
             "errors" => handle_errors(cmd, state).await,
             "session_info" => handle_session_info(state).await,
@@ -7720,11 +7746,27 @@ async fn apply_session_setup_reporting(
         network::set_extra_headers(&client, session_id, headers).await?;
     }
 
-    if let Some(offline) = setup.offline {
+    let offline = setup.offline.unwrap_or(false);
+    if setup.offline.is_some() {
         // The fetch handler reads this before it answers a pause, so set it
         // before this tab's Fetch.enable can produce the first one.
         state.offline.store(offline, Ordering::SeqCst);
-        network::set_offline(&client, session_id, offline).await?;
+    }
+    if setup.offline.is_some() || setup.network_throttle.is_some() {
+        network::emulate_network_conditions(
+            &client,
+            session_id,
+            offline,
+            setup.network_throttle.as_ref(),
+        )
+        .await?;
+    }
+    if setup
+        .network_throttle
+        .as_ref()
+        .is_some_and(|t| t.disable_cache)
+    {
+        network::set_cache_disabled(&client, session_id, true).await?;
     }
 
     for (index, script) in setup.init_scripts.iter().enumerate() {
@@ -14234,8 +14276,10 @@ async fn handle_offline(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
     // page's network condition, so emulating the active tab alone leaves the
     // other tabs' downloads working and their `fetch` calls succeeding. The
     // active tab is always in this list.
+    let throttle = state.session_setup.network_throttle.clone();
     for page_session in &page_sessions {
-        network::set_offline(&client, page_session, offline).await?;
+        network::emulate_network_conditions(&client, page_session, offline, throttle.as_ref())
+            .await?;
     }
     // Interception is what fails a download in any of those tabs.
     for page_session in &page_sessions {
@@ -14246,10 +14290,146 @@ async fn handle_offline(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
     // with the detach event, and it must not keep the rest of the page from
     // going offline or coming back online.
     for iframe_session in &iframe_sessions {
-        let _ = network::set_offline(&client, iframe_session, offline).await;
+        let _ = network::emulate_network_conditions(
+            &client,
+            iframe_session,
+            offline,
+            throttle.as_ref(),
+        )
+        .await;
         let _ = sync_fetch_interception(state, iframe_session).await;
     }
     Ok(json!({ "offline": offline }))
+}
+
+async fn handle_network_conditions(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let off = cmd.get("off").and_then(|v| v.as_bool()).unwrap_or(false);
+    let no_cache = cmd
+        .get("noCache")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let throttle = if off {
+        None
+    } else if let Some(preset) = cmd.get("preset").and_then(|v| v.as_str()) {
+        let resolved = network::NetworkThrottle::from_preset(preset, no_cache).ok_or_else(|| {
+            format!(
+                "Unknown network preset '{}'. Valid presets: slow-3g, fast-3g, slow-4g, fast-4g, off",
+                preset
+            )
+        })?;
+        Some(resolved)
+    } else {
+        let latency = cmd
+            .get("latency")
+            .and_then(|v| v.as_f64())
+            .ok_or("Missing latency for set network")?;
+        let download_kbps = cmd
+            .get("downloadKbps")
+            .and_then(|v| v.as_f64())
+            .ok_or("Missing downloadKbps for set network")?;
+        let upload_kbps = cmd
+            .get("uploadKbps")
+            .and_then(|v| v.as_f64())
+            .ok_or("Missing uploadKbps for set network")?;
+        if !latency.is_finite() || latency < 0.0 {
+            return Err(format!(
+                "Invalid latency '{}': must be finite and >= 0",
+                latency
+            ));
+        }
+        if !download_kbps.is_finite() || (download_kbps < 0.0 && download_kbps != -1.0) {
+            return Err(format!(
+                "Invalid downloadKbps '{}': must be finite and >= 0 or -1",
+                download_kbps
+            ));
+        }
+        if !upload_kbps.is_finite() || (upload_kbps < 0.0 && upload_kbps != -1.0) {
+            return Err(format!(
+                "Invalid uploadKbps '{}': must be finite and >= 0 or -1",
+                upload_kbps
+            ));
+        }
+        Some(network::NetworkThrottle::from_custom(
+            latency,
+            download_kbps,
+            upload_kbps,
+            no_cache,
+        ))
+    };
+
+    let (client, page_sessions) = {
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        let session_id = mgr.active_session_id()?.to_string();
+        let mut page_sessions: Vec<String> = mgr
+            .controlled_pages()
+            .into_iter()
+            .map(|page| page.session_id)
+            .collect();
+        if !page_sessions.iter().any(|id| id == &session_id) {
+            page_sessions.push(session_id);
+        }
+        (mgr.client.clone(), page_sessions)
+    };
+
+    let mut iframe_sessions: Vec<String> = Vec::new();
+    let mut covered: HashSet<String> = page_sessions.iter().cloned().collect();
+    for iframe_session in state.iframe_sessions.values() {
+        if covered.insert(iframe_session.clone()) {
+            iframe_sessions.push(iframe_session.clone());
+        }
+    }
+
+    let was_cache_disabled = state
+        .session_setup
+        .network_throttle
+        .as_ref()
+        .is_some_and(|t| t.disable_cache);
+    let new_cache_disabled = throttle.as_ref().is_some_and(|t| t.disable_cache);
+    let update_cache = new_cache_disabled || was_cache_disabled;
+    let offline = state.session_setup.offline.unwrap_or(false);
+
+    state.session_setup.network_throttle = throttle.clone();
+
+    for page_session in &page_sessions {
+        network::emulate_network_conditions(&client, page_session, offline, throttle.as_ref())
+            .await?;
+        if update_cache {
+            network::set_cache_disabled(&client, page_session, new_cache_disabled).await?;
+        }
+    }
+    for iframe_session in &iframe_sessions {
+        let _ = network::emulate_network_conditions(
+            &client,
+            iframe_session,
+            offline,
+            throttle.as_ref(),
+        )
+        .await;
+        if update_cache {
+            let _ = network::set_cache_disabled(&client, iframe_session, new_cache_disabled).await;
+        }
+    }
+
+    match throttle {
+        Some(t) => Ok(json!({
+            "throttled": true,
+            "preset": t.preset,
+            "offline": offline,
+            "latency": t.latency_ms,
+            "downloadThroughput": t.download_throughput,
+            "uploadThroughput": t.upload_throughput,
+            "cacheDisabled": t.disable_cache,
+        })),
+        None => Ok(json!({
+            "throttled": false,
+            "offline": offline,
+            "latency": 0,
+            "downloadThroughput": -1,
+            "uploadThroughput": -1,
+            "cacheDisabled": false,
+        })),
+    }
 }
 
 pub(crate) async fn handle_console(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -30794,6 +30974,83 @@ pub(crate) mod tests {
             .collect();
         released.sort();
         assert_eq!(released, vec!["S-A".to_string(), "S-B".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn network_throttling_applies_to_all_tabs_preserves_offline_and_resets_cache() {
+        let (mut state, seen) = recording_state(&[], &["S-A", "S-B"]).await;
+        state
+            .iframe_sessions
+            .insert("frame-1".to_string(), "S-IFRAME".to_string());
+
+        let resp =
+            handle_network_conditions(&json!({ "preset": "slow-4g", "noCache": true }), &mut state)
+                .await
+                .unwrap();
+        assert_eq!(resp["throttled"], true);
+        assert_eq!(resp["preset"], "slow-4g");
+        assert_eq!(resp["latency"], 562.5);
+        assert_eq!(resp["downloadThroughput"], 180_000.0);
+        assert_eq!(resp["uploadThroughput"], 84_375.0);
+        assert_eq!(resp["cacheDisabled"], true);
+        assert!(state.session_setup.network_throttle.is_some());
+
+        let mut throttled_sessions: Vec<String> = sent(&seen, "Network.emulateNetworkConditions")
+            .into_iter()
+            .map(|(session, params)| {
+                assert_eq!(params["offline"], false);
+                assert_eq!(params["latency"], 562.5);
+                assert_eq!(params["downloadThroughput"], 180_000.0);
+                assert_eq!(params["uploadThroughput"], 84_375.0);
+                session
+            })
+            .collect();
+        throttled_sessions.sort();
+        assert_eq!(
+            throttled_sessions,
+            vec!["S-A".to_string(), "S-B".to_string(), "S-IFRAME".to_string()]
+        );
+
+        let mut cache_disabled_sessions: Vec<String> = sent(&seen, "Network.setCacheDisabled")
+            .into_iter()
+            .filter(|(_, params)| params["cacheDisabled"] == true)
+            .map(|(session, _)| session)
+            .collect();
+        cache_disabled_sessions.sort();
+        assert_eq!(
+            cache_disabled_sessions,
+            vec!["S-A".to_string(), "S-B".to_string(), "S-IFRAME".to_string()]
+        );
+
+        // Toggling offline preserves the active throttling profile.
+        handle_offline(&json!({ "offline": true }), &mut state)
+            .await
+            .unwrap();
+        let offline_with_throttle: Vec<_> = sent(&seen, "Network.emulateNetworkConditions")
+            .into_iter()
+            .filter(|(_, params)| params["offline"] == true && params["latency"] == 562.5)
+            .collect();
+        assert_eq!(offline_with_throttle.len(), 3);
+
+        // Disabling throttling restores unlimited throughput and re-enables cache while preserving offline.
+        let off_resp = handle_network_conditions(&json!({ "off": true }), &mut state)
+            .await
+            .unwrap();
+        assert_eq!(off_resp["throttled"], false);
+        assert_eq!(off_resp["offline"], true);
+        assert_eq!(off_resp["cacheDisabled"], false);
+        assert!(state.session_setup.network_throttle.is_none());
+
+        let mut cache_restored_sessions: Vec<String> = sent(&seen, "Network.setCacheDisabled")
+            .into_iter()
+            .filter(|(_, params)| params["cacheDisabled"] == false)
+            .map(|(session, _)| session)
+            .collect();
+        cache_restored_sessions.sort();
+        assert_eq!(
+            cache_restored_sessions,
+            vec!["S-A".to_string(), "S-B".to_string(), "S-IFRAME".to_string()]
+        );
     }
 
     /// A cross-origin iframe keeps its own CDP session and therefore its own
