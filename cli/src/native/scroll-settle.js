@@ -1,5 +1,6 @@
-async function (capMs, quietMs) {
+async function (capMs, quietMs, minTicks = 2, minMs = 32, abortIfFrames = false) {
   try {
+    if (abortIfFrames && window.frames && window.frames.length > 0) return 'has_frames';
     const key = Symbol.for('agent-browser.scroll-settle');
     const active = globalThis[key] || (globalThis[key] = (() => {
       const map = new Map();
@@ -33,6 +34,8 @@ async function (capMs, quietMs) {
     for (const [t, s] of active) {
       if (s.ended || start - s.last >= quietMs) active.delete(t);
     }
+    if (hidden()) return 'hidden';
+    const initialDoc = position(document);
     let previous = null;
     let still = 0;
     for (let ticks = 1; ; ticks++) {
@@ -43,7 +46,10 @@ async function (capMs, quietMs) {
         if (t !== document && t.isConnected === false) active.delete(t);
       }
       const now = performance.now();
-      const observed = ticks >= 2 && now - start >= 32;
+      if (ticks === 1 && active.size === 0 && position(document) !== initialDoc) {
+        active.set(document, { last: now, ended: false });
+      }
+      const observed = ticks >= minTicks && now - start >= minMs;
       if (observed && active.size === 0) return 'idle';
       const current = [...active.keys()].map(position).join(';');
       still = current === previous ? still + 1 : 0;

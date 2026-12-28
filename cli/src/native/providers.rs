@@ -1153,7 +1153,9 @@ mod tests {
             let mut reader = std::io::BufReader::new(&stream);
             loop {
                 let mut line = String::new();
-                std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+                if std::io::BufRead::read_line(&mut reader, &mut line).is_err() {
+                    return request;
+                }
                 request.push_str(&line);
                 if line == "\r\n" {
                     break;
@@ -1168,7 +1170,9 @@ mod tests {
                 })
                 .unwrap_or(0);
             let mut bytes = vec![0; length];
-            reader.read_exact(&mut bytes).unwrap();
+            if reader.read_exact(&mut bytes).is_err() {
+                return request;
+            }
             request.push_str(std::str::from_utf8(&bytes).unwrap());
             let response = format!("HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", if stall { body.len() + 10 } else { body.len() });
             let _ = stream.write_all(response.as_bytes());

@@ -291,22 +291,9 @@ async fn screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
         return Err("Full-page screenshots are not supported over WebDriver Classic".to_string());
     }
 
-    options.path.get_or_insert_with(|| {
-        let ext = if options.format == "jpeg" {
-            "jpg"
-        } else {
-            "png"
-        };
-        format!(
-            "/tmp/screenshot-{}.{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0),
-            ext
-        )
-    });
-
+    // Leave `path` unset when the caller named no file: `save_screenshot` then
+    // resolves `--screenshot-dir`/`AGENT_BROWSER_SCREENSHOT_DIR` or the shared
+    // default directory, instead of a POSIX-only temp path.
     let mut base64 = match options.selector.as_deref() {
         Some(selector) => {
             let wb = state
@@ -325,11 +312,13 @@ async fn screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
         base64,
         annotations: Vec::new(),
     };
-    let session_id = "webdriver-active".to_string();
     let mut response = if if_changed {
+        // Key the baseline per tab, like the other backends, so two tabs never
+        // share one delta state.
+        let session_id = snapshot_tab_key(session(state)?).await?;
         chrome::observe_screenshot(
             state,
-            session_id.clone(),
+            session_id,
             signature,
             &result.base64,
             threshold,
@@ -2732,6 +2721,8 @@ mod tests {
     use crate::native::webdriver::client::WebDriverClient;
     use base64::Engine;
     use serde_json::{json, Value};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use url::Url;
 
     /// A Classic session whose driver answers from `port` and already has a session id.
@@ -4709,5 +4700,109 @@ mod tests {
             "departure from hostile iframe must not cache spoofed or untrusted iframe origin: {:?}",
             after_saved.origins
         );
+    }
+
+    fn green_png_base64() -> String {
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([0, 255, 0, 255]),
+        ))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("the fixture encodes as PNG");
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png)
+    }
+
+    /// A capture with no `path` writes into the configured screenshot directory instead of a
+    /// hardcoded POSIX temp file.
+    #[tokio::test]
+    async fn classic_screenshot_without_a_path_uses_the_screenshot_dir() {
+        let png = green_png_base64();
+        let server = spawn_http(move |request| {
+            if request.path.ends_with("/screenshot") {
+                HttpReply::json(format!(r#"{{"value":"{png}"}}"#))
+            } else {
+                HttpReply::json(r#"{"value":null}"#)
+            }
+        })
+        .await;
+        let mut state = classic_state(server.port);
+        let dir = tempfile::tempdir().expect("a temp directory");
+
+        let response = execute(
+            "screenshot",
+            &json!({ "screenshotDir": dir.path().to_string_lossy() }),
+            &mut state,
+        )
+        .await
+        .expect("the mock driver answers");
+
+        let path = std::path::PathBuf::from(response["path"].as_str().expect("a saved path"));
+        assert_eq!(path.parent(), Some(dir.path()), "{}", response);
+        assert!(
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("screenshot-")),
+            "{}",
+            response
+        );
+        assert!(path.is_file(), "{}", response);
+    }
+
+    /// `--if-changed` keeps one baseline per tab, so identical pixels in another tab still count
+    /// as a change and the first tab keeps its own baseline.
+    #[tokio::test]
+    async fn classic_if_changed_keys_each_tab_separately() {
+        let png = green_png_base64();
+        let second_tab = Arc::new(AtomicBool::new(false));
+        let switch = Arc::clone(&second_tab);
+        let server = spawn_http(move |request| {
+            if request.path.ends_with("/window") {
+                let handle = if switch.load(Ordering::SeqCst) {
+                    "w2"
+                } else {
+                    "w1"
+                };
+                HttpReply::json(format!(r#"{{"value":"{handle}"}}"#))
+            } else if request.path.ends_with("/screenshot") {
+                HttpReply::json(format!(r#"{{"value":"{png}"}}"#))
+            } else {
+                HttpReply::json(r#"{"value":null}"#)
+            }
+        })
+        .await;
+        let mut state = classic_state(server.port);
+        let dir = tempfile::tempdir().expect("a temp directory");
+        let cmd = json!({
+            "ifChanged": true,
+            "screenshotDir": dir.path().to_string_lossy()
+        });
+
+        let first = execute("screenshot", &cmd, &mut state)
+            .await
+            .expect("the first capture");
+        assert_eq!(first["changed"], json!(true), "{first}");
+        let first_path = std::path::PathBuf::from(first["path"].as_str().expect("a saved path"));
+        assert_eq!(first_path.parent(), Some(dir.path()), "{first}");
+
+        let repeat = execute("screenshot", &cmd, &mut state)
+            .await
+            .expect("an unchanged recapture");
+        assert_eq!(repeat["changed"], json!(false), "{repeat}");
+        assert!(repeat["path"].is_null(), "{repeat}");
+
+        second_tab.store(true, Ordering::SeqCst);
+        let other = execute("screenshot", &cmd, &mut state)
+            .await
+            .expect("a capture on the other tab");
+        assert_eq!(other["changed"], json!(true), "{other}");
+        let other_path = std::path::PathBuf::from(other["path"].as_str().expect("a saved path"));
+        assert_eq!(other_path.parent(), Some(dir.path()), "{other}");
+
+        second_tab.store(false, Ordering::SeqCst);
+        let back = execute("screenshot", &cmd, &mut state)
+            .await
+            .expect("a capture back on the first tab");
+        assert_eq!(back["changed"], json!(false), "{back}");
     }
 }

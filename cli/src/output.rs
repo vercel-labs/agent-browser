@@ -672,6 +672,30 @@ fn format_stream_status_text(action: Option<&str>, data: &serde_json::Value) -> 
     }
 }
 
+/// Human-readable `profiler stop` result: the saved-profile line for stdout and,
+/// when the daemon dropped events before writing the profile, the warning to
+/// print on stderr so a truncated profile is not mistaken for a complete one.
+fn format_profiler_stop_text(
+    data: &serde_json::Value,
+    opts: &OutputOptions,
+) -> (String, Option<String>) {
+    let event_count = data.get("eventCount").and_then(|c| c.as_u64()).unwrap_or(0);
+    let path = data.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let saved = format!(
+        "{} Profile saved to {} ({} events)",
+        color::success_indicator(),
+        color::green(path),
+        event_count
+    );
+    let warning = data
+        .get("warning")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|warning| !warning.is_empty())
+        .map(|warning| format_diagnostic(color::warning_indicator(), warning, opts));
+    (saved, warning)
+}
+
 fn format_webmcp_text(action: Option<&str>, data: &serde_json::Value) -> Option<String> {
     match action {
         Some("webmcp_list") => {
@@ -2005,6 +2029,141 @@ fn neutralize_boundary_markers(text: &str, nonce: &str) -> String {
         .join("\n")
 }
 
+/// Text for a `tab_switch` response. The response carries the tab's `url` and
+/// `title`, so the generic navigation branch would otherwise print only the
+/// page and drop the tab ID along with the revived and dialog warnings.
+fn format_tab_switch_text(action: Option<&str>, data: &serde_json::Value) -> Option<String> {
+    if action != Some("tab_switch") {
+        return None;
+    }
+    let tab_id = data.get("tabId").and_then(|v| v.as_str())?;
+    let note = if data.get("revived").and_then(|v| v.as_bool()) == Some(true) {
+        " (revived, page may have reloaded)"
+    } else if data.get("dialogBlocked").and_then(|v| v.as_bool()) == Some(true) {
+        " (dialog open, resolve it with `dialog accept`/`dialog dismiss`)"
+    } else {
+        ""
+    };
+    Some(match data.get("url").and_then(|v| v.as_str()) {
+        Some(url) => format!(
+            "{} Switched to tab [{}] ({}){}",
+            color::success_indicator(),
+            tab_id,
+            url,
+            note
+        ),
+        None => format!(
+            "{} Switched to tab [{}]{}",
+            color::success_indicator(),
+            tab_id,
+            note
+        ),
+    })
+}
+
+/// `tab_keep` reports the tab ID and the background state it keeps.
+fn format_tab_keep_text(action: Option<&str>, data: &serde_json::Value) -> Option<String> {
+    if action != Some("tab_keep") {
+        return None;
+    }
+    let tab_id = data.get("tabId").and_then(|v| v.as_str())?;
+    let state = match data.get("keep").and_then(|v| v.as_str()) {
+        Some("live") => "stays live in the background",
+        Some("frozen") => "is frozen until you switch to it",
+        _ => "is throttled in the background",
+    };
+    Some(format!(
+        "{} Tab [{}] {}",
+        color::success_indicator(),
+        tab_id,
+        state
+    ))
+}
+
+/// A new tab or window reports its ID, optional label, the page it opened, and
+/// the new tab count. The `url` is worth printing: on Firefox and WebDriver it
+/// is the URL read after the navigation, so a redirect is visible there.
+fn format_tab_open_text(action: Option<&str>, data: &serde_json::Value) -> Option<String> {
+    let tab_id = data.get("tabId").and_then(|v| v.as_str())?;
+    let total = data.get("total").and_then(|v| v.as_i64())?;
+    let label_noun = match action {
+        Some("window_new") => "Window opened",
+        _ => "Tab opened",
+    };
+    let mut text = format!("{} {} [{}]", color::success_indicator(), label_noun, tab_id);
+    if let Some(tab_label) = data.get("label").and_then(|v| v.as_str()) {
+        text.push_str(&format!(" {}", tab_label));
+    }
+    if let Some(url) = data.get("url").and_then(|v| v.as_str()) {
+        text.push_str(&format!(" ({})", url));
+    }
+    text.push_str(&format!(" ({} total)", total));
+    Some(text)
+}
+
+/// Tab responses carry a `url` too, so they are formatted before the generic
+/// navigation line, which returns early with only the page.
+fn format_tab_output(action: Option<&str>, data: &serde_json::Value) -> Option<String> {
+    format_tab_switch_text(action, data)
+        .or_else(|| format_tab_keep_text(action, data))
+        .or_else(|| format_tab_open_text(action, data))
+}
+
+/// The generic navigation line: a title above its URL, or just the URL.
+fn format_navigation_text(action: Option<&str>, data: &serde_json::Value) -> Option<String> {
+    let url = data.get("url").and_then(|v| v.as_str())?;
+    if let Some(title) = data.get("title").and_then(|v| v.as_str()) {
+        return Some(format!(
+            "{} {}\n  {}",
+            color::success_indicator(),
+            color::bold(title),
+            color::dim(url)
+        ));
+    }
+    if matches!(action, Some("back" | "forward"))
+        && data.get("refsValid").and_then(|value| value.as_bool()) == Some(true)
+    {
+        return Some(format!("{} (refs valid)", url));
+    }
+    Some(url.to_string())
+}
+
+/// The single dispatch for a response that carries a `url`, in the order
+/// `print_primary_response` prints it. Tab responses are checked first: the
+/// navigation line returns early with only the page, which would drop the tab
+/// ID, the new tab count, and the revived or dialog warnings. Keeping both
+/// calls here means the order is the tested behavior.
+fn format_tab_or_navigation_text(action: Option<&str>, data: &serde_json::Value) -> Option<String> {
+    format_tab_output(action, data).or_else(|| format_navigation_text(action, data))
+}
+
+/// Real devices first, then simulators. The daemon emits `isReal` for iOS
+/// devices, so a device without that field is treated as a simulator.
+fn split_ios_devices(
+    devices: &[serde_json::Value],
+) -> (Vec<&serde_json::Value>, Vec<&serde_json::Value>) {
+    let mut real_devices = Vec::new();
+    let mut simulators = Vec::new();
+    for device in devices {
+        if device.get("isReal").and_then(|v| v.as_bool()) == Some(true) {
+            real_devices.push(device);
+        } else {
+            simulators.push(device);
+        }
+    }
+    (real_devices, simulators)
+}
+
+/// A device entry: name first, then the runtime in parentheses when the daemon
+/// reports one. A device whose runtime is empty prints only its name.
+fn format_ios_device_line(indicator: &str, name: &str, runtime: &str) -> String {
+    if runtime.is_empty() {
+        format!("  {} {}", indicator, name)
+    } else {
+        format!("  {} {} ({})", indicator, name, runtime)
+    }
+}
+
 fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOptions) {
     if opts.json {
         if opts.content_boundaries {
@@ -2171,20 +2330,10 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
                 return;
             }
         }
-        // Navigation response
-        if let Some(url) = data.get("url").and_then(|v| v.as_str()) {
-            if let Some(title) = data.get("title").and_then(|v| v.as_str()) {
-                println!("{} {}", color::success_indicator(), color::bold(title));
-                println!("  {}", color::dim(url));
-                return;
-            }
-            if matches!(action, Some("back" | "forward"))
-                && data.get("refsValid").and_then(|value| value.as_bool()) == Some(true)
-            {
-                println!("{} (refs valid)", url);
-            } else {
-                println!("{}", url);
-            }
+        // Tab and navigation responses both carry a `url`; the order inside
+        // this dispatch is load-bearing, so it lives in one tested function.
+        if let Some(output) = format_tab_or_navigation_text(action, data) {
+            println!("{output}");
             return;
         }
         if let Some(cdp_url) = data.get("cdpUrl").and_then(|v| v.as_str()) {
@@ -2334,22 +2483,7 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
             }
 
             // Separate real devices from simulators
-            let real_devices: Vec<_> = devices
-                .iter()
-                .filter(|d| {
-                    d.get("isRealDevice")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
-                })
-                .collect();
-            let simulators: Vec<_> = devices
-                .iter()
-                .filter(|d| {
-                    !d.get("isRealDevice")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
-                })
-                .collect();
+            let (real_devices, simulators) = split_ios_devices(devices);
 
             if !real_devices.is_empty() {
                 println!("Connected Devices:\n");
@@ -2360,7 +2494,10 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
                         .unwrap_or("Unknown");
                     let runtime = device.get("runtime").and_then(|v| v.as_str()).unwrap_or("");
                     let udid = device.get("udid").and_then(|v| v.as_str()).unwrap_or("");
-                    println!("  {} {} ({})", color::green("●"), name, runtime);
+                    println!(
+                        "{}",
+                        format_ios_device_line(&color::green("●"), name, runtime)
+                    );
                     println!("    {}", color::dim(udid));
                 }
                 println!();
@@ -2384,7 +2521,10 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
                     } else {
                         color::dim("○")
                     };
-                    println!("  {} {} ({})", state_indicator, name, runtime);
+                    println!(
+                        "{}",
+                        format_ios_device_line(&state_indicator, name, runtime)
+                    );
                     println!("    {}", color::dim(udid));
                 }
             }
@@ -2422,75 +2562,8 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
             }
             return;
         }
-        // Tab switch
-        if action == Some("tab_switch") {
-            if let Some(tab_id) = data.get("tabId").and_then(|v| v.as_str()) {
-                let note = if data.get("revived").and_then(|v| v.as_bool()) == Some(true) {
-                    " (revived, page may have reloaded)"
-                } else if data.get("dialogBlocked").and_then(|v| v.as_bool()) == Some(true) {
-                    " (dialog open, resolve it with `dialog accept`/`dialog dismiss`)"
-                } else {
-                    ""
-                };
-                if let Some(url) = data.get("url").and_then(|v| v.as_str()) {
-                    println!(
-                        "{} Switched to tab [{}] ({}){}",
-                        color::success_indicator(),
-                        tab_id,
-                        url,
-                        note
-                    );
-                } else {
-                    println!(
-                        "{} Switched to tab [{}]{}",
-                        color::success_indicator(),
-                        tab_id,
-                        note
-                    );
-                }
-                return;
-            }
-        }
-        if action == Some("tab_keep") {
-            if let Some(tab_id) = data.get("tabId").and_then(|v| v.as_str()) {
-                let state = match data.get("keep").and_then(|v| v.as_str()) {
-                    Some("live") => "stays live in the background",
-                    Some("frozen") => "is frozen until you switch to it",
-                    _ => "is throttled in the background",
-                };
-                println!("{} Tab [{}] {}", color::success_indicator(), tab_id, state);
-                return;
-            }
-        }
-        // New tab/window
-        if let Some(tab_id) = data.get("tabId").and_then(|v| v.as_str()) {
-            if let Some(total) = data.get("total").and_then(|v| v.as_i64()) {
-                let label_noun = match action {
-                    Some("window_new") => "Window opened",
-                    _ => "Tab opened",
-                };
-                let tab_label = data.get("label").and_then(|v| v.as_str());
-                if let Some(lbl) = tab_label {
-                    println!(
-                        "{} {} [{}] {} ({} total)",
-                        color::success_indicator(),
-                        label_noun,
-                        tab_id,
-                        lbl,
-                        total
-                    );
-                } else {
-                    println!(
-                        "{} {} [{}] ({} total)",
-                        color::success_indicator(),
-                        label_noun,
-                        tab_id,
-                        total
-                    );
-                }
-                return;
-            }
-        }
+        // Tab switch, tab_keep, and new tab/window output are formatted above,
+        // before the generic navigation branch.
         // Console logs
         if let Some(logs) = data.get("messages").and_then(|v| v.as_array()) {
             if opts.content_boundaries {
@@ -2831,12 +2904,13 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
                     color::success_indicator(),
                     color::green(path)
                 ),
-                "profiler_stop" => println!(
-                    "{} Profile saved to {} ({} events)",
-                    color::success_indicator(),
-                    color::green(path),
-                    data.get("eventCount").and_then(|c| c.as_u64()).unwrap_or(0)
-                ),
+                "profiler_stop" => {
+                    let (saved, warning) = format_profiler_stop_text(data, opts);
+                    println!("{saved}");
+                    if let Some(warning) = warning {
+                        eprintln!("{warning}");
+                    }
+                }
                 "har_stop" => println!(
                     "{} HAR saved to {} ({} requests)",
                     color::success_indicator(),
@@ -3458,7 +3532,8 @@ page. To send text to a focused element use keyboard type, or
 press for a single key. An element that neither takes focus nor forwards it to a field (a plain div or
 custom element) is refused too (not_editable), since the text would go to whatever was
 focused before. Text made only of newline, carriage return and tab is
-sent as key events to any focused target. If the page does not show the text afterwards,
+sent as key events to any focused target, and so is any text when the focus does not
+take inserted text (a canvas app, or the page body). If the page does not show the text afterwards,
 the command still succeeds and prints a warning.
 Use --clear to clear existing content first. Use --delay to set the delay between keystrokes in milliseconds.
 Use -- before text that looks like a flag to pass it literally. Put options before --.
@@ -3742,6 +3817,8 @@ Lexical, ProseMirror, CodeMirror, and Monaco.
 Subcommands:
   type <text>          Type text character-by-character with real
                        key events (keydown, keypress, keyup per char)
+                       when the focus does not take inserted text; a
+                       text control receives the text in one insert
   inserttext <text>    Insert text without key events (like paste)
 
 Note: For key combos (Enter, Control+a), use the 'press' command
@@ -5131,6 +5208,44 @@ Examples:
 "##
         }
 
+        // === PiP ===
+        "pip" => {
+            r##"
+agent-browser pip - Watch the active session in a floating window
+
+Usage: agent-browser pip [--port <n>]
+       agent-browser pip stop
+
+Open a small always-on-top window that streams the session whose agent acted
+most recently. It shows the agent's last action and where it clicked. Click the
+frame to take over mouse and keyboard; press Esc to hand control back.
+
+The window uses the dashboard's /pip view. If the dashboard is not running, pip
+starts it on --port (default: 4848). The window opens only for a dashboard the
+CLI started and verified; if another process already holds the port, pip fails
+instead of showing it. The window is available on macOS only; on other
+platforms, open http://127.0.0.1:<port>/pip in a browser.
+
+Drag the window by its top edge or with Cmd held anywhere; it snaps to the
+nearest screen corner. Resize it from the bottom corners. Double-click the top
+edge to open the full dashboard, right-click it to close the window.
+
+Subcommands:
+  stop                 Close the PiP window (the dashboard keeps running)
+
+Options:
+  --port <n>           Dashboard port to start when none is running (default: 4848)
+
+Global Options:
+  --json               Output as JSON
+
+Examples:
+  agent-browser pip
+  agent-browser pip --port 8080
+  agent-browser pip stop
+"##
+        }
+
         // === Connect ===
         "connect" => {
             r##"
@@ -5560,7 +5675,7 @@ Tool profiles:
   network    Network routes, request inspection, HAR, headers, credentials, offline
   state      Cookies, storage, auth, saved state, sessions, profiles, skills
   debug      Console/errors, tracing, profiling, recording, accessibility audits,
-             clipboard, plugins, doctor, dashboard, install, upgrade, chat, diff,
+             clipboard, plugins, doctor, dashboard, pip, install, upgrade, chat, diff,
              batch, confirm/deny
   tabs       Back/forward/reload, tabs, windows, frames, dialogs
   react      React tree/inspect/renders/suspense, vitals, pushstate
@@ -5895,7 +6010,8 @@ Personal Agent Protocol (experimental):
                              before discovery, leaving ordinary sessions unchanged.
                              Once the join guard is installed, any failure closes the browser
 
-Saved flows (experimental, open the session with --capture flow):
+Saved flows (experimental; open the session with --capture flow, or let a local
+session record passively with AGENT_BROWSER_FLOW_AUTO):
   flow steps [--json]        Steps recorded so far: number, command, URL, requests, ok or failed
   flow save <name>           Save the steps since the last open as a flow; accepts --from <seq>,
                              --to <seq>, --param k=v, --output <id>, --description <text>,
@@ -5979,6 +6095,8 @@ Dashboard:
   dashboard start --allowed-origins <origins>
                             Allow exact HTTPS reverse-proxied origins
   dashboard stop             Stop the dashboard server
+  pip [--port <n>]           Watch the active session in a floating window (macOS)
+  pip stop                   Close the PiP window
 
 Setup:
   install                    Install browser binaries
@@ -6003,6 +6121,8 @@ Authentication:
                              (or AGENT_BROWSER_RESTORE env). Session and restore names
                              accept Unicode letters and numbers, hyphens, and underscores
                              only; spaces such as "my session" are rejected.
+                             Refused with --cdp or --auto-connect, since saved state
+                             loaded into an attached browser replaces its login.
   --restore-save <policy>    Restore auto-save policy: auto, always, never (default: auto)
   --restore-check-url <glob> Validate restored state against current URL pattern
   --restore-check-text <txt> Validate restored state against visible page text
@@ -6010,7 +6130,8 @@ Authentication:
   --session-name <name>      Legacy alias for restore persistence key
                              (or AGENT_BROWSER_SESSION_NAME env)
   --state <path>             Load saved auth state (cookies + storage) from JSON file
-                             (or AGENT_BROWSER_STATE env)
+                             (or AGENT_BROWSER_STATE env). Refused with --cdp or
+                             --auto-connect; `state load` is refused in an attached session.
   --auto-connect             Connect to a running Chrome to reuse its auth state
                              Tip: agent-browser --auto-connect state save ./auth.json
   --headers <json>           HTTP headers scoped to URL's origin (e.g., Authorization bearer token)
@@ -6246,6 +6367,7 @@ Environment:
   AGENT_BROWSER_MAX_OUTPUT       Max characters for page output
   AGENT_BROWSER_MAX_SESSIONS     Max live session daemons per socket directory (default: unlimited; 0 = unlimited)
   AGENT_BROWSER_ALLOWED_DOMAINS  Comma-separated allowed domain patterns; an empty value is rejected; requires a fresh controllable browser context without profile/session startup args, restore/state replay, or direct-page provider plugins
+  AGENT_BROWSER_FLOW_AUTO        Passive flow recording: unset records a local anonymous session and saves a flow on close, 1 also records a session with a profile, state, restore key, or credentials, read saves no flow that writes, 0 turns it off; read on every command, so a running session can be turned off
   AGENT_BROWSER_ACTION_POLICY    Path to action policy JSON file
   AGENT_BROWSER_CONFIRM_ACTIONS  Action categories requiring confirmation
   AGENT_BROWSER_CONFIRM_INTERACTIVE Enable interactive confirmation prompts
@@ -6490,14 +6612,270 @@ mod tests {
     use super::{
         boundary_nonce, boundary_origin, boundary_origin_for_url, format_a11y_text,
         format_auth_result_text, format_diagnostic, format_get_attribute_text,
-        format_network_request_line, format_observation, format_observation_with_nonce,
+        format_ios_device_line, format_navigation_text, format_network_request_line,
+        format_observation, format_observation_with_nonce, format_profiler_stop_text,
         format_react_tree_text, format_request_detail_text, format_snapshot_delta,
         format_snapshot_delta_body, format_snapshot_delta_hunks, format_started_text,
-        format_storage_text, format_vitals_text, format_webmcp_context, format_webmcp_text,
-        format_webmcp_tool_text, format_with_boundaries, render_snapshot_diff, OutputOptions,
+        format_storage_text, format_tab_keep_text, format_tab_open_text,
+        format_tab_or_navigation_text, format_tab_switch_text, format_vitals_text,
+        format_webmcp_context, format_webmcp_text, format_webmcp_tool_text, format_with_boundaries,
+        render_snapshot_diff, split_ios_devices, OutputOptions,
     };
     use crate::color;
     use serde_json::json;
+
+    #[test]
+    fn tab_switch_text_keeps_the_tab_id_and_url() {
+        let data = json!({
+            "tabId": "t2",
+            "title": "Docs",
+            "url": "https://example.com/docs",
+        });
+        let text = format_tab_switch_text(Some("tab_switch"), &data).unwrap();
+        assert!(
+            text.contains("Switched to tab [t2] (https://example.com/docs)"),
+            "{text}"
+        );
+        // The title the navigation branch would have printed must not replace
+        // the tab line.
+        assert!(!text.contains("Docs"), "{text}");
+    }
+
+    #[test]
+    fn tab_switch_text_keeps_the_revived_warning() {
+        let data = json!({
+            "tabId": "t4",
+            "url": "https://example.com/",
+            "revived": true,
+        });
+        let text = format_tab_switch_text(Some("tab_switch"), &data).unwrap();
+        assert!(
+            text.contains("Switched to tab [t4] (https://example.com/)"),
+            "{text}"
+        );
+        assert!(text.contains("(revived, page may have reloaded)"), "{text}");
+    }
+
+    #[test]
+    fn tab_switch_text_keeps_the_dialog_blocked_warning() {
+        let data = json!({
+            "tabId": "t5",
+            "url": "https://example.com/",
+            "dialogBlocked": true,
+        });
+        let text = format_tab_switch_text(Some("tab_switch"), &data).unwrap();
+        assert!(
+            text.contains("(dialog open, resolve it with `dialog accept`/`dialog dismiss`)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn tab_switch_text_works_without_a_url() {
+        let data = json!({ "tabId": "t1" });
+        assert_eq!(
+            format_tab_switch_text(Some("tab_switch"), &data),
+            Some(format!(
+                "{} Switched to tab [t1]",
+                color::success_indicator()
+            ))
+        );
+    }
+
+    #[test]
+    fn tab_switch_text_ignores_other_actions() {
+        let data = json!({ "tabId": "t1", "url": "https://example.com/" });
+        assert_eq!(format_tab_switch_text(Some("goto"), &data), None);
+        assert_eq!(format_tab_switch_text(None, &data), None);
+    }
+
+    #[test]
+    fn tab_open_text_keeps_the_tab_id_label_url_and_total() {
+        let data = json!({
+            "tabId": "t3",
+            "label": "docs",
+            "url": "https://example.com/docs",
+            "total": 2,
+        });
+        let text = format_tab_open_text(Some("tab_new"), &data).unwrap();
+        assert!(
+            text.contains("Tab opened [t3] docs (https://example.com/docs) (2 total)"),
+            "{text}"
+        );
+        let unlabeled = json!({ "tabId": "t6", "url": "about:blank", "total": 3 });
+        let text = format_tab_open_text(Some("tab_new"), &unlabeled).unwrap();
+        assert!(
+            text.contains("Tab opened [t6] (about:blank) (3 total)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn tab_open_text_shows_the_post_navigation_url() {
+        // Firefox and WebDriver report the URL read after the navigation, so a
+        // redirect is only visible through this field.
+        let redirected = json!({
+            "tabId": "t4",
+            "url": "https://example.com/login",
+            "total": 2,
+        });
+        let text = format_tab_open_text(Some("tab_new"), &redirected).unwrap();
+        assert!(
+            text.contains("Tab opened [t4] (https://example.com/login) (2 total)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn tab_open_text_names_a_new_window() {
+        let data = json!({ "tabId": "t7", "url": "about:blank", "total": 1 });
+        let text = format_tab_open_text(Some("window_new"), &data).unwrap();
+        assert!(
+            text.contains("Window opened [t7] (about:blank) (1 total)"),
+            "{text}"
+        );
+        // A window response without a URL keeps the old shape.
+        let bare = json!({ "tabId": "t7", "total": 1 });
+        assert!(format_tab_open_text(Some("window_new"), &bare)
+            .unwrap()
+            .contains("Window opened [t7] (1 total)"));
+    }
+
+    #[test]
+    fn tab_keep_text_names_the_tab_and_its_state() {
+        let data = json!({ "tabId": "t2", "keep": "frozen" });
+        let text = format_tab_keep_text(Some("tab_keep"), &data).unwrap();
+        assert!(
+            text.contains("Tab [t2] is frozen until you switch to it"),
+            "{text}"
+        );
+        let throttled = json!({ "tabId": "t2" });
+        let text = format_tab_keep_text(Some("tab_keep"), &throttled).unwrap();
+        assert!(text.contains("is throttled in the background"), "{text}");
+    }
+
+    #[test]
+    fn tab_output_wins_over_the_generic_navigation_line() {
+        // `print_primary_response` prints whatever this dispatch returns, so
+        // these are the printed lines. `tab new` and `tab <id>` both answer
+        // with a `url`, so the tab line has to win over the navigation line,
+        // which would print only the page.
+        let switched = json!({
+            "tabId": "t2",
+            "title": "Docs",
+            "url": "https://example.com/docs",
+        });
+        assert_eq!(
+            format_tab_or_navigation_text(Some("tab_switch"), &switched),
+            Some(format!(
+                "{} Switched to tab [t2] (https://example.com/docs)",
+                color::success_indicator()
+            ))
+        );
+        let opened = json!({
+            "tabId": "t3",
+            "label": "docs",
+            "url": "https://example.com/docs",
+            "total": 2,
+        });
+        assert_eq!(
+            format_tab_or_navigation_text(Some("tab_new"), &opened),
+            Some(format!(
+                "{} Tab opened [t3] docs (https://example.com/docs) (2 total)",
+                color::success_indicator()
+            ))
+        );
+        // A page navigation still reaches the navigation line.
+        let goto = json!({ "url": "https://example.com/docs", "title": "Docs" });
+        assert_eq!(
+            format_tab_or_navigation_text(Some("goto"), &goto),
+            Some(format!(
+                "{} {}\n  {}",
+                color::success_indicator(),
+                color::bold("Docs"),
+                color::dim("https://example.com/docs")
+            ))
+        );
+    }
+
+    #[test]
+    fn closing_a_tab_is_not_reported_as_opening_one() {
+        // `tab_close` answers with a `tabId` but no `total` and no `url`, so it
+        // must not reach the tab-open line.
+        let closed = json!({
+            "tabId": "t2",
+            "targetId": "T2",
+            "label": null,
+            "closed": true,
+        });
+        assert_eq!(
+            format_tab_or_navigation_text(Some("tab_close"), &closed),
+            None
+        );
+    }
+
+    #[test]
+    fn ios_device_line_omits_an_empty_runtime() {
+        assert_eq!(
+            format_ios_device_line("●", "John's iPhone", "iOS 18.0"),
+            "  ● John's iPhone (iOS 18.0)"
+        );
+        assert_eq!(
+            format_ios_device_line("●", "John's iPhone", ""),
+            "  ● John's iPhone"
+        );
+        assert_eq!(
+            format_ios_device_line("○", "iPhone 16 Pro", ""),
+            "  ○ iPhone 16 Pro"
+        );
+    }
+
+    #[test]
+    fn navigation_text_formats_the_title_above_the_url() {
+        let data = json!({ "url": "https://example.com/docs", "title": "Docs" });
+        let text = format_navigation_text(Some("goto"), &data).unwrap();
+        assert!(text.contains("Docs"), "{text}");
+        assert!(text.contains("  https://example.com/docs"), "{text}");
+    }
+
+    #[test]
+    fn navigation_text_marks_valid_refs_for_back_and_forward() {
+        let data = json!({ "url": "https://example.com/a", "refsValid": true });
+        assert_eq!(
+            format_navigation_text(Some("back"), &data),
+            Some("https://example.com/a (refs valid)".to_string())
+        );
+        assert_eq!(
+            format_navigation_text(Some("goto"), &data),
+            Some("https://example.com/a".to_string())
+        );
+        assert_eq!(
+            format_navigation_text(Some("goto"), &json!({ "ok": true })),
+            None
+        );
+    }
+
+    #[test]
+    fn ios_devices_split_on_the_is_real_field_the_daemon_emits() {
+        let devices = vec![
+            json!({ "name": "iPhone 15", "udid": "A", "isReal": true }),
+            json!({ "name": "iPhone 15 Sim", "udid": "B", "isReal": false }),
+            json!({ "name": "iPhone 16 Sim", "udid": "C" }),
+        ];
+        let (real, simulators) = split_ios_devices(&devices);
+        assert_eq!(real.len(), 1);
+        assert_eq!(real[0].get("udid").and_then(|v| v.as_str()), Some("A"));
+        assert_eq!(simulators.len(), 2);
+    }
+
+    #[test]
+    fn ios_devices_ignore_a_misnamed_real_device_field() {
+        // The daemon emits `isReal`; `isRealDevice` never appears in the payload.
+        let devices = vec![json!({ "name": "iPhone 15", "udid": "A", "isRealDevice": true })];
+        let (real, simulators) = split_ios_devices(&devices);
+        assert!(real.is_empty());
+        assert_eq!(simulators.len(), 1);
+    }
 
     #[test]
     fn auth_result_text_keeps_native_string_names_and_boolean_responses() {
@@ -6852,6 +7230,47 @@ mod tests {
         let rendered = super::format_stream_status_text(Some("stream_status"), &data).unwrap();
 
         assert_eq!(rendered, "Streaming disabled");
+    }
+
+    #[test]
+    fn test_format_profiler_stop_text_reports_a_complete_profile() {
+        let data = json!({ "path": "/tmp/profile-1.json", "eventCount": 42 });
+
+        let (saved, warning) = format_profiler_stop_text(&data, &OutputOptions::default());
+
+        let expected = format!(
+            "{} Profile saved to {} (42 events)",
+            color::success_indicator(),
+            color::green("/tmp/profile-1.json")
+        );
+        assert_eq!(saved, expected);
+        assert_eq!(warning, None, "a complete profile must not warn");
+    }
+
+    #[test]
+    fn test_format_profiler_stop_text_surfaces_a_dropped_events_warning() {
+        let data = json!({
+            "path": "/tmp/profile-1.json",
+            "eventCount": 42,
+            "warning": "Tracing event buffer overflowed while stopping; some events dropped",
+        });
+
+        let (saved, warning) = format_profiler_stop_text(&data, &OutputOptions::default());
+
+        assert!(saved.contains("Profile saved to"), "{saved}");
+        let warning = warning.expect("a truncated profile must warn on stderr");
+        assert!(warning.contains("dropped"), "{warning}");
+
+        let blank = json!({
+            "path": "/tmp/profile-1.json",
+            "eventCount": 42,
+            "warning": "   ",
+        });
+        assert_eq!(
+            format_profiler_stop_text(&blank, &OutputOptions::default()).1,
+            None,
+            "a blank warning must stay quiet"
+        );
     }
 
     #[test]

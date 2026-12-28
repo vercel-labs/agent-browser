@@ -24,7 +24,7 @@ webpki-roots = "0.26"
 futures-util = "0.3"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
-image = "0.25"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots", "stream"] }
 sha2 = "0.10"
 aes-gcm = "0.10"
