@@ -63,6 +63,8 @@ Client-daemon architecture for optimal performance:
 
 The daemon starts automatically and persists between commands. By default, it saves configured restore state, closes its headless browser, and exits after one hour without commands or dashboard input. Without `--restore` or another restore key, shutdown discards transient browser state and open tabs. Headed browsers, Safari and iOS WebDriver sessions, and user-attached browsers are exempt from the default timeout; provider-owned cloud browsers are not. Use `--idle-timeout <time>` or `AGENT_BROWSER_IDLE_TIMEOUT_MS` to tune the timeout, and use `0` to disable it.
 
+Processes the daemon launches never keep running without it. This covers Chrome, Firefox, Lightpanda, and Obscura, and the WebDriver server for Safari, Ladybird, or Appium. When the daemon dies in any way, including `kill -9`, a crash, or the out-of-memory killer, the whole process tree it started is stopped: by a small watchdog in the process group on macOS and Linux, and by a job object on Windows. Safari itself is started by macOS rather than by the daemon, so for Safari this stops `safaridriver`. Browsers attached with `--cdp` or `--auto-connect`, and an Appium server that was already running, are never stopped this way.
+
 ## Platforms
 
 Native Rust binaries for macOS (ARM64, x64), Linux (ARM64, x64), and Windows (x64).

@@ -3,7 +3,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use super::backend::whole;
-use crate::native::browser_process::{self, ChildOutput};
+use crate::native::browser_process::{self, ChildOutput, OrphanGuard};
 use crate::native::connect::Endpoint;
 use crate::native::webdriver::client::WebDriverClient;
 use crate::tls::TrustOptions;
@@ -17,6 +17,9 @@ pub struct AppiumManager {
     appium_process: Option<Child>,
     /// The server's pipes, read so a chatty server cannot block on a full pipe.
     output: Option<ChildOutput>,
+    /// Stops the server tree this manager started if the daemon dies without
+    /// stopping it.
+    orphan_guard: Option<OrphanGuard>,
     /// Whether `has_exited` already collected the server's exit status. An
     /// unreaped child still holds its pid, so only then is the pid, and the
     /// process group id that follows it, still ours to signal.
@@ -42,6 +45,7 @@ impl AppiumManager {
                 Self {
                     appium_process: None,
                     output: None,
+                    orphan_guard: None,
                     server_reaped: false,
                     device_udid: device_udid.map(String::from),
                 },
@@ -49,10 +53,11 @@ impl AppiumManager {
             ));
         }
 
-        let (child, output) = launch_appium(port)?;
+        let (child, output, orphan_guard) = launch_appium(port)?;
         let mut manager = Self {
             appium_process: Some(child),
             output: Some(output),
+            orphan_guard,
             server_reaped: false,
             device_udid: device_udid.map(String::from),
         };
@@ -153,11 +158,16 @@ impl AppiumManager {
     /// something unrelated.
     fn kill_process(&mut self) {
         if let Some(mut child) = self.appium_process.take() {
-            if self.server_reaped {
+            if !self.server_reaped {
+                browser_process::kill_process_tree(&mut child);
+            } else {
                 let _ = child.wait();
-                return;
             }
-            browser_process::kill_process_tree(&mut child);
+        }
+        // Released without signalling the group, so a reaped server's group
+        // is left alone here too.
+        if let Some(mut guard) = self.orphan_guard.take() {
+            guard.release();
         }
     }
 
@@ -208,17 +218,22 @@ fn appium_command(program: &str, args: &[&str]) -> Command {
     command
 }
 
-/// Spawns `command` in a process group of its own and starts draining both
-/// pipes, so the server never blocks on a full pipe and its whole tree can be
-/// stopped later.
-fn spawn_server(command: &mut Command) -> std::io::Result<(Child, ChildOutput)> {
+/// A server this manager started: the child, its drained pipes, and the guard
+/// that stops its tree if the daemon dies first.
+type SpawnedServer = (Child, ChildOutput, Option<OrphanGuard>);
+
+/// Spawns `command` in a process group of its own, guards its tree against a
+/// daemon that dies, and starts draining both pipes, so the server never
+/// blocks on a full pipe and its whole tree can be stopped later.
+fn spawn_server(command: &mut Command) -> std::io::Result<SpawnedServer> {
     browser_process::own_process_group(command);
     let mut child = command.spawn()?;
+    let orphan_guard = OrphanGuard::attach(&child);
     let output = ChildOutput::capture(&mut child);
-    Ok((child, output))
+    Ok((child, output, orphan_guard))
 }
 
-fn launch_appium(port: u16) -> Result<(Child, ChildOutput), String> {
+fn launch_appium(port: u16) -> Result<SpawnedServer, String> {
     let port = port.to_string();
     // Try npx appium first, then direct appium
     let mut via_npx = appium_command("npx", &["appium", "--relaxed-security", "--port", &port]);
@@ -276,10 +291,11 @@ mod tests {
     #[cfg(unix)]
     fn stub_manager(script: &str) -> AppiumManager {
         let mut command = appium_command("/bin/sh", &["-c", script]);
-        let (child, output) = spawn_server(&mut command).unwrap();
+        let (child, output, orphan_guard) = spawn_server(&mut command).unwrap();
         AppiumManager {
             appium_process: Some(child),
             output: Some(output),
+            orphan_guard,
             server_reaped: false,
             device_udid: None,
         }

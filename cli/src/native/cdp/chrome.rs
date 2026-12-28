@@ -12,6 +12,8 @@ use std::time::Duration;
 
 use super::discovery::discover_cdp_url;
 use crate::ca_bundle::CaBundle;
+#[cfg(unix)]
+use crate::native::browser_process::GroupWatchdog;
 use crate::native::error_code;
 
 pub struct ChromeProcess {
@@ -22,6 +24,9 @@ pub struct ChromeProcess {
     /// On Unix, the process group ID used to kill the entire Chrome process tree.
     #[cfg(unix)]
     pgid: Option<i32>,
+    /// Kills the process group if the daemon dies without stopping Chrome.
+    #[cfg(unix)]
+    watchdog: Option<GroupWatchdog>,
     /// Final argv passed to Chrome (including launch mutators), checked by
     /// `poppy join` so raw TLS/proxy switches cannot bypass its refusals.
     launch_args: Vec<String>,
@@ -157,6 +162,7 @@ impl ChromeProcess {
             temp_user_data_dir: None,
             temp_nss_home: None,
             pgid,
+            watchdog: None,
             launch_args: Vec::new(),
             #[cfg(target_os = "linux")]
             xvfb: None,
@@ -197,6 +203,13 @@ impl ChromeProcess {
             errors.push(format!("could not reap the browser process: {error}"));
         }
 
+        // The watchdog is a member of the group, so it must be reaped before
+        // the group can be seen as empty.
+        #[cfg(unix)]
+        if let Some(watchdog) = self.watchdog.as_mut() {
+            watchdog.reap();
+        }
+
         #[cfg(unix)]
         if let Some(pgid) = self.pgid {
             errors.extend(wait_for_process_group_exit(pgid).err());
@@ -222,6 +235,10 @@ impl ChromeProcess {
             }
         }
         let _ = self.child.wait();
+        #[cfg(unix)]
+        if let Some(watchdog) = self.watchdog.as_mut() {
+            watchdog.reap();
+        }
     }
 
     /// Returns the OS process ID of the Chrome child process.
@@ -1274,6 +1291,12 @@ fn try_launch_chrome_with_seed(
         }
     })?;
 
+    // Started before the startup wait, so a daemon killed while Chrome is
+    // still starting does not leave it behind either. On a failed start the
+    // group is killed below and dropping the watchdog reaps it.
+    #[cfg(unix)]
+    let watchdog = GroupWatchdog::spawn(child.id() as i32);
+
     let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
     let (ws_tx, ws_rx) = mpsc::channel();
     let stderr: Option<Box<dyn Read + Send>> = child.stderr.take().map(|s| Box::new(s) as _);
@@ -1309,6 +1332,8 @@ fn try_launch_chrome_with_seed(
         temp_nss_home,
         #[cfg(unix)]
         pgid,
+        #[cfg(unix)]
+        watchdog,
         launch_args: args,
         #[cfg(target_os = "linux")]
         xvfb,
@@ -2714,6 +2739,36 @@ mod tests {
         );
     }
 
+    /// The watchdog is a group member and a child of the daemon. Killed with the
+    /// group but left unreaped, it would stay a zombie and the group could never
+    /// be confirmed empty.
+    #[cfg(unix)]
+    #[test]
+    fn kill_and_wait_reaps_the_watchdog_and_confirms_the_group_is_gone() {
+        use std::os::unix::process::CommandExt;
+
+        let child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 60 & sleep 60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let mut process = ChromeProcess::for_test_in_group(child, Some(pid));
+        process.watchdog = Some(GroupWatchdog::spawn(pid).expect("watchdog starts"));
+
+        process
+            .kill_and_wait()
+            .expect("the process tree, watchdog included, must die");
+
+        let rc = unsafe { libc::kill(-pid, 0) };
+        assert_eq!(rc, -1, "the process group is still alive");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn kill_and_wait_reports_a_process_group_that_never_empties() {
@@ -4054,6 +4109,8 @@ exec sleep 60
                 temp_nss_home: None,
                 #[cfg(unix)]
                 pgid: None,
+                #[cfg(unix)]
+                watchdog: None,
                 launch_args: Vec::new(),
                 #[cfg(target_os = "linux")]
                 xvfb: None,

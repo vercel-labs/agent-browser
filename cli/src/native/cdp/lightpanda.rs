@@ -3,7 +3,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use super::discovery::wait_for_cdp;
-use crate::native::browser_process::{self, ChildOutput, LaunchFailure};
+use crate::native::browser_process::{self, ChildOutput, LaunchFailure, OrphanGuard};
 
 const LIGHTPANDA_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const LIGHTPANDA_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -13,11 +13,16 @@ pub struct LightpandaProcess {
     child: Child,
     pub ws_url: String,
     output: ChildOutput,
+    /// Stops the process tree if the daemon dies without stopping it.
+    orphan_guard: Option<OrphanGuard>,
 }
 
 impl LightpandaProcess {
     pub fn kill(&mut self) {
         browser_process::kill_process_tree(&mut self.child);
+        if let Some(guard) = self.orphan_guard.as_mut() {
+            guard.release();
+        }
     }
 }
 
@@ -129,11 +134,13 @@ async fn launch_on_port(
         .spawn()
         .map_err(|error| browser_process::spawn_failure("Lightpanda", binary_path, error))?;
 
+    let orphan_guard = OrphanGuard::attach(&child);
     let output = ChildOutput::capture(&mut child);
     let mut process = LightpandaProcess {
         child,
         ws_url: String::new(),
         output,
+        orphan_guard,
     };
     process.ws_url = wait_for_cdp(
         "Lightpanda",
