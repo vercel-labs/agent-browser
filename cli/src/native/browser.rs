@@ -7319,6 +7319,127 @@ mod tests {
         (url, methods, server)
     }
 
+    /// Records every CDP command with its params and answers enough of them
+    /// for `tab_new` and `tab_switch` to run.
+    async fn recording_params_server() -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let commands = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::clone(&commands);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let command: Value = serde_json::from_str(&text).unwrap();
+                recorded.lock().unwrap().push(command.clone());
+                let result = match command["method"].as_str().unwrap_or_default() {
+                    "Target.createTarget" => json!({ "targetId": "T-NEW" }),
+                    "Target.attachToTarget" => json!({ "sessionId": "S-NEW" }),
+                    _ => json!({}),
+                };
+                let reply = json!({ "id": command["id"], "result": result });
+                ws.send(Message::Text(reply.to_string())).await.unwrap();
+            }
+        });
+        (url, commands, server)
+    }
+
+    fn sent_by_method(
+        commands: &std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+        method: &str,
+    ) -> Vec<Value> {
+        commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|command| command["method"] == method)
+            .cloned()
+            .collect()
+    }
+
+    /// Background mode opens a tab without activating it and keeps it live;
+    /// the default path still creates a foreground tab.
+    #[tokio::test]
+    async fn test_tab_new_background_mode_creates_hidden_live_tab() {
+        let (url, commands, server) = recording_params_server().await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut mgr = test_manager_from(client, url.clone(), Vec::new());
+
+        let created = mgr
+            .tab_new(Some("https://example.test/"), None)
+            .await
+            .unwrap();
+        assert_eq!(created["tabId"], "t100");
+        let create = sent_by_method(&commands, "Target.createTarget");
+        assert_eq!(create.len(), 1);
+        assert_eq!(create[0]["params"]["background"], Value::Null);
+        assert!(sent_by_method(&commands, "Emulation.setFocusEmulationEnabled").is_empty());
+        assert_eq!(mgr.tab_list()[0]["keep"], "throttled");
+        server.abort();
+
+        let (url, commands, server) = recording_params_server().await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut mgr = test_manager_from(client, url.clone(), Vec::new());
+        mgr.set_background(true);
+
+        let created = mgr
+            .tab_new(Some("https://example.test/"), None)
+            .await
+            .unwrap();
+        assert_eq!(created["tabId"], "t100");
+        let create = sent_by_method(&commands, "Target.createTarget");
+        assert_eq!(create[0]["params"]["background"], true);
+        let focus = sent_by_method(&commands, "Emulation.setFocusEmulationEnabled");
+        assert_eq!(focus.len(), 1);
+        assert_eq!(focus[0]["params"]["enabled"], true);
+        assert_eq!(mgr.tab_list()[0]["keep"], "live");
+        server.abort();
+    }
+
+    /// Switching tabs in background mode never asks Chrome to bring the tab
+    /// to the front; the default switch still does.
+    #[tokio::test]
+    async fn test_tab_switch_background_mode_skips_bring_to_front() {
+        let (url, commands, server) = recording_params_server().await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut mgr = test_manager_from(
+            client,
+            url.clone(),
+            vec![
+                page(1, "T-ONE", "https://one.test/"),
+                page(2, "T-TWO", "https://two.test/"),
+            ],
+        );
+
+        mgr.tab_switch(1, None).await.unwrap();
+        assert_eq!(sent_by_method(&commands, "Page.bringToFront").len(), 1);
+        server.abort();
+
+        let (url, commands, server) = recording_params_server().await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut mgr = test_manager_from(
+            client,
+            url.clone(),
+            vec![
+                page(1, "T-ONE", "https://one.test/"),
+                page(2, "T-TWO", "https://two.test/"),
+            ],
+        );
+        mgr.set_background(true);
+
+        mgr.tab_switch(1, None).await.unwrap();
+        assert!(sent_by_method(&commands, "Page.bringToFront").is_empty());
+        assert_eq!(mgr.active_target_id().unwrap(), "T-TWO");
+        server.abort();
+    }
+
     /// A target another live session pinned is registered so it shows in `tab
     /// list`, but it never becomes active and never touches the binding.
     /// Force-red: register it through `add_page` and the pinned tab is stolen.
