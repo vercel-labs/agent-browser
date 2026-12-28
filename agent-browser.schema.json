@@ -156,6 +156,10 @@
       "type": "boolean",
       "description": "Pin the session to its bound tab and fail if that tab is gone."
     },
+    "background": {
+      "type": "boolean",
+      "description": "Open and switch tabs without bringing them to the front, and keep session tabs running through focus emulation."
+    },
     "annotate": {
       "type": "boolean",
       "description": "Annotated screenshot with numbered element labels."

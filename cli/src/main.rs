@@ -3992,6 +3992,24 @@ mod tests {
     }
 
     #[test]
+    fn test_background_rides_the_settings_patch() {
+        let mut flags = neutral_launch_config_flags();
+        let cmd = json!({ "action": "tab_list" });
+        let background = |flags: &Flags| {
+            let single = command_settings(flags, &cmd).to_wire();
+            let batch = batch_item_settings(flags, &cmd, false).to_wire();
+            assert_eq!(single, batch);
+            single.and_then(|wire| wire.get("background").cloned())
+        };
+        assert_eq!(background(&flags), None);
+        flags.background = true;
+        flags.cli_background = true;
+        assert_eq!(background(&flags), Some(json!(true)));
+        flags.background = false;
+        assert_eq!(background(&flags), Some(json!(false)));
+    }
+
+    #[test]
     fn test_published_schemas_define_pin_tab_boolean() {
         let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()

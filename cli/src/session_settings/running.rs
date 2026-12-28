@@ -300,6 +300,10 @@ impl Running {
         self.provider_headed
     }
 
+    pub fn background(&self) -> bool {
+        self.bool(Key::Background).unwrap_or(false)
+    }
+
     pub fn pin_tab(&self) -> bool {
         self.bool(Key::PinTab).unwrap_or(false)
     }

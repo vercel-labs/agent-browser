@@ -4572,6 +4572,10 @@ optional sanitized data.lastUrl; batch output uses result for the recovery
 object. Recover with `tab new` or `tab list`. The pin is sticky per session;
 pass --no-pin-tab to turn it off again.
 
+With --background, tabs open and switch without taking the foreground, and each
+tab the session creates keeps running through focus emulation. Run
+`agent-browser bringtofront` to show the active tab.
+
 Operations:
   list                       List open tabs with their ids and labels (default)
   new [url]                  Open a new tab
@@ -6224,6 +6228,13 @@ Options:
                              to another tab when the bound tab is closed. JSON includes
                              data.targetId and optional sanitized data.lastUrl. Sticky per session.
   --no-pin-tab               Disable a sticky pin previously enabled with --pin-tab
+  --background               Open and switch tabs without bringing them to the front
+                             (or AGENT_BROWSER_BACKGROUND). Tabs this session creates stay
+                             hidden in Chrome and keep running through focus emulation, so
+                             clicks, eval, and screenshots work while the user's own tab keeps
+                             the foreground. Sticky for the daemon session; pass --no-background
+                             to turn it off. Bring a tab forward with `agent-browser bringtofront`.
+  --no-background            Disable a sticky background mode previously enabled with --background
   --color-scheme <scheme>    Color scheme: dark, light, no-preference (or AGENT_BROWSER_COLOR_SCHEME)
   --download-path <path>     Default download directory (or AGENT_BROWSER_DOWNLOAD_PATH)
                              On an attached Firefox it applies to that browser and
