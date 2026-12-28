@@ -1059,6 +1059,16 @@ async fn bind_initial_pin_if_needed(wb: &mut WebDriverSession, pinned: bool) -> 
     Ok(())
 }
 
+/// WebDriver Classic drives only the current window and has no way to create one in
+/// the background, so background mode cannot keep these tabs out of the foreground.
+fn note_background_unsupported(state: &mut DaemonState) {
+    if state.settings.background() {
+        state.push_action_warning(
+            "background mode is not supported on the WebDriver backend; the tab comes to the front",
+        );
+    }
+}
+
 /// W3C WebDriver requires an open current browsing context before `POST /window/new`.
 /// When the pinned tab was closed, transiently select a remaining handle so the driver can
 /// spawn the replacement window while the `Gone` pin state stays armed until selection succeeds.
@@ -1080,6 +1090,7 @@ async fn select_handle_for_window_new(
 }
 
 async fn tab_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    note_background_unsupported(state);
     let url = cmd.get("url").and_then(Value::as_str);
     if let Some(url) = url {
         state.ensure_navigation_allowed(url).await?;
@@ -1136,6 +1147,7 @@ async fn tab_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> 
 }
 
 async fn tab_switch(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    note_background_unsupported(state);
     let requested = arg(cmd, "tabId")?;
     let pinned = state.pin_tab || state.settings.pin_tab();
     let (tab_id, handle, url, title) = {
@@ -1263,6 +1275,7 @@ async fn tab_close(cmd: &Value, state: &mut DaemonState) -> Result<Value, String
 }
 
 async fn window_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    note_background_unsupported(state);
     let pinned = state.pin_tab || state.settings.pin_tab();
     let (tab_id, total) = {
         let wb = state
@@ -3091,6 +3104,39 @@ mod tests {
         );
         assert_eq!(gesture.body["actions"][0]["actions"][0]["x"], json!(0));
         assert_eq!(gesture.body["actions"][0]["actions"][0]["y"], json!(0));
+    }
+
+    /// WebDriver Classic cannot keep a tab in the background, so a background-mode
+    /// tab command says so instead of silently raising the window.
+    #[tokio::test]
+    async fn background_mode_warns_on_webdriver_tabs() {
+        let server = spawn_http(|request| {
+            if request.path.ends_with("/window/handles") {
+                HttpReply::json(r#"{"value":["w1"]}"#)
+            } else if request.path.ends_with("/window/new") {
+                HttpReply::json(r#"{"value":{"handle":"w2"}}"#)
+            } else {
+                HttpReply::json(r#"{"value":null}"#)
+            }
+        })
+        .await;
+        let mut state = classic_state(server.port);
+        state
+            .settings
+            .set(crate::session_settings::Key::Background, json!(true));
+
+        execute("tab_new", &json!({}), &mut state).await.unwrap();
+        let warning = state.take_action_warning().unwrap_or_default();
+        assert!(
+            warning.contains("background mode is not supported on the WebDriver backend"),
+            "{warning}"
+        );
+
+        state
+            .settings
+            .set(crate::session_settings::Key::Background, json!(false));
+        execute("tab_new", &json!({}), &mut state).await.unwrap();
+        assert!(state.take_action_warning().is_none());
     }
 
     /// Closing the active Classic tab while `--pin-tab` is enabled leaves the session in

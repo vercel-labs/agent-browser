@@ -930,6 +930,17 @@ pub struct BrowserManager {
     product_checked: bool,
 }
 
+/// Whether an engine rejected `Page.bringToFront` as an unknown method.
+fn page_bring_to_front_unsupported(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    error.contains("Page.bringToFront")
+        && (lower.contains("-32601")
+            || lower.contains("method not found")
+            || lower.contains("unknown page method")
+            || lower.contains("wasn't found")
+            || lower.contains("not supported"))
+}
+
 /// Stable machine-readable prefix for "the bound tab no longer exists"
 /// errors, so scripts using `--json` can match on it.
 pub const TAB_GONE_PREFIX: &str = "tab_gone:";
@@ -3522,10 +3533,25 @@ impl BrowserManager {
 
     pub async fn bring_to_front(&self) -> Result<(), String> {
         let session_id = self.active_session_id()?;
-        self.client
+        match self
+            .client
             .send_command("Page.bringToFront", None, Some(session_id))
-            .await?;
-        Ok(())
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error) if page_bring_to_front_unsupported(&error) => {
+                let target_id = self.active_target_id()?;
+                self.client
+                    .send_command(
+                        "Target.activateTarget",
+                        Some(json!({ "targetId": target_id })),
+                        None,
+                    )
+                    .await?;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn set_timezone(&self, timezone_id: &str) -> Result<(), String> {
@@ -7437,6 +7463,52 @@ mod tests {
         mgr.tab_switch(1, None).await.unwrap();
         assert!(sent_by_method(&commands, "Page.bringToFront").is_empty());
         assert_eq!(mgr.active_target_id().unwrap(), "T-TWO");
+        server.abort();
+    }
+
+    /// An engine without `Page.bringToFront`, such as Obscura, still gets a
+    /// `Target.activateTarget` for the active tab.
+    #[tokio::test]
+    async fn bring_to_front_falls_back_to_activate_target() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let commands = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::clone(&commands);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let command: Value = serde_json::from_str(&text).unwrap();
+                recorded.lock().unwrap().push(command.clone());
+                let reply = if command["method"] == "Page.bringToFront" {
+                    json!({
+                        "id": command["id"],
+                        "error": { "code": -32601, "message": "Unknown Page method: bringToFront" }
+                    })
+                } else {
+                    json!({ "id": command["id"], "result": {} })
+                };
+                ws.send(Message::Text(reply.to_string())).await.unwrap();
+            }
+        });
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mgr = test_manager_from(
+            client,
+            url.clone(),
+            vec![page(1, "T-ONE", "https://one.test/")],
+        );
+
+        mgr.bring_to_front().await.unwrap();
+
+        let sent = commands.lock().unwrap().clone();
+        let activate = sent
+            .iter()
+            .find(|command| command["method"] == "Target.activateTarget")
+            .expect("activateTarget fallback must be sent");
+        assert_eq!(activate["params"]["targetId"], "T-ONE");
         server.abort();
     }
 
