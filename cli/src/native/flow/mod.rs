@@ -2392,7 +2392,7 @@ fn is_credential_param(name: &str) -> bool {
     lower
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|word| matches!(word, "auth" | "signature" | "jwt"))
-        || recorder::has_secret_marker(&lower)
+        || recorder::has_secret_word(&lower)
 }
 
 /// A flow file on disk, with the directory it was found in.
@@ -2678,21 +2678,24 @@ fn is_email_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-' | '@')
 }
 
-/// Whether a word is shaped like an address: `user@host.tld`.
+/// Whether a word is shaped like an address: `user@host.tld`. The top-level
+/// domain may hold hyphens, so a Punycode one such as `xn--p1ai` counts, and
+/// a word with more than one `@` is judged by its last one. The check leans
+/// toward matching: a value that only resembles an address is hidden rather
+/// than an address shown.
 fn is_email_token(token: &str) -> bool {
-    let token = token.trim_matches('.');
-    let Some((user, host)) = token.split_once('@') else {
+    let token = token.trim_matches(|c| matches!(c, '.' | '-'));
+    let Some((user, host)) = token.rsplit_once('@') else {
         return false;
     };
     let Some((_, tld)) = host.rsplit_once('.') else {
         return false;
     };
+    let user = user.trim_matches('@');
     !user.is_empty()
-        && !host.is_empty()
         && !host.starts_with('.')
-        && !host.contains('@')
-        && tld.len() >= 2
-        && tld.chars().all(|c| c.is_alphanumeric())
+        && tld.trim_matches('-').chars().count() >= 2
+        && tld.chars().all(|c| c.is_alphanumeric() || c == '-')
 }
 
 /// Whether the text carries an email address anywhere in it, including inside
@@ -8727,6 +8730,7 @@ mod tests {
             input_type: input_type.to_string(),
             autocomplete: autocomplete.to_string(),
             hint: hint.to_string(),
+            opaque: false,
         }
     }
 
@@ -11515,6 +11519,182 @@ mod tests {
                 assert_kept(&mut r, "k3y");
             }
         }
+    }
+
+    #[test]
+    fn split_and_spelled_out_credential_field_names_are_secret() {
+        // (hint, secret)
+        let cases: &[(&str, bool)] = &[
+            ("api_key", true),
+            ("api-key", true),
+            ("apiKey", true),
+            ("API_KEY", true),
+            ("APIKey", true),
+            ("x-api-key-2", true),
+            ("security-code", true),
+            ("private_key", true),
+            ("access-key", true),
+            ("credit_card_number", true),
+            ("user_pw", true),
+            ("PASSWORD_2", true),
+            ("Pass-Word", true),
+            ("pwd1", true),
+            ("auth_code", true),
+            ("one-time-code", true),
+            ("Verification code", true),
+            ("2fa", true),
+            ("csc", true),
+            ("Passwort", true),
+            ("recovery-code", true),
+            ("signupCredential", true),
+            ("coupon code", false),
+            ("promo_code", false),
+            ("zip code", false),
+            ("username", false),
+            ("display name", false),
+            ("shippingMethod", false),
+        ];
+        for (hint, secret) in cases {
+            let t = traits("text", "", hint);
+            assert_eq!(t.looks_secret(), *secret, "{hint}");
+            let mut r = recorded(&[]);
+            for key in ["k", "3", "y"] {
+                r.begin_command(
+                    "press",
+                    &json!({ "action": "press", "key": key }),
+                    None,
+                    Some(&t),
+                );
+            }
+            for (i, key) in ["k", "3", "y"].iter().enumerate() {
+                assert_eq!(r.commands[i].1["key"] == REDACTED, *secret, "{hint} {key}");
+            }
+            if *secret {
+                assert_withheld(&mut r, "k3y");
+            } else {
+                assert_kept(&mut r, "k3y");
+            }
+        }
+    }
+
+    #[test]
+    fn password_type_and_credential_autocomplete_redact_keys_whatever_the_name() {
+        // (type, autocomplete, secret)
+        let cases: &[(&str, &str, bool)] = &[
+            ("password", "", true),
+            ("PASSWORD", "off", true),
+            (" password ", "", true),
+            ("text", "current-password", true),
+            ("text", "section-login new-password", true),
+            ("text", "Current-Password", true),
+            ("text", "one-time-code", true),
+            ("tel", "cc-number", true),
+            ("text", "cc-csc", true),
+            ("text", "username", false),
+            ("email", "email", false),
+            ("search", "off", false),
+        ];
+        for (input_type, autocomplete, secret) in cases {
+            // The name says nothing, so only the type or autocomplete decides.
+            let t = traits(input_type, autocomplete, "field1 q");
+            assert_eq!(t.looks_secret(), *secret, "{input_type} {autocomplete}");
+            let mut r = recorded(&[]);
+            for (action, key) in [("keydown", "z"), ("keyup", "z"), ("press", "9")] {
+                r.begin_command(
+                    action,
+                    &json!({ "action": action, "key": key }),
+                    None,
+                    Some(&t),
+                );
+            }
+            for (i, (_, cmd)) in r.commands.iter().enumerate() {
+                assert_eq!(
+                    cmd["key"] == REDACTED,
+                    *secret,
+                    "{input_type} {autocomplete} {i}"
+                );
+            }
+            if *secret {
+                assert_withheld(&mut r, "z9");
+            } else {
+                assert_kept(&mut r, "z9");
+            }
+        }
+        // Focus in a frame or shadow root that could not be read is treated
+        // as a secret field.
+        let opaque = FieldTraits {
+            opaque: true,
+            ..traits("", "", "")
+        };
+        assert!(opaque.looks_secret());
+    }
+
+    #[test]
+    fn raw_key_events_into_a_secret_field_are_redacted() {
+        for (action, event_field) in [("keyboard", "eventType"), ("input_keyboard", "type")] {
+            for secret in [true, false] {
+                let t = if secret {
+                    traits("password", "", "")
+                } else {
+                    traits("search", "", "q")
+                };
+                let mut r = recorded(&[]);
+                for (event, key, code, text) in [
+                    ("keyDown", "h", "KeyH", Some("h")),
+                    ("keyUp", "h", "KeyH", None),
+                    ("keyDown", "x", "KeyX", Some("x")),
+                    ("keyDown", "Backspace", "Backspace", None),
+                    ("keyDown", "i", "KeyI", None),
+                    ("keyUp", "i", "KeyI", None),
+                ] {
+                    let mut cmd = json!({ "action": action, "key": key, "code": code });
+                    cmd[event_field] = json!(event);
+                    if let Some(text) = text {
+                        cmd["text"] = json!(text);
+                    }
+                    r.begin_command(action, &cmd, None, Some(&t));
+                }
+                let stored = serde_json::to_string(&r.commands).unwrap();
+                if secret {
+                    for value in ["\"h\"", "KeyH", "\"x\"", "KeyX", "\"i\"", "KeyI"] {
+                        assert!(!stored.contains(value), "{action}: {stored}");
+                    }
+                    assert_eq!(r.key_buffer(), "hi", "{action}");
+                    assert_withheld(&mut r, "hi");
+                } else {
+                    assert!(stored.contains("KeyH"), "{action}: {stored}");
+                    assert_kept(&mut r, "hi");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_passive_raw_key_event_into_an_unread_field_fails_closed() {
+        for cmd in [
+            json!({ "action": "input_keyboard", "type": "keyDown", "key": "a", "text": "a" }),
+            json!({ "action": "keyboard", "eventType": "keyDown", "key": "a", "text": "a" }),
+        ] {
+            let mut r = FlowRecorder::default();
+            r.begin_passive(Some("https://www.example.com.ar/".to_string()));
+            let action = cmd["action"].as_str().unwrap().to_string();
+            let seq = r.begin_command(&action, &cmd, None, None).unwrap();
+            assert!(r.unknown_secret_seqs.contains(&seq), "{action}");
+            assert!(r.touched_secret(), "{action}");
+        }
+    }
+
+    #[test]
+    fn a_camel_case_selector_names_a_secret_field_for_fill() {
+        let mut r = recorded(&[]);
+        r.begin_command(
+            "fill",
+            &json!({ "action": "fill", "selector": "#otpInput", "value": "481516" }),
+            None,
+            None,
+        );
+        assert_eq!(r.commands[0].1["value"], REDACTED);
+        assert_withheld(&mut r, "481516");
     }
 
     fn with_timeout<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
@@ -14694,6 +14874,42 @@ mod tests {
             assert!(!masked.contains("ada"), "{masked}");
             assert!(!masked.to_lowercase().contains("example.com"), "{masked}");
             assert!(masked.contains("limit=20"), "{masked}");
+        }
+
+        #[test]
+        fn punycode_and_hyphenated_top_level_domains_count_as_addresses() {
+            for text in [
+                "ada@example.xn--p1ai",
+                "ada@xn--e1afmkfd.xn--p1ai",
+                "write to ada@example.xn--fiqs8s today",
+                "ada@пример.рф",
+                "ada@example.co-op",
+                "x@y@example.com",
+            ] {
+                assert!(hides_pair("note", text), "{text}");
+                assert_eq!(
+                    hint_example("note", Some(text)).as_deref(),
+                    Some("<value>"),
+                    "{text}"
+                );
+            }
+            let masked = mask_pii_query_in_url(
+                "https://shop.test/api/order?contact=ada%40example.xn--p1ai&limit=20",
+            );
+            assert!(!masked.contains("ada"), "{masked}");
+            assert!(!masked.contains("xn--p1ai"), "{masked}");
+            assert!(masked.contains("limit=20"), "{masked}");
+            // A word without a top-level domain is still not an address.
+            for text in [
+                "@example",
+                "v1@2",
+                "ada@localhost",
+                "a@b.",
+                "a@b.-",
+                "a@b.x-",
+            ] {
+                assert!(!hides_pair("note", text), "{text}");
+            }
         }
 
         #[test]

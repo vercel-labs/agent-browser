@@ -2201,12 +2201,17 @@ pub async fn get_field_traits(
             "Runtime.callFunctionOn",
             &CallFunctionOnParams {
                 function_declaration: "function() { \
-                    const label = (this.labels && this.labels[0] && this.labels[0].innerText) || ''; \
+                    const wrap = this.closest ? this.closest('label') : null; \
+                    const label = (this.labels && this.labels[0] && this.labels[0].innerText) || (wrap && wrap.innerText) || ''; \
                     const attr = (n) => this.getAttribute && this.getAttribute(n) || ''; \
+                    const root = this.getRootNode ? this.getRootNode() : document; \
+                    const byId = (id) => { const n = id && root.getElementById ? root.getElementById(id) : null; return n ? n.textContent || '' : ''; }; \
+                    const labelledBy = attr('aria-labelledby').split(/\\s+/).map(byId).join(' '); \
                     return { \
-                        type: this.type || '', \
+                        type: (typeof this.type === 'string' && this.type) || attr('type'), \
                         autocomplete: attr('autocomplete'), \
-                        hint: [attr('name'), this.id, attr('aria-label'), attr('placeholder'), label] \
+                        hint: [attr('name'), this.id, attr('aria-label'), labelledBy, attr('placeholder'), \
+                            attr('title'), attr('data-testid'), label] \
                             .filter(Boolean).join(' ') \
                     }; }"
                     .to_string(),

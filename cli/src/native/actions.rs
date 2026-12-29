@@ -19746,22 +19746,42 @@ async fn flow_active_field_value(state: &DaemonState) -> Option<String> {
     .map(String::from)
 }
 
-/// What the focused element says about itself.
+/// What the focused element says about itself. Focus is followed into open
+/// shadow roots and same-origin frames; when it rests on a frame or a custom
+/// element whose inside cannot be read, the field is reported as opaque so its
+/// keys are treated as a secret.
 async fn flow_active_field_traits(state: &DaemonState) -> Option<super::flow::FieldTraits> {
     let mgr = state.browser.as_ref()?;
-    let value = mgr
-        .evaluate(
-            "(() => { const e = document.activeElement; if (!e) return null; \
-             const label = (e.labels && e.labels[0] && e.labels[0].innerText) || ''; \
-             const a = (n) => (e.getAttribute && e.getAttribute(n)) || ''; \
-             return { type: e.type || '', autocomplete: a('autocomplete'), \
-             hint: [a('name'), e.id, a('aria-label'), a('placeholder'), label].filter(Boolean).join(' ') }; })()",
-            None,
-        )
-        .await
-        .ok()?;
+    let value = mgr.evaluate(FLOW_ACTIVE_FIELD_TRAITS_JS, None).await.ok()?;
     (!value.is_null()).then(|| super::flow::FieldTraits::from_value(&value))
 }
+
+/// Reads the focused field's type, autocomplete, and the names and labels it
+/// carries, descending through open shadow roots and same-origin frames.
+const FLOW_ACTIVE_FIELD_TRAITS_JS: &str = "(() => { \
+    let e = document.activeElement; let opaque = false; \
+    for (let i = 0; e && i < 32; i++) { \
+        if (e.shadowRoot && e.shadowRoot.activeElement) { e = e.shadowRoot.activeElement; continue; } \
+        const tag = (e.localName || '').toLowerCase(); \
+        if (tag === 'iframe' || tag === 'frame') { \
+            let d = null; try { d = e.contentDocument; } catch (_) { d = null; } \
+            if (d && d.activeElement) { e = d.activeElement; continue; } \
+            opaque = true; \
+        } else if (tag.includes('-') && !e.shadowRoot && !('value' in e) && !e.isContentEditable) { \
+            opaque = true; \
+        } \
+        break; \
+    } \
+    if (!e) return null; \
+    const a = (n) => (e.getAttribute && e.getAttribute(n)) || ''; \
+    const root = e.getRootNode ? e.getRootNode() : document; \
+    const byId = (id) => { const n = id && root.getElementById ? root.getElementById(id) : null; return n ? n.textContent || '' : ''; }; \
+    const labelledBy = a('aria-labelledby').split(/\\s+/).map(byId).join(' '); \
+    const wrap = e.closest ? e.closest('label') : null; \
+    const label = (e.labels && e.labels[0] && e.labels[0].innerText) || (wrap && wrap.innerText) || ''; \
+    return { type: (typeof e.type === 'string' && e.type) || a('type'), autocomplete: a('autocomplete'), opaque, \
+        hint: [a('name'), e.id, a('aria-label'), labelledBy, a('placeholder'), a('title'), a('data-testid'), label] \
+            .filter(Boolean).join(' ') }; })()";
 
 /// Whether a passive step writes a field a selector names, so the field can be
 /// read before the step runs: the read follows the frame the selector resolves
@@ -19781,8 +19801,10 @@ async fn flow_field_traits(
     let pastes =
         action == "clipboard" && cmd.get("operation").and_then(|v| v.as_str()) == Some("paste");
     let is_text_entry = pastes
-        || matches!(action, "inserttext" | "press" | "keydown" | "keyup")
-        || (action == "keyboard" && keyboard_types_text(cmd));
+        || matches!(
+            action,
+            "inserttext" | "press" | "keydown" | "keyup" | "keyboard" | "input_keyboard"
+        );
     if is_text_entry {
         return flow_active_field_traits(state).await;
     }
@@ -46154,6 +46176,7 @@ mod passive_flow_tests {
             input_type: "search".to_string(),
             autocomplete: String::new(),
             hint: "search items".to_string(),
+            opaque: false,
         };
         typed.begin(
             "fill",
@@ -46172,6 +46195,7 @@ mod passive_flow_tests {
             input_type: "password".to_string(),
             autocomplete: "current-password".to_string(),
             hint: "password".to_string(),
+            opaque: false,
         };
         secret.begin(
             "fill",
@@ -46257,6 +46281,7 @@ mod passive_flow_tests {
                 input_type: "search".to_string(),
                 autocomplete: String::new(),
                 hint: "search items".to_string(),
+                opaque: false,
             }),
         );
         let mut rows = entry("rows", &format!("{page}api/rows?q=Kettle"), "Fetch");

@@ -427,12 +427,15 @@ impl FlowRecorder {
             obj.remove("id");
             obj.retain(|k, _| !crate::native::actions::ENVELOPE_KEYS.contains(&k.as_str()));
         }
-        let is_key = matches!(action, "press" | "keydown" | "keyup");
+        let raw_key = is_raw_key_event(action, &recorded);
+        let is_key = raw_key || matches!(action, "press" | "keydown" | "keyup");
         if !is_key {
             self.reset_keys();
         }
         self.secrets.extend(redact_headers(&mut recorded));
-        if let Some(secret) = redact_secret(&mut recorded, traits) {
+        if raw_key {
+            self.record_raw_key(action, &mut recorded, traits);
+        } else if let Some(secret) = redact_secret(&mut recorded, traits) {
             self.secrets.push(secret);
         } else if is_key {
             self.record_key(action, &mut recorded, traits);
@@ -933,6 +936,75 @@ impl FlowRecorder {
         }
     }
 
+    /// A raw key event (`keyboard` without a text subaction, or
+    /// `input_keyboard`) sent to a secret field is redacted like a `press`:
+    /// its `key`, `code` and `text` are not stored, and the character it
+    /// inserts joins the keys before it so a request carrying the whole value
+    /// is dropped at save. An event whose effect cannot be told fails closed:
+    /// the step's requests are not saved.
+    fn record_raw_key(&mut self, action: &str, cmd: &mut Value, traits: Option<&FieldTraits>) {
+        let key = cmd["key"].as_str().unwrap_or("").to_string();
+        let text = cmd["text"].as_str().unwrap_or("").to_string();
+        if text.is_empty() && key_modifier_bit(&key).is_some() {
+            return;
+        }
+        if !traits.is_some_and(FieldTraits::looks_secret) {
+            self.reset_keys();
+            return;
+        }
+        let event_field = if action == "input_keyboard" {
+            "type"
+        } else {
+            "eventType"
+        };
+        let event = cmd[event_field].as_str().unwrap_or("keyDown");
+        let inserts = matches!(event, "keyDown" | "char");
+        let mods = cmd["modifiers"].as_i64().unwrap_or(0) as i32 | self.held_modifiers;
+        let shortcut = mods & (1 | 2 | 4) != 0;
+        let control = text.is_empty() && is_non_printable_control_key(&key);
+        if inserts {
+            if shortcut || (mods & 8 != 0 && key.eq_ignore_ascii_case("insert")) {
+                // A shortcut may paste or edit the value in ways the recorder
+                // cannot follow.
+                self.unknown_secret_seqs.push(self.next_seq);
+                if key.eq_ignore_ascii_case("v") || key.eq_ignore_ascii_case("insert") {
+                    self.paste_pending = Some(self.next_seq);
+                }
+                self.reset_keys();
+            } else if !text.is_empty() {
+                let mut buffer = self.key_buffer.clone();
+                buffer.push_str(&text);
+                self.set_key_buffer(buffer);
+            } else if key == "Backspace" {
+                let mut buffer = self.key_buffer.clone();
+                buffer.pop();
+                self.set_key_buffer(buffer);
+            } else if control {
+                self.reset_keys();
+            } else if event == "keyDown" && key.chars().count() == 1 {
+                let mut buffer = self.key_buffer.clone();
+                buffer.push_str(&key);
+                self.set_key_buffer(buffer);
+            } else {
+                self.unknown_secret_seqs.push(self.next_seq);
+                self.reset_keys();
+            }
+        }
+        if control && !shortcut {
+            return;
+        }
+        let mut redacted = false;
+        for field in ["key", "code", "text", "unmodifiedText", "keyIdentifier"] {
+            if cmd[field].is_string() {
+                cmd[field] = json!(REDACTED);
+                redacted = true;
+            }
+        }
+        if redacted {
+            cmd["redacted"] = json!(true);
+        }
+    }
+
     /// `clipboard write` text is a secret; a `clipboard paste` into a secret
     /// field puts an unknown value there.
     fn record_clipboard(&mut self, cmd: &mut Value, traits: Option<&FieldTraits>) {
@@ -986,8 +1058,12 @@ pub struct FieldTraits {
     pub input_type: String,
     /// The `autocomplete` attribute.
     pub autocomplete: String,
-    /// Name, id, aria-label, placeholder and label text, space separated.
+    /// Name, id, aria-label, aria-labelledby text, placeholder, title, test id
+    /// and label text, space separated.
     pub hint: String,
+    /// Focus sits in a frame or shadow root the page cannot read into, so the
+    /// field that receives the keys is unknown and counts as a secret.
+    pub opaque: bool,
 }
 
 impl FieldTraits {
@@ -997,6 +1073,7 @@ impl FieldTraits {
             input_type: text("type"),
             autocomplete: text("autocomplete"),
             hint: text("hint"),
+            opaque: v["opaque"].as_bool().unwrap_or(false),
         }
     }
 
@@ -1005,41 +1082,77 @@ impl FieldTraits {
         self.is_secret() || has_secret_marker(&self.hint)
     }
 
-    /// Fields whose value is a credential, whatever the page calls them.
-    fn is_secret(&self) -> bool {
+    /// Fields whose value is a credential, whatever the page calls them: a
+    /// password input whatever its name, an autocomplete token that names a
+    /// credential (`current-password`, `new-password`, `one-time-code`, any
+    /// `cc-` token), or a field that could not be read.
+    pub(super) fn is_secret(&self) -> bool {
         let ac = self.autocomplete.trim().to_ascii_lowercase();
-        self.input_type.eq_ignore_ascii_case("password")
-            || ac.split_whitespace().any(|t| {
-                matches!(t, "current-password" | "new-password" | "one-time-code")
-                    || t.starts_with("cc-")
-            })
+        self.opaque
+            || self.input_type.trim().eq_ignore_ascii_case("password")
+            || ac
+                .split_whitespace()
+                .any(|t| t == "one-time-code" || t.starts_with("cc-") || has_secret_marker(t))
     }
 }
 
+/// Whether a field name, id, label or other text names a credential. The text
+/// is split into words on punctuation, whitespace and camelCase boundaries, in
+/// any letter case, and each word is checked alone and joined to the one or
+/// two words after it, so `api_key`, `security-code` and `privateKey` match as
+/// their one-word spellings do.
 pub(super) fn has_secret_marker(text: &str) -> bool {
+    let words = secret_marker_words(text);
+    (0..words.len()).any(|i| {
+        is_secret_word(&words[i])
+            || (2..=3)
+                .any(|n| i + n <= words.len() && is_secret_compound(&words[i..i + n].concat()))
+    })
+}
+
+/// Whether one word of the text names a credential on its own, without
+/// joining words. Query parameters use this: a publishable key such as
+/// `x-algolia-api-key` rides in the URL and is replayed as recorded.
+pub(super) fn has_secret_word(text: &str) -> bool {
+    secret_marker_words(text).iter().any(|w| is_secret_word(w))
+}
+
+/// Lowercase words of a name, split on anything but letters and digits and
+/// where a lowercase letter or digit meets an uppercase one.
+fn secret_marker_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
     let mut current = String::new();
     let mut after_lower = false;
     for ch in text.chars() {
         if !ch.is_alphanumeric() {
-            if is_secret_word(&current) {
-                return true;
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
             }
-            current.clear();
             after_lower = false;
             continue;
         }
         if ch.is_uppercase() && after_lower && !current.is_empty() {
-            if is_secret_word(&current) {
-                return true;
-            }
-            current.clear();
+            words.push(std::mem::take(&mut current));
         }
         after_lower = ch.is_lowercase() || ch.is_numeric();
         for lc in ch.to_lowercase() {
             current.push(lc);
         }
     }
-    is_secret_word(&current)
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+/// Whether words joined across a separator spell a credential name. Only full
+/// names and specific stems count here, so two ordinary words that happen to
+/// end in a short marker (`shop` + `pin`) are not joined into one.
+fn is_secret_compound(joined: &str) -> bool {
+    let without_digits: String = joined.chars().filter(|c| !c.is_ascii_digit()).collect();
+    [joined, without_digits.as_str()]
+        .iter()
+        .any(|w| SECRET_WORDS.contains(w) || SECRET_STEMS.iter().any(|stem| w.contains(stem)))
 }
 
 /// Whether one lowercase word names a credential. A field is rarely called
@@ -1101,9 +1214,32 @@ const SECRET_WORDS: &[&str] = &[
     "totp",
     "hotp",
     "mfa",
+    "2fa",
     "apikey",
     "accesskey",
     "privatekey",
+    "pw",
+    "pword",
+    "pswd",
+    "psw",
+    "passwort",
+    "kennwort",
+    "senha",
+    "motdepasse",
+    "csc",
+    "ccv",
+    "cvn",
+    "ccnum",
+    "ccnumber",
+    "cardnum",
+    "cardno",
+    "otc",
+    "onetimecode",
+    "authcode",
+    "verificationcode",
+    "twofactor",
+    "credential",
+    "credentials",
 ];
 
 /// Stems specific enough to name a credential inside a compound word, so
@@ -1126,6 +1262,16 @@ const SECRET_STEMS: &[&str] = &[
     "creditcard",
     "securitycode",
     "pincode",
+    "passwort",
+    "kennwort",
+    "motdepasse",
+    "credential",
+    "onetimecode",
+    "verificationcode",
+    "twofactor",
+    "seedphrase",
+    "recoverycode",
+    "backupcode",
 ];
 
 /// The field a command stores typed input in: `fill` and `find ... fill` use
@@ -1214,7 +1360,8 @@ fn redact_secret(cmd: &mut Value, traits: Option<&FieldTraits>) -> Option<String
         target.push(' ');
         target.push_str(&t.hint);
     }
-    let target = target.to_lowercase();
+    // The matcher folds case itself; it needs the original case to split
+    // camelCase names such as `cardHolder` or `otpInput` into words.
     if !(traits.is_some_and(|t| t.is_secret()) || has_secret_marker(&target)) {
         return None;
     }
@@ -1265,6 +1412,12 @@ fn is_interactive(action: &str) -> bool {
     INTERACTIVE_ACTIONS.contains(&action)
 }
 
+/// Whether a step dispatches one raw key event into whatever has focus:
+/// `input_keyboard`, or `keyboard` without a `type` or `insertText` subaction.
+fn is_raw_key_event(action: &str, cmd: &Value) -> bool {
+    action == "input_keyboard" || (action == "keyboard" && typed_field(cmd).is_none())
+}
+
 /// Whether a step puts characters into whatever field has focus without
 /// naming it, so the field can only be judged by reading it afterwards. A key
 /// that only navigates or submits types nothing, so it leaves no value behind
@@ -1283,6 +1436,7 @@ fn writes_an_unread_field(action: &str, cmd: &Value) -> bool {
         }
         // A keyboard type carries the text, so the field is read afterwards.
         "keyboard" => typed_field(cmd).is_none(),
+        "input_keyboard" => true,
         "clipboard" => cmd["operation"].as_str() == Some("paste"),
         _ => false,
     }
