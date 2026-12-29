@@ -788,7 +788,7 @@ fn unreached_param(
         }
         let placeholder = format!("{{{{{}}}}}", name);
         let reached = sent.iter().any(|field| field.raw().contains(&placeholder));
-        let personal = is_pii_param_name(name) || looks_like_email(value);
+        let personal = is_pii_param_name(name) || contains_email(value);
         // A typed value that still sits literally inside any saved request URL,
         // header, body, or write URL would be persisted and sent verbatim even
         // when another request parameterized it. Personal values fail on any
@@ -2368,12 +2368,12 @@ fn scrub_pairs(pairs: &str) -> (String, bool) {
 /// A query parameter that carries a credential: named like a credential
 /// header (`authorization`, anything with `token` or `csrf`) except a
 /// pagination cursor (`pageToken`, `nextPageToken`, `continuation_token`), or
-/// one word of its name is a secret-field marker (`pass`, `secret`, `otp`,
-/// `pin`, `cvv`, `card`), `password`, or a common credential name (`auth`,
+/// named like a secret field (`pass`, `secret`, `otp`, `pin`, `cvv`, `card`,
+/// `password`, including compound and numbered spellings such as
+/// `userPassword` and `password2`), or a common credential name (`auth`,
 /// `apikey`, `signature`, `jwt`). Bare `key`, `sig` and `sid` are left out:
-/// publishable keys (Algolia, Google) ride in the query. Words split on
-/// punctuation and match whole, so `passengers` and `shipping` are not
-/// secrets.
+/// publishable keys (Algolia, Google) ride in the query. Short markers match a
+/// whole word, so `passengers` and `shipping` are not secrets.
 fn is_credential_param(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     let squashed: String = lower
@@ -2391,10 +2391,8 @@ fn is_credential_param(name: &str) -> bool {
     }
     lower
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|word| {
-            recorder::SECRET_MARKERS.contains(&word)
-                || matches!(word, "password" | "auth" | "apikey" | "signature" | "jwt")
-        })
+        .any(|word| matches!(word, "auth" | "signature" | "jwt"))
+        || recorder::has_secret_marker(&lower)
 }
 
 /// A flow file on disk, with the directory it was found in.
@@ -2674,14 +2672,33 @@ fn param_name_tokens(name: &str) -> Vec<String> {
     tokens
 }
 
-/// A value shaped like an email address, whatever the param is called.
-fn looks_like_email(value: &str) -> bool {
-    let trimmed = value.trim();
-    !trimmed.is_empty()
-        && !trimmed.contains(char::is_whitespace)
-        && trimmed
-            .split_once('@')
-            .is_some_and(|(user, host)| !user.is_empty() && host.contains('.'))
+/// Characters an address keeps, so surrounding punctuation or markup does not
+/// stop it from being recognized inside a longer value.
+fn is_email_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-' | '@')
+}
+
+/// Whether a word is shaped like an address: `user@host.tld`.
+fn is_email_token(token: &str) -> bool {
+    let token = token.trim_matches('.');
+    let Some((user, host)) = token.split_once('@') else {
+        return false;
+    };
+    let Some((_, tld)) = host.rsplit_once('.') else {
+        return false;
+    };
+    !user.is_empty()
+        && !host.is_empty()
+        && !host.starts_with('.')
+        && !host.contains('@')
+        && tld.len() >= 2
+        && tld.chars().all(|c| c.is_alphanumeric())
+}
+
+/// Whether the text carries an email address anywhere in it, including inside
+/// free text, a note, or a value with other words around the address.
+fn contains_email(text: &str) -> bool {
+    text.split(|c: char| !is_email_char(c)).any(is_email_token)
 }
 
 /// Whether a recorded key names a credential: a value a hint, an MCP response
@@ -2755,7 +2772,9 @@ fn is_credential_token_name(name: &str) -> bool {
     let compact = tokens.join("");
     CREDENTIAL.contains(&joined.as_str())
         || CREDENTIAL.contains(&compact.as_str())
-        || tokens.iter().any(|t| CREDENTIAL.contains(&t.as_str()))
+        || tokens
+            .iter()
+            .any(|t| CREDENTIAL.contains(&t.as_str()) || recorder::is_secret_word(t))
 }
 
 pub(crate) fn is_credential_param_name(name: &str) -> bool {
@@ -2849,12 +2868,12 @@ fn looks_like_credential(value: &str) -> bool {
 }
 
 /// Whether a recorded key and value must not be shown: a personal or
-/// credential-shaped key, or a value that looks like an address, phone/SSN, or
+/// credential-shaped key, or a value that carries an address, phone/SSN, or
 /// key material, whatever the key is called.
 pub(crate) fn hides_pair(name: &str, value: &str) -> bool {
     is_pii_param_name(name)
-        || looks_like_email(value)
-        || looks_like_phone_or_ssn(value)
+        || contains_email(value)
+        || contains_phone_or_ssn(value)
         || is_credential_param_name(name)
         || looks_like_credential(value)
 }
@@ -2884,12 +2903,8 @@ fn decode_url_component(text: &str) -> String {
     current
 }
 
-fn contains_email(text: &str) -> bool {
-    text.split([';', ',', '=', ':', ' ', '\t'])
-        .any(looks_like_email)
-}
-
-fn looks_like_phone_or_ssn(text: &str) -> bool {
+/// Whether one run of digits and phone punctuation is a phone number or SSN.
+fn is_phone_or_ssn_token(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return false;
@@ -2922,6 +2937,13 @@ fn looks_like_phone_or_ssn(text: &str) -> bool {
         .count();
     (trimmed.starts_with('+') && (7..=15).contains(&digits))
         || (separators >= 2 && (10..=15).contains(&digits))
+}
+
+/// Whether the text carries a phone number or SSN anywhere in it, including
+/// inside free text such as a note or a delivery comment.
+fn contains_phone_or_ssn(text: &str) -> bool {
+    text.split(|c: char| !(c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | ' ' | '(' | ')')))
+        .any(is_phone_or_ssn_token)
 }
 
 fn is_pure_placeholder(text: &str) -> bool {
@@ -3092,7 +3114,7 @@ fn mask_kv_pair(pair: &str, form_decode: bool) -> String {
         }
         if contains_email(&decoded)
             || looks_like_credential(&decoded)
-            || looks_like_phone_or_ssn(&decoded)
+            || contains_phone_or_ssn(&decoded)
         {
             return "<value>".to_string();
         }
@@ -3105,7 +3127,7 @@ fn mask_kv_pair(pair: &str, form_decode: bool) -> String {
     }
     if hides_example(&decoded_key, &decoded_value)
         || contains_email(&decoded_value)
-        || looks_like_phone_or_ssn(&decoded_value)
+        || contains_phone_or_ssn(&decoded_value)
     {
         format!("{}=<value>", key)
     } else {
@@ -3144,8 +3166,8 @@ fn mask_path_segments(path: &str) -> String {
                     || contains_email(stem)
                     || looks_like_credential(&decoded)
                     || looks_like_credential(stem)
-                    || looks_like_phone_or_ssn(&decoded)
-                    || looks_like_phone_or_ssn(stem);
+                    || contains_phone_or_ssn(&decoded)
+                    || contains_phone_or_ssn(stem);
                 let after_sensitive_key = prev_sensitive && !is_static_route_word(stem);
                 if value_is_personal || after_sensitive_key {
                     prev_sensitive = key_segment;
@@ -3225,7 +3247,7 @@ pub(crate) fn mask_pii_query_in_url(url: &str) -> String {
             if !is_pure_placeholder(&decoded)
                 && (contains_email(&decoded)
                     || looks_like_credential(&decoded)
-                    || looks_like_phone_or_ssn(&decoded))
+                    || contains_phone_or_ssn(&decoded))
             {
                 "<value>".to_string()
             } else {
@@ -11447,6 +11469,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn compound_and_numbered_credential_field_names_are_secret() {
+        // (hint, secret)
+        let cases: &[(&str, bool)] = &[
+            ("userPassword", true),
+            ("password2", true),
+            ("new-password", true),
+            ("password_confirm", true),
+            ("api_token_value", true),
+            ("clientSecret", true),
+            ("secretKey1", true),
+            ("userpassword", true),
+            ("userpasswd", true),
+            ("mpin2", true),
+            ("cvv2", true),
+            ("totpCode", true),
+            ("cardNumber2", true),
+            ("shippingMethod", false),
+            ("passengers", false),
+            ("spinner", false),
+            ("postal code", false),
+            ("search", false),
+        ];
+        for (hint, secret) in cases {
+            let t = traits("text", "", hint);
+            assert_eq!(t.looks_secret(), *secret, "{hint}");
+            // Keys typed into a secret-named field are redacted as they are
+            // recorded and kept out of any saved request.
+            let mut r = recorded(&[]);
+            for key in ["k", "3", "y"] {
+                r.begin_command(
+                    "press",
+                    &json!({ "action": "press", "key": key }),
+                    None,
+                    Some(&t),
+                );
+            }
+            for (i, key) in ["k", "3", "y"].iter().enumerate() {
+                assert_eq!(r.commands[i].1["key"] == REDACTED, *secret, "{hint} {key}");
+            }
+            if *secret {
+                assert_withheld(&mut r, "k3y");
+            } else {
+                assert_kept(&mut r, "k3y");
+            }
+        }
+    }
+
     fn with_timeout<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -14549,6 +14619,84 @@ mod tests {
         }
 
         #[test]
+        fn fixed_request_inputs_skips_an_address_inside_free_text() {
+            let req: Request = serde_json::from_value(json!({
+                "id": "s1r1",
+                "method": "POST",
+                "url": "https://shop.test/api/order?limit=20&note=Ring%20ada%40example.com&id=42",
+                "body": r#"{"id":"kettle","qty":1,"note":"Ship to Ada Lovelace <ada@example.com>","comment":"line one\nmail ada@example.com","phone":"call 555-123-4567","ssn":"ssn 123-45-6789"}"#,
+                "expect": { "status": 200, "bytes": 40, "signature": null }
+            }))
+            .unwrap();
+            let fixed = fixed_request_inputs(&req);
+            assert!(
+                !fixed.contains_key("note"),
+                "an address inside free text is personal: {fixed:?}"
+            );
+            assert!(
+                !fixed.contains_key("comment"),
+                "an address after a line break is personal: {fixed:?}"
+            );
+            assert!(
+                !fixed.contains_key("phone"),
+                "a phone number inside free text is personal: {fixed:?}"
+            );
+            assert!(
+                !fixed.contains_key("ssn"),
+                "an SSN inside free text is personal: {fixed:?}"
+            );
+            assert_eq!(fixed.get("id").and_then(Value::as_str), Some("kettle"));
+            assert_eq!(fixed.get("qty").and_then(Value::as_str), Some("1"));
+            let printed = Value::Object(fixed).to_string();
+            assert!(!printed.contains("ada@example.com"), "{printed}");
+            assert!(!printed.contains("555-123-4567"), "{printed}");
+        }
+
+        #[test]
+        fn an_address_inside_longer_text_is_hidden_from_hints_and_urls() {
+            for text in [
+                "Ada Lovelace <ada@example.com>",
+                "call ada@example.com",
+                "Note: ada@example.com, gate 3",
+                "(ada@example.com)",
+                "first line\nada@example.com",
+                "ada@example.com.",
+            ] {
+                assert!(hides_pair("note", text), "{text}");
+                assert_eq!(
+                    hint_example("note", Some(text)).as_deref(),
+                    Some("<value>"),
+                    "{text}"
+                );
+            }
+            // Text without an address is still shown.
+            assert!(!hides_pair("note", "leave at the door"));
+            assert_eq!(
+                hint_example("note", Some("leave at the door")).as_deref(),
+                Some("leave at the door")
+            );
+            // A phone number or SSN inside longer text is personal too.
+            for text in ["call 555-123-4567", "SSN 123-45-6789", "phone +14155550123"] {
+                assert!(hides_pair("note", text), "{text}");
+            }
+            // Digit runs that are not phone-shaped stay visible.
+            for text in ["delivered 2026-12-18", "qty 4 and 7", "order 1234567890"] {
+                assert!(!hides_pair("note", text), "{text}");
+            }
+            // A value that only resembles an address, without a top-level
+            // domain, is not personal.
+            for text in ["@example", "v1@2", "ada@localhost", "a@b."] {
+                assert!(!hides_pair("note", text), "{text}");
+            }
+            let masked = mask_pii_query_in_url(
+                "https://shop.test/api/order?note=Ship%20it%20to%20ada%40example.com&limit=20",
+            );
+            assert!(!masked.contains("ada"), "{masked}");
+            assert!(!masked.to_lowercase().contains("example.com"), "{masked}");
+            assert!(masked.contains("limit=20"), "{masked}");
+        }
+
+        #[test]
         fn fixed_request_inputs_drops_credential_shaped_keys_and_values() {
             let mut req: Request = serde_json::from_value(json!({
                 "id": "s1r1",
@@ -14591,9 +14739,10 @@ mod tests {
             assert!(!fixed.contains_key("ref"), "JWT-shaped value skipped");
             // Prefilled short credentials under recorder secret markers
             // (including `pass`, `cvv`, `card`, `contraseña`, `mpin`, `loginpin`,
-            // `hotp`) must never reach fixedInputs or navigation hints.
+            // `hotp`) and their compound or numbered spellings must never reach
+            // fixedInputs or navigation hints.
             req.body = Some(
-                r#"{"id":"kettle","pass":"h2","userPass":"x9","mpin":"1234","loginpin":"5678","hotp":"9012","cvv":"999","card":"4242","contraseña":"sec","method":"standard"}"#
+                r#"{"id":"kettle","pass":"h2","userPass":"x9","mpin":"1234","loginpin":"5678","hotp":"9012","cvv":"999","card":"4242","contraseña":"sec","userpassword":"p1","password2":"p2","secretKey1":"p3","method":"standard"}"#
                     .to_string(),
             );
             req.url =
@@ -14608,6 +14757,9 @@ mod tests {
                 "cvv",
                 "card",
                 "contraseña",
+                "userpassword",
+                "password2",
+                "secretKey1",
             ] {
                 assert!(!fixed.contains_key(key), "secret marker key {key} skipped");
             }

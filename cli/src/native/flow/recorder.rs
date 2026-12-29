@@ -1019,32 +1019,9 @@ impl FieldTraits {
 pub(super) fn has_secret_marker(text: &str) -> bool {
     let mut current = String::new();
     let mut after_lower = false;
-    let is_marker = |token: &str| {
-        SECRET_MARKERS.contains(&token)
-            || (token.ends_with("pin")
-                && !matches!(
-                    token,
-                    "spin" | "hairpin" | "kingpin" | "pushpin" | "linchpin" | "tailspin" | "tenpin"
-                ))
-            || matches!(
-                token,
-                "password"
-                    | "passwd"
-                    | "passcode"
-                    | "passphrase"
-                    | "passkey"
-                    | "contrasena"
-                    | "pincode"
-                    | "cvc"
-                    | "cardnumber"
-                    | "creditcard"
-                    | "totp"
-                    | "hotp"
-            )
-    };
     for ch in text.chars() {
         if !ch.is_alphanumeric() {
-            if !current.is_empty() && is_marker(&current) {
+            if is_secret_word(&current) {
                 return true;
             }
             current.clear();
@@ -1052,7 +1029,7 @@ pub(super) fn has_secret_marker(text: &str) -> bool {
             continue;
         }
         if ch.is_uppercase() && after_lower && !current.is_empty() {
-            if is_marker(&current) {
+            if is_secret_word(&current) {
                 return true;
             }
             current.clear();
@@ -1062,9 +1039,37 @@ pub(super) fn has_secret_marker(text: &str) -> bool {
             current.push(lc);
         }
     }
-    !current.is_empty() && is_marker(&current)
+    is_secret_word(&current)
 }
 
+/// Whether one lowercase word names a credential. A field is rarely called
+/// plain `password`: it is `userPassword`, `password2`, `api_token_value`, or
+/// `secretKey1`, so a word counts when it holds a specific stem or matches a
+/// marker once its digits are dropped. Short markers such as `pin` match whole
+/// words only, so `shipping` and `passengers` stay ordinary words.
+pub(super) fn is_secret_word(word: &str) -> bool {
+    if word.is_empty() {
+        return false;
+    }
+    if word_is_secret(word) {
+        return true;
+    }
+    let without_digits: String = word.chars().filter(|c| !c.is_ascii_digit()).collect();
+    !without_digits.is_empty() && without_digits != word && word_is_secret(&without_digits)
+}
+
+fn word_is_secret(word: &str) -> bool {
+    SECRET_MARKERS.contains(&word)
+        || SECRET_WORDS.contains(&word)
+        || (word.ends_with("pin")
+            && !matches!(
+                word,
+                "spin" | "hairpin" | "kingpin" | "pushpin" | "linchpin" | "tailspin" | "tenpin"
+            ))
+        || SECRET_STEMS.iter().any(|stem| word.contains(stem))
+}
+
+/// Marker names that are a credential on their own.
 pub(super) const SECRET_MARKERS: &[&str] = &[
     "pass",
     "contraseña",
@@ -1074,6 +1079,53 @@ pub(super) const SECRET_MARKERS: &[&str] = &[
     "pin",
     "cvv",
     "card",
+];
+
+/// Full credential names a field is called, beyond the short markers.
+const SECRET_WORDS: &[&str] = &[
+    "password",
+    "passwd",
+    "passcode",
+    "passphrase",
+    "passkey",
+    "contrasena",
+    "contraseña",
+    "pwd",
+    "userpass",
+    "userpasswd",
+    "cvc",
+    "pincode",
+    "cardnumber",
+    "creditcard",
+    "securitycode",
+    "totp",
+    "hotp",
+    "mfa",
+    "apikey",
+    "accesskey",
+    "privatekey",
+];
+
+/// Stems specific enough to name a credential inside a compound word, so
+/// `userpassword` and `clientsecret` stay redacted while a short marker inside
+/// an innocent word (`pin` in `shipping`) does not match.
+const SECRET_STEMS: &[&str] = &[
+    "password",
+    "passwd",
+    "passphrase",
+    "passcode",
+    "passkey",
+    "contraseña",
+    "contrasena",
+    "secret",
+    "token",
+    "apikey",
+    "accesskey",
+    "privatekey",
+    "cardnumber",
+    "creditcard",
+    "securitycode",
+    "pincode",
 ];
 
 /// The field a command stores typed input in: `fill` and `find ... fill` use
