@@ -971,6 +971,12 @@ mod tests {
 
     #[test]
     fn test_embedded_skills_match_skill_data() {
+        let core = EmbeddedSkillData::get("core/SKILL.md").unwrap();
+        assert!(
+            matches!(core.data, std::borrow::Cow::Borrowed(_)),
+            "skills were read from disk instead of the binary"
+        );
+
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../skill-data");
         let on_disk = discover_skills(&[root]);
         let embedded = discover_embedded_skills();
