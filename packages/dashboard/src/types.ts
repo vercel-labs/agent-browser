@@ -1,5 +1,7 @@
 export interface FrameMessage {
   type: "frame";
+  /** Monotonic frame id. Echoed in an `ack` message under ack pacing. */
+  seq: number;
   data: string;
   metadata: {
     offsetTop: number;
@@ -10,6 +12,10 @@ export interface FrameMessage {
     scrollOffsetY: number;
     timestamp: number;
   };
+}
+
+export interface FrameClearMessage {
+  type: "frame_clear";
 }
 
 export interface StatusMessage {
@@ -56,6 +62,7 @@ export interface UrlMessage {
 export interface PageErrorMessage {
   type: "page_error";
   text: string;
+  url?: string;
   line: number | null;
   column: number | null;
   timestamp: number;
@@ -64,6 +71,12 @@ export interface PageErrorMessage {
 export interface ErrorMessage {
   type: "error";
   message: string;
+}
+
+export interface ClipboardMessage {
+  type: "clipboard";
+  text?: string;
+  error?: string;
 }
 
 export interface TabInfo {
@@ -83,8 +96,19 @@ export interface TabsMessage {
   timestamp: number;
 }
 
+export interface PointerMessage {
+  type: "pointer";
+  action: string;
+  /** Viewport CSS pixels. */
+  x: number;
+  y: number;
+  timestamp: number;
+}
+
 export type StreamMessage =
+  | PointerMessage
   | FrameMessage
+  | FrameClearMessage
   | StatusMessage
   | CommandMessage
   | ResultMessage
@@ -92,7 +116,8 @@ export type StreamMessage =
   | PageErrorMessage
   | ErrorMessage
   | UrlMessage
-  | TabsMessage;
+  | TabsMessage
+  | ClipboardMessage;
 
 export type ActivityEvent = CommandMessage | ResultMessage | ConsoleMessage;
 export type ConsoleEntry = ConsoleMessage | PageErrorMessage;

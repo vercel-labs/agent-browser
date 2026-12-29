@@ -1,4 +1,6 @@
 use crate::color;
+use std::cmp::Ordering;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -8,7 +10,7 @@ const LAST_KNOWN_GOOD_URL: &str =
     "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
 
 pub fn get_browsers_dir() -> PathBuf {
-    dirs::home_dir()
+    std::env::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".agent-browser")
         .join("browsers")
@@ -22,7 +24,7 @@ pub fn find_installed_chrome() -> Option<PathBuf> {
         let _ = writeln!(
             io::stderr(),
             "[chrome-search] home_dir={:?} browsers_dir={}",
-            dirs::home_dir(),
+            std::env::home_dir(),
             browsers_dir.display()
         );
     }
@@ -66,7 +68,7 @@ pub fn find_installed_chrome() -> Option<PathBuf> {
         })
         .collect();
 
-    versions.sort_by_key(|b| std::cmp::Reverse(b.file_name()));
+    versions.sort_by(|a, b| compare_chrome_dir_names(&a.file_name(), &b.file_name()));
 
     for entry in versions {
         let dir = entry.path();
@@ -98,6 +100,34 @@ pub fn find_installed_chrome() -> Option<PathBuf> {
     None
 }
 
+/// Splits a `chrome-<version>` cache directory name into its numeric version
+/// segments, or `None` when the name is not a dotted Chrome version.
+fn chrome_version_segments(name: &OsStr) -> Option<Vec<u64>> {
+    name.to_str()?
+        .strip_prefix("chrome-")?
+        .split('.')
+        .map(|segment| segment.parse::<u64>().ok())
+        .collect()
+}
+
+/// Orders installed Chrome cache directories newest build first, so the first
+/// entry that holds a Chrome binary is the build to launch.
+///
+/// The version segments compare as numbers, one segment at a time, so
+/// `chrome-158.0.8127.107` ranks above `chrome-158.0.8127.91` and
+/// `chrome-100.0.4896.60` above `chrome-99.0.4844.51`. Comparing the directory
+/// names as text gets both backwards, because `9` sorts above `1`. A name that
+/// is not a dotted version sorts after every version, in reverse text order as
+/// before.
+fn compare_chrome_dir_names(a: &OsStr, b: &OsStr) -> Ordering {
+    match (chrome_version_segments(a), chrome_version_segments(b)) {
+        (Some(a_segments), Some(b_segments)) => b_segments.cmp(&a_segments).then_with(|| b.cmp(a)),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => b.cmp(a),
+    }
+}
+
 fn chrome_binary_in_dir(dir: &Path) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
@@ -121,15 +151,7 @@ fn chrome_binary_in_dir(dir: &Path) -> Option<PathBuf> {
 
     #[cfg(target_os = "linux")]
     {
-        let bin = dir.join("chrome");
-        if bin.exists() {
-            return Some(bin);
-        }
-        let inner = dir.join("chrome-linux64/chrome");
-        if inner.exists() {
-            return Some(inner);
-        }
-        None
+        linux_chrome_binary_in_dir(dir)
     }
 
     #[cfg(target_os = "windows")]
@@ -151,38 +173,118 @@ fn chrome_binary_in_dir(dir: &Path) -> Option<PathBuf> {
     }
 }
 
-fn platform_key() -> &'static str {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
-        "mac-arm64"
+#[cfg(any(target_os = "linux", test))]
+fn linux_chrome_binary_in_dir(dir: &Path) -> Option<PathBuf> {
+    for rel in [
+        "chrome",
+        "chrome-linux64/chrome",
+        "chrome-linux-arm64/chrome",
+    ] {
+        let candidate = dir.join(rel);
+        if candidate.exists() {
+            return Some(candidate);
+        }
     }
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    {
-        "mac-x64"
-    }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        "linux64"
-    }
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    {
-        "win64"
-    }
-    #[cfg(not(any(
-        all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "macos", target_arch = "x86_64"),
-        all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "windows", target_arch = "x86_64"),
-    )))]
-    {
-        // Compiles on unsupported platforms (e.g. linux aarch64) so the binary
-        // can still be used for other commands like `connect`. The install path
-        // guards against this at runtime before calling platform_key().
-        panic!("Unsupported platform for Chrome for Testing download")
+    None
+}
+
+fn platform_key_for(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("macos", "aarch64") => Some("mac-arm64"),
+        ("macos", "x86_64") => Some("mac-x64"),
+        ("linux", "x86_64") => Some("linux64"),
+        ("linux", "aarch64") => Some("linux-arm64"),
+        ("windows", "x86_64") => Some("win64"),
+        _ => None,
     }
 }
 
+fn check_install_platform(os: &str, arch: &str) -> Result<&'static str, String> {
+    platform_key_for(os, arch).ok_or_else(|| {
+        format!(
+            "Chrome for Testing does not provide builds for {}/{}.",
+            os, arch
+        )
+    })
+}
+
+fn platform_key() -> &'static str {
+    platform_key_for(std::env::consts::OS, std::env::consts::ARCH)
+        .expect("Unsupported platform for Chrome for Testing download")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn validate_macos_version(version: &str) -> Result<(), String> {
+    let parts = version.split('.').collect::<Vec<_>>();
+    let parts = parts
+        .iter()
+        .map(|part| {
+            if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(());
+            }
+            part.parse::<u32>().map_err(|_| ())
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .ok()
+        .filter(|parts| matches!(parts.len(), 2 | 3))
+        .ok_or_else(|| {
+            format!(
+                "Could not parse macOS version `{}`. Expected a numeric version such as 13.0.0.",
+                version
+            )
+        })?;
+
+    if parts[0] < 13 {
+        return Err(format!(
+            "Chrome installation requires macOS 13 or newer; detected macOS {}. Update macOS or install Chrome manually from https://www.google.com/chrome/.",
+            version
+        ));
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn check_macos_version() -> Result<(), String> {
+    let output = Command::new("sw_vers")
+        .arg("-productVersion")
+        .output()
+        .map_err(|e| {
+            format!(
+                "Could not run `sw_vers -productVersion`: {}. Ensure macOS system utilities are available.",
+                e
+            )
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = if stderr.trim().is_empty() {
+            String::new()
+        } else {
+            format!(": {}", stderr.trim())
+        };
+        return Err(format!(
+            "`sw_vers -productVersion` failed with {}{}. Ensure it succeeds to detect the macOS version.",
+            output.status, detail
+        ));
+    }
+
+    let version = String::from_utf8_lossy(&output.stdout);
+    let version = version.trim();
+    if version.is_empty() {
+        return Err(
+            "`sw_vers -productVersion` returned no version. Ensure it prints a version such as 13.0.0."
+                .to_string(),
+        );
+    }
+
+    validate_macos_version(version)
+}
+
 async fn fetch_download_url() -> Result<(String, String), String> {
+    #[cfg(target_os = "macos")]
+    check_macos_version()?;
+
     let client = http_client()?;
     let resp = client
         .get(LAST_KNOWN_GOOD_URL)
@@ -237,7 +339,7 @@ fn format_reqwest_error(e: &reqwest::Error) -> String {
 }
 
 fn http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    crate::tls::apply_to_reqwest(reqwest::Client::builder(), &crate::tls::process_options())?
         .user_agent(format!("agent-browser/{}", env!("CARGO_PKG_VERSION")))
         .timeout(std::time::Duration::from_secs(120))
         .connect_timeout(std::time::Duration::from_secs(30))
@@ -398,15 +500,8 @@ fn extract_zip(bytes: Vec<u8>, dest: &Path) -> Result<(), String> {
 }
 
 pub fn run_install(with_deps: bool) {
-    if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        eprintln!(
-            "{} Chrome for Testing does not provide Linux ARM64 builds.",
-            color::error_indicator()
-        );
-        eprintln!("  Install Chromium from your system package manager instead:");
-        eprintln!("    sudo apt install chromium-browser   # Debian/Ubuntu");
-        eprintln!("    sudo dnf install chromium            # Fedora");
-        eprintln!("  Then use: agent-browser --executable-path /usr/bin/chromium");
+    if let Err(msg) = check_install_platform(std::env::consts::OS, std::env::consts::ARCH) {
+        eprintln!("{} {}", color::error_indicator(), msg);
         exit(1);
     }
 
@@ -556,6 +651,7 @@ fn apt_dependency_specs() -> Vec<(&'static str, Option<&'static str>)> {
         ("libfontconfig1", None),
         ("libdbus-1-3", Some("libdbus-1-3t64")),
         ("libnss3", None),
+        ("libnss3-tools", None),
         ("libnspr4", None),
         ("libatk-bridge2.0-0", Some("libatk-bridge2.0-0t64")),
         ("libdrm2", None),
@@ -593,6 +689,58 @@ fn resolve_apt_deps() -> Vec<&'static str> {
     resolve_apt_deps_with(package_exists_apt)
 }
 
+fn dnf_dependencies() -> Vec<&'static str> {
+    vec![
+        "nss",
+        "nss-tools",
+        "nspr",
+        "atk",
+        "at-spi2-atk",
+        "cups-libs",
+        "libdrm",
+        "libXcomposite",
+        "libXdamage",
+        "libXrandr",
+        "mesa-libgbm",
+        "pango",
+        "alsa-lib",
+        "libxkbcommon",
+        "libxcb",
+        "libX11-xcb",
+        "libX11",
+        "libXext",
+        "libXcursor",
+        "libXfixes",
+        "libXi",
+        "gtk3",
+        "cairo-gobject",
+        "google-noto-cjk-fonts",
+        "google-noto-emoji-color-fonts",
+        "liberation-fonts",
+    ]
+}
+
+fn yum_dependencies() -> Vec<&'static str> {
+    vec![
+        "nss",
+        "nss-tools",
+        "nspr",
+        "atk",
+        "at-spi2-atk",
+        "cups-libs",
+        "libdrm",
+        "libXcomposite",
+        "libXdamage",
+        "libXrandr",
+        "mesa-libgbm",
+        "pango",
+        "alsa-lib",
+        "libxkbcommon",
+        "google-noto-cjk-fonts",
+        "liberation-fonts",
+    ]
+}
+
 fn install_linux_deps() {
     println!("{}", color::cyan("Installing system dependencies..."));
 
@@ -600,8 +748,9 @@ fn install_linux_deps() {
         // Run apt-get update before resolving t64 package variants. Fresh
         // sandbox images may have no local package index yet, which would
         // make apt-cache miss packages that are actually available.
-        println!("Running: sudo apt-get update");
-        let update_status = Command::new("sudo").args(["apt-get", "update"]).status();
+        println!("Running: {}apt-get update", privilege_prefix());
+        let update_status =
+            privileged_command("apt-get").and_then(|mut command| command.arg("update").status());
 
         match update_status {
             Ok(s) if !s.success() => {
@@ -626,59 +775,9 @@ fn install_linux_deps() {
         // t64 package exists.
         ("apt-get", resolve_apt_deps())
     } else if which_exists("dnf") {
-        (
-            "dnf",
-            vec![
-                "nss",
-                "nspr",
-                "atk",
-                "at-spi2-atk",
-                "cups-libs",
-                "libdrm",
-                "libXcomposite",
-                "libXdamage",
-                "libXrandr",
-                "mesa-libgbm",
-                "pango",
-                "alsa-lib",
-                "libxkbcommon",
-                "libxcb",
-                "libX11-xcb",
-                "libX11",
-                "libXext",
-                "libXcursor",
-                "libXfixes",
-                "libXi",
-                "gtk3",
-                "cairo-gobject",
-                // Fonts
-                "google-noto-cjk-fonts",
-                "google-noto-emoji-color-fonts",
-                "liberation-fonts",
-            ],
-        )
+        ("dnf", dnf_dependencies())
     } else if which_exists("yum") {
-        (
-            "yum",
-            vec![
-                "nss",
-                "nspr",
-                "atk",
-                "at-spi2-atk",
-                "cups-libs",
-                "libdrm",
-                "libXcomposite",
-                "libXdamage",
-                "libXrandr",
-                "mesa-libgbm",
-                "pango",
-                "alsa-lib",
-                "libxkbcommon",
-                // Fonts
-                "google-noto-cjk-fonts",
-                "liberation-fonts",
-            ],
-        )
+        ("yum", yum_dependencies())
     } else {
         eprintln!(
             "{} No supported package manager found (apt-get, dnf, or yum)",
@@ -694,10 +793,8 @@ fn install_linux_deps() {
         // due to dependency conflicts (e.g. on Ubuntu 24.04 with the
         // t64 transition).
         println!("Checking for conflicts...");
-        let sim_output = Command::new("sudo")
-            .args(["apt-get", "install", "--simulate"])
-            .args(&deps)
-            .output();
+        let sim_output = privileged_command("apt-get")
+            .and_then(|mut command| command.args(["install", "--simulate"]).args(&deps).output());
 
         match sim_output {
             Ok(output) => {
@@ -718,7 +815,11 @@ fn install_linux_deps() {
                     }
                     eprintln!();
                     eprintln!("  To install dependencies manually, run:");
-                    eprintln!("    sudo apt-get install {}", deps.join(" "));
+                    eprintln!(
+                        "    {}apt-get install {}",
+                        privilege_prefix(),
+                        deps.join(" ")
+                    );
                     exit(1);
                 }
 
@@ -748,7 +849,11 @@ fn install_linux_deps() {
                     }
                     eprintln!();
                     eprintln!("  To install dependencies manually, run:");
-                    eprintln!("    sudo apt-get install {}", deps.join(" "));
+                    eprintln!(
+                        "    {}apt-get install {}",
+                        privilege_prefix(),
+                        deps.join(" ")
+                    );
                     eprintln!();
                     eprintln!("  Review the apt output carefully before confirming.");
                     exit(1);
@@ -764,23 +869,74 @@ fn install_linux_deps() {
         }
 
         // Safe to proceed: no removals detected
-        let install_cmd = format!("sudo apt-get install -y {}", deps.join(" "));
+        let install_cmd = format!(
+            "{}apt-get install -y {}",
+            privilege_prefix(),
+            deps.join(" ")
+        );
         println!("Running: {}", install_cmd);
-        let status = Command::new("sudo")
-            .args(["apt-get", "install", "-y"])
-            .args(&deps)
-            .status();
+        let status = privileged_command("apt-get")
+            .and_then(|mut command| command.args(["install", "-y"]).args(&deps).status());
 
         report_install_status(status);
     } else {
         // dnf / yum path — these package managers do not remove packages
         // during install, so the simulate-first guard is not needed.
-        let install_cmd = format!("sudo {} install -y {}", pkg_mgr, deps.join(" "));
+        let install_cmd = format!(
+            "{}{} install -y {}",
+            privilege_prefix(),
+            pkg_mgr,
+            deps.join(" ")
+        );
         println!("Running: {}", install_cmd);
-        let status = Command::new("sh").arg("-c").arg(&install_cmd).status();
+        let status = privileged_command(pkg_mgr)
+            .and_then(|mut command| command.args(["install", "-y"]).args(&deps).status());
 
         report_install_status(status);
     }
+}
+
+fn privilege_prefix() -> &'static str {
+    if is_root() {
+        ""
+    } else {
+        "sudo "
+    }
+}
+
+fn is_root() -> bool {
+    #[cfg(unix)]
+    {
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+fn privileged_command(pkg_mgr: &str) -> io::Result<Command> {
+    let running_as_root = is_root();
+    privileged_command_with(
+        running_as_root,
+        running_as_root || which_exists("sudo"),
+        pkg_mgr,
+    )
+}
+
+fn privileged_command_with(is_root: bool, has_sudo: bool, pkg_mgr: &str) -> io::Result<Command> {
+    if is_root {
+        return Ok(Command::new(pkg_mgr));
+    }
+    if has_sudo {
+        let mut command = Command::new("sudo");
+        command.arg(pkg_mgr);
+        return Ok(command);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "installing system dependencies requires root privileges or sudo",
+    ))
 }
 
 fn which_exists(cmd: &str) -> bool {
@@ -822,6 +978,82 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    /// Sorts `chrome-<version>` directory names the way `find_installed_chrome`
+    /// does, newest build first.
+    fn sorted_chrome_dirs(names: &[&str]) -> Vec<String> {
+        let mut dirs: Vec<std::ffi::OsString> =
+            names.iter().map(std::ffi::OsString::from).collect();
+        dirs.sort_by(|a, b| compare_chrome_dir_names(a, b));
+        dirs.iter()
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn chrome_version_segments_read_each_part_as_a_number() {
+        assert_eq!(
+            chrome_version_segments(OsStr::new("chrome-158.0.8127.107")),
+            Some(vec![158, 0, 8127, 107])
+        );
+        assert_eq!(chrome_version_segments(OsStr::new("chrome-unknown")), None);
+        assert_eq!(chrome_version_segments(OsStr::new("firefox-1.2.3")), None);
+    }
+
+    #[test]
+    fn chrome_dir_names_sort_by_numeric_segments_not_text() {
+        // Text order ranks both pairs backwards.
+        assert_eq!(
+            sorted_chrome_dirs(&["chrome-99.0.4844.51", "chrome-100.0.4896.60"]),
+            ["chrome-100.0.4896.60", "chrome-99.0.4844.51"]
+        );
+        assert_eq!(
+            sorted_chrome_dirs(&["chrome-158.0.8127.91", "chrome-158.0.8127.107"]),
+            ["chrome-158.0.8127.107", "chrome-158.0.8127.91"]
+        );
+    }
+
+    #[test]
+    fn chrome_dir_names_sort_newest_build_first() {
+        assert_eq!(
+            sorted_chrome_dirs(&[
+                "chrome-158.0.8127.91",
+                "chrome-157.0.8132.40",
+                "chrome-159.0.8000.2",
+                "chrome-158.0.8127.107",
+            ]),
+            [
+                "chrome-159.0.8000.2",
+                "chrome-158.0.8127.107",
+                "chrome-158.0.8127.91",
+                "chrome-157.0.8132.40",
+            ]
+        );
+    }
+
+    #[test]
+    fn chrome_dir_names_compare_extra_segments_as_numbers() {
+        assert_eq!(
+            sorted_chrome_dirs(&[
+                "chrome-158.0.8127",
+                "chrome-158.0.8127.9",
+                "chrome-158.0.8127.10",
+            ]),
+            [
+                "chrome-158.0.8127.10",
+                "chrome-158.0.8127.9",
+                "chrome-158.0.8127",
+            ]
+        );
+    }
+
+    #[test]
+    fn chrome_dir_names_sort_non_versions_after_versions() {
+        assert_eq!(
+            sorted_chrome_dirs(&["chrome-unknown", "chrome-158.0.8127.91", "chrome-"]),
+            ["chrome-158.0.8127.91", "chrome-unknown", "chrome-"]
+        );
+    }
 
     fn failed_exit_status() -> ExitStatus {
         #[cfg(unix)]
@@ -866,6 +1098,21 @@ mod tests {
     }
 
     #[test]
+    fn validate_macos_version_checks_minimum_and_rejects_malformed_versions() {
+        assert!(validate_macos_version("12.7.6")
+            .unwrap_err()
+            .contains("13 or newer"));
+        assert!(validate_macos_version("13.0.0").is_ok());
+        assert!(validate_macos_version("15.4").is_ok());
+        assert!(validate_macos_version("26.1").is_ok());
+        for malformed in ["", "15.", ".4", "15.4.1.2", "not.a.version"] {
+            assert!(validate_macos_version(malformed)
+                .unwrap_err()
+                .contains("Could not parse macOS version"));
+        }
+    }
+
+    #[test]
     fn resolve_apt_deps_prefers_available_t64_variants() {
         let deps = resolve_apt_deps_with(|pkg| matches!(pkg, "libasound2t64" | "libgtk-3-0t64"));
 
@@ -874,6 +1121,7 @@ mod tests {
         assert!(deps.contains(&"libgtk-3-0t64"));
         assert!(!deps.contains(&"libgtk-3-0"));
         assert!(deps.contains(&"libnss3"));
+        assert!(deps.contains(&"libnss3-tools"));
     }
 
     #[test]
@@ -884,6 +1132,53 @@ mod tests {
         assert!(!deps.contains(&"libasound2t64"));
         assert!(deps.contains(&"libgtk-3-0"));
         assert!(!deps.contains(&"libgtk-3-0t64"));
+        assert!(deps.contains(&"libnss3-tools"));
+    }
+
+    #[test]
+    fn rpm_dependencies_include_certutil() {
+        assert!(dnf_dependencies().contains(&"nss-tools"));
+        assert!(yum_dependencies().contains(&"nss-tools"));
+    }
+
+    #[test]
+    fn privileged_command_runs_package_manager_directly_as_root() {
+        let command = privileged_command_with(true, false, "apt-get").unwrap();
+        assert_eq!(command.get_program(), "apt-get");
+        assert_eq!(command.get_args().count(), 0);
+    }
+
+    #[test]
+    fn privileged_command_uses_sudo_for_non_root() {
+        let command = privileged_command_with(false, true, "dnf").unwrap();
+        assert_eq!(command.get_program(), "sudo");
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["dnf"]);
+    }
+
+    #[test]
+    fn privileged_command_errors_when_sudo_is_unavailable() {
+        let error = privileged_command_with(false, false, "apt-get").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("root privileges or sudo"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn privileged_command_uses_current_process_privileges() {
+        match privileged_command("apt-get") {
+            Ok(command) if is_root() => assert_eq!(command.get_program(), "apt-get"),
+            Ok(command) => {
+                assert_eq!(command.get_program(), "sudo");
+                assert_eq!(
+                    command.get_args().next(),
+                    Some(std::ffi::OsStr::new("apt-get"))
+                );
+            }
+            Err(error) => {
+                assert!(!is_root());
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            }
+        }
     }
 
     #[test]
@@ -1035,22 +1330,79 @@ mod tests {
 
     #[test]
     fn download_bytes_connection_refused_includes_details() {
-        // Use a port that nothing is listening on
+        // Bind and release an ephemeral loopback port so nothing listens on it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let probe = std::net::TcpStream::connect(addr).unwrap_err();
+        assert_eq!(probe.kind(), std::io::ErrorKind::ConnectionRefused);
+        let os_code = probe
+            .raw_os_error()
+            .expect("connection refused should carry an OS error code");
+        let os_marker = format!("(os error {os_code})");
+
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let result = rt.block_on(download_bytes("http://127.0.0.1:1/test.zip"));
+        let result = rt.block_on(download_bytes(&format!("http://{}/test.zip", addr)));
         assert!(result.is_err());
         let err = result.unwrap_err();
         // The new code should include the root cause (connection refused)
         // not just the vague "error sending request for url"
         assert!(
-            err.contains("Connection refused")
-                || err.contains("connection refused")
-                || err.contains("actively refused it"),
-            "expected 'connection refused' in error, got: {}",
+            err.contains(&os_marker),
+            "expected '{}' in error, got: {}",
+            os_marker,
             err
         );
+    }
+
+    #[test]
+    fn platform_key_for_maps_supported_platforms() {
+        assert_eq!(platform_key_for("macos", "aarch64"), Some("mac-arm64"));
+        assert_eq!(platform_key_for("macos", "x86_64"), Some("mac-x64"));
+        assert_eq!(platform_key_for("linux", "x86_64"), Some("linux64"));
+        assert_eq!(platform_key_for("linux", "aarch64"), Some("linux-arm64"));
+        assert_eq!(platform_key_for("windows", "x86_64"), Some("win64"));
+        assert_eq!(platform_key_for("linux", "riscv64"), None);
+    }
+
+    #[test]
+    fn check_install_platform_allows_linux_arm64_and_rejects_unsupported() {
+        assert_eq!(
+            check_install_platform("linux", "aarch64"),
+            Ok("linux-arm64")
+        );
+        assert!(check_install_platform("linux", "riscv64").is_err());
+    }
+
+    #[test]
+    fn linux_chrome_binary_in_dir_finds_arm64_and_x64_layouts() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+
+        let empty = base.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert_eq!(linux_chrome_binary_in_dir(&empty), None);
+
+        let arm64 = base.join("arm64");
+        let arm64_bin = arm64.join("chrome-linux-arm64/chrome");
+        fs::create_dir_all(arm64_bin.parent().unwrap()).unwrap();
+        fs::write(&arm64_bin, b"").unwrap();
+        assert_eq!(linux_chrome_binary_in_dir(&arm64), Some(arm64_bin));
+
+        let x64 = base.join("x64");
+        let x64_bin = x64.join("chrome-linux64/chrome");
+        fs::create_dir_all(x64_bin.parent().unwrap()).unwrap();
+        fs::write(&x64_bin, b"").unwrap();
+        assert_eq!(linux_chrome_binary_in_dir(&x64), Some(x64_bin));
+
+        let flat = base.join("flat");
+        let flat_bin = flat.join("chrome");
+        fs::create_dir_all(&flat).unwrap();
+        fs::write(&flat_bin, b"").unwrap();
+        assert_eq!(linux_chrome_binary_in_dir(&flat), Some(flat_bin));
     }
 }

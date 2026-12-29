@@ -5,6 +5,7 @@
 use std::env;
 use std::time::{Duration, Instant};
 
+use super::helpers::env_var_present;
 use super::{Check, Status};
 
 pub(super) fn check(checks: &mut Vec<Check>) {
@@ -26,23 +27,34 @@ pub(super) fn check(checks: &mut Vec<Check>) {
         }
     };
 
-    let client = match reqwest::Client::builder()
-        .user_agent(format!("agent-browser/{}", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(3))
-        .connect_timeout(Duration::from_secs(3))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            checks.push(Check::new(
-                "net.client",
-                category,
-                Status::Fail,
-                format!("Could not build HTTP client: {}", e),
-            ));
-            return;
-        }
-    };
+    let trust = crate::tls::process_options();
+    let client =
+        match crate::tls::apply_to_reqwest(reqwest::Client::builder(), &trust).and_then(|builder| {
+            builder
+                .user_agent(format!("agent-browser/{}", env!("CARGO_PKG_VERSION")))
+                .timeout(Duration::from_secs(3))
+                .connect_timeout(Duration::from_secs(3))
+                .build()
+                .map_err(|e| e.to_string())
+        }) {
+            Ok(c) => c,
+            Err(e) => {
+                checks.push(Check::new(
+                    "net.client",
+                    category,
+                    Status::Fail,
+                    format!("Could not build HTTP client: {}", e),
+                ));
+                return;
+            }
+        };
+
+    checks.push(Check::new(
+        "net.trust_store",
+        category,
+        Status::Info,
+        format!("TLS roots: {}", crate::tls::describe(&trust)),
+    ));
 
     let chrome_url =
         "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
@@ -56,9 +68,7 @@ pub(super) fn check(checks: &mut Vec<Check>) {
         "Chrome for Testing CDN",
     );
 
-    if env::var("AI_GATEWAY_API_KEY").is_ok() {
-        let url = env::var("AI_GATEWAY_URL")
-            .unwrap_or_else(|_| "https://ai-gateway.vercel.sh".to_string());
+    if let Some(url) = ai_gateway_probe_url() {
         probe_url(
             &rt,
             &client,
@@ -96,6 +106,16 @@ pub(super) fn check(checks: &mut Vec<Check>) {
             );
         }
     }
+}
+
+/// Endpoint the AI Gateway probe targets, or `None` when no usable key is
+/// configured. A blank key counts as unset, matching the provider report, so it
+/// does not schedule a probe that is guaranteed to fail.
+fn ai_gateway_probe_url() -> Option<String> {
+    if !env_var_present("AI_GATEWAY_API_KEY") {
+        return None;
+    }
+    Some(env::var("AI_GATEWAY_URL").unwrap_or_else(|_| "https://ai-gateway.vercel.sh".to_string()))
 }
 
 fn probe_url(
@@ -150,5 +170,44 @@ fn probe_url(
                 .with_fix("check network connectivity / firewall / proxy settings"),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::EnvGuard;
+
+    const VARS: &[&str] = &["AI_GATEWAY_API_KEY", "AI_GATEWAY_URL"];
+
+    /// A missing, empty, or whitespace-only key must not schedule a probe, so
+    /// the network report agrees with the provider report that chat is unset.
+    #[test]
+    fn blank_gateway_key_does_not_schedule_the_probe() {
+        for value in [None, Some(""), Some("   ")] {
+            let guard = EnvGuard::new(VARS);
+            guard.remove("AI_GATEWAY_URL");
+            match value {
+                Some(v) => guard.set("AI_GATEWAY_API_KEY", v),
+                None => guard.remove("AI_GATEWAY_API_KEY"),
+            }
+            assert_eq!(
+                ai_gateway_probe_url(),
+                None,
+                "key {:?} must not schedule the AI Gateway probe",
+                value
+            );
+        }
+    }
+
+    #[test]
+    fn present_gateway_key_schedules_the_probe_at_the_configured_url() {
+        let guard = EnvGuard::new(VARS);
+        guard.set("AI_GATEWAY_API_KEY", "gw_test");
+        guard.set("AI_GATEWAY_URL", "http://127.0.0.1:9/gateway");
+        assert_eq!(
+            ai_gateway_probe_url().as_deref(),
+            Some("http://127.0.0.1:9/gateway")
+        );
     }
 }

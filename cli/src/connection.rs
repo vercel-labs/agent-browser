@@ -1,3 +1,4 @@
+use crate::session_files::{owns_session, remove_daemon_files, SessionFile};
 use crate::validation::sanitize_session_component;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -6,7 +7,7 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,7 +18,9 @@ use std::os::unix::net::UnixStream;
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::CloseHandle;
 #[cfg(windows)]
-use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows_sys::Win32::System::Threading::{
+    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 
 pub(crate) const INTERNAL_DAEMON_SHUTDOWN_ACTION: &str = "__agent_browser_internal_shutdown";
 
@@ -35,8 +38,15 @@ pub struct Response {
     pub success: bool,
     pub data: Option<Value>,
     pub error: Option<String>,
+    /// Machine-readable error code for select failures (e.g. `tab_gone`
+    /// when a pinned session's bound tab no longer exists).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// Step number under which a `--capture flow` session recorded the command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded: Option<Value>,
 }
 
 #[allow(dead_code)]
@@ -102,12 +112,12 @@ pub fn get_socket_dir() -> PathBuf {
         } else if let Ok(runtime_dir) = env::var("XDG_RUNTIME_DIR") {
             if !runtime_dir.is_empty() {
                 PathBuf::from(runtime_dir).join("agent-browser")
-            } else if let Some(home) = dirs::home_dir() {
+            } else if let Some(home) = std::env::home_dir() {
                 home.join(".agent-browser")
             } else {
                 env::temp_dir().join("agent-browser")
             }
-        } else if let Some(home) = dirs::home_dir() {
+        } else if let Some(home) = std::env::home_dir() {
             home.join(".agent-browser")
         } else {
             env::temp_dir().join("agent-browser")
@@ -115,12 +125,12 @@ pub fn get_socket_dir() -> PathBuf {
     } else if let Ok(runtime_dir) = env::var("XDG_RUNTIME_DIR") {
         if !runtime_dir.is_empty() {
             PathBuf::from(runtime_dir).join("agent-browser")
-        } else if let Some(home) = dirs::home_dir() {
+        } else if let Some(home) = std::env::home_dir() {
             home.join(".agent-browser")
         } else {
             env::temp_dir().join("agent-browser")
         }
-    } else if let Some(home) = dirs::home_dir() {
+    } else if let Some(home) = std::env::home_dir() {
         home.join(".agent-browser")
     } else {
         env::temp_dir().join("agent-browser")
@@ -138,43 +148,24 @@ pub fn get_socket_dir() -> PathBuf {
 
 #[cfg(unix)]
 fn get_socket_path(session: &str) -> PathBuf {
-    get_socket_dir().join(format!("{}.sock", session))
+    SessionFile::Socket.path(session)
 }
 
 fn get_pid_path(session: &str) -> PathBuf {
-    get_socket_dir().join(format!("{}.pid", session))
+    SessionFile::Pid.path(session)
 }
 
 fn get_version_path(session: &str) -> PathBuf {
-    get_socket_dir().join(format!("{}.version", session))
+    SessionFile::Version.path(session)
 }
 
 fn get_config_path(session: &str) -> PathBuf {
-    get_socket_dir().join(format!("{}.config", session))
+    SessionFile::Config.path(session)
 }
 
-/// Clean up stale socket and PID files for a session
+/// Clean up the stale daemon files of a session
 pub fn cleanup_stale_files(session: &str) {
-    let pid_path = get_pid_path(session);
-    let _ = fs::remove_file(&pid_path);
-    let version_path = get_version_path(session);
-    let _ = fs::remove_file(&version_path);
-    let config_path = get_config_path(session);
-    let _ = fs::remove_file(&config_path);
-    let stream_path = get_socket_dir().join(format!("{}.stream", session));
-    let _ = fs::remove_file(&stream_path);
-
-    #[cfg(unix)]
-    {
-        let socket_path = get_socket_path(session);
-        let _ = fs::remove_file(&socket_path);
-    }
-
-    #[cfg(windows)]
-    {
-        let port_path = get_port_path(session);
-        let _ = fs::remove_file(&port_path);
-    }
+    remove_daemon_files(&get_socket_dir(), session);
 }
 
 /// Returns whether a process with the given PID is currently alive.
@@ -192,14 +183,71 @@ pub fn is_pid_alive(pid: u32) -> bool {
     }
     #[cfg(windows)]
     unsafe {
+        // An exited process can still be opened while any handle to it is
+        // open, so check that it has not exited.
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle != 0 {
-            CloseHandle(handle);
-            true
-        } else {
-            false
+        if handle == 0 {
+            return false;
         }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(handle, &mut code) != 0;
+        CloseHandle(handle);
+        ok && code == windows_sys::Win32::Foundation::STILL_ACTIVE as u32
     }
+}
+
+/// Returns true only when the process image name starts with "agent-browser" (case-insensitive), and false when it cannot be determined.
+/// Another agent-browser process that reuses the PID still passes.
+pub fn is_agent_browser_process(pid: u32) -> bool {
+    let path: Option<String>;
+    #[cfg(target_os = "linux")]
+    {
+        path = fs::read_link(format!("/proc/{}/exe", pid))
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut buf = vec![0u8; 4096];
+        let n =
+            unsafe { libc::proc_pidpath(pid as i32, buf.as_mut_ptr() as *mut libc::c_void, 4096) };
+        path = if n > 0 {
+            Some(String::from_utf8_lossy(&buf[..n as usize]).into_owned())
+        } else {
+            None
+        };
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::QueryFullProcessImageNameW;
+        path = unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle == 0 {
+                None
+            } else {
+                let mut buf = [0u16; 1024];
+                let mut len = buf.len() as u32;
+                let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+                CloseHandle(handle);
+                if ok != 0 {
+                    Some(String::from_utf16_lossy(&buf[..len as usize]))
+                } else {
+                    None
+                }
+            }
+        };
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = pid;
+        path = None;
+    }
+    path.and_then(|p| {
+        p.rsplit(['/', '\\'])
+            .next()
+            .map(|n| n.to_ascii_lowercase().starts_with("agent-browser"))
+    })
+    .unwrap_or(false)
 }
 
 /// A currently-running daemon session discovered by [`walk_daemons`].
@@ -249,7 +297,7 @@ pub struct DaemonInventory {
 
 /// Read the session's `.version` sidecar if present and non-empty.
 pub fn read_session_version(session: &str) -> Option<String> {
-    let path = get_socket_dir().join(format!("{}.version", session));
+    let path = SessionFile::Version.path(session);
     fs::read_to_string(&path)
         .ok()
         .map(|s| s.trim().to_string())
@@ -286,6 +334,7 @@ pub fn walk_daemons() -> DaemonInventory {
                     inventory.dashboard = Some(DashboardInfo { pid, alive });
                     if !alive {
                         let _ = fs::remove_file(entry.path());
+                        let _ = fs::remove_file(socket_dir.join("dashboard.config"));
                         inventory.cleaned.push(CleanedSession {
                             name: "dashboard".to_string(),
                             reason: CleanReason::DashboardGone,
@@ -342,7 +391,7 @@ pub fn walk_daemons() -> DaemonInventory {
                 if session_name.is_empty() {
                     continue;
                 }
-                let pid_path = socket_dir.join(format!("{}.pid", session_name));
+                let pid_path = SessionFile::Pid.path_in(&socket_dir, session_name);
                 if !pid_path.exists() {
                     cleanup_stale_files(session_name);
                     inventory.cleaned.push(CleanedSession {
@@ -359,7 +408,7 @@ pub fn walk_daemons() -> DaemonInventory {
 
 #[cfg(windows)]
 fn get_port_path(session: &str) -> PathBuf {
-    get_socket_dir().join(format!("{}.port", session))
+    SessionFile::Port.path(session)
 }
 
 #[cfg(windows)]
@@ -385,15 +434,14 @@ pub fn get_port_for_session(session: &str) -> u16 {
 }
 
 /// Read the actual daemon port from the `.port` file written by the daemon.
-/// Falls back to the hash-derived port if the file does not exist or is
-/// unreadable (e.g. daemon has not started yet).
+/// There is no hash-derived fallback: the hash ignores the socket directory,
+/// so before this session's daemon writes its file that port can belong to
+/// another daemon with the same session name.
 #[cfg(windows)]
-pub fn resolve_port(session: &str) -> u16 {
-    let port_path = get_port_path(session);
-    fs::read_to_string(&port_path)
+pub fn resolve_port(session: &str) -> Option<u16> {
+    fs::read_to_string(get_port_path(session))
         .ok()
         .and_then(|s| s.trim().parse::<u16>().ok())
-        .unwrap_or_else(|| get_port_for_session(session))
 }
 
 pub fn daemon_ready(session: &str) -> bool {
@@ -404,12 +452,13 @@ pub fn daemon_ready(session: &str) -> bool {
     }
     #[cfg(windows)]
     {
-        let port = resolve_port(session);
-        TcpStream::connect_timeout(
-            &format!("127.0.0.1:{}", port).parse().unwrap(),
-            Duration::from_millis(50),
-        )
-        .is_ok()
+        resolve_port(session).is_some_and(|port| {
+            TcpStream::connect_timeout(
+                &format!("127.0.0.1:{}", port).parse().unwrap(),
+                Duration::from_millis(50),
+            )
+            .is_ok()
+        })
     }
 }
 
@@ -442,9 +491,10 @@ pub struct DaemonOptions<'a> {
     pub ignore_https_errors: bool,
     pub allow_file_access: bool,
     pub hide_scrollbars: bool,
+    pub webgpu: bool,
+    pub smooth_scrolling: bool,
     pub profile: Option<&'a str>,
     pub state: Option<&'a str>,
-    pub provider: Option<&'a str>,
     pub device: Option<&'a str>,
     pub session_name: Option<&'a str>,
     pub restore_save: Option<&'a str>,
@@ -456,24 +506,88 @@ pub struct DaemonOptions<'a> {
     pub action_policy: Option<&'a str>,
     pub confirm_actions: Option<&'a str>,
     pub engine: Option<&'a str>,
-    pub auto_connect: bool,
+    pub pin_tab: bool,
     pub idle_timeout: Option<&'a str>,
     pub default_timeout: Option<u64>,
-    pub cdp: Option<&'a str>,
     pub no_auto_dialog: bool,
     pub plugins: Option<&'a str>,
+    /// Ceiling on live session daemons in the socket directory. `None` and
+    /// `Some(0)` both mean unlimited. Never part of the daemon config
+    /// fingerprint: changing the ceiling must not restart a running daemon.
+    pub max_sessions: Option<usize>,
+    /// Whether this start answers a `close`, which the ceiling never refuses
+    /// because refusing it would block the cleanup that frees a slot. The
+    /// daemon records the exemption, so a later command for the session
+    /// applies the ceiling again instead of using an uncapped daemon forever.
+    pub close_exempt: bool,
+}
+
+impl DaemonOptions<'static> {
+    /// No option set: what a daemon started only to close its session needs.
+    pub fn bare() -> Self {
+        DaemonOptions {
+            headed: false,
+            debug: false,
+            executable_path: None,
+            extensions: &[],
+            init_scripts: &[],
+            enable: &[],
+            args: None,
+            user_agent: None,
+            proxy: None,
+            proxy_bypass: None,
+            proxy_username: None,
+            proxy_password: None,
+            ignore_https_errors: false,
+            allow_file_access: false,
+            hide_scrollbars: true,
+            webgpu: false,
+            smooth_scrolling: false,
+            profile: None,
+            state: None,
+            device: None,
+            session_name: None,
+            restore_save: None,
+            restore_check_url: None,
+            restore_check_text: None,
+            restore_check_fn: None,
+            download_path: None,
+            allowed_domains: None,
+            action_policy: None,
+            confirm_actions: None,
+            engine: None,
+            pin_tab: false,
+            idle_timeout: None,
+            default_timeout: None,
+            no_auto_dialog: false,
+            plugins: None,
+            max_sessions: None,
+            // A daemon started only to close its session is exempt from the
+            // ceiling, and it records that exemption while it runs.
+            close_exempt: true,
+        }
+    }
+}
+
+/// Write one resolved boolean option into the daemon's environment. When the
+/// option is false the variable is removed rather than set to `0`: some of
+/// these variables (notably `AGENT_BROWSER_DEBUG`) are read for presence
+/// alone, and an explicit `--<flag> false` must also override a value the CLI
+/// inherited from its own environment.
+fn set_daemon_flag_env(cmd: &mut Command, name: &str, enabled: bool) {
+    if enabled {
+        cmd.env(name, "1");
+    } else {
+        cmd.env_remove(name);
+    }
 }
 
 fn apply_daemon_env(cmd: &mut Command, session: &str, opts: &DaemonOptions) {
     cmd.env("AGENT_BROWSER_DAEMON", "1")
         .env("AGENT_BROWSER_SESSION", session);
 
-    if opts.headed {
-        cmd.env("AGENT_BROWSER_HEADED", "1");
-    }
-    if opts.debug {
-        cmd.env("AGENT_BROWSER_DEBUG", "1");
-    }
+    set_daemon_flag_env(cmd, "AGENT_BROWSER_HEADED", opts.headed);
+    set_daemon_flag_env(cmd, "AGENT_BROWSER_DEBUG", opts.debug);
     if let Some(path) = opts.executable_path {
         cmd.env("AGENT_BROWSER_EXECUTABLE_PATH", path);
     }
@@ -494,34 +608,41 @@ fn apply_daemon_env(cmd: &mut Command, session: &str, opts: &DaemonOptions) {
     }
     if let Some(p) = opts.proxy {
         cmd.env("AGENT_BROWSER_PROXY", p);
+        for (name, value) in [
+            ("AGENT_BROWSER_PROXY_USERNAME", opts.proxy_username),
+            ("AGENT_BROWSER_PROXY_PASSWORD", opts.proxy_password),
+        ] {
+            if let Some(value) = value {
+                cmd.env(name, value);
+            } else {
+                cmd.env_remove(name);
+            }
+        }
     }
     if let Some(pb) = opts.proxy_bypass {
         cmd.env("AGENT_BROWSER_PROXY_BYPASS", pb);
     }
-    if let Some(pu) = opts.proxy_username {
-        cmd.env("AGENT_BROWSER_PROXY_USERNAME", pu);
-    }
-    if let Some(pp) = opts.proxy_password {
-        cmd.env("AGENT_BROWSER_PROXY_PASSWORD", pp);
-    }
-    if opts.ignore_https_errors {
-        cmd.env("AGENT_BROWSER_IGNORE_HTTPS_ERRORS", "1");
-    }
-    if opts.allow_file_access {
-        cmd.env("AGENT_BROWSER_ALLOW_FILE_ACCESS", "1");
-    }
+    set_daemon_flag_env(
+        cmd,
+        "AGENT_BROWSER_IGNORE_HTTPS_ERRORS",
+        opts.ignore_https_errors,
+    );
+    set_daemon_flag_env(
+        cmd,
+        "AGENT_BROWSER_ALLOW_FILE_ACCESS",
+        opts.allow_file_access,
+    );
     cmd.env(
         "AGENT_BROWSER_HIDE_SCROLLBARS",
         if opts.hide_scrollbars { "1" } else { "0" },
     );
+    set_daemon_flag_env(cmd, "AGENT_BROWSER_WEBGPU", opts.webgpu);
+    set_daemon_flag_env(cmd, "AGENT_BROWSER_SMOOTH_SCROLLING", opts.smooth_scrolling);
     if let Some(prof) = opts.profile {
         cmd.env("AGENT_BROWSER_PROFILE", prof);
     }
     if let Some(st) = opts.state {
         cmd.env("AGENT_BROWSER_STATE", st);
-    }
-    if let Some(p) = opts.provider {
-        cmd.env("AGENT_BROWSER_PROVIDER", p);
     }
     if let Some(d) = opts.device {
         cmd.env("AGENT_BROWSER_IOS_DEVICE", d);
@@ -546,6 +667,11 @@ fn apply_daemon_env(cmd: &mut Command, session: &str, opts: &DaemonOptions) {
     }
     if let Some(ad) = opts.allowed_domains {
         cmd.env("AGENT_BROWSER_ALLOWED_DOMAINS", ad.join(","));
+    } else if crate::native::network::check_allowed_domains_env().is_err() {
+        // Only a command that cannot run a browser gets this far with an
+        // unusable list (the others stop earlier); the daemon it starts would
+        // refuse to boot on it.
+        cmd.env_remove("AGENT_BROWSER_ALLOWED_DOMAINS");
     }
     if let Some(ap) = opts.action_policy {
         cmd.env("AGENT_BROWSER_ACTION_POLICY", ap);
@@ -556,23 +682,28 @@ fn apply_daemon_env(cmd: &mut Command, session: &str, opts: &DaemonOptions) {
     if let Some(engine) = opts.engine {
         cmd.env("AGENT_BROWSER_ENGINE", engine);
     }
-    if opts.auto_connect {
-        cmd.env("AGENT_BROWSER_AUTO_CONNECT", "1");
-    }
+    set_daemon_flag_env(cmd, "AGENT_BROWSER_PIN_TAB", opts.pin_tab);
     if let Some(idle) = opts.idle_timeout {
         cmd.env("AGENT_BROWSER_IDLE_TIMEOUT_MS", idle);
     }
     if let Some(timeout) = opts.default_timeout {
         cmd.env("AGENT_BROWSER_DEFAULT_TIMEOUT", timeout.to_string());
     }
-    if let Some(cdp) = opts.cdp {
-        cmd.env("AGENT_BROWSER_CDP", cdp);
-    }
-    if opts.no_auto_dialog {
-        cmd.env("AGENT_BROWSER_NO_AUTO_DIALOG", "1");
-    }
+    set_daemon_flag_env(cmd, "AGENT_BROWSER_NO_AUTO_DIALOG", opts.no_auto_dialog);
     if let Some(plugins) = opts.plugins {
         cmd.env("AGENT_BROWSER_PLUGINS", plugins);
+    }
+    // The resolved ceiling is authoritative: a flag or config value must
+    // replace whatever the shell, MCP server, or config discovery passed down.
+    cmd.env_remove(crate::admission::MAX_SESSIONS_ENV);
+    if let Some(limit) = opts.max_sessions.filter(|limit| *limit > 0) {
+        cmd.env(crate::admission::MAX_SESSIONS_ENV, limit.to_string());
+    }
+    // A daemon started to answer a `close` runs without the ceiling and records
+    // that, so a later command for the session applies the ceiling again.
+    cmd.env_remove(crate::admission::CLOSE_EXEMPT_ENV);
+    if opts.close_exempt {
+        cmd.env(crate::admission::CLOSE_EXEMPT_ENV, "1");
     }
 }
 
@@ -581,11 +712,64 @@ fn daemon_config_fingerprint(opts: &DaemonOptions) -> String {
     opts.debug.hash(&mut hasher);
     opts.action_policy.hash(&mut hasher);
     opts.confirm_actions.hash(&mut hasher);
-    opts.allowed_domains.hash(&mut hasher);
     opts.idle_timeout.hash(&mut hasher);
     opts.default_timeout.hash(&mut hasher);
     opts.no_auto_dialog.hash(&mut hasher);
     format!("{:016x}", hasher.finish())
+}
+
+/// Daemon-owned options as written to `<session>.config`. The daemon reads
+/// these from env at startup, so changing one requires a restart.
+fn daemon_config_json(opts: &DaemonOptions) -> String {
+    json!({
+        "debug": opts.debug,
+        "action_policy": opts.action_policy,
+        "confirm_actions": opts.confirm_actions,
+        "idle_timeout": opts.idle_timeout,
+        "default_timeout": opts.default_timeout,
+        "no_auto_dialog": opts.no_auto_dialog,
+    })
+    .to_string()
+}
+
+/// Whether the running daemon's stored config satisfies this invocation.
+/// Only `debug` needs a restart: it redirects the daemon's stderr at startup.
+/// Every other option is a session setting the daemon applies in place when
+/// the command carries it.
+fn daemon_config_compatible(stored: &str, opts: &DaemonOptions) -> bool {
+    let Ok(stored) = serde_json::from_str::<Value>(stored) else {
+        // Config from an older CLI is a bare hash: compare it exactly.
+        return stored.trim() == daemon_config_fingerprint(opts);
+    };
+    stored.get("debug") == Some(&Value::Bool(opts.debug))
+}
+
+/// Default timeout the session's running daemon was started with, so a
+/// command that omits it waits on the client as long as the daemon does.
+pub fn running_daemon_default_timeout(session: &str) -> Option<u64> {
+    let stored = fs::read_to_string(get_config_path(session)).ok()?;
+    serde_json::from_str::<Value>(&stored)
+        .ok()?
+        .get("default_timeout")?
+        .as_u64()
+}
+
+/// Records a default timeout changed while the daemon runs, so a command that
+/// omits the flag waits on the client as long as the daemon now does. `None`
+/// removes it. A missing or legacy config is left alone.
+pub fn record_daemon_default_timeout(session: &str, timeout: Option<u64>) {
+    let path = get_config_path(session);
+    let Ok(stored) = fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(Value::Object(mut config)) = serde_json::from_str::<Value>(&stored) else {
+        return;
+    };
+    match timeout {
+        Some(ms) => config.insert("default_timeout".to_string(), json!(ms)),
+        None => config.remove("default_timeout"),
+    };
+    let _ = fs::write(&path, Value::Object(config).to_string());
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -596,9 +780,8 @@ enum DaemonConfigStatus {
 }
 
 fn daemon_config_status(session: &str, opts: &DaemonOptions) -> DaemonConfigStatus {
-    let expected = daemon_config_fingerprint(opts);
     match fs::read_to_string(get_config_path(session)) {
-        Ok(actual) if actual.trim() == expected => DaemonConfigStatus::Matches,
+        Ok(stored) if daemon_config_compatible(&stored, opts) => DaemonConfigStatus::Matches,
         Ok(_) => DaemonConfigStatus::Different,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => DaemonConfigStatus::Missing,
         Err(_) => DaemonConfigStatus::Different,
@@ -610,7 +793,7 @@ fn daemon_config_matches(session: &str, opts: &DaemonOptions) -> bool {
 }
 
 fn write_daemon_config(session: &str, opts: &DaemonOptions) {
-    let _ = fs::write(get_config_path(session), daemon_config_fingerprint(opts));
+    let _ = fs::write(get_config_path(session), daemon_config_json(opts));
 }
 
 fn daemon_pid_matches(session: &str, expected_pid: u32) -> bool {
@@ -711,7 +894,12 @@ fn kill_stale_daemon(session: &str) {
 
     let pid_path = get_pid_path(session);
     if let Ok(pid_str) = fs::read_to_string(&pid_path) {
-        if let Ok(pid) = pid_str.trim().parse::<u32>() {
+        if let Some(pid) = pid_str
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|p| is_agent_browser_process(*p))
+        {
             #[cfg(unix)]
             {
                 unsafe {
@@ -777,8 +965,246 @@ fn stop_existing_daemon_for_restart(session: &str) {
     }
 }
 
+/// Stops a session's daemon without a `close`, so the session's stored
+/// settings stay, the same way a restart stops it.
+pub fn stop_daemon(session: &str) {
+    stop_existing_daemon_for_restart(session);
+}
+
+/// Marks this process's stdout and stderr non-inheritable so a detached child cannot hold a reader's pipes open.
+#[cfg(windows)]
+pub(crate) fn prevent_stdio_handle_inheritance() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+
+    for handle in [
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ] {
+        if !handle.is_null() {
+            unsafe { SetHandleInformation(handle as HANDLE, HANDLE_FLAG_INHERIT, 0) };
+        }
+    }
+}
+
+/// Exclusive hold on a session's `.lock` file, released when dropped or when
+/// the process exits. The file is opened close-on-exec, so a spawned daemon
+/// does not keep the lock. On Unix the file is owner-only (0600).
+struct SpawnLock {
+    _file: fs::File,
+}
+
+impl SpawnLock {
+    fn acquire(session: &str) -> Result<Self, String> {
+        let socket_dir = get_socket_dir();
+        fs::create_dir_all(&socket_dir)
+            .map_err(|e| format!("Failed to create socket directory: {}", e))?;
+        let path = SessionFile::Lock.path_in(&socket_dir, session);
+        let file = open_lock_file(&path)?;
+        file.lock()
+            .map_err(|e| format!("Failed to lock session {}: {}", session, e))?;
+        Ok(Self { _file: file })
+    }
+}
+
+/// Takes a session's spawn lock only if nothing else holds it. Used by
+/// admission reclamation, which must never wait for a command. The lock is
+/// released when the returned file is dropped.
+pub(crate) fn try_lock_session(dir: &Path, session: &str) -> Option<fs::File> {
+    let file = open_lock_file(&SessionFile::Lock.path_in(dir, session)).ok()?;
+    match file.try_lock() {
+        Ok(()) => Some(file),
+        Err(_) => None,
+    }
+}
+
+/// Opens the lock file without following a symlink. On Unix the file must be
+/// a regular file owned by the current user; a wider mode left by an earlier
+/// version is narrowed to 0600 through the open descriptor. `O_NONBLOCK` keeps
+/// a FIFO planted at the path from hanging the open before the check runs.
+pub(crate) fn open_lock_file(path: &Path) -> Result<fs::File, String> {
+    let mut options = fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|e| {
+        #[cfg(unix)]
+        {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                return format!(
+                    "Refusing session lock {}: it is a symbolic link",
+                    path.display()
+                );
+            }
+            // A FIFO with no reader fails the non-blocking open with ENXIO
+            // before the metadata check below can run.
+            if e.raw_os_error() == Some(libc::ENXIO)
+                && fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_file())
+            {
+                return format!(
+                    "Refusing session lock {}: it is not a regular file",
+                    path.display()
+                );
+            }
+        }
+        format!("Failed to open session lock {}: {}", path.display(), e)
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("Failed to inspect session lock {}: {}", path.display(), e))?;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        if !meta.is_file() {
+            return Err(format!(
+                "Refusing session lock {}: it is not a regular file",
+                path.display()
+            ));
+        }
+        if meta.uid() != euid {
+            return Err(format!(
+                "Refusing session lock {}: it is owned by uid {}, not the current user",
+                path.display(),
+                meta.uid()
+            ));
+        }
+        if meta.mode() & 0o077 != 0 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| {
+                    format!("Failed to restrict session lock {}: {}", path.display(), e)
+                })?;
+        }
+    }
+    Ok(file)
+}
+
+/// Whether a `close` has nothing to do: the session has no daemon to answer it
+/// and keeps no stored settings, which only a daemon can enforce. Holding the
+/// spawn lock makes the answer final, so a daemon another command starts at the
+/// same moment is not missed (issue #2709).
+///
+/// `cleanup` runs while that lock is still held, for callers that end the
+/// session in place. A daemon cannot start between the decision and the cleanup,
+/// so it never finds the tab binding and attach record already gone.
+pub fn close_without_daemon<F>(session: &str, cleanup: F) -> Result<bool, String>
+where
+    F: FnOnce(),
+{
+    let _lock = SpawnLock::acquire(session)?;
+    if daemon_ready(session) || crate::session_settings::has_stored(session) {
+        return Ok(false);
+    }
+    cleanup();
+    Ok(true)
+}
+
+/// Returns a ready daemon for the session, starting one if needed. Callers for
+/// the same session take turns, so one that arrives while another is starting
+/// the daemon attaches to it.
 pub fn ensure_daemon(session: &str, opts: &DaemonOptions) -> Result<DaemonResult, String> {
-    let mut restarted = false;
+    let _lock = SpawnLock::acquire(session)?;
+    ensure_daemon_locked(session, opts)
+}
+
+/// The longest prefix of `text` at most `max` bytes long, cut at a char
+/// boundary so the result can always be printed.
+fn bounded_message(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Refuses to stop a running daemon for a restart that would exceed the
+/// ceiling, so a refused replacement leaves the running session alone. The
+/// check is advisory and lock-free; the daemon-side check stays authoritative.
+fn check_session_limit_before_restart(session: &str, opts: &DaemonOptions) -> Result<(), String> {
+    let Some(limit) = opts.max_sessions.filter(|limit| *limit > 0) else {
+        return Ok(());
+    };
+    let live = crate::admission::live_sessions(&get_socket_dir(), session);
+    if live.len() >= limit {
+        return Err(format!(
+            "{}\nThe running session '{}' was left as is; it needs a restart to apply the requested settings.",
+            crate::admission::session_limit_message(limit, &live),
+            session
+        ));
+    }
+    Ok(())
+}
+
+/// Holds a session's slot for a whole restart.
+///
+/// Written before the running daemon is stopped and removed once the
+/// replacement is visible (or the restart gives up). Admission counts a marked
+/// session whose lock is held, so a concurrent start of another session cannot
+/// take the slot while this session has no daemon to count.
+struct RestartMarker {
+    path: PathBuf,
+}
+
+impl RestartMarker {
+    fn reserve(session: &str) -> Self {
+        let path = SessionFile::Restart.path_in(&get_socket_dir(), session);
+        let _ = fs::write(&path, std::process::id().to_string());
+        Self { path }
+    }
+}
+
+impl Drop for RestartMarker {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Applies the ceiling to a session whose daemon was started by an exempt
+/// `close`: the command is refused when the session no longer fits, or the
+/// exemption is cleared because it does. Either way the daemon it can reach
+/// stops being an uncapped one for good.
+fn claim_close_exemption(session: &str, opts: &DaemonOptions) -> Result<(), String> {
+    if opts.close_exempt {
+        return Ok(());
+    }
+    let Some(limit) = opts.max_sessions.filter(|limit| *limit > 0) else {
+        return Ok(());
+    };
+    let socket_dir = get_socket_dir();
+    let marker = SessionFile::Exempt.path_in(&socket_dir, session);
+    if !marker.exists() {
+        return Ok(());
+    }
+    // The count decides, so it runs under the admission lock a starting daemon
+    // takes: a slot that is free here is still free when this command starts.
+    let guard = crate::admission::lock_admission(&socket_dir)?;
+    let live = crate::admission::live_sessions(&socket_dir, session);
+    if live.len() >= limit {
+        return Err(crate::admission::session_limit_message(limit, &live));
+    }
+    let _ = fs::remove_file(&marker);
+    drop(guard);
+    Ok(())
+}
+
+fn ensure_daemon_locked(session: &str, opts: &DaemonOptions) -> Result<DaemonResult, String> {
+    claim_close_exemption(session, opts)?;
+
+    // Set once this call stops a running daemon to replace it. The marker in it
+    // reserves the session's slot until this function returns, so a concurrent
+    // start of another session cannot take the slot while this session has no
+    // daemon to count.
+    let mut replacement: Option<RestartMarker> = None;
 
     // Socket connectivity is the sole liveness check — no PID check — so
     // callers in a different PID namespace (e.g. unshare) can still reuse
@@ -792,24 +1218,29 @@ pub fn ensure_daemon(session: &str, opts: &DaemonOptions) -> Result<DaemonResult
     if daemon_ready(session) {
         // Check version: if the running daemon is from a different CLI
         // version (e.g. after an upgrade), kill it and start a fresh one.
-        if !daemon_version_matches(session) {
+        let version_mismatch = !daemon_version_matches(session);
+        if !version_mismatch {
+            // A changed daemon option needs a replacement as well.
+            if let Some(result) =
+                ready_existing_daemon_result(session, opts, Duration::from_secs(1))
+            {
+                return Ok(result);
+            }
+        }
+        // Reserve the slot before the advisory check and the stop, so the
+        // whole window from here until this function returns counts this
+        // session. A refused check drops the marker again.
+        replacement = Some(RestartMarker::reserve(session));
+        check_session_limit_before_restart(session, opts)?;
+        if version_mismatch {
             eprintln!(
                 "{} Daemon version mismatch detected, restarting...",
                 crate::color::warning_indicator()
             );
-            stop_existing_daemon_for_restart(session);
-            restarted = true;
-            // Fall through to spawn a new daemon below
-        } else {
-            match ready_existing_daemon_result(session, opts, Duration::from_secs(1)) {
-                Some(result) => return Ok(result),
-                None => {
-                    stop_existing_daemon_for_restart(session);
-                    restarted = true;
-                }
-            }
         }
+        stop_existing_daemon_for_restart(session);
     }
+    let restarted = replacement.is_some();
 
     // Clean up any stale socket/pid files before starting fresh
     cleanup_stale_files(session);
@@ -886,6 +1317,8 @@ pub fn ensure_daemon(session: &str, opts: &DaemonOptions) -> Result<DaemonResult
     {
         use std::os::windows::process::CommandExt;
 
+        prevent_stdio_handle_inheritance();
+
         let mut cmd = Command::new(&exe_path);
         cmd.env("AGENT_BROWSER_DAEMON", "1");
         apply_daemon_env(&mut cmd, session, opts);
@@ -904,8 +1337,11 @@ pub fn ensure_daemon(session: &str, opts: &DaemonOptions) -> Result<DaemonResult
     }
 
     let spawned_pid = daemon_child.as_ref().map(|child| child.id());
+    let startup_deadline = Instant::now() + Duration::from_secs(5);
+    let mut poll_delay = Duration::from_millis(2);
+    const MAX_STARTUP_POLL: Duration = Duration::from_millis(50);
 
-    for _ in 0..50 {
+    loop {
         if daemon_ready(session) {
             if let Some(result) = ready_spawned_daemon_result(session, opts, spawned_pid, restarted)
             {
@@ -947,16 +1383,27 @@ pub fn ensure_daemon(session: &str, opts: &DaemonOptions) -> Result<DaemonResult
                     }
                 }
 
+                // An admission refusal is a complete, machine-recognizable
+                // message. Report it whole: truncating it or wrapping it as a
+                // startup failure would hide the cause and the way out.
+                if crate::admission::is_admission_timeout(stderr_trimmed) {
+                    let mut message = bounded_message(stderr_trimmed, 4096).to_string();
+                    // The old daemon is already gone by now, so say so: the
+                    // retry this asks for starts the replacement.
+                    if restarted {
+                        message.push_str(&format!(
+                            "\nThe previous daemon for session '{}' was already stopped for this restart.",
+                            session
+                        ));
+                    }
+                    return Err(message);
+                }
+                if crate::admission::is_session_limit(stderr_trimmed) {
+                    return Err(bounded_message(stderr_trimmed, 4096).to_string());
+                }
+
                 if !stderr_trimmed.is_empty() {
-                    let msg = if stderr_trimmed.len() > 500 {
-                        let mut end = 500;
-                        while !stderr_trimmed.is_char_boundary(end) {
-                            end -= 1;
-                        }
-                        &stderr_trimmed[..end]
-                    } else {
-                        stderr_trimmed
-                    };
+                    let msg = bounded_message(stderr_trimmed, 500);
                     return Err(format!("Daemon process exited during startup:\n{}", msg));
                 }
                 return Err(
@@ -967,16 +1414,30 @@ pub fn ensure_daemon(session: &str, opts: &DaemonOptions) -> Result<DaemonResult
             }
         }
 
-        thread::sleep(Duration::from_millis(100));
+        let remaining = startup_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        thread::sleep(poll_delay.min(remaining));
+        poll_delay = (poll_delay * 2).min(MAX_STARTUP_POLL);
+    }
+
+    // The daemon never became reachable; do not leave it running unattended.
+    if let Some(mut child) = daemon_child {
+        let _ = child.kill();
+        let _ = child.wait();
+        if spawned_pid.is_some_and(|pid| owns_session(&socket_dir, session, pid)) {
+            remove_daemon_files(&socket_dir, session);
+        }
     }
 
     #[cfg(unix)]
-    let endpoint_info = format!(
-        "socket: {}",
-        get_socket_dir().join(format!("{}.sock", session)).display()
-    );
+    let endpoint_info = format!("socket: {}", SessionFile::Socket.path(session).display());
     #[cfg(windows)]
-    let endpoint_info = format!("port: 127.0.0.1:{}", resolve_port(session));
+    let endpoint_info = match resolve_port(session) {
+        Some(port) => format!("port: 127.0.0.1:{}", port),
+        None => format!("no port file in {}", get_socket_dir().display()),
+    };
 
     Err(format!("Daemon failed to start ({})", endpoint_info))
 }
@@ -991,15 +1452,66 @@ fn connect(session: &str) -> Result<Connection, String> {
     }
     #[cfg(windows)]
     {
-        let port = resolve_port(session);
+        let port = resolve_port(session)
+            .ok_or_else(|| "Failed to connect: daemon has not written its port".to_string())?;
         TcpStream::connect(format!("127.0.0.1:{}", port))
             .map(Connection::Tcp)
             .map_err(|e| format!("Failed to connect: {}", e))
     }
 }
 
+/// Failure of a single request attempt, split by whether the daemon may have
+/// received the request.
+#[derive(Debug)]
+enum SendError {
+    /// Connecting failed, or the write failed before any byte was accepted.
+    NotSent(String),
+    /// At least part of the request was written, then the write, the read, or
+    /// response parsing failed. The daemon may already have executed it.
+    OutcomeUnknown(String),
+}
+
+/// Actions that only read state, so re-sending one after a lost response
+/// cannot change the page. Anything not listed is treated as mutating.
+const READ_ONLY_ACTIONS: &[&str] = &[
+    "url",
+    "title",
+    "snapshot",
+    "gettext",
+    "getattribute",
+    "isvisible",
+    "isenabled",
+    "ischecked",
+    "boundingbox",
+    "innerhtml",
+    "inputvalue",
+    "count",
+    "styles",
+    "cookies_get",
+    "storage_get",
+    "tab_list",
+    "cdp_url",
+    "stream_status",
+];
+
+fn is_read_only(cmd: &Value) -> bool {
+    cmd.get("action")
+        .and_then(Value::as_str)
+        .is_some_and(|action| READ_ONLY_ACTIONS.contains(&action))
+}
+
 pub fn send_command(cmd: Value, session: &str) -> Result<Response, String> {
-    // Retry logic for transient errors (EAGAIN/EWOULDBLOCK/connection issues)
+    send_with_retry(is_read_only(&cmd), || send_command_once(&cmd, session))
+}
+
+/// Retry transient errors (EAGAIN/EWOULDBLOCK/connection issues). Once a
+/// request was written, only read-only actions are re-sent; a mutating one
+/// (click, fill, eval, navigation) could otherwise run twice, so it fails with
+/// code `outcome_unknown` instead.
+fn send_with_retry(
+    read_only: bool,
+    mut send_once: impl FnMut() -> Result<Response, SendError>,
+) -> Result<Response, String> {
     const MAX_RETRIES: u32 = 5;
     const RETRY_DELAY_MS: u64 = 200;
 
@@ -1010,17 +1522,26 @@ pub fn send_command(cmd: Value, session: &str) -> Result<Response, String> {
             thread::sleep(Duration::from_millis(RETRY_DELAY_MS * (attempt as u64)));
         }
 
-        match send_command_once(&cmd, session) {
+        let e = match send_once() {
             Ok(response) => return Ok(response),
-            Err(e) => {
-                if is_transient_error(&e) {
-                    last_error = e;
-                    continue;
-                }
-                // Non-transient error, fail immediately
-                return Err(e);
+            Err(SendError::OutcomeUnknown(e)) if !read_only => {
+                return Ok(Response {
+                    success: false,
+                    error: Some(format!(
+                        "{} (the command reached the daemon but no response came back; \
+                         it may or may not have run, so it was not retried)",
+                        e
+                    )),
+                    code: Some("outcome_unknown".to_string()),
+                    ..Default::default()
+                });
             }
+            Err(SendError::OutcomeUnknown(e)) | Err(SendError::NotSent(e)) => e,
+        };
+        if !is_transient_error(&e) {
+            return Err(e);
         }
+        last_error = e;
     }
 
     Err(format!(
@@ -1070,12 +1591,25 @@ fn has_os_error(error: &str, code: u32) -> bool {
     error.contains(&format!("(os error {})", code))
 }
 
+/// Covers the version probe and IPC overhead that follow a cold-starting action.
+pub(crate) const COLD_START_MARGIN: Duration = Duration::from_secs(5);
+
+/// Whether the daemon can start a browser while handling `action`. `confirm`
+/// replays a parked command, so it can launch even though its own spec cannot.
+fn cold_starts_browser(action: &str) -> bool {
+    action == "confirm"
+        || crate::native::command_spec::spec(action).is_some_and(|spec| spec.launches)
+}
+
 /// Socket read timeout for one request. Ordinary commands get a 30s floor.
 /// Commands carrying an operation timeout (the wait family, which
 /// parse_command stamps with AGENT_BROWSER_DEFAULT_TIMEOUT when no explicit
 /// --timeout is given) get that timeout plus margin, so the daemon can report
 /// a proper operation timeout instead of the client dying with EAGAIN at 30s
-/// and the retry loop re-sending the whole long-running command.
+/// and a mutating command failing with outcome_unknown while it still runs.
+///
+/// A command that can cold-start a browser also waits out the daemon's bounded
+/// Chrome startup and its navigation budget, which run in the same request.
 ///
 /// The env var is deliberately NOT consulted here. Reading it would apply a
 /// long wait budget to every command, so a genuinely hung daemon on a simple
@@ -1083,37 +1617,504 @@ fn has_os_error(error: &str, code: u32) -> bool {
 /// instead of 30s. Only commands that actually carry a `timeout` field get
 /// the extended budget, and that field is set client-side per invocation,
 /// avoiding the daemon's spawn-time env snapshot drifting from the client.
-fn read_timeout_for(cmd: &Value) -> Duration {
-    let op_ms = cmd.get("timeout").and_then(|v| v.as_u64()).unwrap_or(0);
-    Duration::from_millis(op_ms.saturating_add(10_000).max(30_000))
+pub(crate) fn read_timeout_for(cmd: &Value, session: &str) -> Duration {
+    let action = cmd
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let mut op_ms = cmd.get("timeout").and_then(|v| v.as_u64()).unwrap_or(0);
+    if action == "mousemove" {
+        op_ms = op_ms.max(cmd.get("duration").and_then(Value::as_u64).unwrap_or(0));
+    }
+    let mut budget = Duration::from_millis(op_ms.saturating_add(10_000).max(30_000));
+    if cold_starts_browser(action) {
+        budget = budget.max(cold_start_budget(cmd, session, op_ms));
+    }
+    if cmd.get("observe").and_then(Value::as_bool) == Some(true) {
+        // The observation takes its own bounded snapshot after the action, so
+        // the client waits for it and receives the daemon's structured
+        // `data.observation.error` instead of dying on this read deadline.
+        // The settle step waits for the requests the action started before the
+        // snapshot runs, so both budgets ride on top of the command's own.
+        return budget
+            + crate::native::observe::OBSERVE_TIMEOUT
+            + crate::native::observe::NETWORK_SETTLE_CAP
+            + Duration::from_secs(1);
+    }
+    budget
 }
 
-fn send_command_once(cmd: &Value, session: &str) -> Result<Response, String> {
-    let mut stream = connect(session)?;
+/// Client budget for a command that can cold-start a browser: the daemon's
+/// bounded launch plus the command's own timeout or navigation budgets.
+fn cold_start_budget(cmd: &Value, session: &str, op_ms: u64) -> Duration {
+    let load_wait_ms = wire_default_timeout(cmd)
+        .or_else(|| running_daemon_default_timeout(session))
+        .unwrap_or(crate::session_settings::DEFAULT_TIMEOUT_MS);
+    let navigations = if cmd.get("action").and_then(Value::as_str) == Some("diff_url") {
+        2
+    } else {
+        1
+    };
+    let work_ms = op_ms.max(load_wait_ms.saturating_mul(navigations));
+    crate::native::cdp::chrome::CHROME_STARTUP_BUDGET
+        + Duration::from_millis(work_ms)
+        + COLD_START_MARGIN
+}
 
-    stream.set_read_timeout(Some(read_timeout_for(cmd))).ok();
-    stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+/// The load wait this invocation set, so the first command for a session waits
+/// as long as the daemon it is about to start will.
+fn wire_default_timeout(cmd: &Value) -> Option<u64> {
+    let key = crate::session_settings::spec(crate::session_settings::Key::DefaultTimeout).name;
+    cmd.get("settings")
+        .and_then(|settings| settings.get(key))
+        .and_then(Value::as_u64)
+}
 
-    let mut json_str = serde_json::to_string(cmd).map_err(|e| e.to_string())?;
+fn send_command_once(cmd: &Value, session: &str) -> Result<Response, SendError> {
+    let mut json_str = serde_json::to_string(cmd).map_err(|e| SendError::NotSent(e.to_string()))?;
     json_str.push('\n');
 
+    let stream = connect(session).map_err(SendError::NotSent)?;
+
     stream
-        .write_all(json_str.as_bytes())
-        .map_err(|e| format!("Failed to send: {}", e))?;
+        .set_read_timeout(Some(read_timeout_for(cmd, session)))
+        .ok();
+    stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+
+    exchange(stream, json_str.as_bytes())
+}
+
+/// Write one request line and read one response line. Unlike write_all, the
+/// write loop tracks whether any byte was accepted, which decides whether a
+/// failure is safe to retry.
+fn exchange<S: Read + Write>(mut stream: S, request: &[u8]) -> Result<Response, SendError> {
+    let mut written = 0;
+    while written < request.len() {
+        let err = match stream.write(&request[written..]) {
+            Ok(0) => std::io::Error::from(std::io::ErrorKind::WriteZero),
+            Ok(n) => {
+                written += n;
+                continue;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => e,
+        };
+        let msg = format!("Failed to send: {}", err);
+        return Err(if written == 0 {
+            SendError::NotSent(msg)
+        } else {
+            SendError::OutcomeUnknown(msg)
+        });
+    }
 
     let mut reader = BufReader::new(stream);
     let mut response_line = String::new();
     reader
         .read_line(&mut response_line)
-        .map_err(|e| format!("Failed to read: {}", e))?;
+        .map_err(|e| SendError::OutcomeUnknown(format!("Failed to read: {}", e)))?;
 
-    serde_json::from_str(&response_line).map_err(|e| format!("Invalid response: {}", e))
+    serde_json::from_str(&response_line)
+        .map_err(|e| SendError::OutcomeUnknown(format!("Invalid response: {}", e)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_utils::EnvGuard;
+
+    #[cfg(unix)]
+    #[test]
+    fn unrelated_process_is_not_agent_browser() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let unrelated = is_agent_browser_process(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(!unrelated);
+        assert!(!is_agent_browser_process(0));
+        assert!(!is_agent_browser_process(u32::MAX));
+    }
+
+    /// Repro for #2032: a daemon that reads the request and closes without
+    /// replying must see the request once.
+    #[test]
+    #[cfg(unix)]
+    fn send_command_does_not_resend_when_response_is_lost() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("ab-lost-resp-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let _guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "XDG_RUNTIME_DIR"]);
+        _guard.set("AGENT_BROWSER_SOCKET_DIR", dir.to_str().unwrap());
+
+        let session = "lost-resp";
+        let socket_path = get_socket_path(session);
+        let _ = fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
+        let daemon = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_millis(2500);
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        let mut line = String::new();
+                        BufReader::new(&stream).read_line(&mut line).unwrap();
+                        seen.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        });
+
+        let resp = send_command(json!({"id": "1", "action": "click"}), session)
+            .expect("outcome_unknown is a failed response, not a send error");
+        daemon.join().unwrap();
+        let _ = fs::remove_file(&socket_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert_eq!(requests.load(Ordering::SeqCst), 1, "request was re-sent");
+        assert!(!resp.success);
+        assert_eq!(resp.code.as_deref(), Some("outcome_unknown"));
+    }
+
+    /// In-memory stream: accepts at most `accept` bytes, then fails writes
+    /// with `write_err`; reads return `response`.
+    struct MockStream {
+        accept: usize,
+        write_err: std::io::ErrorKind,
+        written: usize,
+        response: std::io::Cursor<Vec<u8>>,
+    }
+
+    impl MockStream {
+        fn new(response: &str) -> Self {
+            Self {
+                accept: usize::MAX,
+                write_err: std::io::ErrorKind::BrokenPipe,
+                written: 0,
+                response: std::io::Cursor::new(response.as_bytes().to_vec()),
+            }
+        }
+    }
+
+    impl Read for MockStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.response.read(buf)
+        }
+    }
+
+    impl Write for MockStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let room = self.accept - self.written;
+            if room == 0 {
+                return Err(self.write_err.into());
+            }
+            let n = buf.len().min(room);
+            self.written += n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn exchange_classifies_failures_by_whether_bytes_were_written() {
+        let eof = exchange(MockStream::new(""), b"{}\n");
+        assert!(matches!(eof, Err(SendError::OutcomeUnknown(_))));
+
+        let garbage = exchange(MockStream::new("garbage\n"), b"{}\n");
+        assert!(matches!(garbage, Err(SendError::OutcomeUnknown(_))));
+
+        let mut partial = MockStream::new("");
+        partial.accept = 1;
+        let partial = exchange(partial, b"{}\n");
+        assert!(matches!(partial, Err(SendError::OutcomeUnknown(_))));
+
+        let mut blocked = MockStream::new("");
+        blocked.accept = 0;
+        blocked.write_err = std::io::ErrorKind::WouldBlock;
+        let blocked = exchange(blocked, b"{}\n");
+        assert!(matches!(blocked, Err(SendError::NotSent(_))));
+
+        let ok = exchange(MockStream::new("{\"success\":true}\n"), b"{}\n");
+        assert!(ok.unwrap().success);
+    }
+
+    fn ok_response() -> Response {
+        Response {
+            success: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn mutating_command_is_not_resent_after_write() {
+        for err in [
+            "Invalid response: EOF while parsing a value at line 1 column 0",
+            "Failed to read: Connection reset by peer (os error 104)",
+            "Failed to read: Resource temporarily unavailable (os error 11)",
+        ] {
+            assert!(is_transient_error(err));
+            let mut calls = 0;
+            let resp = send_with_retry(false, || {
+                calls += 1;
+                Err(SendError::OutcomeUnknown(err.to_string()))
+            })
+            .unwrap();
+            assert_eq!(calls, 1, "re-sent after: {}", err);
+            assert_eq!(resp.code.as_deref(), Some("outcome_unknown"));
+            assert!(!daemon_unreachable(resp.error.as_deref().unwrap()));
+        }
+    }
+
+    #[test]
+    fn read_only_command_is_resent_after_lost_response() {
+        let mut calls = 0;
+        let resp = send_with_retry(true, || {
+            calls += 1;
+            if calls < 3 {
+                Err(SendError::OutcomeUnknown(
+                    "Invalid response: EOF while parsing a value at line 1 column 0".to_string(),
+                ))
+            } else {
+                Ok(ok_response())
+            }
+        });
+        assert!(resp.unwrap().success);
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn unsent_request_is_retried_for_any_command() {
+        let mut calls = 0;
+        let resp = send_with_retry(false, || {
+            calls += 1;
+            if calls < 3 {
+                Err(SendError::NotSent(
+                    "Failed to send: Resource temporarily unavailable (os error 11)".to_string(),
+                ))
+            } else {
+                Ok(ok_response())
+            }
+        });
+        assert!(resp.unwrap().success);
+        assert_eq!(calls, 3);
+
+        let mut calls = 0;
+        let refused = send_with_retry(false, || {
+            calls += 1;
+            Err(SendError::NotSent(
+                "Failed to connect: Connection refused (os error 111)".to_string(),
+            ))
+        });
+        assert_eq!(calls, 1);
+        assert!(daemon_unreachable(&refused.err().unwrap()));
+    }
+
+    #[test]
+    fn only_listed_actions_count_as_read_only() {
+        assert!(is_read_only(&json!({"action": "snapshot"})));
+        assert!(is_read_only(&json!({"action": "url"})));
+        assert!(!is_read_only(&json!({"action": "click"})));
+        assert!(!is_read_only(&json!({"action": "evaluate"})));
+        assert!(!is_read_only(&json!({"action": "some_future_action"})));
+        assert!(!is_read_only(&json!({})));
+    }
+
+    #[test]
+    fn long_mouse_movement_gets_its_requested_time_budget() {
+        assert_eq!(
+            read_timeout_for(
+                &json!({"action":"mousemove", "duration": 70_000}),
+                "timeout-budget"
+            ),
+            crate::native::cdp::chrome::CHROME_STARTUP_BUDGET
+                + Duration::from_millis(70_000)
+                + COLD_START_MARGIN
+        );
+        assert_eq!(
+            read_timeout_for(
+                &json!({"action":"wait", "selector": "#ready", "timeout": 70_000}),
+                "timeout-budget"
+            ),
+            crate::native::cdp::chrome::CHROME_STARTUP_BUDGET
+                + Duration::from_millis(70_000)
+                + COLD_START_MARGIN
+        );
+    }
+
+    /// An observation adds its own budget, and a cold-starting command with an
+    /// explicit timeout stacks that timeout on top of the startup budget.
+    #[test]
+    fn observation_commands_wait_for_the_snapshot_budget() {
+        let plain = read_timeout_for(
+            &json!({ "action": "click", "selector": "#go" }),
+            "timeout-budget",
+        );
+        let observed = read_timeout_for(
+            &json!({ "action": "click", "selector": "#go", "observe": true }),
+            "timeout-budget",
+        );
+        assert_eq!(
+            observed,
+            plain
+                + crate::native::observe::OBSERVE_TIMEOUT
+                + crate::native::observe::NETWORK_SETTLE_CAP
+                + Duration::from_secs(1)
+        );
+        let waited = read_timeout_for(
+            &json!({
+                "action": "click",
+                "selector": "#go",
+                "timeout": 70_000,
+                "observe": true
+            }),
+            "timeout-budget",
+        );
+        assert_eq!(
+            waited,
+            crate::native::cdp::chrome::CHROME_STARTUP_BUDGET
+                + Duration::from_millis(70_000)
+                + COLD_START_MARGIN
+                + crate::native::observe::OBSERVE_TIMEOUT
+                + crate::native::observe::NETWORK_SETTLE_CAP
+                + Duration::from_secs(1)
+        );
+
+        let floored = read_timeout_for(
+            &json!({ "action": "auth_list", "observe": true }),
+            "timeout-budget",
+        );
+        assert_eq!(floored, Duration::from_millis(37_500));
+    }
+
+    /// A reply that arrives after the daemon has done real work is still read,
+    /// and the deadline the client applies outlasts the daemon's own bounds.
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_cold_start_reply_reaches_the_client() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+        ]);
+        _guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        _guard.remove("XDG_RUNTIME_DIR");
+        _guard.remove("AGENT_BROWSER_NAMESPACE");
+
+        let session = "cold-start-reply";
+        let socket_path = get_socket_path(session);
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let daemon = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            thread::sleep(Duration::from_millis(400));
+            stream
+                .write_all(b"{\"success\":true,\"data\":{\"url\":\"https://example.com/\"}}\n")
+                .unwrap();
+        });
+
+        let cmd = json!({ "action": "navigate", "url": "https://example.com" });
+        let started = Instant::now();
+        let response = send_command(cmd.clone(), session).expect("a late reply is still read");
+        let elapsed = started.elapsed();
+        daemon.join().unwrap();
+
+        assert!(response.success);
+        assert!(
+            elapsed >= Duration::from_millis(400),
+            "the client must wait for the reply, took {elapsed:?}"
+        );
+        assert!(
+            read_timeout_for(&cmd, session)
+                >= crate::native::cdp::chrome::CHROME_STARTUP_BUDGET
+                    + Duration::from_millis(crate::session_settings::DEFAULT_TIMEOUT_MS),
+            "the deadline must cover the daemon's bounded launch and navigation"
+        );
+    }
+
+    /// The session's configured load wait decides the budget, and the wait a
+    /// command sets itself wins over a stored one on its first invocation.
+    #[test]
+    fn cold_start_budget_follows_the_session_load_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+        ]);
+        _guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        _guard.remove("XDG_RUNTIME_DIR");
+        _guard.remove("AGENT_BROWSER_NAMESPACE");
+
+        let session = "cold-start-configured";
+        let mut started = test_daemon_options(None, false, None);
+        started.default_timeout = Some(90_000);
+        write_daemon_config(session, &started);
+
+        assert_eq!(
+            read_timeout_for(
+                &json!({ "action": "navigate", "url": "https://example.com" }),
+                session
+            ),
+            crate::native::cdp::chrome::CHROME_STARTUP_BUDGET
+                + Duration::from_millis(90_000)
+                + COLD_START_MARGIN
+        );
+
+        assert_eq!(
+            read_timeout_for(
+                &json!({
+                    "action": "navigate",
+                    "url": "https://example.com",
+                    "settings": { "default-timeout": 60_000 }
+                }),
+                session
+            ),
+            crate::native::cdp::chrome::CHROME_STARTUP_BUDGET
+                + Duration::from_millis(60_000)
+                + COLD_START_MARGIN
+        );
+    }
+
+    /// Every action the daemon can start a browser for gets the cold-start
+    /// budget, and one that cannot keeps the ordinary floor.
+    #[test]
+    fn only_browser_starting_actions_get_the_cold_start_budget() {
+        for action in [
+            "launch",
+            "navigate",
+            "snapshot",
+            "reload",
+            "back",
+            "forward",
+            "auth_login",
+            "confirm",
+        ] {
+            assert_eq!(
+                read_timeout_for(&json!({ "action": action }), "cold-start-budget"),
+                Duration::from_secs(60),
+                "{action} can start a browser"
+            );
+        }
+        for action in ["close", "deny", "auth_list", "unknown_future_action"] {
+            assert_eq!(
+                read_timeout_for(&json!({ "action": action }), "cold-start-budget"),
+                Duration::from_secs(30),
+                "{action} never starts a browser"
+            );
+        }
+    }
 
     #[test]
     fn test_get_socket_dir_explicit_override() {
@@ -1247,9 +2248,10 @@ mod tests {
             ignore_https_errors: false,
             allow_file_access: false,
             hide_scrollbars: true,
+            webgpu: false,
+            smooth_scrolling: false,
             profile: None,
             state: None,
-            provider: None,
             device: None,
             session_name: None,
             restore_save: None,
@@ -1261,12 +2263,13 @@ mod tests {
             action_policy: None,
             confirm_actions: None,
             engine: None,
-            auto_connect: false,
+            pin_tab: false,
             idle_timeout,
             default_timeout: None,
-            cdp: None,
             no_auto_dialog,
             plugins: None,
+            max_sessions: None,
+            close_exempt: false,
         }
     }
 
@@ -1286,10 +2289,149 @@ mod tests {
             daemon_config_fingerprint(&base),
             daemon_config_fingerprint(&dialog_changed)
         );
-        assert_ne!(
+        assert_eq!(
             daemon_config_fingerprint(&base),
-            daemon_config_fingerprint(&domains_changed)
+            daemon_config_fingerprint(&domains_changed),
+            "allowed domains are browser launch state, not daemon identity"
         );
+    }
+
+    #[test]
+    fn max_sessions_is_not_part_of_daemon_identity() {
+        let base = test_daemon_options(None, false, None);
+        let mut capped = test_daemon_options(None, false, None);
+        capped.max_sessions = Some(2);
+
+        assert_eq!(
+            daemon_config_fingerprint(&base),
+            daemon_config_fingerprint(&capped),
+            "changing the ceiling must never restart a running daemon"
+        );
+        assert_eq!(
+            daemon_config_json(&base),
+            daemon_config_json(&capped),
+            "changing the ceiling must never restart a running daemon"
+        );
+    }
+
+    #[test]
+    fn apply_daemon_env_makes_the_resolved_max_sessions_authoritative() {
+        let key = std::ffi::OsStr::new(crate::admission::MAX_SESSIONS_ENV);
+
+        let mut opts = test_daemon_options(None, false, None);
+        opts.max_sessions = Some(3);
+        let mut cmd = Command::new("agent-browser");
+        cmd.env(crate::admission::MAX_SESSIONS_ENV, "9");
+        apply_daemon_env(&mut cmd, "session", &opts);
+        let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(envs.get(key), Some(&Some(std::ffi::OsStr::new("3"))));
+
+        // Unlimited overrides an inherited value instead of leaving it set.
+        for unlimited in [None, Some(0)] {
+            opts.max_sessions = unlimited;
+            let mut cmd = Command::new("agent-browser");
+            cmd.env(crate::admission::MAX_SESSIONS_ENV, "9");
+            apply_daemon_env(&mut cmd, "session", &opts);
+            let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+            assert_eq!(envs.get(key), Some(&None), "max_sessions={unlimited:?}");
+        }
+    }
+
+    #[test]
+    fn apply_daemon_env_makes_resolved_booleans_authoritative() {
+        let flags: [(&str, fn(&mut DaemonOptions<'_>)); 8] = [
+            ("AGENT_BROWSER_HEADED", |opts| opts.headed = true),
+            ("AGENT_BROWSER_DEBUG", |opts| opts.debug = true),
+            ("AGENT_BROWSER_IGNORE_HTTPS_ERRORS", |opts| {
+                opts.ignore_https_errors = true
+            }),
+            ("AGENT_BROWSER_ALLOW_FILE_ACCESS", |opts| {
+                opts.allow_file_access = true
+            }),
+            ("AGENT_BROWSER_WEBGPU", |opts| opts.webgpu = true),
+            ("AGENT_BROWSER_SMOOTH_SCROLLING", |opts| {
+                opts.smooth_scrolling = true
+            }),
+            ("AGENT_BROWSER_PIN_TAB", |opts| opts.pin_tab = true),
+            ("AGENT_BROWSER_NO_AUTO_DIALOG", |opts| {
+                opts.no_auto_dialog = true
+            }),
+        ];
+
+        // A resolved `false` clears the inherited variable, so a falsy value
+        // such as AGENT_BROWSER_DEBUG=0 cannot switch the daemon on, and an
+        // explicit `--<flag> false` overrides a truthy inherited value.
+        let opts = test_daemon_options(None, false, None);
+        let mut cmd = Command::new("agent-browser");
+        for (name, _) in flags {
+            cmd.env(name, "1");
+        }
+        apply_daemon_env(&mut cmd, "session", &opts);
+        let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        for (name, _) in flags {
+            assert_eq!(
+                envs.get(std::ffi::OsStr::new(name)),
+                Some(&None),
+                "{name} should be removed when its option is false"
+            );
+        }
+
+        // A resolved `true` still reaches the daemon as `1`.
+        for (name, enable) in flags {
+            let mut opts = test_daemon_options(None, false, None);
+            enable(&mut opts);
+            let mut cmd = Command::new("agent-browser");
+            apply_daemon_env(&mut cmd, "session", &opts);
+            let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+            assert_eq!(
+                envs.get(std::ffi::OsStr::new(name)),
+                Some(&Some(std::ffi::OsStr::new("1"))),
+                "{name} should be set when its option is true"
+            );
+        }
+    }
+
+    #[test]
+    fn daemon_proxy_credentials_are_scoped_to_the_effective_proxy() {
+        let mut opts = test_daemon_options(None, false, None);
+        opts.proxy = Some("http://new-proxy:8080");
+        let mut cmd = Command::new("agent-browser");
+        apply_daemon_env(&mut cmd, "session", &opts);
+        let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("AGENT_BROWSER_PROXY")),
+            Some(&Some(std::ffi::OsStr::new("http://new-proxy:8080")))
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("AGENT_BROWSER_PROXY_USERNAME")),
+            Some(&None)
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("AGENT_BROWSER_PROXY_PASSWORD")),
+            Some(&None)
+        );
+    }
+
+    #[test]
+    fn daemon_proxy_credentials_forward_the_resolved_pair() {
+        let proxy = crate::session_settings::parse_proxy("http://user:secret@proxy.example:8080");
+        let mut opts = test_daemon_options(None, false, None);
+        opts.proxy = Some(&proxy.server);
+        opts.proxy_username = proxy.username.as_deref();
+        opts.proxy_password = proxy.password.as_deref();
+        let mut cmd = Command::new("agent-browser");
+        apply_daemon_env(&mut cmd, "session", &opts);
+        let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        for (key, value) in [
+            ("AGENT_BROWSER_PROXY", "http://proxy.example:8080"),
+            ("AGENT_BROWSER_PROXY_USERNAME", "user"),
+            ("AGENT_BROWSER_PROXY_PASSWORD", "secret"),
+        ] {
+            assert_eq!(
+                envs.get(std::ffi::OsStr::new(key)),
+                Some(&Some(std::ffi::OsStr::new(value)))
+            );
+        }
     }
 
     #[test]
@@ -1301,7 +2443,8 @@ mod tests {
 
         let session = "race-config";
         let winner_opts = test_daemon_options(Some("1000"), false, None);
-        let loser_opts = test_daemon_options(Some("2000"), false, None);
+        let mut loser_opts = test_daemon_options(Some("1000"), false, None);
+        loser_opts.debug = true;
 
         fs::create_dir_all(get_socket_dir()).unwrap();
         fs::write(get_pid_path(session), "12345").unwrap();
@@ -1383,6 +2526,68 @@ mod tests {
         assert!(!result.already_running);
         assert!(result.restarted);
         assert!(daemon_config_matches(session, &opts));
+    }
+
+    #[test]
+    fn test_daemon_config_session_settings_never_require_restart() {
+        let mut started = test_daemon_options(Some("0"), false, None);
+        started.default_timeout = Some(90_000);
+        started.action_policy = Some("/tmp/policy.json");
+        let stored = daemon_config_json(&started);
+
+        let mut changed = test_daemon_options(Some("60000"), true, None);
+        changed.default_timeout = Some(5_000);
+        changed.action_policy = Some("/tmp/other.json");
+        changed.confirm_actions = Some("click");
+        assert!(daemon_config_compatible(&stored, &changed));
+        assert!(daemon_config_compatible(
+            &stored,
+            &test_daemon_options(None, false, None)
+        ));
+
+        let bare_daemon = daemon_config_json(&test_daemon_options(None, false, None));
+        assert!(daemon_config_compatible(&bare_daemon, &changed));
+    }
+
+    #[test]
+    fn test_daemon_config_debug_change_requires_restart() {
+        let base = test_daemon_options(None, false, None);
+        let mut debug = test_daemon_options(None, false, None);
+        debug.debug = true;
+        let stored = daemon_config_json(&base);
+
+        assert!(daemon_config_compatible(&stored, &base));
+        assert!(!daemon_config_compatible(&stored, &debug));
+    }
+
+    #[test]
+    fn test_running_daemon_default_timeout_reads_stored_config() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "AGENT_BROWSER_NAMESPACE"]);
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        guard.remove("AGENT_BROWSER_NAMESPACE");
+        fs::create_dir_all(get_socket_dir()).unwrap();
+
+        let mut started = test_daemon_options(None, false, None);
+        started.default_timeout = Some(90_000);
+        write_daemon_config("timeout-set", &started);
+        write_daemon_config("timeout-unset", &test_daemon_options(None, false, None));
+
+        assert_eq!(running_daemon_default_timeout("timeout-set"), Some(90_000));
+        assert_eq!(running_daemon_default_timeout("timeout-unset"), None);
+        assert_eq!(running_daemon_default_timeout("missing"), None);
+    }
+
+    #[test]
+    fn test_daemon_config_legacy_hash_compares_exactly() {
+        let opts = test_daemon_options(Some("1000"), false, None);
+        let stored = daemon_config_fingerprint(&opts);
+
+        assert!(daemon_config_compatible(&stored, &opts));
+        assert!(!daemon_config_compatible(
+            &stored,
+            &test_daemon_options(Some("2000"), false, None)
+        ));
     }
 
     // === Transient Error Detection Tests ===
@@ -1589,5 +2794,184 @@ mod tests {
         assert!(!version_path.exists());
 
         let _ = fs::remove_dir(&dir);
+    }
+    #[test]
+    fn test_recorded_default_timeout_is_what_later_commands_inherit() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "AGENT_BROWSER_NAMESPACE"]);
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        guard.remove("AGENT_BROWSER_NAMESPACE");
+        fs::create_dir_all(get_socket_dir()).unwrap();
+
+        let mut started = test_daemon_options(None, false, None);
+        started.default_timeout = Some(90_000);
+        started.action_policy = Some("/tmp/policy.json");
+        write_daemon_config("timeout-live", &started);
+
+        record_daemon_default_timeout("timeout-live", Some(5_000));
+        assert_eq!(running_daemon_default_timeout("timeout-live"), Some(5_000));
+        let stored = fs::read_to_string(get_config_path("timeout-live")).unwrap();
+        assert!(
+            stored.contains("policy.json"),
+            "other options are kept: {stored}"
+        );
+
+        record_daemon_default_timeout("timeout-live", None);
+        assert_eq!(running_daemon_default_timeout("timeout-live"), None);
+
+        // No config, no file created.
+        record_daemon_default_timeout("never-started", Some(1));
+        assert!(!get_config_path("never-started").exists());
+    }
+
+    #[test]
+    fn test_spawn_lock_waits_for_the_holder() {
+        let _guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "XDG_RUNTIME_DIR"]);
+        let dir = tempfile::tempdir().unwrap();
+        _guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        _guard.remove("XDG_RUNTIME_DIR");
+
+        let first = SpawnLock::acquire("lock-test").unwrap();
+        let acquired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = acquired.clone();
+        let waiter = thread::spawn(move || {
+            let _second = SpawnLock::acquire("lock-test").unwrap();
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        // The waiter is blocked for as long as the first lock is held.
+        thread::sleep(Duration::from_millis(300));
+        assert!(!acquired.load(std::sync::atomic::Ordering::SeqCst));
+
+        drop(first);
+        waiter.join().unwrap();
+        assert!(acquired.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_spawn_lock_is_per_session() {
+        let _guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "XDG_RUNTIME_DIR"]);
+        let dir = tempfile::tempdir().unwrap();
+        _guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        _guard.remove("XDG_RUNTIME_DIR");
+
+        let _a = SpawnLock::acquire("lock-a").unwrap();
+        let _b = SpawnLock::acquire("lock-b").unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_spawn_lock_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "XDG_RUNTIME_DIR"]);
+        let dir = tempfile::tempdir().unwrap();
+        _guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        _guard.remove("XDG_RUNTIME_DIR");
+
+        let _lock = SpawnLock::acquire("lock-mode").unwrap();
+        let mode = fs::metadata(SessionFile::Lock.path("lock-mode"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0, "mode is {:o}", mode & 0o777);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_spawn_lock_narrows_an_existing_lock_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "XDG_RUNTIME_DIR"]);
+        let dir = tempfile::tempdir().unwrap();
+        _guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        _guard.remove("XDG_RUNTIME_DIR");
+
+        let path = SessionFile::Lock.path("lock-old");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let _lock = SpawnLock::acquire("lock-old").unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_spawn_lock_refuses_a_symlink_and_leaves_the_target_alone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "XDG_RUNTIME_DIR"]);
+        let dir = tempfile::tempdir().unwrap();
+        _guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        _guard.remove("XDG_RUNTIME_DIR");
+
+        let target = dir.path().join("unrelated");
+        fs::write(&target, "x").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        let link = SessionFile::Lock.path("lock-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = SpawnLock::acquire("lock-link").err().expect("must refuse");
+        assert!(err.contains("symbolic link"), "{}", err);
+        let mode = fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_spawn_lock_refuses_a_dangling_symlink_without_creating_the_target() {
+        let _guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "XDG_RUNTIME_DIR"]);
+        let dir = tempfile::tempdir().unwrap();
+        _guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        _guard.remove("XDG_RUNTIME_DIR");
+
+        let target = dir.path().join("not-yet");
+        let link = SessionFile::Lock.path("lock-dangling");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(SpawnLock::acquire("lock-dangling").is_err());
+        assert!(!target.exists());
+    }
+
+    /// `close` on an inactive session answers without starting a daemon, and
+    /// the cleanup that ends it happens under the same spawn lock. A session
+    /// that keeps stored settings still starts one, because only a daemon can
+    /// enforce them (#2709).
+    #[test]
+    fn test_close_without_a_daemon_skips_only_an_idle_session() {
+        let _guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        _guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        _guard.remove("XDG_RUNTIME_DIR");
+        _guard.remove("AGENT_BROWSER_NAMESPACE");
+
+        let cleaned = std::cell::Cell::new(0);
+        let cleanup = || cleaned.set(cleaned.get() + 1);
+
+        assert_eq!(close_without_daemon("idle", cleanup), Ok(true));
+        assert_eq!(cleaned.get(), 1, "an idle close cleans up");
+
+        fs::write(SessionFile::Settings.path("idle"), "{}").unwrap();
+        assert_eq!(close_without_daemon("idle", cleanup), Ok(false));
+        fs::remove_file(SessionFile::Settings.path("idle")).unwrap();
+
+        // A live daemon answers the close itself.
+        #[cfg(unix)]
+        {
+            let _listener =
+                std::os::unix::net::UnixListener::bind(get_socket_path("idle")).unwrap();
+            assert_eq!(close_without_daemon("idle", cleanup), Ok(false));
+        }
+        assert_eq!(
+            cleaned.get(),
+            1,
+            "a session that is not idle keeps its binding and attach record"
+        );
     }
 }

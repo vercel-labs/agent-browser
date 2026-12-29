@@ -6,9 +6,11 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::cdp::client::InspectProxyHandle;
+use super::cdp::client::{InspectProxyHandle, RawCdpMessage};
 
 /// Counter for unique attach IDs so concurrent connections don't collide.
 static ATTACH_ID: AtomicI64 = AtomicI64::new(-1000);
@@ -112,7 +114,7 @@ async fn handle_connection(
     let peek = String::from_utf8_lossy(&peek_buf[..n]);
 
     if peek.starts_with("GET /ws") {
-        return handle_ws_proxy(stream, proxy, target_id).await;
+        return handle_ws_proxy(stream, proxy, target_id, chrome_host_port).await;
     }
 
     if peek.starts_with("GET / ") {
@@ -172,14 +174,27 @@ async fn handle_http_redirect(
     Ok(())
 }
 
+#[allow(clippy::result_large_err)]
 async fn handle_ws_proxy(
     stream: tokio::net::TcpStream,
     proxy: Arc<InspectProxyHandle>,
     target_id: String,
+    chrome_host_port: String,
 ) -> Result<(), String> {
-    let ws_stream = tokio_tungstenite::accept_async(stream)
-        .await
-        .map_err(|e| format!("WebSocket handshake failed: {}", e))?;
+    let ws_stream = tokio_tungstenite::accept_hdr_async(stream, |req: &Request, resp: Response| {
+        let origin = req.headers().get("origin").and_then(|v| v.to_str().ok());
+        if inspect_origin_allowed(origin, &chrome_host_port) {
+            Ok(resp)
+        } else {
+            let err: ErrorResponse = Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .body(Some("Forbidden".to_string()))
+                .unwrap();
+            Err(err)
+        }
+    })
+    .await
+    .map_err(|e| format!("WebSocket handshake failed: {}", e))?;
 
     // Create a dedicated CDP session for this DevTools connection.
     // Each connection gets its own session so domain enablements (DOM.enable, etc.)
@@ -200,23 +215,10 @@ async fn handle_ws_proxy(
         .map_err(|e| format!("Failed to send attachToTarget: {}", e))?;
 
     // Wait for the attachToTarget response to extract the session ID
-    let session_id = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while let Ok(raw_msg) = raw_rx.recv().await {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_msg.text) {
-                if val.get("id").and_then(|v| v.as_i64()) == Some(attach_id) {
-                    if let Some(sid) = val
-                        .get("result")
-                        .and_then(|r| r.get("sessionId"))
-                        .and_then(|s| s.as_str())
-                    {
-                        return Ok(sid.to_string());
-                    }
-                    return Err("attachToTarget failed".to_string());
-                }
-            }
-        }
-        Err("raw message channel closed".to_string())
-    })
+    let session_id = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        wait_for_attach_session_id(&mut raw_rx, attach_id),
+    )
     .await
     .map_err(|_| "Timed out waiting for attachToTarget response".to_string())?
     .map_err(|e| format!("Failed to create DevTools session: {}", e))?;
@@ -295,6 +297,54 @@ async fn handle_ws_proxy(
     Ok(())
 }
 
+/// Wait for the `Target.attachToTarget` response and return its session ID.
+///
+/// The raw broadcast channel drops messages for a receiver that falls behind
+/// heavy CDP traffic. A lag only means earlier messages were skipped, so the
+/// wait continues; only a closed channel ends it.
+async fn wait_for_attach_session_id(
+    raw_rx: &mut tokio::sync::broadcast::Receiver<RawCdpMessage>,
+    attach_id: i64,
+) -> Result<String, String> {
+    loop {
+        let raw_msg = match raw_rx.recv().await {
+            Ok(msg) => msg,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[inspect] warning: dropped {} CDP messages while waiting for attach (channel lag)",
+                    n
+                );
+                continue;
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                return Err("raw message channel closed".to_string());
+            }
+        };
+
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_msg.text) {
+            if val.get("id").and_then(|v| v.as_i64()) == Some(attach_id) {
+                if let Some(sid) = val
+                    .get("result")
+                    .and_then(|r| r.get("sessionId"))
+                    .and_then(|s| s.as_str())
+                {
+                    return Ok(sid.to_string());
+                }
+                return Err("attachToTarget failed".to_string());
+            }
+        }
+    }
+}
+
+/// Return whether a WebSocket handshake Origin points at the local Chrome instance.
+fn inspect_origin_allowed(origin: Option<&str>, chrome_host_port: &str) -> bool {
+    match origin {
+        None => true,
+        Some(o) => o.eq_ignore_ascii_case(&format!("http://{}", chrome_host_port)),
+    }
+}
+
 fn inject_session_id(json: &str, session_id: &str) -> String {
     if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(json) {
         if let Some(obj) = val.as_object_mut() {
@@ -351,6 +401,24 @@ mod tests {
     }
 
     #[test]
+    fn test_inspect_origin_allowed() {
+        assert!(inspect_origin_allowed(None, "127.0.0.1:9222"));
+        assert!(inspect_origin_allowed(
+            Some("http://127.0.0.1:9222"),
+            "127.0.0.1:9222"
+        ));
+        assert!(!inspect_origin_allowed(
+            Some("https://evil.example"),
+            "127.0.0.1:9222"
+        ));
+        assert!(!inspect_origin_allowed(
+            Some("http://localhost:3000"),
+            "127.0.0.1:9222"
+        ));
+        assert!(!inspect_origin_allowed(Some("null"), "127.0.0.1:9222"));
+    }
+
+    #[test]
     fn test_inject_then_strip_roundtrip() {
         let input = r#"{"id":42,"method":"Runtime.evaluate"}"#;
         let injected = inject_session_id(input, "sess1");
@@ -358,5 +426,50 @@ mod tests {
         let original: serde_json::Value = serde_json::from_str(input).unwrap();
         let result: serde_json::Value = serde_json::from_str(&stripped).unwrap();
         assert_eq!(original, result);
+    }
+
+    fn raw_msg(text: String) -> RawCdpMessage {
+        RawCdpMessage {
+            text,
+            session_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_attach_session_id_survives_lagged_channel() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<RawCdpMessage>(4);
+
+        // Overflow the channel with unrelated traffic so the receiver lags
+        // before the attach response arrives.
+        for id in 0..64 {
+            tx.send(raw_msg(format!(
+                r#"{{"id":{},"method":"Page.frameNavigated"}}"#,
+                id
+            )))
+            .expect("receiver is alive");
+        }
+
+        let attach_id = -1001;
+        tx.send(raw_msg(format!(
+            r#"{{"id":{},"result":{{"sessionId":"sid-1"}}}}"#,
+            attach_id
+        )))
+        .expect("receiver is alive");
+
+        let session_id = wait_for_attach_session_id(&mut rx, attach_id)
+            .await
+            .expect("a lagged channel must not abort the attach wait");
+        assert_eq!(session_id, "sid-1");
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_attach_session_id_reports_closed_channel() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<RawCdpMessage>(4);
+        drop(tx);
+
+        let err = wait_for_attach_session_id(&mut rx, -1001)
+            .await
+            .expect_err("a closed channel must fail");
+        assert_eq!(err, "raw message channel closed");
     }
 }
