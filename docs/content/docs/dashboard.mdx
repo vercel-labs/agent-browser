@@ -54,7 +54,7 @@ agent-browser
 
 A foreground server differs from `dashboard start` in these ways:
 
-- It checks no settings before it starts. With a malformed origin list it rejects every API request, and with a missing or malformed token it rejects proxied requests while loopback access keeps working.
+- It doesn't report bad origins or a bad token at startup. With a malformed origin list it rejects every API request, and with a missing or malformed token it rejects proxied requests while loopback access keeps working.
 - It prints nothing when it is ready. Poll `http://127.0.0.1:<port>/` until it responds.
 - If it cannot bind the port, it prints the error to stderr and exits with status 0, so treat any exit as the dashboard stopping.
 - It writes no state files, so `dashboard start`, `dashboard stop`, and `pip` do not see it. Stop it by ending the process, for example with `SIGTERM`.
