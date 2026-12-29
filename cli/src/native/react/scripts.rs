@@ -203,7 +203,8 @@ pub const RENDERS_INIT: &str = r#"
   if (!hook || window.__AB_RENDERS_ACTIVE__) return;
 
   const MAX_COMPONENTS = 200;
-  const data = {};
+  const PERFORMED_WORK = 1;
+  const data = Object.create(null);
   const fps = { frames: [], last: 0, rafId: 0 };
 
   window.__AB_RENDERS__ = data;
@@ -337,48 +338,70 @@ pub const RENDERS_INIT: &str = r#"
     return false;
   }
 
-  function walkFiber(fiber) {
-    if (!fiber) return;
-    const tag = fiber.tag;
-    if (tag === 0 || tag === 1 || tag === 2 || tag === 11 || tag === 15) {
-      const didRender =
-        fiber.alternate === null ||
-        fiber.flags > 0 ||
-        fiber.memoizedProps !== (fiber.alternate && fiber.alternate.memoizedProps) ||
-        fiber.memoizedState !== (fiber.alternate && fiber.alternate.memoizedState);
-      if (didRender) {
-        const name = getName(fiber);
-        if (name) {
-          if (!(name in data) && Object.keys(data).length >= MAX_COMPONENTS) {
-            // at cap - skip
-          } else {
-            if (!data[name]) {
-              data[name] = {
-                count: 0, mounts: 0, totalTime: 0, selfTime: 0,
-                domMutations: 0, changes: [], _instances: new Set(),
-              };
-            }
-            data[name].count++;
-            if (!fiber.alternate) data[name].mounts++;
-            if (!data[name]._instances.has(fiber)) {
-              data[name]._instances.add(fiber);
-              if (fiber.alternate) data[name]._instances.add(fiber.alternate);
-            }
-            if (typeof fiber.actualDuration === "number") {
-              data[name].totalTime += fiber.actualDuration;
-              data[name].selfTime += Math.max(0, fiber.actualDuration - childrenTime(fiber));
-            }
-            if (hasDomMutation(fiber)) data[name].domMutations++;
-            const ch = getChanges(fiber);
-            for (const c of ch) {
-              if (data[name].changes.length < 50) data[name].changes.push(c);
-            }
-          }
-        }
-      }
+  function fiberFlags(fiber) {
+    if (typeof fiber.flags === "number") return fiber.flags;
+    if (typeof fiber.effectTag === "number") return fiber.effectTag;
+    return null;
+  }
+
+  function didWork(fiber) {
+    const flags = fiberFlags(fiber);
+    if (flags === null) {
+      if (!fiber.alternate) return true;
+      return (
+        fiber.memoizedProps !== fiber.alternate.memoizedProps ||
+        fiber.memoizedState !== fiber.alternate.memoizedState
+      );
     }
-    walkFiber(fiber.child);
-    walkFiber(fiber.sibling);
+    return (flags & PERFORMED_WORK) !== 0;
+  }
+
+  function descendantsDidWork(fiber) {
+    if (!fiber.alternate) return true;
+    if (typeof fiber.subtreeFlags !== "number") return true;
+    return (fiber.subtreeFlags & PERFORMED_WORK) !== 0;
+  }
+
+  function recordComponent(fiber) {
+    const name = getName(fiber);
+    if (!name) return;
+    const tracked = Object.prototype.hasOwnProperty.call(data, name);
+    if (!tracked && Object.keys(data).length >= MAX_COMPONENTS) return;
+    if (!tracked) {
+      data[name] = {
+        count: 0, mounts: 0, totalTime: 0, selfTime: 0,
+        domMutations: 0, changes: [], _instances: new Set(),
+      };
+    }
+    data[name].count++;
+    if (!fiber.alternate) data[name].mounts++;
+    if (!data[name]._instances.has(fiber)) {
+      data[name]._instances.add(fiber);
+      if (fiber.alternate) data[name]._instances.add(fiber.alternate);
+    }
+    if (typeof fiber.actualDuration === "number") {
+      data[name].totalTime += fiber.actualDuration;
+      data[name].selfTime += Math.max(0, fiber.actualDuration - childrenTime(fiber));
+    }
+    if (hasDomMutation(fiber)) data[name].domMutations++;
+    const ch = getChanges(fiber);
+    for (const c of ch) {
+      if (data[name].changes.length < 50) data[name].changes.push(c);
+    }
+  }
+
+  function walkSiblings(start) {
+    for (let fiber = start; fiber; fiber = fiber.sibling) {
+      const tag = fiber.tag;
+      if (tag === 0 || tag === 1 || tag === 2 || tag === 11 || tag === 15) {
+        if (didWork(fiber)) recordComponent(fiber);
+      }
+      if (descendantsDidWork(fiber)) walkSiblings(fiber.child);
+    }
+  }
+
+  function walkFiber(fiber) {
+    walkSiblings(fiber);
   }
 })()
 "#;

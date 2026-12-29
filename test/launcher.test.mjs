@@ -166,6 +166,18 @@ test('Windows launcher runs the binary from the platform package', async (t) => 
   assert.deepEqual(result.stdout.trim().split('\n'), ['win32-package-ran', ...args]);
 });
 
+test('materializing the binary brings the macOS PiP helper along', async (t) => {
+  const packageRoot = await createPackage(t);
+  const binary = await writePlatformPackage(packageRoot, '@agent-browser/cli-darwin-arm64', 'agent-browser', 'cli');
+  await writeFakeBinary(join(dirname(binary), 'agent-browser-pip-darwin'), 'pip');
+  const { materializeBinary } = await import(join(packageRoot, 'scripts', 'link-native.js'));
+
+  const destination = materializeBinary(packageRoot, binary, { binaryName: 'agent-browser-darwin-arm64' });
+
+  assert.equal(destination, join(packageRoot, 'bin', 'agent-browser-darwin-arm64'));
+  assert.match(await readFile(join(packageRoot, 'bin', 'agent-browser-pip-darwin'), 'utf8'), /pip/);
+});
+
 test('launcher reports a missing platform package', async (t) => {
   const result = await runLauncher(t, { platform: 'darwin', arch: 'arm64', args: ['--version'] });
 
@@ -199,7 +211,8 @@ test('first run through a bin symlink relinks it to the native binary', { skip: 
   // The link now targets a copy inside this package's own bin directory, so
   // package managers still recognize and remove it on uninstall.
   const linkedBinary = join(await realpath(packageRoot), 'bin', target.binaryName);
-  assert.equal(await readlink(entry), linkedBinary);
+  assert.equal(await readlink(entry), join('..', 'lib', 'node_modules', 'agent-browser', 'bin', target.binaryName));
+  assert.equal(await realpath(entry), linkedBinary);
 
   const second = spawnSync(entry, ['snapshot'], { encoding: 'utf8' });
   assert.equal(second.status, 0, second.stderr);

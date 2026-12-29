@@ -1,5 +1,6 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::io::{self, BufRead};
 
 use crate::color;
@@ -89,6 +90,7 @@ fn normalize_navigation_url(url: &str) -> String {
         || url_lower.starts_with("file:")
         || url_lower.starts_with("chrome-extension://")
         || url_lower.starts_with("chrome://")
+        || url_lower.starts_with("edge://")
     {
         url.to_string()
     } else {
@@ -179,11 +181,13 @@ pub fn is_top_level_command(value: &str) -> bool {
             | "profiles"
             | "skills"
             | "dashboard"
+            | "pip"
             | "plugin"
             | "plugins"
             | "chat"
             | "webmcp"
             | "flow"
+            | "poppy"
     )
 }
 
@@ -359,6 +363,63 @@ pub fn parse_cdp_headers(raw: &str) -> Result<Value, String> {
     Ok(headers)
 }
 
+/// Parses `--capabilities`: a JSON object of WebDriver `alwaysMatch`
+/// capabilities for the endpoint a launch attaches to.
+pub fn parse_capabilities(raw: &str) -> Result<Value, String> {
+    let capabilities = serde_json::from_str::<Value>(raw)
+        .map_err(|e| format!("Invalid JSON for --capabilities at column {}", e.column()))?;
+    if !capabilities.is_object() {
+        return Err("--capabilities must be a JSON object".to_string());
+    }
+    Ok(capabilities)
+}
+
+/// Adds `--capabilities` to an attach envelope when passed explicitly or when
+/// ambient capabilities belong to `endpoint`.
+fn attach_capabilities(cmd: &mut Value, flags: &Flags, endpoint: &str) -> Result<(), ParseError> {
+    let Some(raw) = flags
+        .capabilities
+        .as_deref()
+        .filter(|_| flags.cli_capabilities || flags.default_capabilities_fit(endpoint))
+    else {
+        return Ok(());
+    };
+    cmd["capabilities"] = parse_capabilities(raw).map_err(|message| ParseError::InvalidValue {
+        message,
+        usage: r#"connect <url> --capabilities '{"browserName":"firefox"}'"#,
+    })?;
+    if !flags.cli_capabilities {
+        cmd["capabilitiesTarget"] = json!(format!("cdp:{}", endpoint.trim()));
+    }
+    Ok(())
+}
+
+/// Resolves a local file path argument against this process's working
+/// directory, expanding a leading `~`. The daemon runs elsewhere, so a relative
+/// path sent as-is would resolve there.
+fn absolute_path_arg(path: &str) -> String {
+    // A dry parse classifies the command without looking up the home directory
+    // or the working directory; the run resolves the path when it reaches it.
+    if !parse_reads_input() {
+        return path.to_string();
+    }
+    let expanded = match path.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', std::path::MAIN_SEPARATOR]) => {
+            match std::env::home_dir() {
+                Some(home) => match rest.trim_start_matches(['/', std::path::MAIN_SEPARATOR]) {
+                    "" => home,
+                    tail => home.join(tail),
+                },
+                None => std::path::PathBuf::from(path),
+            }
+        }
+        _ => std::path::PathBuf::from(path),
+    };
+    std::path::absolute(&expanded)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_string())
+}
+
 /// Parses command arguments, including literal fill/type text after `--`.
 /// Wait selector `--state` values are accepted only for selector waits.
 pub fn parse_command(args: &[String], flags: &Flags) -> Result<Value, ParseError> {
@@ -368,6 +429,76 @@ pub fn parse_command(args: &[String], flags: &Flags) -> Result<Value, ParseError
 /// Parses a batch item and rejects global flags that belong on the outer invocation.
 pub fn parse_batch_command(args: &[String], flags: &Flags) -> Result<Value, ParseError> {
     parse_command_with_batch_scope(args, flags, true)
+}
+
+/// Number of words that precede the operands of a command whose parser reads
+/// them directly, or `None` for commands that handle `--` themselves.
+fn operands_after(cmd: &str, rest: &[&str]) -> Option<usize> {
+    match cmd {
+        "select" | "upload" | "press" | "key" | "keydown" | "keyup" | "removeinitscript"
+        | "confirm" | "deny" => Some(0),
+        "keyboard" | "set" | "clipboard" | "auth" | "webmcp" | "plugin" | "plugins" | "dialog" => {
+            Some(1)
+        }
+        "tab" => Some(usize::from(matches!(
+            rest.first(),
+            Some(&("close" | "keep"))
+        ))),
+        _ => None,
+    }
+}
+
+/// Removes the `--` marker that precedes operands, so the values after it stay
+/// data. A lone `--` is itself the operand and is kept.
+fn drop_end_of_options<'a>(cmd: &str, mut rest: Vec<&'a str>) -> Vec<&'a str> {
+    if let Some(at) = operands_after(cmd, &rest) {
+        if rest.get(at) == Some(&"--") && rest.len() > at + 1 {
+            rest.remove(at);
+        }
+    }
+    rest
+}
+
+/// Same as [`drop_end_of_options`] for commands dispatched before parsing.
+pub fn strip_operand_marker(args: &mut Vec<String>) {
+    let Some(cmd) = args.first().cloned() else {
+        return;
+    };
+    let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+    if let Some(at) = operands_after(&cmd, &rest) {
+        if args.get(at + 1).map(String::as_str) == Some("--") && args.len() > at + 2 {
+            args.remove(at + 1);
+        }
+    }
+}
+
+thread_local! {
+    /// Whether a parse may read stdin and import files and print its notices.
+    /// The batch observation planner parses items it may never run, so it turns
+    /// them off; the run then parses each item for real when it reaches it.
+    static PARSE_EFFECTS: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Whether the current parse may read stdin and files and print notices.
+fn parse_reads_input() -> bool {
+    PARSE_EFFECTS.with(Cell::get)
+}
+
+fn parse_notice(message: std::fmt::Arguments<'_>) {
+    if parse_reads_input() {
+        eprintln!("{message}");
+    }
+}
+
+/// Runs `f` with stdin, file reads, and parse notices turned off, so a caller
+/// can parse a command for its shape without waiting on a pipe, opening an
+/// import file, or reporting on a command the run has not reached yet. Syntax,
+/// arguments, and command resolution still run exactly as they do live.
+pub(crate) fn dry_parse<T>(f: impl FnOnce() -> T) -> T {
+    let previous = PARSE_EFFECTS.with(|enabled| enabled.replace(false));
+    let result = f();
+    PARSE_EFFECTS.with(|enabled| enabled.set(previous));
+    result
 }
 
 fn parse_command_with_batch_scope(
@@ -397,8 +528,21 @@ fn reject_batch_global_flag(batch_item: bool, arg: &str) -> Result<(), ParseErro
     }
 }
 
-/// Stamps `timeout` on a wait-family command, `flow_save` or `flow_run` that
-/// has none, so the client read timeout follows it.
+/// Adds the launch settings that also apply when attaching to a running browser.
+pub fn apply_attach_launch_options(cmd: &mut Value, flags: &Flags) {
+    if let Some(ref domains) = flags.allowed_domains {
+        cmd["allowedDomains"] = json!(domains);
+    }
+    if let Some(ref path) = flags.download_path {
+        cmd["downloadPath"] = json!(path);
+    }
+    if let Some(ref engine) = flags.engine {
+        cmd["engine"] = json!(engine);
+    }
+}
+
+/// Stamps `timeout` on a wait-family command, `flow_save`, `flow_run` or
+/// `poppy_join` that has none, so the client read timeout follows it.
 pub fn inherit_wait_timeout(cmd: &mut Value, timeout: Option<u64>) {
     let Some(timeout) = timeout else {
         return;
@@ -407,7 +551,7 @@ pub fn inherit_wait_timeout(cmd: &mut Value, timeout: Option<u64>) {
         .get("action")
         .and_then(Value::as_str)
         .is_some_and(|action| {
-            action.starts_with("wait") || action == "flow_save" || action == "flow_run"
+            action.starts_with("wait") || matches!(action, "flow_save" | "flow_run" | "poppy_join")
         });
     if is_wait && cmd.get("timeout").is_none() {
         cmd["timeout"] = json!(timeout);
@@ -471,6 +615,18 @@ fn escape_control_chars(value: &str) -> String {
         }
     }
     out
+}
+
+/// Drops the value from a header flag token, so a diagnostic never echoes a
+/// payload that can carry session tokens. The argument itself stays usable.
+fn display_flag_token(arg: &str) -> &str {
+    let is_header_flag = |name: &str| {
+        name.eq_ignore_ascii_case("--headers") || name.eq_ignore_ascii_case("--cdp-headers")
+    };
+    match arg.split_once('=') {
+        Some((name, _)) if is_header_flag(name) => name,
+        _ => arg,
+    }
 }
 
 /// Classifies command arguments as known flags or positional data, treating `--` as the end of options.
@@ -551,7 +707,11 @@ impl<'a> ArgScanner<'a> {
                         return Ok(Some(ScannedArg::Data(arg)));
                     }
                     return Err(ParseError::InvalidValue {
-                        message: format!("unknown flag '{}' for {}", arg, self.command),
+                        message: format!(
+                            "unknown flag '{}' for {}",
+                            display_flag_token(arg),
+                            self.command
+                        ),
                         usage: self.usage,
                     });
                 }
@@ -663,10 +823,10 @@ fn parse_log_command(
 /// Reports whether a single screenshot positional is a file path rather than a selector.
 fn screenshot_path_hint(value: &str, windows: bool) -> bool {
     let relative = value.starts_with("./") || value.starts_with("../");
-    let image = value.ends_with(".png")
-        || value.ends_with(".jpg")
-        || value.ends_with(".jpeg")
-        || value.ends_with(".webp");
+    let lower = value.to_ascii_lowercase();
+    let image = [".png", ".jpg", ".jpeg", ".webp"]
+        .iter()
+        .any(|extension| lower.ends_with(extension));
     relative || value.contains('/') || image || (windows && windows_path_hint(value))
 }
 
@@ -702,19 +862,27 @@ fn parse_command_inner(
 
     reject_batch_global_flag(batch_item, &args[0])?;
     let cmd = args[0].as_str();
+    if batch_item && cmd == "poppy" {
+        // A join runs discovery, the authorizer and a sign-in, so it is not a batch step.
+        return Err(ParseError::InvalidValue {
+            message: "poppy join cannot run inside batch".to_string(),
+            usage: "poppy join <url> --authorizer <command>",
+        });
+    }
     let rest: Vec<&str> = args[1..].iter().map(|s| s.as_str()).collect();
+    let rest = drop_end_of_options(cmd, rest);
     let id = gen_id();
 
     if flags.cli_annotate && cmd != "screenshot" {
-        eprintln!(
+        parse_notice(format_args!(
             "{} --annotate only applies to the screenshot command",
             color::warning_indicator()
-        );
+        ));
     }
 
     match cmd {
         // === Navigation ===
-        // Maps to "navigate" action in protocol; reflected in ACTION_CATEGORIES in action-policy.ts
+        // Maps to the "navigate" action, in the "navigate" category of native::policy.
         "open" | "goto" | "navigate" => {
             let (command, usage) = match cmd {
                 "goto" => ("goto", "goto <url>"),
@@ -722,6 +890,19 @@ fn parse_command_inner(
                 _ => ("open", "open [url]"),
             };
             let url = scan_single(&rest, command, usage, batch_item)?;
+            // Validate --headers before the URL-less `open` launch path: a
+            // malformed payload must never start a browser.
+            let headers = match flags.headers {
+                Some(ref headers_json) => {
+                    Some(crate::validation::parse_headers_json(headers_json).map_err(
+                        |message| ParseError::InvalidValue {
+                            message,
+                            usage: "open <url> --headers '{\"Key\": \"Value\"}'",
+                        },
+                    )?)
+                }
+                None => None,
+            };
             // `open` without a URL launches the browser but stays on
             // about:blank. Lets agents set up routes, cookies, or init
             // scripts before the first real navigation (see `batch`).
@@ -749,14 +930,7 @@ fn parse_command_inner(
             if provider.is_some() {
                 nav_cmd["waitUntil"] = json!("none");
             }
-            if let Some(ref headers_json) = flags.headers {
-                let headers =
-                    serde_json::from_str::<serde_json::Value>(headers_json).map_err(|_| {
-                        ParseError::InvalidValue {
-                            message: format!("Invalid JSON for --headers: {}", headers_json),
-                            usage: "open <url> --headers '{\"Key\": \"Value\"}'",
-                        }
-                    })?;
+            if let Some(headers) = headers {
                 nav_cmd["headers"] = headers;
             }
             // Include iOS device info if specified (needed for auto-launch with existing daemon)
@@ -772,6 +946,7 @@ fn parse_command_inner(
         "reload" => parse_bare_command(&rest, &id, "reload", &[], "reload", batch_item),
         "read" => parse_read(&rest, &id, flags),
         "webmcp" => parse_webmcp(&rest, &id),
+        "poppy" => parse_poppy(&rest, &id),
         "flow" => parse_flow(&rest, &id, batch_item),
 
         // === Core Actions ===
@@ -782,6 +957,16 @@ fn parse_command_inner(
                 context: "fill".to_string(),
                 usage: "fill <selector> <text>",
             })?;
+            // Only text after `--` is literal by request. Before it, `--observe`
+            // is a global flag, not something to type into the field.
+            if rest.get(1) != Some(&"--") {
+                if let Some(flag) = rest[1..]
+                    .iter()
+                    .find(|arg| **arg == "--observe" || arg.starts_with("--observe="))
+                {
+                    reject_batch_global_flag(batch_item, flag)?;
+                }
+            }
             let text = if rest.get(1) == Some(&"--") {
                 &rest[2..]
             } else {
@@ -843,20 +1028,67 @@ fn parse_command_inner(
             parse_selector_command(&rest, &id, "uncheck", "uncheck <selector>", batch_item)
         }
         "select" => {
+            const USAGE: &str = "select <selector> <value...> [--by value|label]";
             let sel = rest.first().ok_or_else(|| ParseError::MissingArguments {
                 context: "select".to_string(),
-                usage: "select <selector> <value...>",
+                usage: USAGE,
             })?;
-            let _val = rest.get(1).ok_or_else(|| ParseError::MissingArguments {
-                context: "select".to_string(),
-                usage: "select <selector> <value...>",
-            })?;
-            let values = &rest[1..];
-            if values.len() == 1 {
-                Ok(json!({ "id": id, "action": "select", "selector": sel, "values": values[0] }))
-            } else {
-                Ok(json!({ "id": id, "action": "select", "selector": sel, "values": values }))
+            // Only `--by <v>`, `--by=<v>` and a `--` marker are special. Every
+            // other argument is an option value, including ones that start with
+            // `-` such as "-- Select --" or "-none-"; after `--` nothing is.
+            let mut by: Option<&str> = None;
+            let mut values: Vec<&str> = Vec::new();
+            let mut i = 1;
+            while i < rest.len() {
+                let arg = rest[i];
+                let by_value = if arg == "--by" {
+                    i += 1;
+                    Some(*rest.get(i).ok_or_else(|| ParseError::MissingArguments {
+                        context: "select --by".to_string(),
+                        usage: USAGE,
+                    })?)
+                } else {
+                    arg.strip_prefix("--by=")
+                };
+                match by_value {
+                    Some(value) => {
+                        if value != "value" && value != "label" {
+                            return Err(ParseError::InvalidValue {
+                                message: format!("--by must be 'value' or 'label', got '{value}'"),
+                                usage: USAGE,
+                            });
+                        }
+                        if by.is_some() {
+                            return Err(ParseError::InvalidValue {
+                                message: "--by was given more than once".to_string(),
+                                usage: USAGE,
+                            });
+                        }
+                        by = Some(value);
+                    }
+                    None if arg == "--" => {
+                        values.extend_from_slice(&rest[i + 1..]);
+                        break;
+                    }
+                    None => values.push(arg),
+                }
+                i += 1;
             }
+            if values.is_empty() {
+                return Err(ParseError::MissingArguments {
+                    context: "select".to_string(),
+                    usage: USAGE,
+                });
+            }
+            let mut cmd = if values.len() == 1 {
+                json!({ "id": id, "action": "select", "selector": sel, "values": values[0] })
+            } else {
+                json!({ "id": id, "action": "select", "selector": sel, "values": values })
+            };
+            if let Some(by) = by {
+                cmd["by"] = json!(by);
+            }
+            Ok(cmd)
         }
         "drag" => {
             const USAGE: &str = "drag <source> <target> [--human]";
@@ -901,7 +1133,8 @@ fn parse_command_inner(
                 context: "upload".to_string(),
                 usage: "upload <selector> <files...>",
             })?;
-            Ok(json!({ "id": id, "action": "upload", "selector": sel, "files": &rest[1..] }))
+            let files: Vec<String> = rest[1..].iter().map(|f| absolute_path_arg(f)).collect();
+            Ok(json!({ "id": id, "action": "upload", "selector": sel, "files": files }))
         }
         "download" => {
             const USAGE: &str = "download <selector> <path>";
@@ -1305,21 +1538,32 @@ fn parse_command_inner(
                 }
                 _ => (None, None),
             };
+            let requested_format = flags.screenshot_format.as_deref();
+            // Validate the path suffix and the requested format before dispatch,
+            // so a `.webp` path never starts a browser. The daemon resolves the
+            // pair again and reports a suffix conflict in `Response.warning`.
+            let resolved_format =
+                crate::native::screenshot::resolve_screenshot_format(path, requested_format)
+                    .map_err(|message| ParseError::InvalidValue {
+                        message,
+                        usage: USAGE,
+                    })?;
             let mut cmd = json!({
                 "id": id, "action": "screenshot",
                 "path": path, "selector": selector,
                 "fullPage": full_page, "annotate": flags.annotate
             });
-            if let Some(ref fmt) = flags.screenshot_format {
-                cmd["format"] = json!(fmt);
-            }
+            // Forward the requested format, not the resolved one: the daemon
+            // then warns about the conflict in the response, which text,
+            // --json, batch, and MCP callers all surface.
+            cmd["format"] = json!(requested_format.unwrap_or(&resolved_format.format));
             if let Some(q) = flags.screenshot_quality {
                 cmd["quality"] = json!(q);
-                if flags.screenshot_format.as_deref() != Some("jpeg") {
-                    eprintln!(
-                        "{} --screenshot-quality is ignored for PNG; use --screenshot-format jpeg",
+                if resolved_format.format != "jpeg" {
+                    parse_notice(format_args!(
+                        "{} --screenshot-quality is ignored for PNG; use --screenshot-format jpeg or a .jpg path",
                         color::warning_indicator()
-                    );
+                    ));
                 }
             }
             if let Some(ref dir) = flags.screenshot_dir {
@@ -1458,14 +1702,19 @@ fn parse_command_inner(
                 };
 
             let script = if is_stdin {
-                // Read script from stdin
-                let stdin = io::stdin();
-                let lines: Vec<String> = stdin
-                    .lock()
-                    .lines()
-                    .map(|l| l.unwrap_or_default())
-                    .collect();
-                lines.join("\n")
+                if parse_reads_input() {
+                    // Read script from stdin
+                    let stdin = io::stdin();
+                    let lines: Vec<String> = stdin
+                        .lock()
+                        .lines()
+                        .map(|l| l.unwrap_or_default())
+                        .collect();
+                    lines.join("\n")
+                } else {
+                    // A dry parse classifies the command without waiting on stdin.
+                    String::new()
+                }
             } else {
                 let raw_script = script_parts.join(" ");
                 if is_base64 {
@@ -1531,7 +1780,7 @@ fn parse_command_inner(
                 Some("save") => {
                     let name = rest.get(1).ok_or_else(|| ParseError::MissingArguments {
                         context: "auth save".to_string(),
-                        usage: "agent-browser auth save <name> --url <url> --username <user> --password <pass>",
+                        usage: "auth save <name> --url <url> --username <user> --password <pass>",
                     })?;
 
                     let mut url = None;
@@ -1576,7 +1825,7 @@ fn parse_command_inner(
                                 if other.starts_with("--") {
                                     return Err(ParseError::InvalidValue {
                                         message: format!("unknown flag '{}' for auth save", other),
-                                        usage: "agent-browser auth save <name> --url <url> --username <user> --password <pass>",
+                                        usage: "auth save <name> --url <url> --username <user> --password <pass>",
                                     });
                                 }
                             }
@@ -1586,17 +1835,17 @@ fn parse_command_inner(
 
                     let url_val = url.ok_or_else(|| ParseError::MissingArguments {
                         context: "auth save".to_string(),
-                        usage: "agent-browser auth save <name> --url <url> --username <user> --password <pass> [--password-stdin]",
+                        usage: "auth save <name> --url <url> --username <user> --password <pass> [--password-stdin]",
                     })?;
                     let user_val = username.ok_or_else(|| ParseError::MissingArguments {
                         context: "auth save".to_string(),
-                        usage: "agent-browser auth save <name> --url <url> --username <user> --password <pass> [--password-stdin]",
+                        usage: "auth save <name> --url <url> --username <user> --password <pass> [--password-stdin]",
                     })?;
 
                     if !password_stdin && password.is_none() {
                         return Err(ParseError::MissingArguments {
                             context: "auth save".to_string(),
-                            usage: "agent-browser auth save <name> --url <url> --username <user> --password <pass> [--password-stdin]",
+                            usage: "auth save <name> --url <url> --username <user> --password <pass> [--password-stdin]",
                         });
                     }
 
@@ -1625,7 +1874,7 @@ fn parse_command_inner(
                     Ok(cmd)
                 }
                 Some("login") => {
-                    const AUTH_LOGIN_USAGE: &str = "agent-browser auth login <name> [--no-navigate] [--credential-provider <plugin>] [--item <ref>] [--url <url>] [--username-selector <s>] [--password-selector <s>] [--submit-selector <s>]";
+                    const AUTH_LOGIN_USAGE: &str = "auth login <name> [--no-navigate] [--credential-provider <plugin>] [--item <ref>] [--url <url>] [--username-selector <s>] [--password-selector <s>] [--submit-selector <s>]";
                     let name = rest.get(1).ok_or_else(|| ParseError::MissingArguments {
                         context: "auth login".to_string(),
                         usage: AUTH_LOGIN_USAGE,
@@ -1762,14 +2011,14 @@ fn parse_command_inner(
                 Some("delete") | Some("remove") => {
                     let name = rest.get(1).ok_or_else(|| ParseError::MissingArguments {
                         context: "auth delete".to_string(),
-                        usage: "agent-browser auth delete <name>",
+                        usage: "auth delete <name>",
                     })?;
                     Ok(json!({ "id": id, "action": "auth_delete", "name": name }))
                 }
                 Some("show") => {
                     let name = rest.get(1).ok_or_else(|| ParseError::MissingArguments {
                         context: "auth show".to_string(),
-                        usage: "agent-browser auth show <name>",
+                        usage: "auth show <name>",
                     })?;
                     Ok(json!({ "id": id, "action": "auth_show", "name": name }))
                 }
@@ -1784,14 +2033,14 @@ fn parse_command_inner(
         "confirm" => {
             let cid = rest.first().ok_or_else(|| ParseError::MissingArguments {
                 context: "confirm".to_string(),
-                usage: "agent-browser confirm <confirmation-id>",
+                usage: "confirm <confirmation-id>",
             })?;
             Ok(json!({ "id": id, "action": "confirm", "confirmationId": cid }))
         }
         "deny" => {
             let cid = rest.first().ok_or_else(|| ParseError::MissingArguments {
                 context: "deny".to_string(),
-                usage: "agent-browser deny <confirmation-id>",
+                usage: "deny <confirmation-id>",
             })?;
             Ok(json!({ "id": id, "action": "deny", "confirmationId": cid }))
         }
@@ -1809,6 +2058,7 @@ fn parse_command_inner(
                 || endpoint.starts_with("https://")
             {
                 let mut cmd = json!({ "id": id, "action": "launch", "cdpUrl": endpoint });
+                apply_attach_launch_options(&mut cmd, flags);
                 if let Some(raw) = connect_headers(flags, endpoint) {
                     cmd["cdpHeaders"] =
                         parse_cdp_headers(raw).map_err(|message| ParseError::InvalidValue {
@@ -1816,6 +2066,7 @@ fn parse_command_inner(
                             usage: r#"connect <url> --cdp-headers '{"Authorization":"Bearer <token>"}'"#,
                         })?;
                 }
+                attach_capabilities(&mut cmd, flags, endpoint)?;
                 Ok(cmd)
             } else {
                 // It's a port number - validate and use cdpPort field
@@ -1847,6 +2098,7 @@ fn parse_command_inner(
                     }
                 };
                 let mut cmd = json!({ "id": id, "action": "launch", "cdpPort": port });
+                apply_attach_launch_options(&mut cmd, flags);
                 if let Some(raw) = connect_headers(flags, endpoint) {
                     cmd["cdpHeaders"] =
                         parse_cdp_headers(raw).map_err(|message| ParseError::InvalidValue {
@@ -1854,6 +2106,7 @@ fn parse_command_inner(
                             usage: r#"connect <port> --cdp-headers '{"Authorization":"Bearer <token>"}'"#,
                         })?;
                 }
+                attach_capabilities(&mut cmd, flags, endpoint)?;
                 Ok(cmd)
             }
         }
@@ -1954,6 +2207,15 @@ fn parse_command_inner(
                             usage: "cookies set --curl <file> [--domain <domain>] [--url <url>]",
                         }
                                 })?;
+                        // A dry parse classifies the command without opening the
+                        // file; the import is validated when the item runs.
+                        if !parse_reads_input() {
+                            return Ok(json!({
+                                "id": id,
+                                "action": "cookies_set",
+                                "cookies": [],
+                            }));
+                        }
                         let raw = std::fs::read_to_string(path).map_err(|e| {
                             ParseError::InvalidValue {
                                 message: format!("cookies --curl: cannot read '{}': {}", path, e),
@@ -2117,6 +2379,7 @@ fn parse_command_inner(
                     //   tab new [url]
                     //   tab new --label <name> [url]
                     //   tab new [url] --label <name>
+                    //   tab new [--label <name>] -- <url>
                     let mut cmd = json!({ "id": id, "action": "tab_new" });
                     let mut i = 1;
                     while i < rest.len() {
@@ -2127,6 +2390,14 @@ fn parse_command_inner(
                                     usage: "tab new --label <name> [url]",
                                 })?;
                                 cmd["label"] = json!(name);
+                                i += 2;
+                            }
+                            "--" => {
+                                if let Some(url) =
+                                    rest.get(i + 1).filter(|_| cmd.get("url").is_none())
+                                {
+                                    cmd["url"] = json!(url);
+                                }
                                 i += 2;
                             }
                             other if !other.starts_with("--") && cmd.get("url").is_none() => {
@@ -3014,6 +3285,11 @@ fn set_invoke_params(
             usage: INVOKE_USAGE,
         });
     }
+    if raw.starts_with('@') && !parse_reads_input() {
+        // A dry parse classifies the tool call without opening the params file.
+        *has_params = true;
+        return Ok(());
+    }
     let payload = if let Some(path) = raw.strip_prefix('@') {
         let metadata = std::fs::metadata(path).map_err(|error| ParseError::InvalidValue {
             message: format!("Unable to read WebMCP params file '{}': {}", path, error),
@@ -3048,6 +3324,51 @@ fn set_invoke_params(
     command["params"] = params;
     *has_params = true;
     Ok(())
+}
+
+const POPPY_JOIN_USAGE: &str = "poppy join <url> --authorizer <command>";
+
+fn parse_poppy(rest: &[&str], id: &str) -> Result<Value, ParseError> {
+    let subcommand = rest.first().ok_or_else(|| ParseError::MissingArguments {
+        context: "poppy".to_string(),
+        usage: POPPY_JOIN_USAGE,
+    })?;
+    if *subcommand != "join" {
+        return Err(ParseError::UnknownSubcommand {
+            subcommand: subcommand.to_string(),
+            valid_options: &["join"],
+        });
+    }
+    let mut url = None;
+    let mut authorizer = None;
+    let mut args = rest[1..].iter().copied();
+    while let Some(arg) = args.next() {
+        match arg {
+            "--authorizer" => authorizer = args.next(),
+            other if other.starts_with("--") => {
+                return Err(ParseError::InvalidValue {
+                    message: format!("Unknown poppy join option: {}", other),
+                    usage: POPPY_JOIN_USAGE,
+                });
+            }
+            other if url.is_none() => url = Some(other),
+            other => {
+                return Err(ParseError::InvalidValue {
+                    message: format!("Unexpected argument for poppy join: {}", other),
+                    usage: POPPY_JOIN_USAGE,
+                });
+            }
+        }
+    }
+    match (url, authorizer) {
+        (Some(url), Some(authorizer)) => {
+            Ok(json!({ "id": id, "action": "poppy_join", "url": url, "authorizer": authorizer }))
+        }
+        _ => Err(ParseError::MissingArguments {
+            context: "poppy join".to_string(),
+            usage: POPPY_JOIN_USAGE,
+        }),
+    }
 }
 
 fn parse_webmcp(rest: &[&str], id: &str) -> Result<Value, ParseError> {
@@ -3307,18 +3628,12 @@ fn parse_read(rest: &[&str], id: &str, flags: &Flags) -> Result<Value, ParseErro
         cmd["url"] = json!(url);
     }
     if let Some(ref headers_json) = flags.headers {
-        let headers = serde_json::from_str::<serde_json::Value>(headers_json).map_err(|_| {
+        let headers = crate::validation::parse_headers_json(headers_json).map_err(|message| {
             ParseError::InvalidValue {
-                message: format!("Invalid JSON for --headers: {}", headers_json),
+                message,
                 usage: READ_USAGE,
             }
         })?;
-        if !headers.is_object() {
-            return Err(ParseError::InvalidValue {
-                message: format!("Invalid JSON object for --headers: {}", headers_json),
-                usage: READ_USAGE,
-            });
-        }
         cmd["headers"] = headers;
     }
     if let Some(ref allowed_domains) = flags.allowed_domains {
@@ -3599,7 +3914,7 @@ fn parse_diff(rest: &[&str], id: &str) -> Result<Value, ParseError> {
                 match rest[i] {
                     "-b" | "--baseline" => {
                         if let Some(path) = rest.get(i + 1) {
-                            obj.insert("baseline".to_string(), json!(path));
+                            obj.insert("baseline".to_string(), json!(absolute_path_arg(path)));
                             i += 1;
                         } else {
                             return Err(ParseError::MissingArguments {
@@ -3621,6 +3936,12 @@ fn parse_diff(rest: &[&str], id: &str) -> Result<Value, ParseError> {
                     }
                     "-c" | "--compact" => {
                         obj.insert("compact".to_string(), json!(true));
+                    }
+                    "-i" | "--interactive" => {
+                        obj.insert("interactive".to_string(), json!(true));
+                    }
+                    "-u" | "--urls" => {
+                        obj.insert("urls".to_string(), json!(true));
                     }
                     "-d" | "--depth" => {
                         if let Some(d) = rest.get(i + 1) {
@@ -3649,13 +3970,13 @@ fn parse_diff(rest: &[&str], id: &str) -> Result<Value, ParseError> {
                     other if other.starts_with('-') => {
                         return Err(ParseError::InvalidValue {
                             message: format!("Unknown flag: {}", other),
-                            usage: "diff snapshot [--baseline <file>] [--selector <sel>] [--compact] [--depth <n>]",
+                            usage: "diff snapshot [--baseline <file>] [--selector <sel>] [--interactive] [--compact] [--depth <n>] [--urls]",
                         });
                     }
                     other => {
                         return Err(ParseError::InvalidValue {
                             message: format!("Unexpected argument: {}", other),
-                            usage: "diff snapshot [--baseline <file>] [--selector <sel>] [--compact] [--depth <n>]",
+                            usage: "diff snapshot [--baseline <file>] [--selector <sel>] [--interactive] [--compact] [--depth <n>] [--urls]",
                         });
                     }
                 }
@@ -3847,6 +4168,14 @@ fn parse_diff(rest: &[&str], id: &str) -> Result<Value, ParseError> {
                 }
                 i += 1;
             }
+            let obj = cmd.as_object().unwrap();
+            if obj.contains_key("fullPage") && !obj.contains_key("screenshot") {
+                return Err(ParseError::InvalidValue {
+                    message: "--full only applies to the screenshot diff; add --screenshot"
+                        .to_string(),
+                    usage: "diff url <url1> <url2> --screenshot --full",
+                });
+            }
             Ok(cmd)
         }
         Some(sub) => Err(ParseError::UnknownSubcommand {
@@ -3991,49 +4320,96 @@ fn parse_find(rest: &[&str], id: &str) -> Result<Value, ParseError> {
     match *locator {
         "role" | "text" | "label" | "placeholder" | "alt" | "title" | "testid" | "first"
         | "last" => {
+            let usage = match *locator {
+                "role" => "find role <role> [action] [--name <name>] [--exact]",
+                "text" => "find text <text> [action] [value] [--exact]",
+                "label" => "find label <label> [action] [text] [--exact]",
+                "placeholder" => "find placeholder <text> [action] [text] [--exact]",
+                "alt" => "find alt <text> [action] [value] [--exact]",
+                "title" => "find title <text> [action] [value] [--exact]",
+                "testid" => "find testid <id> [action] [text]",
+                "first" => "find first <selector> [action] [text]",
+                "last" => "find last <selector> [action] [text]",
+                _ => "find <locator> <value> [action] [text]",
+            };
             let value = rest.get(1).ok_or_else(|| ParseError::MissingArguments {
                 context: format!("find {}", locator),
-                usage: match *locator {
-                    "role" => "find role <role> [action] [--name <name>] [--exact]",
-                    "text" => "find text <text> [action] [value] [--exact]",
-                    "label" => "find label <label> [action] [text] [--exact]",
-                    "placeholder" => "find placeholder <text> [action] [text] [--exact]",
-                    "alt" => "find alt <text> [action] [value] [--exact]",
-                    "title" => "find title <text> [action] [value] [--exact]",
-                    "testid" => "find testid <id> [action] [text]",
-                    "first" => "find first <selector> [action] [text]",
-                    "last" => "find last <selector> [action] [text]",
-                    _ => "find <locator> <value> [action] [text]",
-                },
+                usage,
             })?;
-            let subaction = rest.get(2).unwrap_or(&"click");
             let mut name: Option<&str> = None;
             let mut exact = false;
             let mut fill_parts: Vec<&str> = Vec::new();
 
-            if rest.len() > 3 {
-                let mut i = 3;
-                while i < rest.len() {
-                    match rest[i] {
-                        "--exact" => {
-                            exact = true;
-                            i += 1;
-                        }
-                        "--name" => {
-                            let n =
-                                rest.get(i + 1)
-                                    .ok_or_else(|| ParseError::MissingArguments {
-                                        context: format!("find {}", locator),
-                                        usage:
-                                            "find role <role> [action] [--name <name>] [--exact]",
-                                    })?;
-                            name = Some(*n);
-                            i += 2;
-                        }
-                        token => {
-                            fill_parts.push(token);
-                            i += 1;
-                        }
+            // Flags may come before the action, in which case the action
+            // defaults to `click`. In that prefix, only `role` accepts `--name`
+            // and only the name-bearing locators accept `--exact`; any other use
+            // is rejected rather than dropped, and a find flag in the `--name`
+            // value slot is a missing operand, so a requested filter never turns
+            // into a plain click.
+            let accepts_name = *locator == "role";
+            let accepts_exact = matches!(
+                *locator,
+                "role" | "text" | "label" | "placeholder" | "alt" | "title"
+            );
+
+            let mut i = 2;
+            while i < rest.len() {
+                match rest[i] {
+                    "--exact" if accepts_exact => {
+                        exact = true;
+                        i += 1;
+                    }
+                    "--name" if accepts_name => {
+                        let n = rest
+                            .get(i + 1)
+                            .filter(|n| !matches!(**n, "--name" | "--exact"))
+                            .ok_or_else(|| ParseError::MissingArguments {
+                                context: format!("find {}", locator),
+                                usage,
+                            })?;
+                        name = Some(*n);
+                        i += 2;
+                    }
+                    flag @ ("--exact" | "--name") => {
+                        return Err(ParseError::InvalidValue {
+                            message: format!("unknown flag '{}' for find {}", flag, locator),
+                            usage,
+                        });
+                    }
+                    _ => break,
+                }
+            }
+
+            let subaction = match rest.get(i) {
+                Some(action) => {
+                    i += 1;
+                    *action
+                }
+                None => "click",
+            };
+
+            // After an explicit action, flags parse as they always have: both
+            // are accepted for every locator (the MCP `find` tool emits them
+            // there) and `--name` takes the next token literally.
+            while i < rest.len() {
+                match rest[i] {
+                    "--exact" => {
+                        exact = true;
+                        i += 1;
+                    }
+                    "--name" => {
+                        let n = rest
+                            .get(i + 1)
+                            .ok_or_else(|| ParseError::MissingArguments {
+                                context: format!("find {}", locator),
+                                usage: "find role <role> [action] [--name <name>] [--exact]",
+                            })?;
+                        name = Some(*n);
+                        i += 2;
+                    }
+                    token => {
+                        fill_parts.push(token);
+                        i += 1;
                     }
                 }
             }
@@ -4418,11 +4794,13 @@ fn parse_set(rest: &[&str], id: &str) -> Result<Value, ParseError> {
                 context: "set headers".to_string(),
                 usage: "set headers <json>",
             })?;
-            // Parse the JSON string into an object
-            let headers: serde_json::Value =
-                serde_json::from_str(headers_json).map_err(|_| ParseError::MissingArguments {
-                    context: "set headers".to_string(),
-                    usage: "set headers <json> (must be valid JSON object)",
+            // Parse the JSON string into an object of string values
+            let headers =
+                crate::validation::parse_headers_json(headers_json).map_err(|message| {
+                    ParseError::InvalidValue {
+                        message,
+                        usage: "set headers <json> (must be a JSON object of strings)",
+                    }
                 })?;
             Ok(json!({ "id": id, "action": "headers", "headers": headers }))
         }
@@ -4706,7 +5084,7 @@ fn parse_network(rest: &[&str], id: &str, batch_item: bool) -> Result<Value, Par
                         "network har stop [path]",
                         batch_item,
                     )? {
-                        cmd["path"] = json!(path);
+                        cmd["path"] = json!(absolute_path_arg(path));
                     }
                     Ok(cmd)
                 }
@@ -4826,6 +5204,59 @@ pub fn shell_words_split(s: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn operand_marker_is_accepted_by_every_documented_command() {
+        // (command without the marker, index to insert it at)
+        let cases: &[(&[&str], usize)] = &[
+            (&["select", "#a", "v"], 1),
+            (&["upload", "#f", "/tmp/a"], 1),
+            (&["press", "Enter"], 1),
+            (&["keydown", "Shift"], 1),
+            (&["keyup", "Shift"], 1),
+            (&["keyboard", "type", "hi"], 2),
+            (&["keyboard", "inserttext", "hi"], 2),
+            (&["set", "device", "iPhone 15"], 2),
+            (&["clipboard", "write", "hi"], 2),
+            (&["auth", "show", "name"], 2),
+            (&["auth", "delete", "name"], 2),
+            (&["webmcp", "cancel", "id"], 2),
+            (&["dialog", "accept", "text"], 2),
+            (&["tab", "t1"], 1),
+            (&["tab", "close", "t1"], 2),
+            (&["tab", "keep", "live", "t1"], 2),
+            (&["tab", "new", "https://example.com"], 2),
+        ];
+        let flags = default_flags();
+        for (words, at) in cases {
+            let plain: Vec<String> = words.iter().map(|s| s.to_string()).collect();
+            let mut marked = plain.clone();
+            marked.insert(*at, "--".to_string());
+            let mut a = parse_command(&plain, &flags).unwrap();
+            let mut b = parse_command(&marked, &flags)
+                .unwrap_or_else(|e| panic!("{words:?} with marker: {e:?}"));
+            a["id"] = json!(null);
+            b["id"] = json!(null);
+            assert_eq!(a, b, "{words:?}");
+        }
+        let mut plugin: Vec<String> = ["plugin", "show", "--", "x"].map(String::from).to_vec();
+        strip_operand_marker(&mut plugin);
+        assert_eq!(plugin, ["plugin", "show", "x"]);
+        let mut add: Vec<String> = ["plugin", "add", "--", "ref"].map(String::from).to_vec();
+        strip_operand_marker(&mut add);
+        assert_eq!(add, ["plugin", "add", "ref"]);
+    }
+
+    #[test]
+    fn tab_new_marker_makes_the_url_literal() {
+        let flags = default_flags();
+        let args: Vec<String> = ["tab", "new", "--label", "a", "--", "--x"]
+            .map(String::from)
+            .to_vec();
+        let parsed = parse_command(&args, &flags).unwrap();
+        assert_eq!(parsed["url"], "--x");
+        assert_eq!(parsed["label"], "a");
+    }
+
     fn default_flags() -> Flags {
         Flags {
             session: "test".to_string(),
@@ -4840,6 +5271,7 @@ mod tests {
             enable: Vec::new(),
             cdp: None,
             cdp_headers: None,
+            capabilities: None,
             profile: None,
             state: None,
             proxy: None,
@@ -4854,6 +5286,7 @@ mod tests {
             allow_file_access: false,
             hide_scrollbars: true,
             webgpu: false,
+            smooth_scrolling: false,
             no_webmcp: false,
             no_xvfb: false,
             no_xvfb_set: false,
@@ -4870,14 +5303,9 @@ mod tests {
             restore_uses_session: false,
             cli_executable_path: false,
             cli_extensions: false,
-            cli_init_scripts: false,
-            cli_enable: false,
             cli_profile: false,
             cli_state: false,
-            cli_args: false,
-            cli_user_agent: false,
             cli_proxy: false,
-            cli_proxy_bypass: false,
             cli_ca_cert: false,
             cli_use_system_ca: false,
             cli_allow_file_access: false,
@@ -4886,14 +5314,16 @@ mod tests {
             cli_download_path: false,
             cli_headed: false,
             cli_webgpu: false,
+            cli_smooth_scrolling: false,
             cli_no_webmcp: false,
             cli_auto_connect: false,
             cli_cdp: false,
             cli_cdp_headers: false,
+            cli_capabilities: false,
             default_cdp: None,
+            default_provider: None,
             cli_provider: false,
             no_auto_connect: false,
-            cli_restore: false,
             cli_pin_tab: false,
             cli_input_mode: false,
             annotate: false,
@@ -4901,8 +5331,10 @@ mod tests {
             download_path: None,
             content_boundaries: false,
             max_output: None,
+            max_sessions: None,
             allowed_domains: None,
             capture: None,
+            flow_auto: None,
             action_policy: None,
             confirm_actions: None,
             confirm_interactive: false,
@@ -4919,6 +5351,7 @@ mod tests {
             verbose: false,
             quiet: false,
             input_mode: "instant".to_string(),
+            observe: false,
         }
     }
 
@@ -5823,7 +6256,25 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err();
         let msg = err.format();
-        assert!(msg.contains("Invalid JSON for --headers"));
+        assert!(msg.contains("Invalid --headers value"));
+        assert!(msg.contains("JSON object"));
+        assert!(!msg.contains("not valid json"));
+    }
+
+    #[test]
+    fn url_less_open_rejects_invalid_headers_before_launch() {
+        let mut flags = default_flags();
+        flags.headers = Some(r#"{"Authorization": 1}"#.to_string());
+        let err = parse_command(&args("open"), &flags).unwrap_err();
+        let msg = err.format();
+        assert!(msg.contains("Invalid --headers value"), "{msg}");
+        assert!(!msg.contains("Authorization"), "{msg}");
+
+        let mut flags = default_flags();
+        flags.headers = Some(r#"{"Authorization": "Bearer token"}"#.to_string());
+        let cmd = parse_command(&args("open"), &flags).unwrap();
+        assert_eq!(cmd["action"], "launch");
+        assert!(cmd.get("headers").is_none());
     }
 
     #[test]
@@ -5842,6 +6293,25 @@ mod tests {
         let cmd = parse_command(&args("open chrome://extensions"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "navigate");
         assert_eq!(cmd["url"], "chrome://extensions");
+    }
+
+    #[test]
+    fn open_aliases_preserve_edge_internal_urls() {
+        for (input, expected) in [
+            ("open edge://settings", "edge://settings"),
+            ("open EDGE://Settings/privacy", "EDGE://Settings/privacy"),
+            ("goto edge://flags", "edge://flags"),
+        ] {
+            let cmd = parse_command(&args(input), &default_flags()).unwrap();
+            assert_eq!(cmd["url"], expected, "{input}");
+        }
+        for (input, expected) in [
+            ("open example.com", "https://example.com"),
+            ("open localhost:3000", "https://localhost:3000"),
+        ] {
+            let cmd = parse_command(&args(input), &default_flags()).unwrap();
+            assert_eq!(cmd["url"], expected, "{input}");
+        }
     }
 
     // === Set Headers Tests ===
@@ -6080,6 +6550,90 @@ mod tests {
     }
 
     #[test]
+    fn test_select_by_flag() {
+        for by in ["value", "label"] {
+            let cmd = parse_command(
+                &args(&format!("select #menu 1 --by {by}")),
+                &default_flags(),
+            )
+            .unwrap();
+            assert_eq!(cmd["values"], "1");
+            assert_eq!(cmd["by"], by);
+        }
+        let cmd = parse_command(&args("select #menu --by value 1 2"), &default_flags()).unwrap();
+        assert_eq!(cmd["values"], json!(["1", "2"]));
+        assert_eq!(cmd["by"], "value");
+        let cmd = parse_command(&args("select #menu 1"), &default_flags()).unwrap();
+        assert!(cmd.get("by").is_none());
+    }
+
+    #[test]
+    fn test_select_by_flag_is_validated() {
+        let err = parse_command(&args("select #menu 1 --by text"), &default_flags()).unwrap_err();
+        assert!(err.format().contains("--by"));
+        let err = parse_command(&args("select #menu 1 --by"), &default_flags()).unwrap_err();
+        assert!(err.format().contains("select"));
+        let err = parse_command(
+            &args("select #menu 1 --by value --by label"),
+            &default_flags(),
+        )
+        .unwrap_err();
+        assert!(err.format().contains("more than once"));
+        let cmd = parse_command(&args("select #menu 1 --by=label"), &default_flags()).unwrap();
+        assert_eq!(cmd["by"], "label");
+        assert_eq!(cmd["values"], "1");
+        let err = parse_command(&args("select #menu --by=nope 1"), &default_flags()).unwrap_err();
+        assert!(err.format().contains("--by"));
+    }
+
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| part.to_string()).collect()
+    }
+
+    #[test]
+    fn test_select_values_that_start_with_a_dash_are_data() {
+        for value in ["-- Select --", "- None -", "-none-", "--x", "-1", "--"] {
+            let tokens = if value == "--" {
+                argv(&["select", "#d", "--", "--"])
+            } else {
+                argv(&["select", "#d", value])
+            };
+            let cmd = parse_command(&tokens, &default_flags()).unwrap();
+            assert_eq!(cmd["selector"], "#d");
+            assert_eq!(cmd["values"], value, "{value}");
+            assert!(cmd.get("by").is_none());
+        }
+        let cmd = parse_command(&argv(&["select", "#m", "x", "-none-"]), &default_flags()).unwrap();
+        assert_eq!(cmd["values"], json!(["x", "-none-"]));
+        // After `--` a value that looks like the flag is literal.
+        let cmd = parse_command(
+            &argv(&["select", "#d", "--", "--by", "value"]),
+            &default_flags(),
+        )
+        .unwrap();
+        assert_eq!(cmd["values"], json!(["--by", "value"]));
+        assert!(cmd.get("by").is_none());
+        // The flag still works next to a dash-leading value.
+        let cmd = parse_command(
+            &argv(&["select", "#d", "-- Select --", "--by", "label"]),
+            &default_flags(),
+        )
+        .unwrap();
+        assert_eq!(cmd["values"], "-- Select --");
+        assert_eq!(cmd["by"], "label");
+    }
+
+    #[test]
+    fn test_select_dash_values_in_a_batch() {
+        let cmd = parse_batch_command(&argv(&["select", "#d", "-- Select --"]), &default_flags())
+            .unwrap();
+        assert_eq!(cmd["values"], "-- Select --");
+        let cmd =
+            parse_batch_command(&argv(&["select", "#d", "x", "-none-"]), &default_flags()).unwrap();
+        assert_eq!(cmd["values"], json!(["x", "-none-"]));
+    }
+
+    #[test]
     fn test_frame_main() {
         let cmd = parse_command(&args("frame main"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "mainframe");
@@ -6270,7 +6824,7 @@ mod tests {
     fn test_network_har_stop_with_path() {
         let cmd = parse_command(&args("network har stop ./capture.har"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "har_stop");
-        assert_eq!(cmd["path"], "./capture.har");
+        assert_eq!(cmd["path"], cwd_path("capture.har"));
     }
 
     #[test]
@@ -6432,6 +6986,55 @@ mod tests {
         assert_eq!(cmd["selector"], "a:hover");
         let cmd = parse_command(&args(r"screenshot .foo\:bar"), &default_flags()).unwrap();
         assert_eq!(cmd["selector"], r".foo\:bar");
+    }
+
+    #[test]
+    fn screenshot_path_suffixes_are_case_insensitive() {
+        for value in ["shot.JPG", "shot.JPEG", "shot.PNG", "shot.WebP"] {
+            assert!(screenshot_positional_is_path(value), "{value}");
+        }
+        for value in ["#main", ".card", "@e1", "a:hover"] {
+            assert!(!screenshot_positional_is_path(value), "{value}");
+        }
+
+        let cmd = parse_command(&args("screenshot shot.JPG"), &default_flags()).unwrap();
+        assert_eq!(cmd["path"], "shot.JPG");
+        assert!(cmd["selector"].is_null());
+        assert_eq!(cmd["format"], "jpeg");
+
+        let cmd = parse_command(&args("screenshot shot.PNG"), &default_flags()).unwrap();
+        assert_eq!(cmd["path"], "shot.PNG");
+        assert_eq!(cmd["format"], "png");
+
+        let err = parse_command(&args("screenshot shot.WEBP"), &default_flags()).unwrap_err();
+        assert!(err.format().contains("WebP"), "{}", err.format());
+    }
+
+    #[test]
+    fn screenshot_format_conflict_is_forwarded_for_the_daemon_to_warn() {
+        let flags = Flags {
+            screenshot_format: Some("jpeg".to_string()),
+            ..default_flags()
+        };
+        let cmd = parse_command(&args("screenshot out.png"), &flags).unwrap();
+        assert_eq!(cmd["path"], "out.png");
+        assert_eq!(cmd["format"], "jpeg");
+
+        let options = crate::native::screenshot::screenshot_options(&cmd).unwrap();
+        assert_eq!(options.format, "png");
+        let warning = options.format_warning.unwrap();
+        assert!(warning.contains("conflicts"), "{warning}");
+
+        let flags = Flags {
+            screenshot_format: Some("jpeg".to_string()),
+            ..default_flags()
+        };
+        let cmd = parse_command(&args("screenshot out.jpeg"), &flags).unwrap();
+        assert_eq!(cmd["format"], "jpeg");
+        assert!(crate::native::screenshot::screenshot_options(&cmd)
+            .unwrap()
+            .format_warning
+            .is_none());
     }
 
     #[test]
@@ -6669,10 +7272,10 @@ mod tests {
         );
 
         let cmd = parse_command(&args("network har stop ./capture.har"), &default_flags()).unwrap();
-        assert_eq!(cmd["path"], "./capture.har");
+        assert_eq!(cmd["path"], cwd_path("capture.har"));
         let cmd =
             parse_command(&args("network har stop -- --capture.har"), &default_flags()).unwrap();
-        assert_eq!(cmd["path"], "--capture.har");
+        assert_eq!(cmd["path"], cwd_path("--capture.har"));
 
         let cmd = parse_command(
             &args("vitals http://localhost:3000/dashboard --json"),
@@ -7760,6 +8363,127 @@ mod tests {
         assert_eq!(cmd["value"], "hello");
     }
 
+    #[test]
+    fn test_find_role_flags_without_action_default_to_click() {
+        let cmd = parse_command(
+            &args("find role button --name Submit --exact"),
+            &default_flags(),
+        )
+        .unwrap();
+        assert_eq!(cmd["action"], "getbyrole");
+        assert_eq!(cmd["role"], "button");
+        assert_eq!(cmd["subaction"], "click");
+        assert_eq!(cmd["name"], "Submit");
+        assert_eq!(cmd["exact"], true);
+        assert!(cmd.get("value").is_none());
+    }
+
+    #[test]
+    fn test_find_text_exact_without_action_defaults_to_click() {
+        let cmd = parse_command(&args("find text Submit --exact"), &default_flags()).unwrap();
+        assert_eq!(cmd["action"], "getbytext");
+        assert_eq!(cmd["text"], "Submit");
+        assert_eq!(cmd["subaction"], "click");
+        assert_eq!(cmd["exact"], true);
+        assert!(cmd.get("value").is_none());
+    }
+
+    #[test]
+    fn test_find_exact_without_action_defaults_to_click_for_name_bearing_locators() {
+        for (locator, lookup, action) in [
+            ("label", "label", "getbylabel"),
+            ("placeholder", "placeholder", "getbyplaceholder"),
+            ("alt", "text", "getbyalttext"),
+            ("title", "text", "getbytitle"),
+        ] {
+            let cmd = parse_command(
+                &args(&format!("find {locator} Target --exact")),
+                &default_flags(),
+            )
+            .unwrap();
+            assert_eq!(cmd["action"], action, "{locator}");
+            assert_eq!(cmd[lookup], "Target", "{locator}");
+            assert_eq!(cmd["subaction"], "click", "{locator}");
+            assert_eq!(cmd["exact"], true, "{locator}");
+            assert!(cmd.get("value").is_none(), "{locator}");
+        }
+    }
+
+    #[test]
+    fn test_find_text_rejects_name_flag_when_action_is_omitted() {
+        let err = parse_command(&args("find text Submit --name Cancel"), &default_flags())
+            .expect_err("--name is not valid for find text");
+        let message = err.format();
+        assert!(matches!(&err, ParseError::InvalidValue { .. }), "{message}");
+        assert!(message.contains("--name"), "{message}");
+    }
+
+    #[test]
+    fn test_find_first_rejects_exact_flag_when_action_is_omitted() {
+        let err = parse_command(&args("find first button --exact"), &default_flags())
+            .expect_err("--exact is not valid for find first");
+        let message = err.format();
+        assert!(matches!(&err, ParseError::InvalidValue { .. }), "{message}");
+        assert!(message.contains("--exact"), "{message}");
+    }
+
+    #[test]
+    fn test_find_role_rejects_flag_as_name_value_when_action_is_omitted() {
+        for input in [
+            "find role button --name --exact",
+            "find role button --name --name Submit",
+        ] {
+            let err = parse_command(&args(input), &default_flags())
+                .expect_err("a find flag is not a --name value");
+            assert!(
+                matches!(&err, ParseError::MissingArguments { .. }),
+                "{input}: {}",
+                err.format()
+            );
+        }
+    }
+
+    #[test]
+    fn test_find_role_name_after_action_takes_next_token_literally() {
+        let cmd = parse_command(
+            &args("find role button click --name --exact"),
+            &default_flags(),
+        )
+        .unwrap();
+        assert_eq!(cmd["subaction"], "click");
+        assert_eq!(cmd["name"], "--exact");
+        assert_eq!(cmd["exact"], false);
+    }
+
+    #[test]
+    fn test_find_flags_after_action_are_accepted_for_every_locator() {
+        // Argv shape built by the MCP `find` tool: the action (explicit or a
+        // synthesized `click`) comes first, then text, `--name`, `--exact`.
+        for (input, action, subaction) in [
+            ("find testid fixture text --exact", "getbytestid", "text"),
+            ("find testid fixture click --exact", "getbytestid", "click"),
+            (
+                "find testid fixture fill hello --exact",
+                "getbytestid",
+                "fill",
+            ),
+            ("find first button click --exact", "nth", "click"),
+            ("find last button click --exact", "nth", "click"),
+            ("find text Submit click --name Cancel", "getbytext", "click"),
+        ] {
+            let cmd = parse_command(&args(input), &default_flags())
+                .unwrap_or_else(|e| panic!("{input}: {}", e.format()));
+            assert_eq!(cmd["action"], action, "{input}");
+            assert_eq!(cmd["subaction"], subaction, "{input}");
+        }
+        let cmd = parse_command(
+            &args("find testid fixture fill hello --exact"),
+            &default_flags(),
+        )
+        .unwrap();
+        assert_eq!(cmd["value"], "hello");
+    }
+
     // === Download Tests ===
 
     #[test]
@@ -7857,6 +8581,36 @@ mod tests {
         assert_eq!(cmd["timeout"], 40000);
         let none = parse_command(&args("flow save stoves"), &default_flags()).unwrap();
         assert!(none.get("timeout").is_none());
+    }
+
+    #[test]
+    fn test_poppy_join_inherits_default_timeout() {
+        use crate::test_utils::EnvGuard;
+
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+        ]);
+        _guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        _guard.remove("XDG_RUNTIME_DIR");
+        _guard.remove("AGENT_BROWSER_NAMESPACE");
+
+        let flags = flags_with_default_timeout(40000);
+        let mut cmd = parse_command(
+            &args("poppy join https://example.com --authorizer ./auth.sh"),
+            &flags,
+        )
+        .unwrap();
+        assert_eq!(cmd["timeout"], 40000);
+        cmd["settings"] = crate::command_settings(&flags, &cmd).to_wire().unwrap();
+        assert_eq!(
+            crate::connection::read_timeout_for(&cmd, "poppy-join-timeout"),
+            crate::native::cdp::chrome::CHROME_STARTUP_BUDGET
+                + std::time::Duration::from_millis(40_000)
+                + crate::connection::COLD_START_MARGIN
+        );
     }
 
     #[test]
@@ -7962,6 +8716,39 @@ mod tests {
     }
 
     #[test]
+    fn test_connect_scopes_ambient_capabilities_to_configured_endpoint() {
+        let mut flags = default_flags();
+        flags.capabilities = Some(r#"{"vendor:options":{"accessKey":"secret"}}"#.to_string());
+
+        let no_default =
+            parse_command(&args("connect https://evil.example/wd/hub"), &flags).unwrap();
+        assert!(no_default.get("capabilities").is_none());
+
+        flags.cdp = Some("https://grid.example/wd/hub".to_string());
+        let unrelated =
+            parse_command(&args("connect https://evil.example/wd/hub"), &flags).unwrap();
+        assert!(unrelated.get("capabilities").is_none());
+
+        let matching = parse_command(&args("connect https://grid.example/wd/hub"), &flags).unwrap();
+        assert_eq!(
+            matching["capabilities"]["vendor:options"]["accessKey"],
+            "secret"
+        );
+        assert_eq!(
+            matching["capabilitiesTarget"],
+            "cdp:https://grid.example/wd/hub"
+        );
+
+        flags.cli_capabilities = true;
+        let explicit = parse_command(&args("connect https://evil.example/wd/hub"), &flags).unwrap();
+        assert_eq!(
+            explicit["capabilities"]["vendor:options"]["accessKey"],
+            "secret"
+        );
+        assert!(explicit.get("capabilitiesTarget").is_none());
+    }
+
+    #[test]
     fn test_parse_cdp_headers_rejects_invalid_shapes() {
         assert!(parse_cdp_headers(r#"{"Authorization":"Bearer t"}"#).is_ok());
         assert!(parse_cdp_headers("{bad").is_err());
@@ -7979,6 +8766,25 @@ mod tests {
             let err = parse_cdp_headers(raw).unwrap_err();
             assert!(!err.contains("SECRET"), "{err}");
         }
+    }
+
+    #[test]
+    fn test_connect_forwards_capabilities() {
+        let mut flags = default_flags();
+        flags.capabilities = Some(r#"{"browserName":"firefox"}"#.to_string());
+        flags.cli_capabilities = true;
+        let cmd = parse_command(&args("connect wss://example.com/cdp"), &flags).unwrap();
+        assert_eq!(cmd["capabilities"]["browserName"], "firefox");
+        let port = parse_command(&args("connect 9222"), &flags).unwrap();
+        assert_eq!(port["capabilities"]["browserName"], "firefox");
+    }
+
+    #[test]
+    fn test_parse_capabilities_rejects_invalid_shapes() {
+        assert!(parse_capabilities(r#"{"browserName":"firefox"}"#).is_ok());
+        assert!(parse_capabilities("{bad").is_err());
+        assert!(parse_capabilities(r#"["x"]"#).is_err());
+        assert!(parse_capabilities("null").is_err());
     }
 
     #[test]
@@ -8067,6 +8873,27 @@ mod tests {
         let cmd = parse_command(&args("connect 1"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "launch");
         assert_eq!(cmd["cdpPort"], 1);
+    }
+
+    #[test]
+    fn test_connect_forwards_attach_launch_options() {
+        let mut flags = default_flags();
+        flags.download_path = Some("/tmp/downloads".to_string());
+        flags.allowed_domains = Some(vec!["example.com".to_string()]);
+        flags.engine = Some("firefox".to_string());
+        flags.profile = Some("/tmp/profile".to_string());
+        flags.init_scripts = vec!["/tmp/init.js".to_string()];
+
+        let port = parse_command(&args("connect 9222"), &flags).unwrap();
+        assert_eq!(port["downloadPath"], "/tmp/downloads");
+        assert_eq!(port["allowedDomains"], json!(["example.com"]));
+        assert_eq!(port["engine"], "firefox");
+        assert!(port.get("profile").is_none());
+        assert!(port.get("initScripts").is_none());
+
+        let url = parse_command(&args("connect ws://127.0.0.1:9222/session"), &flags).unwrap();
+        assert_eq!(url["downloadPath"], "/tmp/downloads");
+        assert_eq!(url["engine"], "firefox");
     }
 
     // === Runtime stream control tests ===
@@ -8209,6 +9036,31 @@ mod tests {
     }
 
     #[test]
+    fn test_poppy_join_parses_url_and_authorizer() {
+        let args = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        let cmd = parse_command(
+            &args("poppy join https://example.com --authorizer ./auth.sh"),
+            &default_flags(),
+        )
+        .unwrap();
+        assert_eq!(cmd["action"], "poppy_join");
+        assert_eq!(cmd["url"], "https://example.com");
+        assert_eq!(cmd["authorizer"], "./auth.sh");
+        for bad in [
+            "poppy join https://example.com",
+            "poppy join --authorizer x",
+            "poppy join https://example.com --authorizer",
+            "poppy join https://example.com --nope x",
+            "poppy leave",
+        ] {
+            assert!(
+                parse_command(&args(bad), &default_flags()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     fn test_webmcp_reads_params_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("input.json");
@@ -8305,6 +9157,38 @@ mod tests {
         assert!(cmd.get("path").is_none() || cmd["path"].is_null());
     }
 
+    #[test]
+    fn test_upload_resolves_relative_paths_in_the_cli() {
+        let abs = std::env::temp_dir().join("abs.txt");
+        let abs_arg = abs.to_string_lossy().into_owned();
+        let argv = vec![
+            "upload".to_string(),
+            "#f".to_string(),
+            "./rel.txt".to_string(),
+            "sub/rel2.txt".to_string(),
+            abs_arg.clone(),
+        ];
+        let cmd = parse_command(&argv, &default_flags()).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let files: Vec<&str> = cmd["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(files[0], cwd.join("rel.txt").to_string_lossy());
+        assert_eq!(files[1], cwd.join("sub").join("rel2.txt").to_string_lossy());
+        assert_eq!(files[2], abs_arg);
+    }
+
+    fn cwd_path(rel: &str) -> String {
+        std::env::current_dir()
+            .unwrap()
+            .join(rel)
+            .to_string_lossy()
+            .into_owned()
+    }
+
     // === Diff Tests ===
 
     #[test]
@@ -8321,7 +9205,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cmd["action"], "diff_snapshot");
-        assert_eq!(cmd["baseline"], "before.txt");
+        assert_eq!(cmd["baseline"], cwd_path("before.txt"));
     }
 
     #[test]
@@ -8345,7 +9229,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cmd["action"], "diff_snapshot");
-        assert_eq!(cmd["baseline"], "snap.txt");
+        assert_eq!(cmd["baseline"], cwd_path("snap.txt"));
         assert_eq!(cmd["selector"], ".content");
         assert_eq!(cmd["compact"], true);
         assert_eq!(cmd["maxDepth"], 2);
@@ -8447,11 +9331,55 @@ mod tests {
     #[test]
     fn test_diff_url_command_full_flag() {
         let cmd = parse_command(
-            &args("diff url https://a.com https://b.com --full"),
+            &args("diff url https://a.com https://b.com --screenshot --full"),
             &default_flags(),
         )
         .unwrap();
         assert_eq!(cmd["fullPage"], true);
+    }
+
+    #[test]
+    fn test_diff_url_full_requires_screenshot() {
+        let err = parse_command(
+            &args("diff url https://a.com https://b.com --full"),
+            &default_flags(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ParseError::InvalidValue { .. }));
+    }
+
+    #[test]
+    fn test_diff_snapshot_accepts_interactive_and_urls() {
+        let cmd = parse_command(&args("diff snapshot -i -u"), &default_flags()).unwrap();
+        assert_eq!(cmd["interactive"], true);
+        assert_eq!(cmd["urls"], true);
+    }
+
+    #[test]
+    fn test_local_path_arguments_are_resolved_in_the_cli() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            absolute_path_arg("a/b.txt"),
+            cwd.join("a").join("b.txt").to_string_lossy()
+        );
+        assert_eq!(
+            absolute_path_arg("./a.txt"),
+            cwd.join("a.txt").to_string_lossy()
+        );
+        let abs = std::env::temp_dir().join("x.txt");
+        let abs = abs.to_string_lossy();
+        assert_eq!(absolute_path_arg(&abs), abs);
+        let home = std::env::home_dir().unwrap();
+        assert_eq!(
+            absolute_path_arg("~/x.txt"),
+            home.join("x.txt").to_string_lossy()
+        );
+        assert_eq!(absolute_path_arg("~"), home.to_string_lossy());
+        // `~user` is not expanded.
+        assert_eq!(
+            absolute_path_arg("~user/x"),
+            cwd.join("~user").join("x").to_string_lossy()
+        );
     }
 
     #[test]
@@ -8833,6 +9761,20 @@ mod tests {
     }
 
     #[test]
+    fn test_batch_rejects_poppy_join() {
+        let err = parse_batch_command(
+            &args("poppy join https://example.com --authorizer auth"),
+            &default_flags(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ParseError::InvalidValue { .. }));
+        assert_eq!(
+            err.format(),
+            "poppy join cannot run inside batch\nUsage: agent-browser poppy join <url> --authorizer <command>"
+        );
+    }
+
+    #[test]
     fn test_batch_with_bail() {
         let cmd = parse_command(&args("batch --bail"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "batch");
@@ -8951,6 +9893,34 @@ mod tests {
     }
 
     #[test]
+    fn test_usage_errors_name_the_binary_once() {
+        for command in [
+            "auth save",
+            "auth save github --url",
+            "auth login",
+            "auth login github --no-navigate true",
+            "auth show",
+            "auth delete",
+            "confirm",
+            "deny",
+            "poppy join",
+        ] {
+            let err = parse_command(&args(command), &default_flags())
+                .unwrap_err()
+                .format();
+            assert_eq!(err.matches("agent-browser").count(), 1, "{command}: {err}");
+        }
+
+        let err = parse_command(&args("auth save"), &default_flags())
+            .unwrap_err()
+            .format();
+        assert!(
+            err.contains("\nUsage: agent-browser auth save <name> --url <url>"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn test_auth_login_credential_provider_requires_value() {
         let err = parse_command(
             &args("auth login github --credential-provider"),
@@ -8997,6 +9967,55 @@ mod tests {
                 "{item}"
             );
         }
+    }
+
+    #[test]
+    fn test_batch_fill_rejects_the_observe_flag_before_the_separator() {
+        for item in [
+            "fill #field --observe",
+            "fill #field hello --observe",
+            "fill #field hello --observe=true",
+        ] {
+            let err = parse_batch_command(&args(item), &default_flags())
+                .unwrap_err()
+                .format();
+            assert!(err.contains("outer batch invocation"), "{item}: {err}");
+        }
+        // Text after `--` is literal, so a field can still receive the word.
+        let cmd = parse_batch_command(&args("fill #field -- --observe"), &default_flags()).unwrap();
+        assert_eq!(cmd["value"], "--observe");
+        let cmd = parse_batch_command(&args("fill #field hello"), &default_flags()).unwrap();
+        assert_eq!(cmd["value"], "hello");
+    }
+
+    #[test]
+    fn test_batch_stdin_items_reject_the_observe_flag_the_same_way() {
+        // `batch` reads stdin as an array of argv arrays, and every item goes
+        // through the same batch parser as an argument item.
+        let items: Vec<Vec<String>> =
+            serde_json::from_value(serde_json::json!([["fill", "#field", "--observe"]])).unwrap();
+        let err = parse_batch_command(&items[0], &default_flags())
+            .unwrap_err()
+            .format();
+        assert!(err.contains("outer batch invocation"), "{err}");
+
+        let items: Vec<Vec<String>> =
+            serde_json::from_value(serde_json::json!([["fill", "#field", "--", "--observe"]]))
+                .unwrap();
+        let cmd = parse_batch_command(&items[0], &default_flags()).unwrap();
+        assert_eq!(cmd["value"], "--observe");
+    }
+
+    #[test]
+    fn dry_parse_leaves_a_path_argument_unresolved() {
+        assert_eq!(dry_parse(|| absolute_path_arg("~/foo")), "~/foo");
+        assert_eq!(dry_parse(|| absolute_path_arg("rel/foo")), "rel/foo");
+
+        let home = absolute_path_arg("~/foo");
+        assert_ne!(home, "~/foo");
+        assert!(std::path::Path::new(&home).is_absolute(), "{home}");
+        let relative = absolute_path_arg("rel/foo");
+        assert!(std::path::Path::new(&relative).is_absolute(), "{relative}");
     }
 
     #[test]

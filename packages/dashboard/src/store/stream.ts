@@ -6,10 +6,13 @@ import { useSetAtom } from "jotai/react";
 import type {
   ActivityEvent,
   ConsoleEntry,
+  FrameMessage,
+  PointerMessage,
   StreamMessage,
   TabInfo,
 } from "@/types";
 import { getSessionStreamUrl } from "@/lib/dashboard-routes";
+import { shouldWriteClipboardText } from "@/lib/viewport-keyboard";
 import { tabCacheAtom, engineCacheAtom } from "@/store/tabs";
 
 const MAX_EVENTS = 500;
@@ -18,18 +21,28 @@ const MAX_EVENTS = 500;
 // Primitive atoms
 // ---------------------------------------------------------------------------
 
+export interface StreamFrame {
+  data: string;
+  deviceWidth: number;
+  deviceHeight: number;
+  offsetTop: number;
+  pageScaleFactor: number;
+}
+
 export const streamConnectedAtom = atom(false);
 export const browserConnectedAtom = atom(false);
 export const screencastingAtom = atom(false);
 export const recordingAtom = atom(false);
 export const viewportWidthAtom = atom(1280);
 export const viewportHeightAtom = atom(720);
-export const currentFrameAtom = atom<string | null>(null);
+export const currentFrameAtom = atom<StreamFrame | null>(null);
 export const streamEventsAtom = atom<ActivityEvent[]>([]);
 export const consoleLogsAtom = atom<ConsoleEntry[]>([]);
 export const streamTabsAtom = atom<TabInfo[]>([]);
 export const streamEngineAtom = atom("");
 export const wsRefAtom = atom<WebSocket | null>(null);
+export const pointerAtom = atom<PointerMessage | null>(null);
+export const frameMetadataAtom = atom<FrameMessage["metadata"] | null>(null);
 
 // ---------------------------------------------------------------------------
 // Derived atoms
@@ -86,6 +99,8 @@ export function useStreamSync(port: number) {
   const setTabs = useSetAtom(streamTabsAtom);
   const setEngine = useSetAtom(streamEngineAtom);
   const setWsRef = useSetAtom(wsRefAtom);
+  const setPointer = useSetAtom(pointerAtom);
+  const setFrameMetadata = useSetAtom(frameMetadataAtom);
   const setTabCache = useSetAtom(tabCacheAtom);
   const setEngineCache = useSetAtom(engineCacheAtom);
 
@@ -125,12 +140,16 @@ export function useStreamSync(port: number) {
     setWsRef(ws);
 
     ws.onopen = () => {
+      if (wsRef.current !== ws) return;
       retryCountRef.current = 0;
       setConnected(true);
     };
 
+    // A socket replaced by a port change must not reconnect or write state.
     ws.onclose = () => {
+      if (wsRef.current !== ws) return;
       setConnected(false);
+      setTabs([]);
       const delay = Math.min(2000 * 2 ** retryCountRef.current, 30000);
       retryCountRef.current++;
       reconnectTimerRef.current = setTimeout(connect, delay);
@@ -141,6 +160,7 @@ export function useStreamSync(port: number) {
     };
 
     ws.onmessage = (event) => {
+      if (wsRef.current !== ws) return;
       let msg: StreamMessage;
       try {
         msg = JSON.parse(event.data);
@@ -150,7 +170,19 @@ export function useStreamSync(port: number) {
 
       switch (msg.type) {
         case "frame":
-          setFrame(msg.data);
+          setFrame({
+            data: msg.data,
+            deviceWidth: msg.metadata?.deviceWidth ?? 0,
+            deviceHeight: msg.metadata?.deviceHeight ?? 0,
+            offsetTop: msg.metadata?.offsetTop ?? 0,
+            pageScaleFactor: msg.metadata?.pageScaleFactor ?? 1,
+          });
+          setFrameMetadata(msg.metadata);
+          break;
+
+        case "frame_clear":
+          setFrame(null);
+          setFrameMetadata(null);
           break;
 
         case "status":
@@ -214,18 +246,32 @@ export function useStreamSync(port: number) {
           );
           break;
 
+        case "pointer":
+          setPointer(msg);
+          break;
+
+        case "clipboard":
+          if (shouldWriteClipboardText(msg.text)) {
+            navigator.clipboard?.writeText(msg.text).catch(() => {});
+          }
+          break;
+
         case "error":
           break;
       }
     };
-  }, [port, setWsRef, setConnected, setBrowserConnected, setScreencasting, setRecording, setVpWidth, setVpHeight, setFrame, setEvents, setConsoleLogs, setTabs, setEngine, setTabCache, setEngineCache]);
+  }, [port, setWsRef, setConnected, setBrowserConnected, setScreencasting, setRecording, setVpWidth, setVpHeight, setFrame, setEvents, setConsoleLogs, setTabs, setEngine, setTabCache, setEngineCache, setPointer, setFrameMetadata]);
 
   useEffect(() => {
     connect();
     return () => {
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
-      wsRef.current?.close();
+      const ws = wsRef.current;
+      wsRef.current = null;
+      ws?.close();
+      setConnected(false);
+      setTabs([]);
       setWsRef(null);
     };
-  }, [connect, setWsRef]);
+  }, [connect, setConnected, setTabs, setWsRef]);
 }

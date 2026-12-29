@@ -41,6 +41,7 @@ export const navigation: NavSection[] = [
       { name: "Network", href: "/network" },
       { name: "CDP Mode", href: "/cdp-mode" },
       { name: "WebMCP", href: "/webmcp" },
+      { name: "Personal Agent Protocol", href: "/poppy" },
       { name: "Streaming", href: "/streaming" },
       { name: "Video Recording", href: "/recording" },
       { name: "WebGPU", href: "/webgpu" },
@@ -51,6 +52,7 @@ export const navigation: NavSection[] = [
       { name: "Init Scripts", href: "/init-scripts" },
       { name: "Proxy", href: "/proxy" },
       { name: "iOS Simulator", href: "/ios" },
+      { name: "Ladybird", href: "/ladybird" },
       { name: "Security", href: "/security" },
       { name: "Next.js + Vercel", href: "/next" },
       { name: "eve Extension", href: "/eve" },
@@ -76,6 +78,7 @@ export const navigation: NavSection[] = [
     items: [
       { name: "Chrome", href: "/engines/chrome" },
       { name: "Lightpanda", href: "/engines/lightpanda" },
+      { name: "Firefox", href: "/engines/firefox" },
       { name: "Obscura", href: "/engines/obscura" },
     ],
   },

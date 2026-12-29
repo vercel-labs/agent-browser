@@ -116,6 +116,10 @@
       "type": "boolean",
       "description": "Enable WebGPU (SwiftShader software Vulkan on Linux; no GPU required). Defaults to false."
     },
+    "smoothScrolling": {
+      "type": "boolean",
+      "description": "Keep native smooth scrolling, so scroll and scrollintoview animate. An attached browser takes it in place. Defaults to false."
+    },
     "noWebmcp": {
       "type": "boolean",
       "description": "Disable experimental WebMCP support, which is enabled by default for locally launched Chrome. Can also be set with AGENT_BROWSER_NO_WEBMCP."
@@ -174,8 +178,14 @@
       "minimum": 0,
       "description": "Max characters for page output (truncates beyond limit)."
     },
+    "maxSessions": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Refuse to start a new session daemon when this many are running in the socket directory. 0 or unset means unlimited."
+    },
     "allowedDomains": {
       "type": "array",
+      "minItems": 1,
       "items": {
         "type": "string"
       },
@@ -195,7 +205,7 @@
     },
     "engine": {
       "type": "string",
-      "enum": ["chrome", "lightpanda", "obscura"],
+      "enum": ["chrome", "lightpanda", "firefox", "obscura"],
       "default": "chrome",
       "description": "Browser engine to use. Obscura is experimental and does not support proxy bypass rules."
     },

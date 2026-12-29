@@ -1,11 +1,16 @@
+/** The generated default card's title; the page title keeps its own wording. */
+export const HOME_OG_TITLE = "Browser automation for AI";
+
 export const PAGE_TITLES: Record<string, string> = {
   "": "Browser\nAutomation for AI",
+  introduction: "Introduction",
   installation: "Installation",
   "quick-start": "Quick Start",
   skills: "Skills",
   "modern-web-guidance": "Modern Web Guidance",
   commands: "Commands",
   webmcp: "WebMCP",
+  poppy: "Personal Agent Protocol",
   configuration: "Configuration",
   plugins: "Plugins",
   selectors: "Selectors",
@@ -25,9 +30,11 @@ export const PAGE_TITLES: Record<string, string> = {
   "init-scripts": "Init Scripts",
   proxy: "Proxy",
   ios: "iOS Simulator",
+  ladybird: "Ladybird",
   security: "Security",
   "engines/chrome": "Chrome",
   "engines/lightpanda": "Lightpanda",
+  "engines/firefox": "Firefox",
   "engines/obscura": "Obscura",
   next: "Next.js + Vercel",
   eve: "eve Extension",
