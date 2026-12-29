@@ -17,7 +17,11 @@ import {
   newSessionDialogAtom,
 } from "@/store/sessions";
 import { tabsForPortAtom, engineForPortAtom } from "@/store/tabs";
-import { dashboardConfigAtom } from "@/store/dashboard-config";
+import {
+  dashboardConfigAtom,
+  dashboardConfigStateAtom,
+  loadDashboardConfigAtom,
+} from "@/store/dashboard-config";
 import { ChevronRight, Loader2, Plus, Trash2 } from "lucide-react";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { cn } from "@/lib/utils";
@@ -374,6 +378,8 @@ export function SessionTree() {
   const [createError, setCreateError] = useState("");
   const nameInputRef = useRef<HTMLInputElement>(null);
   const config = useAtomValue(dashboardConfigAtom);
+  const configFailed = useAtomValue(dashboardConfigStateAtom) === "failed";
+  const loadConfig = useSetAtom(loadDashboardConfigAtom);
   const browserOptions = useMemo<BrowserOption[]>(
     () => [
       ...(config?.engines ?? []).map((name) => ({ name, engine: name })),
@@ -535,6 +541,14 @@ export function SessionTree() {
             <p className="rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">
               {createError}
             </p>
+          )}
+          {configFailed && (
+            <div className="flex items-center justify-between rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">
+              Failed to load browser options
+              <Button variant="outline" size="xs" onClick={loadConfig}>
+                Retry
+              </Button>
+            </div>
           )}
           <DialogFooter>
             <Button

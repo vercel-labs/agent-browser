@@ -1704,11 +1704,14 @@ mod tests {
             })
         );
 
-        guard.set("AI_GATEWAY_API_KEY", "test-key");
-        assert_eq!(
-            config(send_request_to_dashboard_handler(&request).await)["chat"]["enabled"],
-            true
-        );
+        for (key, enabled) in [("", false), ("test-key", true)] {
+            guard.set("AI_GATEWAY_API_KEY", key);
+            assert_eq!(
+                config(send_request_to_dashboard_handler(&request).await)["chat"]["enabled"],
+                enabled,
+                "{key:?}"
+            );
+        }
     }
 
     #[test]

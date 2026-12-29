@@ -12,18 +12,28 @@ export interface DashboardConfig {
   chat: { enabled: boolean; model?: string };
 }
 
+export const dashboardConfigStateAtom = atom<DashboardConfig | "loading" | "failed">("loading");
+
 /** Null until the config loads. */
-export const dashboardConfigAtom = atom<DashboardConfig | null>(null);
+export const dashboardConfigAtom = atom((get) => {
+  const state = get(dashboardConfigStateAtom);
+  return typeof state === "string" ? null : state;
+});
+
+export const loadDashboardConfigAtom = atom(null, async (_get, set) => {
+  set(dashboardConfigStateAtom, "loading");
+  try {
+    const resp = await fetch(getDashboardApiPath("/api/dashboard/config"));
+    set(dashboardConfigStateAtom, resp.ok ? await resp.json() : "failed");
+  } catch {
+    set(dashboardConfigStateAtom, "failed");
+  }
+});
 
 export function useDashboardConfigSync() {
-  const setConfig = useSetAtom(dashboardConfigAtom);
+  const loadConfig = useSetAtom(loadDashboardConfigAtom);
 
   useEffect(() => {
-    fetch(getDashboardApiPath("/api/dashboard/config"))
-      .then((resp) => (resp.ok ? resp.json() : null))
-      .then((config: DashboardConfig | null) => {
-        if (config) setConfig(config);
-      })
-      .catch(() => {});
-  }, [setConfig]);
+    loadConfig();
+  }, [loadConfig]);
 }
