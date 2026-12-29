@@ -993,16 +993,22 @@ fn run_session(args: &[String], session: &str, json_mode: bool) {
     }
 }
 
-fn run_console_follow(flags: &flags::Flags, is_errors: bool) {
+/// Streams new log entries until Ctrl+C. With `clear`, the stored log is cleared
+/// before the first read, so only entries logged after that are printed.
+fn run_console_follow(flags: &flags::Flags, is_errors: bool, mut clear: bool) {
     let action = if is_errors { "errors" } else { "console" };
     let mut last_seen: usize = 0;
     let mut reported_failure = false;
 
     loop {
-        let cmd = json!({ "id": gen_id(), "action": action, "clear": false });
+        let cmd = json!({ "id": gen_id(), "action": action, "clear": clear });
         match send_command(cmd, &flags.session) {
             Ok(resp) if resp.success => {
                 reported_failure = false;
+                if clear {
+                    clear = false;
+                    continue;
+                }
                 if let Some(data) = &resp.data {
                     if is_errors {
                         if let Some(errors) = data.get("errors").and_then(|v| v.as_array()) {
@@ -2635,7 +2641,8 @@ fn main() {
     if cmd.get("follow").and_then(|v| v.as_bool()).unwrap_or(false) {
         let action = cmd.get("action").and_then(|v| v.as_str()).unwrap_or("");
         let is_errors = action == "errors";
-        run_console_follow(&flags, is_errors);
+        let clear = cmd.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+        run_console_follow(&flags, is_errors, clear);
         return;
     }
 
