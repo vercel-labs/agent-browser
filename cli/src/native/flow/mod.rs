@@ -11578,6 +11578,50 @@ mod tests {
     }
 
     #[test]
+    fn compound_credential_field_names_redact_keys_on_every_key_action() {
+        for hint in [
+            "userPassword",
+            "password2",
+            "api_token_value",
+            "api_key",
+            "security-code",
+        ] {
+            // As read from a custom field: the host's name comes first, then
+            // the plain input inside it.
+            for t in [
+                traits("text", "", hint),
+                traits("text", "", &format!("{hint} value")),
+            ] {
+                for action in ["press", "keydown", "keyboard", "input_keyboard"] {
+                    let mut r = recorded(&[]);
+                    for key in ["k", "3", "y"] {
+                        let cmd = match action {
+                            "keyboard" => json!({
+                                "action": action, "eventType": "keyDown",
+                                "key": key, "code": format!("Key{key}"), "text": key,
+                            }),
+                            "input_keyboard" => json!({
+                                "action": action, "type": "keyDown",
+                                "key": key, "code": format!("Key{key}"), "text": key,
+                            }),
+                            _ => json!({ "action": action, "key": key }),
+                        };
+                        r.begin_command(action, &cmd, None, Some(&t));
+                    }
+                    for (i, (_, cmd)) in r.commands.iter().enumerate() {
+                        assert_eq!(cmd["key"], REDACTED, "{hint} {action} {i}: {cmd}");
+                        assert_eq!(cmd["redacted"], true, "{hint} {action} {i}");
+                    }
+                    let stored = serde_json::to_string(&r.commands).unwrap();
+                    assert!(!stored.contains("\"k\""), "{hint} {action}: {stored}");
+                    assert_eq!(r.key_buffer(), "k3y", "{hint} {action}");
+                    assert_withheld(&mut r, "k3y");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn password_type_and_credential_autocomplete_redact_keys_whatever_the_name() {
         // (type, autocomplete, secret)
         let cases: &[(&str, &str, bool)] = &[

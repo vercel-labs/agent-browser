@@ -19758,14 +19758,33 @@ async fn flow_active_field_traits(state: &DaemonState) -> Option<super::flow::Fi
 
 /// Reads the focused field's type, autocomplete, and the names and labels it
 /// carries, descending through open shadow roots and same-origin frames.
+///
+/// Every shadow host and frame passed on the way down is described as well,
+/// and its description is merged with the focused element's: a custom field
+/// named or labelled as a password whose inner input is a plain text box
+/// still reads as a password field. The merge only ever adds: hints and
+/// autocomplete tokens are joined, the type is `password` when any element
+/// on the path is a password input, and `opaque` is kept once set.
 const FLOW_ACTIVE_FIELD_TRAITS_JS: &str = "(() => { \
+    const describe = (e) => { \
+        const a = (n) => (e.getAttribute && e.getAttribute(n)) || ''; \
+        const root = e.getRootNode ? e.getRootNode() : document; \
+        const byId = (id) => { const n = id && root.getElementById ? root.getElementById(id) : null; return n ? n.textContent || '' : ''; }; \
+        const labelledBy = a('aria-labelledby').split(/\\s+/).map(byId).join(' '); \
+        const wrap = e.closest ? e.closest('label') : null; \
+        const label = (e.labels && e.labels[0] && e.labels[0].innerText) || (wrap && wrap.innerText) || ''; \
+        return { type: (typeof e.type === 'string' && e.type) || a('type'), autocomplete: a('autocomplete'), \
+            hint: [a('name'), e.id, a('aria-label'), labelledBy, a('placeholder'), a('title'), a('data-testid'), label] \
+                .filter(Boolean).join(' ') }; \
+    }; \
+    const path = []; \
     let e = document.activeElement; let opaque = false; \
     for (let i = 0; e && i < 32; i++) { \
-        if (e.shadowRoot && e.shadowRoot.activeElement) { e = e.shadowRoot.activeElement; continue; } \
+        if (e.shadowRoot && e.shadowRoot.activeElement) { path.push(describe(e)); e = e.shadowRoot.activeElement; continue; } \
         const tag = (e.localName || '').toLowerCase(); \
         if (tag === 'iframe' || tag === 'frame') { \
             let d = null; try { d = e.contentDocument; } catch (_) { d = null; } \
-            if (d && d.activeElement) { e = d.activeElement; continue; } \
+            if (d && d.activeElement) { path.push(describe(e)); e = d.activeElement; continue; } \
             opaque = true; \
         } else if (tag.includes('-') && !e.shadowRoot && !('value' in e) && !e.isContentEditable) { \
             opaque = true; \
@@ -19773,15 +19792,12 @@ const FLOW_ACTIVE_FIELD_TRAITS_JS: &str = "(() => { \
         break; \
     } \
     if (!e) return null; \
-    const a = (n) => (e.getAttribute && e.getAttribute(n)) || ''; \
-    const root = e.getRootNode ? e.getRootNode() : document; \
-    const byId = (id) => { const n = id && root.getElementById ? root.getElementById(id) : null; return n ? n.textContent || '' : ''; }; \
-    const labelledBy = a('aria-labelledby').split(/\\s+/).map(byId).join(' '); \
-    const wrap = e.closest ? e.closest('label') : null; \
-    const label = (e.labels && e.labels[0] && e.labels[0].innerText) || (wrap && wrap.innerText) || ''; \
-    return { type: (typeof e.type === 'string' && e.type) || a('type'), autocomplete: a('autocomplete'), opaque, \
-        hint: [a('name'), e.id, a('aria-label'), labelledBy, a('placeholder'), a('title'), a('data-testid'), label] \
-            .filter(Boolean).join(' ') }; })()";
+    const own = describe(e); \
+    path.push(own); \
+    const password = path.some((p) => String(p.type || '').trim().toLowerCase() === 'password'); \
+    return { type: password ? 'password' : own.type, opaque, \
+        autocomplete: path.map((p) => p.autocomplete).filter(Boolean).join(' '), \
+        hint: path.map((p) => p.hint).filter(Boolean).join(' ') }; })()";
 
 /// Whether a passive step writes a field a selector names, so the field can be
 /// read before the step runs: the read follows the frame the selector resolves
@@ -47577,5 +47593,145 @@ mod passive_flow_tests {
             "AGENT_BROWSER_FLOW_AUTO=1 retains opt-in recording"
         );
         assert!(files_under(flows.path()).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod flow_field_traits_tests {
+    use super::*;
+    use crate::native::flow::{FieldTraits, FlowRecorder};
+
+    /// Runs the focused-field traits script against a small stand-in DOM in
+    /// node and returns what it reports for each named case.
+    fn traits_by_case() -> Option<Value> {
+        const HARNESS: &str = r#"
+const SCRIPT = __TRAITS_JS__;
+const el = (tag, attrs = {}, props = {}) => {
+    const e = {
+        localName: tag,
+        id: attrs.id || '',
+        getAttribute: (n) => (n in attrs ? attrs[n] : null),
+        closest: () => null,
+        labels: null,
+        ...props,
+    };
+    return e;
+};
+const input = (attrs = {}) => el('input', attrs, { type: attrs.type || 'text', value: '' });
+const host = (attrs, inner) => el(attrs.tag || 'x-field', attrs, { shadowRoot: { activeElement: inner } });
+const frame = (attrs, inner) => el('iframe', attrs, { contentDocument: { activeElement: inner } });
+const documentWith = (active, ids = {}) => ({
+    activeElement: active,
+    getElementById: (id) => ids[id] || null,
+});
+const cases = {
+    hostName: () => documentWith(host({ name: 'password' }, input({ name: 'value' }))),
+    hostAriaLabel: () => documentWith(host({ 'aria-label': 'API token' }, input())),
+    hostLabelledBy: () => documentWith(
+        host({ 'aria-labelledby': 'lbl' }, input({ name: 'value' })),
+        { lbl: { textContent: 'Password' } },
+    ),
+    hostAutocomplete: () => documentWith(host({ autocomplete: 'current-password' }, input())),
+    hostType: () => documentWith(host({ type: 'password' }, input({ name: 'value' }))),
+    frameTitle: () => documentWith(frame({ title: 'Verification code' }, input({ name: 'q' }))),
+    nestedHosts: () => documentWith(
+        host({ name: 'login-form' }, host({ name: 'userPassword' }, input({ name: 'value' }))),
+    ),
+    hostAroundFrame: () => documentWith(
+        host({ name: 'api_key' }, frame({ title: 'field' }, input({ name: 'value' }))),
+    ),
+    unreadableFrame: () => documentWith(
+        host({ name: 'search' }, Object.defineProperty(el('iframe'), 'contentDocument', {
+            get() { throw new Error('cross-origin'); },
+        })),
+    ),
+    innerPassword: () => documentWith(host({ name: 'login' }, input({ type: 'password' }))),
+    plain: () => documentWith(host({ name: 'search-box' }, input({ type: 'search', name: 'q' }))),
+};
+const results = {};
+for (const [name, make] of Object.entries(cases)) {
+    globalThis.document = make();
+    results[name] = eval(SCRIPT);
+}
+console.log(JSON.stringify(results));
+"#;
+        let node_available = std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        if !node_available {
+            return None;
+        }
+        let script = HARNESS.replace(
+            "__TRAITS_JS__",
+            &serde_json::to_string(FLOW_ACTIVE_FIELD_TRAITS_JS).unwrap(),
+        );
+        let output = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node runs the field traits harness");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Some(serde_json::from_slice(&output.stdout).expect("harness prints JSON"))
+    }
+
+    /// Records one key typed into a field with these traits, as the daemon
+    /// does, and returns whether the key was kept out of the step.
+    fn key_redacted(traits: &FieldTraits) -> bool {
+        let mut flow = FlowRecorder::default();
+        flow.begin_passive(None);
+        flow.begin(
+            "press",
+            &json!({ "action": "press", "key": "k" }),
+            &RefMap::new(),
+            None,
+            Some(traits),
+            0,
+        );
+        let (_, cmd) = flow.commands().last().expect("the key is a step");
+        let redacted = cmd["key"] != "k";
+        assert_eq!(redacted, flow.touched_secret(), "{cmd}");
+        redacted
+    }
+
+    #[test]
+    fn focus_inside_a_credential_host_or_frame_keeps_the_host_traits() {
+        let Some(results) = traits_by_case() else {
+            return;
+        };
+        for case in [
+            "hostName",
+            "hostAriaLabel",
+            "hostLabelledBy",
+            "hostAutocomplete",
+            "hostType",
+            "frameTitle",
+            "nestedHosts",
+            "hostAroundFrame",
+            "unreadableFrame",
+            "innerPassword",
+        ] {
+            let traits = FieldTraits::from_value(&results[case]);
+            assert!(key_redacted(&traits), "{case}: {}", results[case]);
+        }
+        assert_eq!(results["hostType"]["type"], "password");
+        assert_eq!(results["innerPassword"]["type"], "password");
+        assert_eq!(results["unreadableFrame"]["opaque"], true);
+        assert_eq!(
+            results["hostAutocomplete"]["autocomplete"],
+            "current-password"
+        );
+        // The host's names come first, then the focused input's.
+        assert_eq!(results["hostName"]["hint"], "password value");
+
+        let plain = &results["plain"];
+        assert_eq!(plain["type"], "search");
+        assert_eq!(plain["opaque"], false);
+        assert!(!key_redacted(&FieldTraits::from_value(plain)), "{plain}");
     }
 }
