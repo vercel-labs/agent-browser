@@ -5435,7 +5435,9 @@ fn observe_network_tap(
 async fn warn_if_browser_outdated(state: &mut DaemonState, response: &mut Value) {
     let disabled =
         env::var("AGENT_BROWSER_NO_VERSION_CHECK").is_ok_and(|v| v == "1" || v == "true");
-    if state.active_provider_connection || disabled {
+    // Lightpanda and Obscura report a Chrome product version, but installing
+    // Chrome does not update them, so only the Chrome engine is checked.
+    if state.active_provider_connection || disabled || !state.engine.eq_ignore_ascii_case("chrome") {
         return;
     }
     let Some(product) = current_browser_product(state).await else {
@@ -24317,6 +24319,25 @@ pub(crate) mod tests {
         state.browser = Some(super::BrowserManager::for_test(client, url.clone()));
         super::warn_if_browser_outdated(&mut state, &mut response).await;
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn outdated_check_skips_non_chrome_engines() {
+        // Lightpanda and Obscura report a Chrome product version, but a
+        // Chrome update does not update them (#3137).
+        let (url, calls) = version_server().await;
+        for engine in ["lightpanda", "obscura"] {
+            let mut state = super::DaemonState::new();
+            let mut response = serde_json::json!({});
+            let client = crate::native::cdp::client::CdpClient::connect(&url)
+                .await
+                .unwrap();
+            state.browser = Some(super::BrowserManager::for_test(client, url.clone()));
+            state.engine = engine.to_string();
+            super::warn_if_browser_outdated(&mut state, &mut response).await;
+            assert!(response.get("warning").is_none(), "{engine}: {response}");
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
