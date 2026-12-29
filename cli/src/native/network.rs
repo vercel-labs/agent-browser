@@ -1153,6 +1153,8 @@ struct BoundedLog<T> {
     entries: Vec<T>,
     weights: Vec<usize>,
     total: usize,
+    /// Entries ever pushed, including those since dropped or cleared.
+    logged: u64,
 }
 
 impl<T> BoundedLog<T> {
@@ -1161,6 +1163,7 @@ impl<T> BoundedLog<T> {
             entries: Vec::new(),
             weights: Vec::new(),
             total: 0,
+            logged: 0,
         }
     }
 
@@ -1175,6 +1178,7 @@ impl<T> BoundedLog<T> {
         self.entries.push(entry);
         self.weights.push(weight);
         self.total += weight;
+        self.logged += 1;
     }
 
     fn clear(&mut self) {
@@ -1273,7 +1277,7 @@ impl EventTracker {
                 msg
             })
             .collect();
-        json!({ "messages": messages })
+        json!({ "messages": messages, "logged": self.console.logged })
     }
 
     pub fn get_errors_json(&self) -> Value {
@@ -1289,7 +1293,7 @@ impl EventTracker {
                 })
             })
             .collect();
-        json!({ "errors": entries })
+        json!({ "errors": entries, "logged": self.errors.logged })
     }
 }
 
@@ -1577,7 +1581,9 @@ mod tests {
             .text
             .starts_with(&format!("{}:", 400 - kept)));
 
+        assert_eq!(tracker.get_console_json()["logged"], 400);
         tracker.clear_console();
+        assert_eq!(tracker.get_console_json()["logged"], 400);
         assert_eq!(tracker.console.total, 0);
         fill(&mut tracker);
         assert_eq!(tracker.console_entries().len(), kept);

@@ -993,11 +993,32 @@ fn run_session(args: &[String], session: &str, json_mode: bool) {
     }
 }
 
+/// Returns the entries of `data[key]` logged since `last_logged`, then advances it.
+///
+/// The daemon keeps a bounded log, so the array length stops growing once it is full. Its
+/// `logged` count never does. A count below `last_logged` means a new daemon answered.
+fn unseen_entries<'a>(
+    data: &'a serde_json::Value,
+    key: &str,
+    last_logged: &mut u64,
+) -> &'a [serde_json::Value] {
+    let Some(entries) = data.get(key).and_then(|v| v.as_array()) else {
+        return &[];
+    };
+    let logged = data
+        .get("logged")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(entries.len() as u64);
+    let unseen = logged.checked_sub(*last_logged).unwrap_or(logged);
+    *last_logged = logged;
+    &entries[entries.len() - entries.len().min(unseen as usize)..]
+}
+
 /// Streams new log entries until Ctrl+C. With `clear`, the stored log is cleared
 /// before the first read, so only entries logged after that are printed.
 fn run_console_follow(flags: &flags::Flags, is_errors: bool, mut clear: bool) {
     let action = if is_errors { "errors" } else { "console" };
-    let mut last_seen: usize = 0;
+    let mut last_logged: u64 = 0;
     let mut reported_failure = false;
 
     loop {
@@ -1011,33 +1032,23 @@ fn run_console_follow(flags: &flags::Flags, is_errors: bool, mut clear: bool) {
                 }
                 if let Some(data) = &resp.data {
                     if is_errors {
-                        if let Some(errors) = data.get("errors").and_then(|v| v.as_array()) {
-                            for entry in errors.iter().skip(last_seen) {
-                                if flags.json {
-                                    println!(
-                                        "{}",
-                                        serde_json::to_string(entry).unwrap_or_default()
-                                    );
+                        for entry in unseen_entries(data, "errors", &mut last_logged) {
+                            if flags.json {
+                                println!("{}", serde_json::to_string(entry).unwrap_or_default());
+                            } else {
+                                let text = entry.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                                let url = entry.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                                let line = entry.get("line").and_then(|v| v.as_i64()).unwrap_or(0);
+                                let col = entry.get("column").and_then(|v| v.as_i64()).unwrap_or(0);
+                                if url.is_empty() {
+                                    println!("{}", text);
                                 } else {
-                                    let text =
-                                        entry.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                                    let url =
-                                        entry.get("url").and_then(|v| v.as_str()).unwrap_or("");
-                                    let line =
-                                        entry.get("line").and_then(|v| v.as_i64()).unwrap_or(0);
-                                    let col =
-                                        entry.get("column").and_then(|v| v.as_i64()).unwrap_or(0);
-                                    if url.is_empty() {
-                                        println!("{}", text);
-                                    } else {
-                                        println!("{} ({}:{}:{})", text, url, line, col);
-                                    }
+                                    println!("{} ({}:{}:{})", text, url, line, col);
                                 }
                             }
-                            last_seen = errors.len();
                         }
-                    } else if let Some(messages) = data.get("messages").and_then(|v| v.as_array()) {
-                        for entry in messages.iter().skip(last_seen) {
+                    } else {
+                        for entry in unseen_entries(data, "messages", &mut last_logged) {
                             if flags.json {
                                 println!("{}", serde_json::to_string(entry).unwrap_or_default());
                             } else {
@@ -1047,7 +1058,6 @@ fn run_console_follow(flags: &flags::Flags, is_errors: bool, mut clear: bool) {
                                 println!("{} {}", color::console_level_prefix(level), text);
                             }
                         }
-                        last_seen = messages.len();
                     }
                 }
             }
@@ -3685,6 +3695,41 @@ mod tests {
             Some(env),
         );
         assert_eq!(envelope, Some(serde_json::json!({"Y": "own"})));
+    }
+
+    #[test]
+    fn unseen_entries_keep_arriving_after_the_log_is_full() {
+        let data = |entries: &[&str], logged: u64| json!({ "messages": entries, "logged": logged });
+        let mut last = 0;
+        assert_eq!(
+            unseen_entries(&data(&["a", "b"], 2), "messages", &mut last),
+            ["a", "b"]
+        );
+        assert!(unseen_entries(&data(&["a", "b"], 2), "messages", &mut last).is_empty());
+        // Full: the length stays 2 while the oldest entry drops out.
+        assert_eq!(
+            unseen_entries(&data(&["b", "c"], 3), "messages", &mut last),
+            ["c"]
+        );
+        // More arrived between reads than the log keeps.
+        assert_eq!(
+            unseen_entries(&data(&["g", "h"], 8), "messages", &mut last),
+            ["g", "h"]
+        );
+        // Another command cleared the log.
+        assert_eq!(
+            unseen_entries(&data(&["i"], 9), "messages", &mut last),
+            ["i"]
+        );
+        // A restarted daemon counts from zero.
+        assert_eq!(
+            unseen_entries(&data(&["j"], 1), "messages", &mut last),
+            ["j"]
+        );
+        // A daemon that does not report the count.
+        let mut last = 1;
+        let old = json!({ "messages": ["a", "b"] });
+        assert_eq!(unseen_entries(&old, "messages", &mut last), ["b"]);
     }
 
     #[test]
