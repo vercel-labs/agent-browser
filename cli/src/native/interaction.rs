@@ -568,11 +568,29 @@ pub async fn type_text_into_active_context(
     Ok(())
 }
 
+/// Native edits that macOS Chromium needs explicitly on the shortcut's keyDown.
+#[derive(Clone, Copy)]
+pub enum MacEditCommand {
+    SelectAll,
+    Copy,
+    Paste,
+}
+
+impl MacEditCommand {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::SelectAll => "selectAll",
+            Self::Copy => "copy",
+            Self::Paste => "paste",
+        }
+    }
+}
+
 /// What a press needs to know about the browser it drives.
 #[derive(Clone, Copy, Default)]
 pub struct PressOptions {
-    /// The target Chromium runs on macOS, where Cmd+A selects all.
-    pub target_macos: bool,
+    /// Only explicit clipboard actions request copy or paste, never a plain `press`.
+    pub mac_edit: Option<MacEditCommand>,
     /// `alert` and `beforeunload` dialogs dismiss themselves.
     pub auto_dialog: bool,
 }
@@ -739,15 +757,12 @@ fn press_steps(
     }
     let own_bit = key_modifier_bit(key).unwrap_or(0);
     let up_modifiers = nonzero_modifiers(active & !(own_bit & !held_modifiers));
-    let mut down = single_key_event_params(key, "keyDown", nonzero_modifiers(active | own_bit));
-    if options.target_macos {
-        down.commands = meta_select_all_commands(
-            down.key.as_deref().unwrap_or_default(),
-            "keyDown",
-            held_modifiers | chord_modifiers,
-            options.target_macos,
-        );
-    }
+    let down = single_key_event_params_with_commands(
+        key,
+        "keyDown",
+        nonzero_modifiers(active | own_bit),
+        options.mac_edit.map(|edit| vec![edit.as_str().to_string()]),
+    );
     steps.push(PressStep {
         release: Some(single_key_event_params(key, "keyUp", up_modifiers)),
         params: down,
@@ -896,23 +911,6 @@ pub(crate) fn dialog_needs_attention(dialog_type: &str, auto_dialog: bool) -> bo
 /// get macOS editing commands just because the CLI runs on a Mac.
 pub(crate) fn user_agent_is_macos(user_agent: &str) -> bool {
     user_agent.contains("Macintosh") || user_agent.contains("Mac OS X")
-}
-
-/// The editing command Chrome needs for Cmd+A on macOS: the platform maps Cmd+A
-/// to `selectAll`, which CDP only runs when the keyDown carries it. Only a
-/// Meta-only chord on the `a` key qualifies, and only on a macOS target.
-fn meta_select_all_commands(
-    key: &str,
-    event_type: &str,
-    effective_modifiers: i32,
-    target_macos: bool,
-) -> Option<Vec<String>> {
-    let meta_only = event_type == "keyDown"
-        && target_macos
-        && effective_modifiers & 4 != 0
-        && effective_modifiers & (1 | 2 | 8) == 0
-        && matches!(key, "a" | "A");
-    meta_only.then(|| vec!["selectAll".to_string()])
 }
 
 /// Whether a press is a Meta-only chord on the `a` key, the one press whose
@@ -2197,49 +2195,26 @@ mod tests {
 
     #[test]
     fn campaign_meta_a_select_all_params() {
-        // Only a Meta-only Cmd/Ctrl+A keyDown on a macOS target selects all.
-        assert_eq!(
-            meta_select_all_commands("a", "keyDown", 4, true),
-            Some(vec!["selectAll".to_string()])
-        );
-        assert_eq!(
-            meta_select_all_commands("A", "keyDown", 4, true),
-            Some(vec!["selectAll".to_string()])
-        );
-        for (key, event, modifiers, target_macos) in [
-            ("a", "keyUp", 4, true),
-            ("a", "keyDown", 4 | 2, true),
-            ("a", "keyDown", 4 | 1, true),
-            ("a", "keyDown", 4 | 8, true),
-            ("a", "keyDown", 4, false),
-            ("a", "keyDown", 0, true),
-            ("b", "keyDown", 4, true),
-        ] {
-            assert_eq!(
-                meta_select_all_commands(key, event, modifiers, target_macos),
-                None,
-                "{key} {event} {modifiers} macos={target_macos}"
-            );
-        }
-
-        // The command rides the keyDown and never a keyUp, even if one is passed in.
-        let commands = meta_select_all_commands("a", "keyDown", 4, true);
-        let down = serde_json::to_value(single_key_event_params_with_commands(
-            "a",
-            "keyDown",
-            Some(4),
-            commands.clone(),
-        ))
-        .unwrap();
+        // Cmd+A with Meta already held owes only the letter's release.
+        let options = PressOptions {
+            mac_edit: Some(MacEditCommand::SelectAll),
+            auto_dialog: true,
+        };
+        let held = press_steps("KeyA", 0, 4, options);
+        assert_eq!(held.len(), 2);
+        let down = serde_json::to_value(&held[0].params).unwrap();
         assert_eq!(down["commands"], serde_json::json!(["selectAll"]));
-        let up = serde_json::to_value(single_key_event_params_with_commands(
+        assert_eq!(owed_at(&held, 0), [event_json("a", "keyUp", Some(4))]);
+        assert!(held[1].params.commands.is_none());
+        let up = single_key_event_params_with_commands(
             "a",
             "keyUp",
             Some(4),
-            commands,
-        ))
-        .unwrap();
-        assert_eq!(up.get("commands"), None);
+            held[0].params.commands.clone(),
+        );
+        assert!(up.commands.is_none());
+        let ordinary = press_steps("a", 4, 0, PressOptions::default());
+        assert!(ordinary.iter().all(|step| step.params.commands.is_none()));
 
         // The platform comes from the target browser, not from the CLI.
         assert!(user_agent_is_macos(
@@ -2255,6 +2230,7 @@ mod tests {
         // Only that press triggers the platform probe; ordinary keys never do.
         assert!(is_meta_only_select_all("a", 4, 0));
         assert!(is_meta_only_select_all("KeyA", 4, 0));
+        assert!(is_meta_only_select_all("KeyA", 0, 4));
         assert!(is_meta_only_select_all("A", 4, 0));
         for (key, chord, held) in [
             ("Enter", 0, 0),
@@ -2263,6 +2239,8 @@ mod tests {
             ("a", 4, 8),
             ("a", 0, 0),
             ("b", 4, 0),
+            ("c", 4, 0),
+            ("KeyV", 0, 4),
         ] {
             assert!(
                 !is_meta_only_select_all(key, chord, held),
@@ -2314,7 +2292,7 @@ mod tests {
     #[test]
     fn campaign_press_dialog_release_sequence() {
         let options = PressOptions {
-            target_macos: false,
+            mac_edit: None,
             auto_dialog: true,
         };
         let steps = press_steps("a", 4, 0, options);
