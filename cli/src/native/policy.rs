@@ -133,6 +133,7 @@ pub const ACTION_CATEGORIES: &[(&str, &[&str])] = &[
             "har_start",
             "har_stop",
             "offline",
+            "network_conditions",
             "headers",
             "credentials",
         ],
