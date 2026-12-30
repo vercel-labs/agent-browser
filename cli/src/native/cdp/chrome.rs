@@ -582,6 +582,25 @@ struct ChromeArgs {
     temp_user_data_dir: Option<PathBuf>,
 }
 
+/// Where temp profiles go. A snap browser has a private `/tmp`, so its profiles
+/// go under `~/snap/<name>/common`, which both sides can see.
+fn temp_profile_root(browser: &Path) -> PathBuf {
+    let mut head = Vec::new();
+    // Ubuntu's `chromium-browser` is a script that runs the snap. Elsewhere it is not.
+    if browser.ends_with("chromium-browser") {
+        let _ = std::fs::File::open(browser).and_then(|f| f.take(4096).read_to_end(&mut head));
+    }
+    let snap_name = if String::from_utf8_lossy(&head).contains("/snap/bin/chromium") {
+        Some("chromium")
+    } else {
+        browser.to_str().and_then(|p| p.strip_prefix("/snap/bin/"))
+    };
+    match (snap_name, std::env::home_dir()) {
+        (Some(name), Some(home)) => home.join(format!("snap/{name}/common/agent-browser-tmp")),
+        _ => std::env::temp_dir(),
+    }
+}
+
 fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
     build_chrome_args_in(options, is_inside_macos_sandbox())
 }
@@ -709,8 +728,9 @@ fn build_chrome_args_in(
         args.push(format!("--user-data-dir={}", expanded));
         (dir, None)
     } else {
-        let dir =
-            std::env::temp_dir().join(format!("agent-browser-chrome-{}", uuid::Uuid::new_v4()));
+        let browser = options.executable_path.as_deref().unwrap_or_default();
+        let dir = temp_profile_root(Path::new(browser))
+            .join(format!("agent-browser-chrome-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("Failed to create temp profile dir: {}", e))?;
         args.push(format!("--user-data-dir={}", dir.display()));
@@ -1068,8 +1088,14 @@ pub fn launch_chrome(
         })?,
     };
 
+    // `build_chrome_args` needs the path even when `find_chrome` supplied it.
+    let options = &LaunchOptions {
+        executable_path: Some(chrome_path.display().to_string()),
+        ..options.clone()
+    };
+    let temp_root = temp_profile_root(&chrome_path);
     #[cfg(unix)]
-    let _ = spawn_stale_temp_profile_sweep(std::env::temp_dir(), STALE_PROFILE_MIN_AGE);
+    let _ = spawn_stale_temp_profile_sweep(temp_root.clone(), STALE_PROFILE_MIN_AGE);
 
     // Profile name preprocessing: if --profile is a Chrome profile name (not a
     // path), resolve it to a directory, copy the profile to a temp dir, and
@@ -1085,7 +1111,7 @@ pub fn launch_chrome(
                     .to_string()
             })?;
             let resolved = resolve_chrome_profile(&user_data_dir, profile)?;
-            let temp_path = copy_chrome_profile(&user_data_dir, &resolved, deadline)?;
+            let temp_path = copy_chrome_profile(&user_data_dir, &resolved, &temp_root, deadline)?;
             // `temp_path` is a launcher-owned copy, so seeding its copied
             // Preferences never touches the user's real Chrome profile.
             let profile_arg = format!("--profile-directory={}", resolved);
@@ -2246,10 +2272,10 @@ const PROFILE_COPY_EXCLUDE_FILES: &[&str] = &[
 pub fn copy_chrome_profile(
     user_data_dir: &Path,
     profile_directory: &str,
+    temp_root: &Path,
     deadline: std::time::Instant,
 ) -> Result<PathBuf, String> {
-    let temp_dir =
-        std::env::temp_dir().join(format!("agent-browser-profile-{}", uuid::Uuid::new_v4()));
+    let temp_dir = temp_root.join(format!("agent-browser-profile-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&temp_dir)
         .map_err(|e| format!("Failed to create temp profile dir: {}", e))?;
 
@@ -3410,7 +3436,28 @@ exec sleep 60
             .args
             .iter()
             .any(|a| a.starts_with("--user-data-dir=")));
+        assert_eq!(dir.parent(), Some(std::env::temp_dir().as_path()));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_build_args_snap_browser_temp_dir_is_under_snap_common() {
+        let home = TempDir::new("snap-home");
+        std::fs::create_dir_all(&*home).unwrap();
+        let guard = EnvGuard::new(&["HOME"]);
+        guard.set("HOME", home.to_str().unwrap());
+        let shim = home.join("chromium-browser");
+        std::fs::write(&shim, "exec /snap/bin/chromium \"$@\"").unwrap();
+
+        for browser in ["/snap/bin/chromium", shim.to_str().unwrap()] {
+            let opts = LaunchOptions {
+                executable_path: Some(browser.to_string()),
+                ..Default::default()
+            };
+            let dir = build_chrome_args(&opts).unwrap().temp_user_data_dir;
+            assert!(dir.unwrap().starts_with(home.join("snap/chromium/common")));
+        }
     }
 
     #[test]
@@ -4278,7 +4325,7 @@ exec sleep 60
         create_fake_local_state(&src, &[("Default", "Person 1")]);
         create_fake_profile(&src, "Default");
 
-        let temp_path = copy_chrome_profile(&src, "Default", test_deadline()).unwrap();
+        let temp_path = copy_chrome_profile(&src, "Default", &src, test_deadline()).unwrap();
         let temp = TempDir(temp_path);
 
         assert!(temp.join("Local State").is_file());
@@ -4321,7 +4368,8 @@ exec sleep 60
             if let Some(p) = prefs {
                 std::fs::write(src.join("Default/Preferences"), p).unwrap();
             }
-            let temp = TempDir(copy_chrome_profile(&src, "Default", test_deadline()).unwrap());
+            let temp =
+                TempDir(copy_chrome_profile(&src, "Default", &src, test_deadline()).unwrap());
             let copied = std::fs::read(temp.join("Default/Preferences")).ok();
             match prefs {
                 None => assert!(copied.is_none(), "{name}"),
@@ -4345,7 +4393,7 @@ exec sleep 60
         let src = TempDir::new("copy-missing-src");
         std::fs::create_dir_all(&*src).unwrap();
 
-        let result = copy_chrome_profile(&src, "Nonexistent", test_deadline());
+        let result = copy_chrome_profile(&src, "Nonexistent", &src, test_deadline());
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("Profile directory not found"));
     }
@@ -4357,7 +4405,7 @@ exec sleep 60
         std::fs::create_dir_all(&profile_path).unwrap();
         std::fs::write(profile_path.join("Cookies"), "data").unwrap();
 
-        let temp_path = copy_chrome_profile(&src, "Default", test_deadline()).unwrap();
+        let temp_path = copy_chrome_profile(&src, "Default", &src, test_deadline()).unwrap();
         let temp = TempDir(temp_path);
 
         assert!(!temp.join("Local State").exists());
@@ -4407,7 +4455,7 @@ exec sleep 60
             std::fs::write(profile.join(file), "heavy").unwrap();
         }
 
-        let temp = TempDir(copy_chrome_profile(&src, "Default", test_deadline()).unwrap());
+        let temp = TempDir(copy_chrome_profile(&src, "Default", &src, test_deadline()).unwrap());
         let copied = temp.join("Default");
 
         for file in [
