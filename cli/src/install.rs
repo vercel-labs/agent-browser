@@ -5,9 +5,54 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command, ExitStatus, Stdio};
+use std::sync::OnceLock;
 
 const LAST_KNOWN_GOOD_URL: &str =
     "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
+
+/// Grant read/execute for ALL RESTRICTED APPLICATION PACKAGES (S-1-15-2-2) on
+/// the given directory tree. Chrome's LPAC network service reads the
+/// executable through that group; without the right the network service
+/// crashes at every launch on Windows (#3126). icacls is idempotent for
+/// identical grants.
+fn grant_folder_lpac_read_execute(dir: &Path) {
+    if !cfg!(windows) {
+        return;
+    }
+    let status = Command::new("icacls")
+        .arg(dir)
+        .args(["/grant", "*S-1-15-2-2:(OI)(CI)(RX)", "/T", "/C", "/Q"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(status) => eprintln!(
+            "{} Could not grant LPAC filesystem rights on {}: exit code {}",
+            color::warning_indicator(),
+            dir.display(),
+            status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "unknown".to_string())
+        ),
+        Err(e) => eprintln!(
+            "{} Could not run icacls to grant LPAC filesystem rights on {}: {}",
+            color::warning_indicator(),
+            dir.display(),
+            e
+        ),
+    }
+}
+
+/// Ensure the browsers directory grants the LPAC group read/execute, at most
+/// once per process.
+pub fn grant_lpac_folder_access(dir: &Path) {
+    static GRANTED: OnceLock<()> = OnceLock::new();
+    if GRANTED.set(()).is_ok() {
+        grant_folder_lpac_read_execute(dir);
+    }
+}
 
 pub fn get_browsers_dir() -> PathBuf {
     std::env::home_dir()
@@ -18,6 +63,9 @@ pub fn get_browsers_dir() -> PathBuf {
 
 pub fn find_installed_chrome() -> Option<PathBuf> {
     let browsers_dir = get_browsers_dir();
+    // Existing installs predate the LPAC fix; make sure the folder grants the
+    // rights Chrome's network service needs before it is launched.
+    grant_lpac_folder_access(&browsers_dir);
     let debug = std::env::var("AGENT_BROWSER_DEBUG").is_ok();
 
     if debug {
@@ -505,6 +553,10 @@ pub fn run_install(with_deps: bool) {
         exit(1);
     }
 
+    // The extracted tree inherits this grant, covering Chrome's LPAC network
+    // service (#3126); also repairs installs created before this fix.
+    grant_lpac_folder_access(&get_browsers_dir());
+
     let is_linux = cfg!(target_os = "linux");
 
     if is_linux {
@@ -978,6 +1030,105 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    /// The browsers directory must grant read/execute for ALL RESTRICTED
+    /// APPLICATION PACKAGES (S-1-15-2-2), which Chrome's LPAC network service
+    /// uses to read the executable (#3126).
+    #[test]
+    #[cfg(windows)]
+    fn grant_folder_lpac_read_execute_adds_restricted_package_ace() {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+        use windows_sys::Win32::Security::{
+            AclSizeInformation, GetAclInformation, GetSecurityDescriptorDacl, ACL,
+            ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, SECURITY_DESCRIPTOR, SID,
+        };
+        use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+
+        let dir = tempfile::tempdir().unwrap();
+        grant_folder_lpac_read_execute(dir.path());
+
+        let mut wide: Vec<u16> = dir.path().as_os_str().encode_wide().collect();
+        wide.push(0);
+        let mut descriptor: *mut c_void = null_mut();
+        // SAFETY: wide is a terminated path; the descriptor must be freed.
+        assert_eq!(
+            unsafe {
+                GetNamedSecurityInfoW(
+                    wide.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    &mut descriptor,
+                )
+            },
+            0
+        );
+
+        let mut dacl_present = 0;
+        let mut dacl: *mut ACL = null_mut();
+        let mut defaulted = 0;
+        // SAFETY: descriptor is the valid security descriptor returned above.
+        assert_ne!(
+            unsafe {
+                GetSecurityDescriptorDacl(
+                    descriptor.cast(),
+                    &mut dacl_present,
+                    &mut dacl,
+                    &mut defaulted,
+                )
+            },
+            0
+        );
+        assert_eq!(dacl_present, 1);
+        assert!(!dacl.is_null());
+
+        let mut size: ACL_SIZE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: dacl is a valid ACL from the descriptor.
+        assert_ne!(
+            unsafe {
+                GetAclInformation(
+                    dacl.cast(),
+                    &mut size as *mut ACL_SIZE_INFORMATION as *mut c_void,
+                    size_of_val(&size) as u32,
+                    AclSizeInformation,
+                )
+            },
+            0
+        );
+        let mut ace = unsafe { (dacl as *const u8).add(size_of::<ACL>()) };
+        let mut found = false;
+        for _ in 0..size.AceCount {
+            // SAFETY: ACE headers are contiguous within the ACL buffer.
+            let ace_type = unsafe { *ace };
+            let ace_size = unsafe { *(ace.add(2) as *const u16) } as usize;
+            if ace_type as u32 == ACCESS_ALLOWED_ACE_TYPE {
+                let sid = unsafe { ace.add(8) as *const SID };
+                // SAFETY: SID lives inside the ACE buffer of this size.
+                let (revision, count) = unsafe { ((*sid).Revision, (*sid).SubAuthorityCount) };
+                if revision == 1 && count == 2 {
+                    // SubAuthority is declared [u32; 1]; read the tail inline.
+                    let subs = unsafe {
+                        std::slice::from_raw_parts((*sid).SubAuthority.as_ptr(), count as usize)
+                    };
+                    if subs[0] == 2 && subs[1] == 2 {
+                        found = true;
+                    }
+                }
+            }
+            ace = unsafe { ace.add(ace_size) };
+        }
+        // The descriptor is intentionally not freed; the test process exits.
+        assert!(
+            found,
+            "the folder DACL must contain an ACE for ALL RESTRICTED APPLICATION PACKAGES"
+        );
+    }
 
     /// Sorts `chrome-<version>` directory names the way `find_installed_chrome`
     /// does, newest build first.
