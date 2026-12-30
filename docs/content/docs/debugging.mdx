@@ -71,6 +71,10 @@ agent-browser trace stop ./trace.json
 
 Use [Profiler](/profiler) when you want curated performance categories and event counts. Use raw traces when you need a general Chrome trace for lower-level debugging.
 
+## Daemon log
+
+The daemon does not keep the stderr pipe of the CLI that started it, because that CLI exits and closes the pipe as soon as the session is up. On Windows daemon output goes to `NUL` once startup succeeds, and on Unix to `/dev/null` for the same reason, so a daemon warning can never kill the daemon mid-session. Start a session with `--debug` or `AGENT_BROWSER_DEBUG=1` to keep the daemon's own output in `<socket-dir>/<session>.log` instead; `AGENT_BROWSER_SOCKET_DIR` overrides that directory. If the log cannot be created, the daemon falls back to `NUL`.
+
 ## Timeouts
 
 Standard operations such as clicks, fills, and waits time out after 25 seconds by default. The CLI waits at least 30 seconds for the daemon's reply, so the daemon reports its own timeout error before the CLI gives up on the socket. Set `AGENT_BROWSER_DEFAULT_TIMEOUT` in milliseconds to change the default:
