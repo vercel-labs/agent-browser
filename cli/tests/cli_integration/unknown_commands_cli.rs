@@ -62,6 +62,33 @@ fn help_only_succeeds_without_a_command_or_for_known_commands() {
 }
 
 #[test]
+fn swipe_is_documented_outside_the_ios_provider() {
+    let stdout = |args: &[&str]| {
+        let (_temp, output) = run(args);
+        assert!(output.status.success(), "{args:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+
+    let main_help = stdout(&["--help"]);
+    assert!(
+        main_help.contains("\n  swipe <dir> [px]"),
+        "main help should list swipe: {main_help}"
+    );
+
+    let swipe_help = stdout(&["swipe", "--help"]);
+    assert!(
+        swipe_help.contains("\n  agent-browser swipe up\n"),
+        "swipe help should show a non-iOS example: {swipe_help}"
+    );
+
+    let core_skill = stdout(&["skills", "get", "core"]);
+    assert!(
+        core_skill.contains("agent-browser swipe "),
+        "core skill should mention swipe: {core_skill}"
+    );
+}
+
+#[test]
 fn cookies_rejects_unknown_operations_without_starting_a_daemon() {
     let (temp, output) = run(&["--json", "cookies", "typo"]);
     assert!(!output.status.success());
