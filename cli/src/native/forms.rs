@@ -1100,6 +1100,10 @@ const SELECT_BODY: &str = r#"
             if (wanted.size === 0) {
                 return { kind: 'not_found_select', n: options.length, options: options.map((o) => ({ value: o.value, label: normalize(o.label) })) };
             }
+            // Check the whole selection before mutating it. :disabled includes optgroups.
+            for (const opt of wanted) {
+                if (opt.matches(':disabled')) return { kind: 'option_disabled' };
+            }
             for (const opt of options) opt.selected = wanted.has(opt);
             this.dispatchEvent(new Event('change', { bubbles: true }));
             return { matched: wanted.size };

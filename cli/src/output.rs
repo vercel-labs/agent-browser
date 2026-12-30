@@ -3641,8 +3641,9 @@ another's label, or several options share the label) fails with ambiguous and re
 options matched. Pass --by value or --by label to match only that attribute, so every
 option is reachable, for example: select "#idx" 1 --by value. Options that share a value
 are one choice. No match fails with option_not_found; the message gives the option count
-and data.options lists them ([{value, label}], page content). Several values on a select that is
-not multiple (not_multiple), and a disabled select, are refused before anything changes.
+and data.options lists them ([{value, label}], page content). Passing several values to a
+single-select dropdown fails with not_multiple. If the select or any matched option is
+disabled, including by an optgroup, select returns disabled and changes nothing.
 Put flags before --. Text after -- is literal, including values that look like flags.
 
 On a custom ARIA widget (role=combobox or role=listbox, as in Radix or Headless UI),
