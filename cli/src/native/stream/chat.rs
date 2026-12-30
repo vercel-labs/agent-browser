@@ -12,19 +12,15 @@ pub(crate) fn http_client() -> &'static reqwest::Client {
     HTTP_CLIENT.get_or_init(reqwest::Client::new)
 }
 
-pub(crate) fn is_chat_enabled() -> bool {
-    std::env::var("AI_GATEWAY_API_KEY").is_ok()
+/// `None` when the key is unset or blank.
+fn gateway_api_key() -> Option<String> {
+    std::env::var("AI_GATEWAY_API_KEY")
+        .ok()
+        .filter(|key| !key.trim().is_empty())
 }
 
-pub(super) fn chat_status_json() -> String {
-    let enabled = is_chat_enabled();
-    let mut obj = json!({ "enabled": enabled });
-    if enabled {
-        if let Ok(model) = std::env::var("AI_GATEWAY_MODEL") {
-            obj["model"] = Value::String(model);
-        }
-    }
-    obj.to_string()
+pub(crate) fn is_chat_enabled() -> bool {
+    gateway_api_key().is_some()
 }
 
 pub(super) async fn handle_models_request(stream: &mut tokio::net::TcpStream) {
@@ -32,9 +28,9 @@ pub(super) async fn handle_models_request(stream: &mut tokio::net::TcpStream) {
         .unwrap_or_else(|_| DEFAULT_AI_GATEWAY_URL.to_string())
         .trim_end_matches('/')
         .to_string();
-    let api_key = match std::env::var("AI_GATEWAY_API_KEY") {
-        Ok(k) => k,
-        Err(_) => {
+    let api_key = match gateway_api_key() {
+        Some(k) => k,
+        None => {
             let body = r#"{"data":[]}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -737,9 +733,9 @@ pub(super) async fn handle_chat_request(stream: &mut tokio::net::TcpStream, body
         .unwrap_or_else(|_| DEFAULT_AI_GATEWAY_URL.to_string())
         .trim_end_matches('/')
         .to_string();
-    let api_key = match std::env::var("AI_GATEWAY_API_KEY") {
-        Ok(k) => k,
-        Err(_) => {
+    let api_key = match gateway_api_key() {
+        Some(k) => k,
+        None => {
             let err = r#"{"error":"AI_GATEWAY_API_KEY not set. Set the AI_GATEWAY_API_KEY environment variable to enable AI chat."}"#;
             let resp = format!(
                 "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
