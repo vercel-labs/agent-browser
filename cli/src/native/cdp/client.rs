@@ -95,6 +95,48 @@ impl DetachedSessions {
 }
 
 type DetachedSessionSet = Arc<std::sync::Mutex<DetachedSessions>>;
+pub(in crate::native) struct DomainFilterInstallation {
+    pub owner: String,
+    pub domains: Vec<String>,
+    pub applied_to_live_document: bool,
+}
+
+type DomainFilterScriptSlot = Arc<Mutex<Option<DomainFilterInstallation>>>;
+
+#[derive(Default)]
+struct DomainFilterScripts {
+    root_page_targets: HashMap<String, String>,
+    page_scripts: HashMap<String, DomainFilterScriptSlot>,
+    session_scripts: HashMap<String, DomainFilterScriptSlot>,
+}
+
+impl DomainFilterScripts {
+    fn slot(&mut self, session_id: &str) -> DomainFilterScriptSlot {
+        if let Some(target) = self.root_page_targets.get(session_id) {
+            self.page_scripts.entry(target.clone()).or_default().clone()
+        } else {
+            self.session_scripts
+                .entry(session_id.to_owned())
+                .or_default()
+                .clone()
+        }
+    }
+
+    fn forget_session(&mut self, session_id: &str) {
+        self.session_scripts.remove(session_id);
+        if let Some(target) = self.root_page_targets.remove(session_id) {
+            if !self
+                .root_page_targets
+                .values()
+                .any(|known| known == &target)
+            {
+                self.page_scripts.remove(&target);
+            }
+        }
+    }
+}
+
+type SharedDomainFilterScripts = Arc<std::sync::Mutex<DomainFilterScripts>>;
 
 const SESSION_PARENT_LIMIT: usize = 1024;
 
@@ -494,6 +536,13 @@ fn fail_commands(
     }
 }
 
+fn forget_domain_filter_scripts(scripts: &SharedDomainFilterScripts, sessions: &[String]) {
+    let mut scripts = scripts.lock().unwrap_or_else(|e| e.into_inner());
+    for session in sessions {
+        scripts.forget_session(session);
+    }
+}
+
 async fn release_detached_sessions(
     pending: &PendingMap,
     raw_pending: &RawPendingMap,
@@ -564,6 +613,7 @@ pub struct CdpClient {
     method_taps: MethodTaps,
     detached_sessions: DetachedSessionSet,
     crashed_sessions: CrashedSessionSet,
+    domain_filter_scripts: SharedDomainFilterScripts,
     /// Gate serializing `Page.captureScreenshot` against other screenshots,
     /// input dispatch, and device-metrics updates while screenshot-mode
     /// recording is active. `None` when no screenshot-mode recording is running.
@@ -796,6 +846,7 @@ impl CdpClient {
         let method_taps: MethodTaps = Arc::new(std::sync::Mutex::new(Vec::new()));
         let detached_sessions: DetachedSessionSet = Arc::default();
         let crashed_sessions: CrashedSessionSet = Arc::default();
+        let domain_filter_scripts: SharedDomainFilterScripts = Arc::default();
         let screenshot_gate: ScreenshotGateSlot =
             Arc::new(std::sync::Mutex::new(ScreenshotGateState {
                 gate: None,
@@ -813,6 +864,7 @@ impl CdpClient {
         let taps_clone = method_taps.clone();
         let detached_clone = detached_sessions.clone();
         let crashed_clone = crashed_sessions.clone();
+        let domain_filter_scripts_clone = domain_filter_scripts.clone();
 
         // Notify used to stop the keepalive task when the reader loop exits.
         let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
@@ -954,6 +1006,7 @@ impl CdpClient {
                     match (event.method.as_str(), target_session) {
                         ("Target.detachedFromTarget", Some(sid)) => {
                             let gone = parents.take_subtree(sid);
+                            forget_domain_filter_scripts(&domain_filter_scripts_clone, &gone);
                             release_detached_sessions(
                                 &pending_clone,
                                 &raw_pending_clone,
@@ -964,13 +1017,18 @@ impl CdpClient {
                             .await;
                         }
                         ("Target.attachedToTarget", Some(sid)) => {
+                            let target = &event.params["targetInfo"];
+                            let target_id = target["targetId"].as_str();
                             if let Some(parent) = &event.session_id {
-                                let target_id = event
-                                    .params
-                                    .get("targetInfo")
-                                    .and_then(|info| info.get("targetId"))
-                                    .and_then(Value::as_str);
                                 parents.insert(sid, parent, target_id);
+                            } else if target["type"] == "page" {
+                                if let Some(target_id) = target_id {
+                                    domain_filter_scripts_clone
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .root_page_targets
+                                        .insert(sid.to_owned(), target_id.to_owned());
+                                }
                             }
                             detached_clone
                                 .lock()
@@ -986,6 +1044,10 @@ impl CdpClient {
                             {
                                 let gone = parents.take_target(tid);
                                 if !gone.is_empty() {
+                                    forget_domain_filter_scripts(
+                                        &domain_filter_scripts_clone,
+                                        &gone,
+                                    );
                                     release_detached_sessions(
                                         &pending_clone,
                                         &raw_pending_clone,
@@ -1118,8 +1180,26 @@ impl CdpClient {
             method_taps,
             detached_sessions,
             crashed_sessions,
+            domain_filter_scripts,
             screenshot_gate,
         })
+    }
+
+    pub(in crate::native) fn domain_filter_script(
+        &self,
+        session_id: &str,
+    ) -> DomainFilterScriptSlot {
+        self.domain_filter_scripts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .slot(session_id)
+    }
+
+    pub(in crate::native) fn has_detached(&self, session_id: &str) -> bool {
+        self.detached_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(session_id)
     }
 
     /// Enable the screenshot gate for the duration of a screenshot-mode

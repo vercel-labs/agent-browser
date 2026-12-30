@@ -241,6 +241,25 @@ pub async fn install_domain_filter_script(
     allowed_domains: &[String],
     paused_before_document: bool,
 ) -> Result<(), String> {
+    let installation = client.domain_filter_script(session_id);
+    let mut installed = installation.lock().await;
+    // Both the explicit and the browser auto-attach session can point to the
+    // same page. Chromium runs both registrations in the same main world.
+    // A second installation would wrap Worker in another blob bootstrap.
+    if let Some(current) = installed.as_mut().filter(|current| {
+        current.domains == allowed_domains && !client.has_detached(&current.owner)
+    }) {
+        // Registering while an auto-attached target is paused can leave an
+        // already-created about:blank unpatched. Its explicit attachment still
+        // needs to apply the live script once (for example, window new).
+        if !paused_before_document && !current.applied_to_live_document {
+            install_domain_filter_runtime_script(client, session_id, allowed_domains, false)
+                .await?;
+            current.applied_to_live_document = true;
+        }
+        return Ok(());
+    }
+
     let script = domain_filter_script(allowed_domains);
 
     client
@@ -259,6 +278,11 @@ pub async fn install_domain_filter_script(
     )
     .await?;
 
+    *installed = Some(super::cdp::client::DomainFilterInstallation {
+        owner: session_id.to_owned(),
+        domains: allowed_domains.to_vec(),
+        applied_to_live_document: !paused_before_document,
+    });
     Ok(())
 }
 
