@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
-use crate::native::browser_process::{self, ChildOutput, LaunchFailure};
+use crate::native::browser_process::{self, ChildOutput, LaunchFailure, OrphanGuard};
 use crate::native::connect::Endpoint;
 use crate::native::webdriver::client::WebDriverClient;
 use crate::tls::TrustOptions;
@@ -13,6 +13,9 @@ const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 pub struct DriverProcess {
     child: Child,
     output: ChildOutput,
+    /// Stops the driver and the browser it started if the daemon dies
+    /// without stopping them.
+    orphan_guard: Option<OrphanGuard>,
     pub(crate) driver: LocalDriver,
     /// True when the browser was launched without a window.
     pub headless: bool,
@@ -21,6 +24,9 @@ pub struct DriverProcess {
 impl DriverProcess {
     pub fn kill(&mut self) {
         browser_process::kill_process_tree(&mut self.child);
+        if let Some(guard) = self.orphan_guard.as_mut() {
+            guard.release();
+        }
     }
 
     /// Whether the spawned driver has exited, so a command can stop before its own timeout.
@@ -44,6 +50,7 @@ impl DriverProcess {
         Self {
             child,
             output,
+            orphan_guard: None,
             driver: LocalDriver::Safari,
             headless: false,
         }
@@ -172,10 +179,12 @@ impl LocalDriver {
             )),
         })?;
 
+        let orphan_guard = OrphanGuard::attach(&child);
         let output = ChildOutput::capture(&mut child);
         let mut process = DriverProcess {
             child,
             output,
+            orphan_guard,
             driver: self,
             headless,
         };

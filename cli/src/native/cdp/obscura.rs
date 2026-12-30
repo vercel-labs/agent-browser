@@ -3,7 +3,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use super::discovery::wait_for_cdp;
-use crate::native::browser_process::{self, ChildOutput, LaunchFailure};
+use crate::native::browser_process::{self, ChildOutput, LaunchFailure, OrphanGuard};
 
 const OBSCURA_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const OBSCURA_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -13,6 +13,8 @@ pub struct ObscuraProcess {
     child: Child,
     pub ws_url: String,
     output: ChildOutput,
+    /// Stops the process tree if the daemon dies without stopping it.
+    orphan_guard: Option<OrphanGuard>,
 }
 
 impl ObscuraProcess {
@@ -23,6 +25,7 @@ impl ObscuraProcess {
             child,
             ws_url,
             output,
+            orphan_guard: None,
         }
     }
 
@@ -32,6 +35,9 @@ impl ObscuraProcess {
 
     pub fn kill(&mut self) {
         browser_process::kill_process_tree(&mut self.child);
+        if let Some(guard) = self.orphan_guard.as_mut() {
+            guard.release();
+        }
     }
 }
 
@@ -168,11 +174,13 @@ async fn launch_on_port(
         .spawn()
         .map_err(|error| browser_process::spawn_failure("Obscura", binary_path, error))?;
 
+    let orphan_guard = OrphanGuard::attach(&child);
     let output = ChildOutput::capture(&mut child);
     let mut process = ObscuraProcess {
         child,
         ws_url: String::new(),
         output,
+        orphan_guard,
     };
     process.ws_url = wait_for_cdp(
         "Obscura",

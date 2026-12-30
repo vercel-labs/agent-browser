@@ -198,6 +198,8 @@ agent-browser --session auth close
 agent-browser session list
 ```
 
+Each session keeps its own browser running until `close` or the idle timeout, so close sessions when a task finishes. Processes the daemon launches never keep running without it: Chrome, Firefox, Lightpanda, Obscura, and the WebDriver server for Safari, Ladybird, or Appium. If the daemon dies in any way, including `kill -9`, a crash, or the out-of-memory killer, the whole process tree it started is stopped, by a watchdog in the process group on macOS and Linux and by a job object on Windows. For Safari this stops `safaridriver`, since macOS starts Safari itself. Browsers attached with `--cdp` or `--auto-connect`, and an Appium server that was already running, are never stopped this way.
+
 ## Best Practices
 
 ### 1. Name Sessions Semantically

@@ -33,6 +33,10 @@ pub struct FirefoxProcess {
     pub profile_dir: PathBuf,
     tail: Arc<Mutex<VecDeque<String>>>,
     reader: Option<std::thread::JoinHandle<()>>,
+    /// Kills the process group if the daemon dies without stopping Firefox.
+    /// Windows needs none: Firefox is created inside a job object there.
+    #[cfg(unix)]
+    watchdog: Option<crate::native::browser_process::GroupWatchdog>,
 }
 
 /// Rejects options a Firefox session cannot honour, for the connection it would use.
@@ -469,6 +473,10 @@ impl FirefoxProcess {
             .inspect_err(|_| {
                 let _ = std::fs::remove_dir_all(&profile_dir);
             })?;
+        // Started before the startup wait, so a daemon killed while Firefox is
+        // still starting does not leave it behind either.
+        #[cfg(unix)]
+        let watchdog = crate::native::browser_process::GroupWatchdog::spawn(child.id() as i32);
         let stderr: Option<Box<dyn Read + Send>> = child.stderr.take().map(|s| Box::new(s) as _);
         let tail = Arc::new(Mutex::new(VecDeque::new()));
         let (tx, rx) = mpsc::channel();
@@ -494,6 +502,8 @@ impl FirefoxProcess {
             profile_dir,
             tail,
             reader,
+            #[cfg(unix)]
+            watchdog,
         };
         let deadline = Instant::now() + timeout;
         let failure = loop {
@@ -532,6 +542,10 @@ impl FirefoxProcess {
     /// Kills the process tree.
     pub fn kill(&mut self) {
         kill_tree(&mut self.child);
+        #[cfg(unix)]
+        if let Some(watchdog) = self.watchdog.as_mut() {
+            watchdog.reap();
+        }
     }
 
     /// Last lines Firefox wrote to stderr.
