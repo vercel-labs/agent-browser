@@ -1485,4 +1485,299 @@ impl FrameTreeIndex {
             origin: eff_origin,
         })
     }
+
+    pub(crate) async fn resolve_selector_frame(
+        &self,
+        client: &CdpClient,
+        top_session_id: &str,
+        ref_map: &RefMap,
+        active_frame_id: Option<&str>,
+        target: &SelectorTarget,
+    ) -> FrameResolution {
+        if let Some(ref_id) = element::parse_ref(&target.selector) {
+            return self
+                .resolve_ref_frame(
+                    client,
+                    top_session_id,
+                    ref_map,
+                    &ref_id,
+                    target.descend_iframe,
+                )
+                .await;
+        }
+        let start = match self.active_frame_node(active_frame_id) {
+            Ok(n) => n,
+            Err(r) => return r,
+        };
+        if !target.descend_iframe {
+            return FrameResolution::Resolved(start.to_frame_origin());
+        }
+        match eval_iframe_object_id(
+            client,
+            &start.session_id,
+            &start.frame_id,
+            &element::build_find_element_js(&target.selector),
+            "selector",
+        )
+        .await
+        {
+            Ok(Some(cid)) => self.frame_origin(&cid),
+            Ok(None) => FrameResolution::Resolved(start.to_frame_origin()),
+            Err(reason) => FrameResolution::Unresolved {
+                frame: start.frame_id.clone(),
+                reason,
+            },
+        }
+    }
+
+    pub(crate) async fn resolve_coordinate_frame(
+        &self,
+        client: &CdpClient,
+        x: f64,
+        y: f64,
+    ) -> FrameResolution {
+        let (mut sid, mut fid, mut vx, mut vy) =
+            (self.top_session_id.clone(), self.top_frame_id.clone(), x, y);
+        for _ in 0..MAX_FRAME_DESCENT {
+            let (sx, sy) = viewport_scroll(client, &sid).await;
+            let hit = match client
+                .send_command(
+                    "DOM.getNodeForLocation",
+                    Some(json!({
+                        "x": (vx + sx).round() as i64,
+                        "y": (vy + sy).round() as i64,
+                        "includeUserAgentShadowDOM": true,
+                        "ignorePointerEventsNone": false,
+                    })),
+                    Some(&sid),
+                )
+                .await
+            {
+                Ok(h) => h,
+                Err(e) => {
+                    return FrameResolution::Unresolved {
+                        frame: frame_label(&fid),
+                        reason: format!("hit-test failed: {e}"),
+                    }
+                }
+            };
+            let hit_fid = hit.get("frameId").and_then(Value::as_str);
+            let Some(bid) = hit.get("backendNodeId").and_then(Value::as_i64) else {
+                return FrameResolution::Unresolved {
+                    frame: frame_label(hit_fid.unwrap_or(&fid)),
+                    reason: "hit-test returned no node".into(),
+                };
+            };
+            if let Some(child_id) = describe_node_frame_id(client, &sid, Some(bid), None).await {
+                let Some(child) = self.get(&child_id) else {
+                    return FrameResolution::Unresolved {
+                        frame: frame_label(&child_id),
+                        reason: "hit-test frame not in tree".into(),
+                    };
+                };
+                if child.session_id != sid {
+                    let Some(mapped) = map_oopif_point(client, &sid, &fid, bid, vx, vy).await
+                    else {
+                        return FrameResolution::Unresolved {
+                            frame: frame_label(&child.frame_id),
+                            reason: "could not map point into OOPIF".into(),
+                        };
+                    };
+                    (vx, vy) = mapped;
+                    sid = child.session_id.clone();
+                    fid = child_id;
+                    continue;
+                }
+                return FrameResolution::Resolved(child.to_frame_origin());
+            }
+            return self.frame_origin(hit_fid.unwrap_or(&fid));
+        }
+        FrameResolution::Unresolved {
+            frame: frame_label(&fid),
+            reason: "coordinate frame descent limit reached".into(),
+        }
+    }
+
+    pub(crate) async fn resolve_keyboard_focus_frame(&self, client: &CdpClient) -> FrameResolution {
+        let (mut sid, mut fid) = (self.top_session_id.clone(), self.top_frame_id.clone());
+        for _ in 0..MAX_FRAME_DESCENT {
+            match eval_iframe_object_id(client, &sid, &fid, ACTIVE_FRAME_ELEMENT_JS, "focus").await
+            {
+                Ok(Some(child_id)) => {
+                    let Some(child) = self.get(&child_id) else {
+                        return FrameResolution::Unresolved {
+                            frame: frame_label(&child_id),
+                            reason: "focused frame not in tree".into(),
+                        };
+                    };
+                    sid = child.session_id.clone();
+                    fid = child.frame_id.clone();
+                }
+                Ok(None) => return self.frame_origin(&fid),
+                Err(reason) => {
+                    return FrameResolution::Unresolved {
+                        frame: frame_label(&fid),
+                        reason,
+                    }
+                }
+            }
+        }
+        FrameResolution::Unresolved {
+            frame: frame_label(&fid),
+            reason: "focus frame descent limit reached".into(),
+        }
+    }
+}
+
+async fn eval_iframe_object_id(
+    client: &CdpClient,
+    session_id: &str,
+    frame_id: &str,
+    expression: &str,
+    label: &str,
+) -> Result<Option<String>, String> {
+    let context_id = probe_context_id(client, session_id, frame_id)
+        .await
+        .map_err(|e| format!("{label} probe context failed: {e}"))?;
+    let eval = client
+        .send_command(
+            "Runtime.evaluate",
+            Some(json!({
+                "expression": expression,
+                "returnByValue": false,
+                "awaitPromise": false,
+                "contextId": context_id,
+            })),
+            Some(session_id),
+        )
+        .await
+        .map_err(|e| format!("{label} probe failed: {e}"))?;
+    if eval.get("exceptionDetails").is_some() {
+        return Err(format!("{label} probe threw"));
+    }
+    let Some(obj_id) = eval
+        .get("result")
+        .and_then(|r| r.get("objectId"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return if label == "selector" {
+            Err("selector did not resolve to a node".into())
+        } else {
+            Ok(None)
+        };
+    };
+    let child_id = describe_node_frame_id(client, session_id, None, Some(&obj_id)).await;
+    let _ = client
+        .send_command(
+            "Runtime.releaseObject",
+            Some(json!({ "objectId": obj_id })),
+            Some(session_id),
+        )
+        .await;
+    if label == "focus" && child_id.is_none() {
+        return Err("focused iframe frame id could not be resolved".into());
+    }
+    Ok(child_id)
+}
+
+async fn viewport_scroll(client: &CdpClient, session_id: &str) -> (f64, f64) {
+    let Ok(m) = client
+        .send_command_no_params("Page.getLayoutMetrics", Some(session_id))
+        .await
+    else {
+        return (0.0, 0.0);
+    };
+    let vp = m
+        .get("cssVisualViewport")
+        .or_else(|| m.get("visualViewport"));
+    (
+        vp.and_then(|v| v.get("pageX"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0),
+        vp.and_then(|v| v.get("pageY"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0),
+    )
+}
+
+async fn map_oopif_point(
+    client: &CdpClient,
+    session_id: &str,
+    parent_frame_id: &str,
+    backend_node_id: i64,
+    vx: f64,
+    vy: f64,
+) -> Option<(f64, f64)> {
+    let content = client
+        .send_command(
+            "DOM.getBoxModel",
+            Some(json!({ "backendNodeId": backend_node_id })),
+            Some(session_id),
+        )
+        .await
+        .ok()?
+        .get("model")?
+        .get("content")?
+        .as_array()?
+        .clone();
+    if content.len() < 8 {
+        return None;
+    }
+    let f = |i: usize| content.get(i)?.as_f64();
+    let (x0, y0, x1, y1, x2, y2, x3, y3) = (f(0)?, f(1)?, f(2)?, f(3)?, f(4)?, f(5)?, f(6)?, f(7)?);
+    let (ux, uy) = (x1 - x0, y1 - y0);
+    let (vx_q, vy_q) = (x3 - x0, y3 - y0);
+    if ((x0 + ux + vx_q) - x2).abs() > 2.0 || ((y0 + uy + vy_q) - y2).abs() > 2.0 {
+        return None;
+    }
+    let det = ux * vy_q - uy * vx_q;
+    if det.abs() < 1e-6 {
+        return None;
+    }
+    let ctx_id = probe_context_id(client, session_id, parent_frame_id)
+        .await
+        .ok()?;
+    let obj_id = client
+        .send_command(
+            "DOM.resolveNode",
+            Some(json!({ "backendNodeId": backend_node_id, "executionContextId": ctx_id })),
+            Some(session_id),
+        )
+        .await
+        .ok()?
+        .get("object")?
+        .get("objectId")?
+        .as_str()?
+        .to_string();
+    let dims = client
+        .send_command(
+            "Runtime.callFunctionOn",
+            Some(json!({
+                "objectId": obj_id,
+                "functionDeclaration": "function() { const cs = getComputedStyle(this); const pl = parseFloat(cs.paddingLeft)||0, pr = parseFloat(cs.paddingRight)||0, pt = parseFloat(cs.paddingTop)||0, pb = parseFloat(cs.paddingBottom)||0; return [this.clientWidth - pl - pr, this.clientHeight - pt - pb]; }",
+                "returnByValue": true,
+                "awaitPromise": false,
+            })),
+            Some(session_id),
+        )
+        .await;
+    let _ = client
+        .send_command(
+            "Runtime.releaseObject",
+            Some(json!({ "objectId": obj_id })),
+            Some(session_id),
+        )
+        .await;
+    let dims = dims.ok()?.get("result")?.get("value")?.clone();
+    let w = dims.get(0)?.as_f64()?;
+    let h = dims.get(1)?.as_f64()?;
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let dx = vx - x0;
+    let dy = vy - y0;
+    let s = (dx * vy_q - dy * vx_q) / det;
+    let t = (ux * dy - uy * dx) / det;
+    Some((s * w, t * h))
 }
