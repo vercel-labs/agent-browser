@@ -30,7 +30,18 @@ async function withBrowser<T>(
 ): Promise<T> {
   return withAgentBrowserSandbox(fn);
 }
+
+// Only open http and https pages.
+function checkUrl(url: string): string {
+  const target = new URL(url);
+  if (target.protocol !== "http:" && target.protocol !== "https:") {
+    throw new Error("Only http and https URLs are allowed.");
+  }
+  return target.href;
+}
 ```
+
+Each call starts a billable sandbox, and anyone who can reach a server action or API route can call it. Authenticate the request before calling these helpers, and pass every user-supplied URL through `checkUrl`.
 
 ## Screenshot
 
@@ -39,7 +50,7 @@ The `screenshot --json` command saves to a file and returns the path. Read the f
 ```ts
 export async function screenshotUrl(url: string) {
   return withBrowser(async (sandbox) => {
-    await runAgentBrowserCommand(sandbox, ["open", url]);
+    await runAgentBrowserCommand(sandbox, ["open", checkUrl(url)]);
 
     const titleResult = await runAgentBrowserCommand<{ data?: { title?: string } }>(sandbox, [
       "get", "title",
@@ -66,7 +77,7 @@ export async function screenshotUrl(url: string) {
 ```ts
 export async function snapshotUrl(url: string) {
   return withBrowser(async (sandbox) => {
-    await runAgentBrowserCommand(sandbox, ["open", url]);
+    await runAgentBrowserCommand(sandbox, ["open", checkUrl(url)]);
 
     const titleResult = await runAgentBrowserCommand<{ data?: { title?: string } }>(sandbox, [
       "get", "title",
@@ -95,7 +106,7 @@ export async function fillAndSubmitForm(
   postSubmitWaitArgs: string[],
 ) {
   return withBrowser(async (sandbox) => {
-    await runAgentBrowserCommand(sandbox, ["open", url]);
+    await runAgentBrowserCommand(sandbox, ["open", checkUrl(url)]);
 
     const snapResult = await runAgentBrowserCommand(sandbox, ["snapshot", "-i"], {
       json: false,
@@ -189,11 +200,16 @@ These are spread into `Sandbox.create()` calls. When absent, the SDK falls back 
 
 ## Scheduled Workflows (Cron)
 
-Combine with Vercel Cron Jobs for recurring browser tasks:
+Combine with Vercel Cron Jobs for recurring browser tasks. Set a `CRON_SECRET` environment variable; Vercel sends it as a bearer token with each cron request, so the route can reject everyone else:
 
 ```ts
 // app/api/cron/route.ts  (or equivalent in your framework)
-export async function GET() {
+export async function GET(request: Request) {
+  const secret = process.env.CRON_SECRET;
+  if (!secret || request.headers.get("authorization") !== `Bearer ${secret}`) {
+    return new Response("Unauthorized", { status: 401 });
+  }
+
   const result = await withBrowser(async (sandbox) => {
     await sandbox.runCommand("agent-browser", ["open", "https://example.com/pricing"]);
     const snap = await sandbox.runCommand("agent-browser", ["snapshot", "-i", "-c"]);
@@ -216,6 +232,7 @@ export async function GET() {
 | Variable | Required | Description |
 |---|---|---|
 | `AGENT_BROWSER_SNAPSHOT_ID` | No (but recommended) | Pre-built sandbox snapshot ID for sub-second startup (see above) |
+| `CRON_SECRET` | For cron routes | Secret Vercel sends with cron requests; the cron route rejects requests without it |
 | `VERCEL_TOKEN` | No | Vercel personal access token (for local dev; OIDC is automatic on Vercel) |
 | `VERCEL_TEAM_ID` | No | Vercel team ID (for local dev) |
 | `VERCEL_PROJECT_ID` | No | Vercel project ID (for local dev) |
