@@ -1054,21 +1054,42 @@ pub fn state_clean(max_age_days: u64) -> Result<Value, String> {
     Ok(json!({ "cleaned": deleted, "keptCount": kept, "days": max_age_days }))
 }
 
+/// Session names are a single path component. A value with a separator, or a
+/// name the parser already rejected, is a path and is left for the caller.
+fn is_session_state_name(value: &str) -> bool {
+    is_valid_session_name(value)
+        && !value.contains('/')
+        && !value.contains('\\')
+}
+
+/// `state rename <old> <new>` names files in the sessions directory. A path
+/// (anything the session-name check rejects, including `alpha.json`) still
+/// renames that file to `<new-name>.json` in its own directory.
 pub fn state_rename(old_path: &str, new_name: &str) -> Result<Value, String> {
-    let old = PathBuf::from(old_path);
+    let old = if is_session_state_name(old_path) {
+        get_sessions_dir().join(format!("{old_path}.json"))
+    } else {
+        PathBuf::from(old_path)
+    };
     if !old.exists() {
-        return Err(format!("State file not found: {}", old_path));
+        return Err(format!("State file not found: {}", old.display()));
+    }
+    if !is_session_state_name(new_name) {
+        return Err(session_name_error(new_name));
     }
 
     let fallback = PathBuf::from(".");
     let dir = old.parent().unwrap_or(&fallback);
-    let new_path = dir.join(format!("{}.json", new_name));
+    let new_path = dir.join(format!("{new_name}.json"));
+    if new_path.exists() {
+        return Err(format!("State file already exists: {}", new_path.display()));
+    }
 
     fs::rename(&old, &new_path).map_err(|e| format!("Failed to rename state: {}", e))?;
 
     Ok(json!({
         "renamed": true,
-        "from": old_path,
+        "from": old.display().to_string(),
         "to": new_path.to_string_lossy(),
     }))
 }
@@ -1257,17 +1278,27 @@ pub fn dispatch_state_command(cmd: &Value) -> Option<Result<Value, String>> {
             let days = cmd.get("days").and_then(|v| v.as_u64()).unwrap_or(30);
             Some(state_clean(days))
         }
-        "state_rename" => Some(
-            cmd.get("path")
+        "state_rename" => {
+            // The CLI parser sends oldName/newName. path/name stay accepted so a
+            // payload built for the previous dispatch still renames.
+            let old_name = cmd
+                .get("oldName")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| "Missing 'path' parameter".to_string())
-                .and_then(|path| {
-                    cmd.get("name")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| "Missing 'name' parameter".to_string())
-                        .and_then(|name| state_rename(path, name))
-                }),
-        ),
+                .or_else(|| cmd.get("path").and_then(|v| v.as_str()));
+            let new_name = cmd
+                .get("newName")
+                .and_then(|v| v.as_str())
+                .or_else(|| cmd.get("name").and_then(|v| v.as_str()));
+            Some(
+                old_name
+                    .ok_or_else(|| "Missing 'oldName' parameter".to_string())
+                    .and_then(|old_name| {
+                        new_name
+                            .ok_or_else(|| "Missing 'newName' parameter".to_string())
+                            .and_then(|new_name| state_rename(old_name, new_name))
+                    }),
+            )
+        }
         _ => None,
     }
 }
@@ -1803,12 +1834,81 @@ mod tests {
         let cmd = serde_json::json!({ "action": "state_rename" });
         let result = dispatch_state_command(&cmd).unwrap();
         assert!(result.is_err());
-        assert_eq!(result.unwrap_err(), "Missing 'path' parameter");
+        assert_eq!(result.unwrap_err(), "Missing 'oldName' parameter");
+
+        let cmd = serde_json::json!({ "action": "state_rename", "oldName": "alpha" });
+        let result = dispatch_state_command(&cmd).unwrap();
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err(), "Missing 'newName' parameter");
 
         let cmd = serde_json::json!({ "action": "state_rename", "path": "/tmp/test.json" });
         let result = dispatch_state_command(&cmd).unwrap();
         assert!(result.is_err());
-        assert_eq!(result.unwrap_err(), "Missing 'name' parameter");
+        assert_eq!(result.unwrap_err(), "Missing 'newName' parameter");
+    }
+
+    #[test]
+    fn test_dispatch_state_rename_by_session_name() {
+        let _guard = crate::test_utils::EnvGuard::new(&[
+            "HOME",
+            "USERPROFILE",
+            "AGENT_BROWSER_NAMESPACE",
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        _guard.set("HOME", root);
+        _guard.set("USERPROFILE", root);
+        _guard.remove("AGENT_BROWSER_NAMESPACE");
+        let sessions = get_sessions_dir();
+        assert!(
+            sessions.starts_with(dir.path()),
+            "refusing to touch sessions outside the test home: {}",
+            sessions.display()
+        );
+        fs::create_dir_all(&sessions).unwrap();
+        fs::write(sessions.join("alpha.json"), r#"{"cookies":[],"origins":[]}"#).unwrap();
+
+        let cmd = serde_json::json!({
+            "action": "state_rename",
+            "oldName": "alpha",
+            "newName": "beta"
+        });
+        let result = dispatch_state_command(&cmd).unwrap().unwrap();
+        let dest = sessions.join("beta.json");
+        assert_eq!(result["renamed"], true);
+        assert_eq!(
+            result["from"],
+            sessions.join("alpha.json").to_string_lossy().as_ref()
+        );
+        assert_eq!(result["to"], dest.to_string_lossy().as_ref());
+        assert!(dest.is_file());
+        assert!(!sessions.join("alpha.json").exists());
+
+        let listed = state_list().unwrap();
+        let names: Vec<&str> = listed["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|file| file["filename"].as_str())
+            .collect();
+        assert_eq!(names, vec!["beta.json"]);
+
+        let missing = dispatch_state_command(&serde_json::json!({
+            "action": "state_rename",
+            "oldName": "alpha",
+            "newName": "gamma"
+        }))
+        .unwrap();
+        assert!(missing.unwrap_err().contains("State file not found"));
+
+        let taken = dispatch_state_command(&serde_json::json!({
+            "action": "state_rename",
+            "path": dest.to_string_lossy(),
+            "name": "beta"
+        }))
+        .unwrap();
+        assert!(taken.unwrap_err().contains("already exists"));
+        assert!(dest.is_file());
     }
 
     #[test]
