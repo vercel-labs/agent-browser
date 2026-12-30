@@ -207,6 +207,7 @@ impl Running {
             viewport_size: None,
             use_real_keychain: false,
             webgpu: self.bool(Key::Webgpu).unwrap_or(false),
+            smooth_scrolling: self.smooth_scrolling(),
             webmcp: self.webmcp(),
             no_xvfb: self.no_xvfb(),
             restrict_webrtc: self.get(Key::AllowedDomains).is_some(),
@@ -272,6 +273,10 @@ impl Running {
         self.bool(Key::Webmcp).unwrap_or(true)
     }
 
+    pub fn smooth_scrolling(&self) -> bool {
+        self.bool(Key::SmoothScrolling).unwrap_or(false)
+    }
+
     pub fn no_xvfb(&self) -> bool {
         self.bool(Key::NoXvfb).unwrap_or(false)
     }
@@ -312,6 +317,13 @@ impl Running {
     pub fn captures_flow(&self) -> bool {
         self.list(Key::Capture)
             .is_some_and(|modes| modes.iter().any(|m| m == "flow"))
+    }
+
+    /// The raw `AGENT_BROWSER_FLOW_AUTO` value the last command carried, if it
+    /// carried one, so a running session follows the environment it is used
+    /// from rather than the one it was launched with.
+    pub fn flow_auto(&self) -> Option<String> {
+        self.str(Key::FlowAuto)
     }
 
     /// User-provided init script paths.

@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serde_json::Value;
+
 use crate::native::cdp::chrome::LaunchOptions;
 #[cfg(windows)]
 pub(crate) use crate::native::cdp::windows_process::Child;
@@ -14,7 +16,6 @@ pub(crate) use std::process::Child;
 
 const DOWNLOAD_LINK: &str = "https://www.mozilla.org/firefox/new/";
 const MIN_MAJOR: u32 = 150;
-pub const NONCE_PREF: &str = "agent-browser.devtools-nonce";
 const STDERR_TAIL_LINES: usize = 40;
 const BIDI_PREFIX: &str = "WebDriver BiDi listening on ";
 const FIXED_PATHS: &[&str] = &[
@@ -24,22 +25,12 @@ const FIXED_PATHS: &[&str] = &[
     "/opt/firefox/firefox",
 ];
 
-/// Where Firefox's DevTools (RDP) server listens.
-#[derive(Debug, Clone, PartialEq)]
-pub enum DevtoolsEndpoint {
-    Unix(PathBuf),
-    Tcp { host: String, port: u16 },
-}
-
 /// An owned Firefox child, its temp profile and its stderr tail. Dropping it
 /// kills the process tree and deletes the profile.
 pub struct FirefoxProcess {
     child: Child,
     pub bidi_url: String,
-    pub devtools: DevtoolsEndpoint,
     pub profile_dir: PathBuf,
-    pub nonce: String,
-    socket_dir: Option<PathBuf>,
     tail: Arc<Mutex<VecDeque<String>>>,
     reader: Option<std::thread::JoinHandle<()>>,
 }
@@ -112,16 +103,24 @@ pub fn validate_firefox_settings(
 }
 
 /// Locates Firefox: `explicit`, then `AGENT_BROWSER_EXECUTABLE_PATH`, `PATH`, then standard install paths.
+/// Zen Browser, a Gecko fork, is only a fallback: an installed Firefox still
+/// wins, and an explicit executable is never treated as a fallback.
 pub fn find_firefox(explicit: Option<&str>) -> Result<PathBuf, String> {
     let env = std::env::var("AGENT_BROWSER_EXECUTABLE_PATH").ok();
     let explicit = explicit.or(env.as_deref()).filter(|p| !p.is_empty());
-    find_firefox_with(explicit, std::env::var_os("PATH"), FIXED_PATHS)
+    find_firefox_with(
+        explicit,
+        std::env::var_os("PATH"),
+        FIXED_PATHS,
+        &zen_fixed_paths(),
+    )
 }
 
 fn find_firefox_with(
     explicit: Option<&str>,
     path: Option<OsString>,
     fixed: &[&str],
+    zen_fixed: &[PathBuf],
 ) -> Result<PathBuf, String> {
     let exe = if cfg!(windows) {
         "firefox.exe"
@@ -130,23 +129,84 @@ fn find_firefox_with(
     };
     let found = match explicit {
         Some(p) if Path::new(p).is_file() || is_snap(Path::new(p)) => PathBuf::from(p),
-        Some(p) => return Err(format!("Firefox executable not found at {p}")),
+        Some(p) => {
+            return Err(format!("engine_not_installed: Firefox executable not found at {p}"))
+        }
         None => path
             .iter()
             .flat_map(std::env::split_paths)
             .map(|d| d.join(exe))
             .chain(fixed.iter().map(PathBuf::from))
             .find(|p| p.is_file())
+            .or_else(|| zen_executable(path, zen_fixed))
             .ok_or_else(|| {
-                format!("Firefox not found. Install Firefox {MIN_MAJOR}+ from {DOWNLOAD_LINK} or pass --executable-path")
+                format!("engine_not_installed: Firefox not found. Install Firefox {MIN_MAJOR}+ from {DOWNLOAD_LINK} or pass --executable-path")
             })?,
     };
     if is_snap(&found) {
         return Err(format!(
-            "Snap-packaged Firefox cannot use temporary profiles. Install the Mozilla tarball from {DOWNLOAD_LINK} and pass --executable-path"
+            "engine_unsupported_version: Snap-packaged Firefox cannot use temporary profiles. Install the Mozilla tarball from {DOWNLOAD_LINK} and pass --executable-path"
         ));
     }
     Ok(found)
+}
+
+/// A Zen Browser install: PATH first, then its standard GUI locations.
+fn zen_executable(path: Option<OsString>, fixed: &[PathBuf]) -> Option<PathBuf> {
+    path.iter()
+        .flat_map(std::env::split_paths)
+        .find_map(|dir| zen_on_path(&dir))
+        .or_else(|| fixed.iter().find(|p| p.is_file()).cloned())
+}
+
+/// Where GUI installers put Zen Browser on each platform.
+fn zen_fixed_paths() -> Vec<PathBuf> {
+    #[allow(unused_mut)]
+    let mut paths: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        let mut apps = vec![PathBuf::from("/Applications")];
+        if let Some(home) = std::env::var_os("HOME") {
+            apps.push(PathBuf::from(home).join("Applications"));
+        }
+        for app in apps {
+            paths.push(app.join("Zen Browser.app/Contents/MacOS/zen"));
+            paths.push(app.join("Zen.app/Contents/MacOS/zen"));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        paths.extend(
+            [
+                "/usr/bin/zen-browser",
+                "/usr/bin/zen",
+                "/opt/zen/zen",
+                "/var/lib/flatpak/exports/bin/app.zen_browser.zen",
+            ]
+            .map(PathBuf::from),
+        );
+    }
+    #[cfg(windows)]
+    {
+        paths.push(PathBuf::from(r"C:\Program Files\Zen Browser\zen.exe"));
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            paths.push(PathBuf::from(local).join(r"Zen Browser\zen.exe"));
+        }
+    }
+    paths
+}
+
+/// A Zen Browser install next to the PATH entries Firefox was looked up in.
+fn zen_on_path(dir: &Path) -> Option<PathBuf> {
+    let names: &[&str] = if cfg!(windows) {
+        &["zen.exe", "zen-beta.exe"]
+    } else {
+        &["zen", "zen-beta"]
+    };
+    names
+        .iter()
+        .map(|name| dir.join(name))
+        .find(|path| path.is_file())
 }
 
 fn is_snap(p: &Path) -> bool {
@@ -168,22 +228,175 @@ pub fn check_firefox_version(version: &str) -> Result<(), String> {
         .and_then(|m| m.parse::<u32>().ok())
     {
         Some(m) if m >= MIN_MAJOR => Ok(()),
-        _ => Err(format!(
-            "Firefox {version} is not supported, need {MIN_MAJOR} or newer. Download it from {DOWNLOAD_LINK}"
-        )),
+        _ => Err(firefox_version_error(version)),
     }
+}
+
+fn firefox_version_error(version: &str) -> String {
+    format!(
+        "engine_unsupported_version: Firefox {version} is not supported, need {MIN_MAJOR} or newer. Download it from {DOWNLOAD_LINK}"
+    )
+}
+
+fn gecko_version_error(reported: u32) -> String {
+    format!(
+        "engine_unsupported_version: Zen Browser (Gecko {reported}) is not supported, need Gecko {MIN_MAJOR} or newer. Download Firefox from {DOWNLOAD_LINK}"
+    )
+}
+
+fn gecko_version_missing_error() -> String {
+    format!(
+        "engine_unsupported_version: Zen Browser did not report a Gecko version, need Gecko {MIN_MAJOR} or newer. Download Firefox from {DOWNLOAD_LINK}"
+    )
+}
+
+fn gecko_version_malformed_error() -> String {
+    format!(
+        "engine_unsupported_version: Zen Browser reported a malformed Gecko version, need Gecko {MIN_MAJOR} or newer. Download Firefox from {DOWNLOAD_LINK}"
+    )
+}
+
+/// Fails unless the `session.new` capabilities describe a supported Gecko
+/// browser.
+///
+/// A reported `browserName` must name Firefox or Zen Browser; any other name is rejected before
+/// the version is read, so a Chrome build reporting a high version cannot pass for Firefox.
+/// Firefox is gated on `browserVersion`. Zen Browser reports its own release version there, so a
+/// recognized Zen build is gated on the Gecko version in its user agent instead (#2793). Zen is
+/// recognized only through `browserName`: a user agent is page data and never relabels Firefox as
+/// Zen. A missing or empty name falls back to browsers whose user agent names Firefox or Gecko;
+/// missing, malformed or conflicting Gecko evidence fails closed.
+pub fn check_firefox_capabilities(capabilities: &Value) -> Result<(), String> {
+    let browser_name = capabilities
+        .get("browserName")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if !browser_name.is_empty() {
+        if is_zen_name(browser_name) {
+            return check_zen_capabilities(capabilities);
+        }
+        if !browser_name.eq_ignore_ascii_case("firefox") {
+            return Err(unsupported_browser_error(browser_name));
+        }
+        return check_firefox_version(
+            capabilities
+                .get("browserVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        );
+    }
+    let user_agent = capabilities
+        .get("userAgent")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !names_gecko(user_agent) {
+        return Err(unnamed_browser_error());
+    }
+    check_firefox_version(
+        capabilities
+            .get("browserVersion")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    )
+}
+
+fn unsupported_browser_error(browser_name: &str) -> String {
+    format!(
+        "engine_unsupported_version: The Firefox engine only supports Firefox and Zen Browser, but the browser reports {browser_name}. Use --engine chrome or attach a Firefox build from {DOWNLOAD_LINK}"
+    )
+}
+
+fn unnamed_browser_error() -> String {
+    format!(
+        "engine_unsupported_version: The Firefox engine only supports Firefox and Zen Browser, but this browser reports no name and its user agent does not identify Firefox or Gecko. Use --engine chrome or attach a Firefox build from {DOWNLOAD_LINK}"
+    )
+}
+
+/// Whether a user agent explicitly names Firefox or Gecko, the only fallback when a browser
+/// reports no name.
+fn names_gecko(user_agent: &str) -> bool {
+    user_agent.contains("Firefox/") || (user_agent.contains("Gecko/") && user_agent.contains("rv:"))
+}
+
+fn check_zen_capabilities(capabilities: &Value) -> Result<(), String> {
+    let user_agent = capabilities
+        .get("userAgent")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match gecko_version_from_ua(user_agent) {
+        Ok(major) if major >= MIN_MAJOR => Ok(()),
+        Ok(major) => Err(gecko_version_error(major)),
+        Err(GeckoEvidence::Missing) => Err(gecko_version_missing_error()),
+        Err(GeckoEvidence::Malformed) => Err(gecko_version_malformed_error()),
+    }
+}
+
+/// Zen Browser identifies itself through `browserName`. The user agent never
+/// decides this: a spoofed UA must not turn Firefox into Zen.
+fn is_zen_name(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case("zen") || name.trim().eq_ignore_ascii_case("zen browser")
+}
+
+/// Why a user agent did not yield a Gecko version.
+enum GeckoEvidence {
+    Missing,
+    Malformed,
+}
+
+/// The Gecko major version from a user agent.
+///
+/// `rv:` names the Gecko version and `Firefox/` its Firefox build. Every marker
+/// present must carry a full `major.minor` of ASCII digits, and all of them must
+/// match exactly: a malformed `rv:` is evidence of tampering, not a reason to
+/// trust `Firefox/`.
+fn gecko_version_from_ua(user_agent: &str) -> Result<u32, GeckoEvidence> {
+    let rv = ua_version(user_agent, "rv:")?;
+    let firefox = ua_version(user_agent, "Firefox/")?;
+    match (rv, firefox) {
+        (Some(rv), Some(firefox)) if rv != firefox => Err(GeckoEvidence::Malformed),
+        (Some((major, _)), _) => Ok(major),
+        (None, Some((major, _))) => Ok(major),
+        (None, None) => Err(GeckoEvidence::Missing),
+    }
+}
+
+/// The `(major, minor)` of a `marker<major>.<minor>` token: `Ok(None)` when the
+/// marker is absent, `Err` when it appears without a full numeric version.
+fn ua_version(user_agent: &str, marker: &str) -> Result<Option<(u32, u32)>, GeckoEvidence> {
+    fn digits(part: &str) -> bool {
+        !part.is_empty() && part.chars().all(|c| c.is_ascii_digit())
+    }
+
+    let mut seen: Option<(u32, u32)> = None;
+    for rest in user_agent.split(marker).skip(1) {
+        let token = rest
+            .split(|c: char| c.is_ascii_whitespace() || c == ';' || c == ')')
+            .next()
+            .unwrap_or_default();
+        let Some((major, minor)) = token.split_once('.') else {
+            return Err(GeckoEvidence::Malformed);
+        };
+        if !digits(major) || !digits(minor) {
+            return Err(GeckoEvidence::Malformed);
+        }
+        let parsed = (
+            major.parse::<u32>().map_err(|_| GeckoEvidence::Malformed)?,
+            minor.parse::<u32>().map_err(|_| GeckoEvidence::Malformed)?,
+        );
+        if seen.is_some_and(|previous| previous != parsed) {
+            return Err(GeckoEvidence::Malformed);
+        }
+        seen = Some(parsed);
+    }
+    Ok(seen)
 }
 
 /// The prefs of an owned profile. `dom.confirm_repost` lets `reload` resend a POST the way Chrome
 /// does; without it Firefox asks to resend through a prompt WebDriver BiDi does not report.
-fn user_js(nonce: &str, download_path: Option<&str>, restrict_webrtc: bool) -> String {
-    let nonce = serde_json::to_string(nonce).unwrap_or_default();
-    let mut js = format!(
-        "user_pref(\"{NONCE_PREF}\", {nonce});\n\
-         user_pref(\"dom.confirm_repost.testing.always_accept\", true);\n\
-         user_pref(\"devtools.debugger.remote-enabled\", true);\n\
-         user_pref(\"devtools.chrome.enabled\", true);\n\
-         user_pref(\"devtools.debugger.prompt-connection\", false);\n\
+fn user_js(options: &LaunchOptions) -> String {
+    let mut js = String::from(
+        "user_pref(\"dom.confirm_repost.testing.always_accept\", true);\n\
          user_pref(\"dom.w3c_touch_events.enabled\", 1);\n\
          user_pref(\"browser.download.useDownloadDir\", true);\n\
          user_pref(\"browser.download.always_ask_before_handling_new_types\", false);\n\
@@ -193,10 +406,13 @@ fn user_js(nonce: &str, download_path: Option<&str>, restrict_webrtc: bool) -> S
          user_pref(\"permissions.default.camera\", 2);\n\
          user_pref(\"permissions.default.microphone\", 2);\n",
     );
-    if restrict_webrtc {
+    if !options.smooth_scrolling {
+        js.push_str("user_pref(\"general.smoothScroll\", false);\n");
+    }
+    if options.restrict_webrtc {
         js.push_str("user_pref(\"media.peerconnection.enabled\", false);\n");
     }
-    if let Some(dir) = download_path {
+    if let Some(dir) = options.download_path.as_deref() {
         let dir = serde_json::to_string(dir).unwrap_or_default();
         js.push_str(&format!(
             "user_pref(\"browser.download.folderList\", 2);\nuser_pref(\"browser.download.dir\", {dir});\n"
@@ -210,42 +426,6 @@ pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
     b.create(dir)
-}
-
-/// Reserves a loopback port for the DevTools server. Firefox on Windows cannot listen on a unix
-/// socket or authenticate DevTools clients, so other accounts on the machine can reach this port.
-#[cfg(windows)]
-fn devtools_endpoint(
-    _profile_dir: &Path,
-) -> Result<(DevtoolsEndpoint, String, Option<PathBuf>), String> {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .map_err(|e| format!("Failed to reserve a DevTools port: {e}"))?
-        .port();
-    Ok((
-        DevtoolsEndpoint::Tcp {
-            host: "127.0.0.1".into(),
-            port,
-        },
-        port.to_string(),
-        None,
-    ))
-}
-
-#[cfg(not(windows))]
-fn devtools_endpoint(
-    profile_dir: &Path,
-) -> Result<(DevtoolsEndpoint, String, Option<PathBuf>), String> {
-    let id = &uuid::Uuid::new_v4().simple().to_string()[..8];
-    let dir = Path::new("/tmp").join(format!("abff-{id}"));
-    if create_private_dir(&dir).is_ok() {
-        let sock = dir.join("s");
-        let arg = sock.to_string_lossy().into_owned();
-        return Ok((DevtoolsEndpoint::Unix(sock), arg, Some(dir)));
-    }
-    let sock = profile_dir.join("rdp.sock");
-    let arg = sock.to_string_lossy().into_owned();
-    Ok((DevtoolsEndpoint::Unix(sock), arg, None))
 }
 
 /// The headless choice and platform flags that keep the process tied to its child handle.
@@ -263,61 +443,32 @@ pub(crate) fn base_args(headless: bool) -> Vec<String> {
     args
 }
 
-fn prepare(
-    path: &Path,
-    headless: bool,
-    profile_dir: &Path,
-    download_path: Option<&str>,
-    restrict_webrtc: bool,
-    nonce: &str,
-) -> Result<(DevtoolsEndpoint, Option<PathBuf>, Child), String> {
-    std::fs::write(
-        profile_dir.join("user.js"),
-        user_js(nonce, download_path, restrict_webrtc),
-    )
-    .map_err(|e| format!("Failed to write Firefox profile: {e}"))?;
-    let (devtools, rdp, socket_dir) = devtools_endpoint(profile_dir)?;
-    let mut args = base_args(headless);
-    args.extend(["--remote-debugging-port", "0", "--start-debugger-server"].map(String::from));
-    args.push(rdp);
+fn prepare(path: &Path, profile_dir: &Path, options: &LaunchOptions) -> Result<Child, String> {
+    std::fs::write(profile_dir.join("user.js"), user_js(options))
+        .map_err(|e| format!("Failed to write Firefox profile: {e}"))?;
+    let mut args = base_args(options.headless);
+    args.extend(["--remote-debugging-port", "0"].map(String::from));
     args.extend([
         "-profile".into(),
         profile_dir.to_string_lossy().into_owned(),
     ]);
     args.extend(["-no-remote".into(), "about:blank".into()]);
-    let child = spawn(path, &args, headless).inspect_err(|_| {
-        if let Some(dir) = &socket_dir {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    })?;
-    Ok((devtools, socket_dir, child))
+    spawn(path, &args, options.headless)
 }
 
 impl FirefoxProcess {
     /// Spawns Firefox with a fresh temp profile and waits for the BiDi URL until `timeout`.
-    pub fn launch(
-        path: &Path,
-        headless: bool,
-        download_path: Option<&str>,
-        restrict_webrtc: bool,
-        timeout: Duration,
-    ) -> Result<Self, String> {
+    pub fn launch(path: &Path, options: &LaunchOptions, timeout: Duration) -> Result<Self, String> {
         let id = &uuid::Uuid::new_v4().simple().to_string()[..8];
         let profile_dir = std::env::temp_dir().join(format!("agent-browser-firefox-{id}"));
-        create_private_dir(&profile_dir)
-            .map_err(|e| format!("Failed to create Firefox profile dir: {e}"))?;
-        let nonce = uuid::Uuid::new_v4().simple().to_string();
-        let (devtools, socket_dir, mut child) = prepare(
-            path,
-            headless,
-            &profile_dir,
-            download_path,
-            restrict_webrtc,
-            &nonce,
-        )
-        .inspect_err(|_| {
-            let _ = std::fs::remove_dir_all(&profile_dir);
+        create_private_dir(&profile_dir).map_err(|e| {
+            format!("driver_failed_to_start: Failed to create Firefox profile dir: {e}")
         })?;
+        let mut child = prepare(path, &profile_dir, options)
+            .map_err(|e| crate::native::error_code::ensure_code(e, "driver_failed_to_start"))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_dir_all(&profile_dir);
+            })?;
         let stderr: Option<Box<dyn Read + Send>> = child.stderr.take().map(|s| Box::new(s) as _);
         let tail = Arc::new(Mutex::new(VecDeque::new()));
         let (tx, rx) = mpsc::channel();
@@ -340,10 +491,7 @@ impl FirefoxProcess {
         let mut p = FirefoxProcess {
             child,
             bidi_url: String::new(),
-            devtools,
             profile_dir,
-            nonce,
-            socket_dir,
             tail,
             reader,
         };
@@ -370,7 +518,10 @@ impl FirefoxProcess {
         if let Some(r) = p.reader.take() {
             let _ = r.join();
         }
-        Err(format!("{failure}\nstderr:\n{}", p.stderr_tail()))
+        Err(format!(
+            "driver_failed_to_start: {failure}\nstderr:\n{}",
+            p.stderr_tail()
+        ))
     }
 
     /// Returns true if the process has exited.
@@ -394,9 +545,6 @@ impl Drop for FirefoxProcess {
     fn drop(&mut self) {
         self.kill();
         remove_private_dir(&self.profile_dir);
-        if let Some(dir) = &self.socket_dir {
-            remove_private_dir(dir);
-        }
     }
 }
 
@@ -419,10 +567,18 @@ pub(crate) fn kill_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
+fn spawn_error(path: &Path, error: std::io::Error) -> String {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => {
+            crate::native::error_code::engine_not_installed("Firefox", path)
+        }
+        _ => format!("driver_failed_to_start: Failed to launch Firefox at {path:?}: {error}"),
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn spawn(path: &Path, args: &[String], headless: bool) -> Result<Child, String> {
-    Child::spawn(path, args, headless)
-        .map_err(|e| format!("Failed to launch Firefox at {path:?}: {e}"))
+    Child::spawn(path, args, headless).map_err(|e| spawn_error(path, e))
 }
 
 #[cfg(not(windows))]
@@ -439,8 +595,7 @@ pub(crate) fn spawn(path: &Path, args: &[String], _headless: bool) -> Result<Chi
             Ok(())
         });
     }
-    cmd.spawn()
-        .map_err(|e| format!("Failed to launch Firefox at {path:?}: {e}"))
+    cmd.spawn().map_err(|e| spawn_error(path, e))
 }
 
 #[cfg(test)]
@@ -540,8 +695,26 @@ mod tests {
 
     #[test]
     fn webrtc_is_disabled_only_when_domains_are_restricted() {
-        assert!(user_js("", None, true).contains("media.peerconnection.enabled\", false"));
-        assert!(!user_js("", None, false).contains("peerconnection"));
+        let restricted = LaunchOptions {
+            restrict_webrtc: true,
+            ..LaunchOptions::default()
+        };
+        assert!(user_js(&restricted).contains("media.peerconnection.enabled\", false"));
+        assert!(!user_js(&LaunchOptions::default()).contains("peerconnection"));
+    }
+
+    #[test]
+    fn smooth_scrolling_is_disabled_by_default() {
+        assert!(user_js(&LaunchOptions::default()).contains("general.smoothScroll\", false"));
+    }
+
+    #[test]
+    fn smooth_scrolling_opt_in_leaves_the_pref_out() {
+        let smooth = LaunchOptions {
+            smooth_scrolling: true,
+            ..LaunchOptions::default()
+        };
+        assert!(!user_js(&smooth).contains("general.smoothScroll"));
     }
 
     #[test]
@@ -554,23 +727,214 @@ mod tests {
     }
 
     #[test]
+    fn firefox_version_gate_accepts_zen_gecko_160() {
+        // Zen reports its own release version, so its Gecko build decides.
+        let zen = serde_json::json!({
+            "browserName": "zen",
+            "browserVersion": "1.15.9b",
+            "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:160.0) Gecko/20100101 Firefox/160.0",
+        });
+        assert!(check_firefox_capabilities(&zen).is_ok());
+
+        let long_name = serde_json::json!({
+            "browserName": "Zen Browser",
+            "browserVersion": "1.15.9b",
+            "userAgent": "Mozilla/5.0 (X11; Linux x86_64; rv:160.0) Gecko/20100101 Firefox/160.0 Zen/1.15.9b",
+        });
+        assert!(check_firefox_capabilities(&long_name).is_ok());
+
+        let firefox = serde_json::json!({ "browserName": "firefox", "browserVersion": "160.0" });
+        assert!(check_firefox_capabilities(&firefox).is_ok());
+    }
+
+    #[test]
+    fn firefox_version_gate_checks_the_browser_name_first() {
+        let chrome = serde_json::json!({
+            "browserName": "chrome",
+            "browserVersion": "158.0.1",
+            "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.1 Safari/537.36",
+        });
+        let error = check_firefox_capabilities(&chrome).unwrap_err();
+        assert!(error.contains("chrome"), "{error}");
+        assert!(
+            !error.contains("158"),
+            "a name mismatch must not read as a version failure: {error}"
+        );
+
+        for name in ["chromium", "msedge", "safari", "ladybird"] {
+            let caps = serde_json::json!({"browserName": name, "browserVersion": "160.0"});
+            assert!(check_firefox_capabilities(&caps).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_unnamed_browser_needs_a_gecko_user_agent() {
+        let with_ua = serde_json::json!({
+            "browserVersion": "160.0",
+            "userAgent": "Mozilla/5.0 (X11; Linux x86_64; rv:160.0) Gecko/20100101 Firefox/160.0",
+        });
+        assert!(check_firefox_capabilities(&with_ua).is_ok());
+
+        let blank = serde_json::json!({"browserName": "", "browserVersion": "160.0"});
+        let error = check_firefox_capabilities(&blank).unwrap_err();
+        assert!(error.contains("reports no name"), "{error}");
+    }
+
+    #[test]
+    fn firefox_version_gate_rejects_old_or_missing_gecko_and_spoofed_firefox_ua() {
+        let old_zen = serde_json::json!({
+            "browserName": "zen",
+            "userAgent": "Mozilla/5.0 (X11; Linux x86_64; rv:149.0) Gecko/20100101 Firefox/149.0 Zen/1.0",
+        });
+        let error = check_firefox_capabilities(&old_zen).unwrap_err();
+        assert!(
+            error.contains("Gecko 149") && error.contains(DOWNLOAD_LINK),
+            "{error}"
+        );
+
+        // No Gecko evidence at all fails closed.
+        let bare_zen = serde_json::json!({ "browserName": "zen", "userAgent": "Zen/1.15.9b" });
+        let error = check_firefox_capabilities(&bare_zen).unwrap_err();
+        assert!(error.contains("did not report a Gecko version"), "{error}");
+
+        // A malformed rv: is tampering, even next to a valid Firefox/ token.
+        let malformed = serde_json::json!({
+            "browserName": "zen",
+            "userAgent": "Mozilla/5.0 (X11; Linux x86_64; rv:16x.0) Gecko/20100101 Firefox/160.0",
+        });
+        let error = check_firefox_capabilities(&malformed).unwrap_err();
+        assert!(error.contains("malformed Gecko version"), "{error}");
+
+        // Disagreeing markers prove nothing.
+        let conflicting = serde_json::json!({
+            "browserName": "zen",
+            "userAgent": "Mozilla/5.0 (X11; Linux x86_64; rv:160.0) Gecko/20100101 Firefox/120.0",
+        });
+        assert!(check_firefox_capabilities(&conflicting).is_err());
+
+        // A junk suffix is not a minor version.
+        let junk = serde_json::json!({
+            "browserName": "zen",
+            "userAgent": "Mozilla/5.0 (X11; Linux x86_64; rv:160.0junk) Gecko/20100101 Firefox/160.0junk",
+        });
+        let error = check_firefox_capabilities(&junk).unwrap_err();
+        assert!(error.contains("malformed Gecko version"), "{error}");
+
+        // Matching majors are not enough: the whole version must agree.
+        let minor_mismatch = serde_json::json!({
+            "browserName": "zen",
+            "userAgent": "Mozilla/5.0 (X11; Linux x86_64; rv:160.0) Gecko/20100101 Firefox/160.9",
+        });
+        assert!(check_firefox_capabilities(&minor_mismatch).is_err());
+
+        // An old Firefox with a Zen UA marker is still an old Firefox.
+        let spoofed = serde_json::json!({
+            "browserName": "firefox",
+            "browserVersion": "149.0",
+            "userAgent": "Mozilla/5.0 (X11; Linux x86_64; rv:160.0) Gecko/20100101 Firefox/160.0 Zen/1.15.9b",
+        });
+        let error = check_firefox_capabilities(&spoofed).unwrap_err();
+        assert!(error.contains("Firefox 149.0"), "{error}");
+    }
+
+    #[test]
     fn find_prefers_explicit_and_rejects_snap() {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir
             .path()
             .join(format!("firefox{}", std::env::consts::EXE_SUFFIX));
         std::fs::write(&bin, "").unwrap();
-        let on_path = find_firefox_with(None, Some(dir.path().into()), &[]).unwrap();
+        let on_path = find_firefox_with(None, Some(dir.path().into()), &[], &[]).unwrap();
         assert_eq!(on_path, bin);
         let other = dir.path().join("other");
         std::fs::write(&other, "").unwrap();
-        let got = find_firefox_with(other.to_str(), Some(dir.path().into()), &[]).unwrap();
+        let got = find_firefox_with(other.to_str(), Some(dir.path().into()), &[], &[]).unwrap();
         assert_eq!(got, other);
-        let e = find_firefox_with(Some("/snap/bin/firefox"), None, &[]).unwrap_err();
+        let e = find_firefox_with(Some("/snap/bin/firefox"), None, &[], &[]).unwrap_err();
         assert!(e.contains("Snap") && e.contains(DOWNLOAD_LINK), "{e}");
-        assert!(find_firefox_with(None, None, &[])
+        assert!(find_firefox_with(None, None, &[], &[])
             .unwrap_err()
             .contains(DOWNLOAD_LINK));
+    }
+
+    #[test]
+    fn zen_on_path_is_only_a_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = |name: &str| {
+            let path = dir
+                .path()
+                .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+            std::fs::write(&path, "").unwrap();
+            path
+        };
+
+        let zen = exe("zen");
+        assert_eq!(
+            find_firefox_with(None, Some(dir.path().into()), &[], &[]).unwrap(),
+            zen,
+            "Zen is used when no Firefox is installed"
+        );
+
+        let firefox = exe("firefox");
+        assert_eq!(
+            find_firefox_with(None, Some(dir.path().into()), &[], &[]).unwrap(),
+            firefox,
+            "an installed Firefox still wins over Zen"
+        );
+
+        let beta = {
+            std::fs::remove_file(&zen).unwrap();
+            exe("zen-beta")
+        };
+        assert_eq!(
+            find_firefox_with(None, Some(dir.path().into()), &[], &[]).unwrap(),
+            firefox
+        );
+        std::fs::remove_file(&firefox).unwrap();
+        assert_eq!(
+            find_firefox_with(None, Some(dir.path().into()), &[], &[]).unwrap(),
+            beta,
+            "zen-beta is the last PATH fallback"
+        );
+        assert!(
+            find_firefox_with(Some("/nonexistent/zen"), Some(dir.path().into()), &[], &[]).is_err(),
+            "an explicit executable never falls back to Zen"
+        );
+    }
+
+    #[test]
+    fn zen_gui_install_paths_only_fall_back_behind_firefox() {
+        let dir = tempfile::tempdir().unwrap();
+        let firefox_fixed = dir.path().join("fixed/firefox");
+        let zen_path_dir = dir.path().join("path");
+        let zen_fixed_dir = dir.path().join("zen-fixed");
+        std::fs::create_dir_all(firefox_fixed.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&zen_path_dir).unwrap();
+        std::fs::create_dir_all(&zen_fixed_dir).unwrap();
+        std::fs::write(&firefox_fixed, "").unwrap();
+        let zen_fixed = zen_fixed_dir.join(if cfg!(windows) { "zen.exe" } else { "zen" });
+        std::fs::write(&zen_fixed, "").unwrap();
+        let zen_on_path = zen_path_dir.join(if cfg!(windows) { "zen.exe" } else { "zen" });
+        std::fs::write(&zen_on_path, "").unwrap();
+
+        let fixed = [firefox_fixed.to_str().unwrap()];
+        assert_eq!(
+            find_firefox_with(None, None, &fixed, &[zen_fixed.clone()]).unwrap(),
+            firefox_fixed,
+            "a standard Firefox install still wins over a Zen GUI install"
+        );
+
+        std::fs::remove_file(&firefox_fixed).unwrap();
+        assert_eq!(
+            find_firefox_with(None, None, &fixed, &[zen_fixed.clone()]).unwrap(),
+            zen_fixed,
+            "Zen's GUI install location is found without --executable-path"
+        );
+        assert_eq!(
+            find_firefox_with(None, Some(zen_path_dir.into()), &fixed, &[zen_fixed]).unwrap(),
+            zen_on_path,
+            "PATH order still comes before the fixed Zen locations"
+        );
     }
 
     #[cfg(unix)]
@@ -590,7 +954,8 @@ mod tests {
             dir.path(),
             "echo noise >&2\necho 'WebDriver BiDi listening on ws://127.0.0.1:4242' >&2\nexec sleep 30",
         );
-        let p = FirefoxProcess::launch(&bin, true, None, false, Duration::from_secs(10)).unwrap();
+        let p = FirefoxProcess::launch(&bin, &LaunchOptions::default(), Duration::from_secs(10))
+            .unwrap();
         assert_eq!(p.bidi_url, "ws://127.0.0.1:4242");
         let profile = p.profile_dir.clone();
         assert!(profile.join("user.js").exists());
@@ -605,31 +970,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn long_tmpdir_profile_yields_short_socket_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let long_profile = dir.path().join("t".repeat(150)).join("profile");
-        std::fs::create_dir_all(&long_profile).unwrap();
-        let (endpoint, _arg, socket_dir) = devtools_endpoint(&long_profile).unwrap();
-        let DevtoolsEndpoint::Unix(sock) = endpoint else {
-            panic!("expected a unix socket endpoint");
-        };
-        assert!(
-            sock.as_os_str().len() < 100,
-            "socket path too long: {}",
-            sock.display()
-        );
-        let socket_dir = socket_dir.unwrap();
-        assert!(socket_dir.starts_with("/tmp"));
-        assert!(socket_dir
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .starts_with("abff-"));
-        std::fs::remove_dir_all(socket_dir).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn deadline_kills_child_removes_profile_and_reports_tail() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("profile-path");
@@ -638,7 +978,7 @@ mod tests {
             log.display()
         );
         let bin = fake(dir.path(), &body);
-        let e = FirefoxProcess::launch(&bin, true, None, false, Duration::from_millis(800))
+        let e = FirefoxProcess::launch(&bin, &LaunchOptions::default(), Duration::from_millis(800))
             .err()
             .unwrap();
         assert!(e.contains("boom on stderr"), "{e}");
@@ -652,19 +992,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bin = fake(dir.path(), "echo 'bad profile' >&2\nexit 3");
         let start = Instant::now();
-        let e = FirefoxProcess::launch(&bin, true, None, false, Duration::from_secs(20))
+        let e = FirefoxProcess::launch(&bin, &LaunchOptions::default(), Duration::from_secs(20))
             .err()
             .unwrap();
         assert!(start.elapsed() < Duration::from_secs(10));
         assert!(e.contains("bad profile"), "{e}");
     }
 
+    #[cfg(unix)]
     #[test]
     #[ignore = "requires FIREFOX_BIN"]
     fn real_firefox_smoke() {
         let bin = std::env::var("FIREFOX_BIN").expect("FIREFOX_BIN");
-        let p = FirefoxProcess::launch(Path::new(&bin), true, None, false, Duration::from_secs(30))
-            .unwrap();
+        let p = FirefoxProcess::launch(
+            Path::new(&bin),
+            &LaunchOptions::default(),
+            Duration::from_secs(30),
+        )
+        .unwrap();
         assert!(p.bidi_url.starts_with("ws://127.0.0.1:"), "{}", p.bidi_url);
         let profile = p.profile_dir.clone();
         drop(p);

@@ -119,6 +119,7 @@ pub struct TargetInfo {
     pub url: String,
     pub attached: Option<bool>,
     pub browser_context_id: Option<String>,
+    pub opener_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -283,6 +284,73 @@ pub struct ExceptionDetails {
     pub exception: Option<RemoteObject>,
     pub line_number: Option<i64>,
     pub column_number: Option<i64>,
+    pub url: Option<String>,
+    pub stack_trace: Option<StackTrace>,
+}
+
+/// A JavaScript stack trace, as `Runtime.StackTrace` reports it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StackTrace {
+    #[serde(default)]
+    pub call_frames: Vec<CallFrame>,
+}
+
+/// One frame of a JavaScript stack trace.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallFrame {
+    #[serde(default)]
+    pub url: String,
+    pub line_number: Option<i64>,
+    pub column_number: Option<i64>,
+}
+
+/// A page error borrowed from a `Runtime.exceptionThrown` event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageError<'a> {
+    pub text: &'a str,
+    pub url: Option<&'a str>,
+    pub line: Option<i64>,
+    pub column: Option<i64>,
+}
+
+impl ExceptionThrownEvent {
+    /// The message, source URL, and position of the reported error, preferring the
+    /// exception details and falling back to the first stack frame.
+    pub fn page_error(&self) -> PageError<'_> {
+        let details = &self.exception_details;
+        let text = details
+            .exception
+            .as_ref()
+            .and_then(|exception| exception.description.as_deref())
+            .unwrap_or(&details.text);
+        let frame = details
+            .stack_trace
+            .as_ref()
+            .and_then(|trace| trace.call_frames.first());
+        let url = details
+            .url
+            .as_deref()
+            .filter(|url| !url.is_empty())
+            .or_else(|| {
+                frame
+                    .map(|frame| frame.url.as_str())
+                    .filter(|url| !url.is_empty())
+            });
+        let line = details
+            .line_number
+            .or_else(|| frame.and_then(|frame| frame.line_number));
+        let column = details
+            .column_number
+            .or_else(|| frame.and_then(|frame| frame.column_number));
+        PageError {
+            text,
+            url,
+            line,
+            column,
+        }
+    }
 }
 
 // Runtime.consoleAPICalled
@@ -482,7 +550,7 @@ pub struct DispatchMouseEventParams {
     pub modifiers: Option<i32>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DispatchKeyEventParams {
     #[serde(rename = "type")]
@@ -505,6 +573,10 @@ pub struct DispatchKeyEventParams {
     pub modifiers: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub location: Option<i32>,
+    /// Editing commands Chrome runs for the event, such as `selectAll`. Only
+    /// keyDown accepts them, and only the daemon fills them in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commands: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -588,21 +660,10 @@ pub struct BrowserVersionInfo {
     pub browser: Option<String>,
 }
 
-/// Auto-generated CDP types from protocol JSON files in `cdp-protocol/`.
-///
-/// To populate: download `browser_protocol.json` and `js_protocol.json` from
-/// <https://github.com/nicolo-ribaudo/nicolo-ribaudo.github.io/> (or any
-/// Chromium source) into `cli/cdp-protocol/` and rebuild.
-///
-/// Usage: `use super::cdp::types::generated::cdp_page::*;`
-#[allow(clippy::upper_case_acronyms)]
-pub mod generated {
-    include!(concat!(env!("OUT_DIR"), "/cdp_generated.rs"));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn create_target_params_send_only_what_is_set() {
@@ -624,5 +685,89 @@ mod tests {
             serde_json::to_string(&hidden).unwrap(),
             r#"{"url":"about:blank","background":true,"hidden":true}"#
         );
+    }
+
+    #[test]
+    fn exception_url_prefers_the_details_and_falls_back_to_the_first_frame() {
+        let with_url: ExceptionThrownEvent = serde_json::from_value(json!({
+            "timestamp": 1.0,
+            "exceptionDetails": {
+                "text": "Uncaught",
+                "lineNumber": 0,
+                "columnNumber": 5,
+                "url": "https://example.test/app.js",
+                "stackTrace": {"callFrames": [{"url": "https://example.test/frame.js", "lineNumber": 3, "columnNumber": 7}]}
+            }
+        }))
+        .unwrap();
+        let error = with_url.page_error();
+        assert_eq!(error.url, Some("https://example.test/app.js"));
+        assert_eq!((error.line, error.column), (Some(0), Some(5)));
+
+        let from_frame: ExceptionThrownEvent = serde_json::from_value(json!({
+            "timestamp": 1.0,
+            "exceptionDetails": {
+                "text": "Uncaught",
+                "lineNumber": 0,
+                "columnNumber": 5,
+                "stackTrace": {"callFrames": [{"url": "https://example.test/frame.js", "lineNumber": 3, "columnNumber": 7}]}
+            }
+        }))
+        .unwrap();
+        let error = from_frame.page_error();
+        assert_eq!(error.url, Some("https://example.test/frame.js"));
+        assert_eq!((error.line, error.column), (Some(0), Some(5)));
+    }
+
+    #[test]
+    fn exception_text_prefers_the_exception_description() {
+        let event: ExceptionThrownEvent = serde_json::from_value(json!({
+            "timestamp": 1.0,
+            "exceptionDetails": {
+                "text": "Uncaught",
+                "lineNumber": 0,
+                "columnNumber": 0,
+                "exception": {"type": "object", "subtype": "error", "description": "Error: boom"}
+            }
+        }))
+        .unwrap();
+        let error = event.page_error();
+        assert_eq!(error.text, "Error: boom");
+        assert_eq!(error.url, None);
+    }
+
+    #[test]
+    fn a_partial_stack_trace_does_not_drop_the_exception() {
+        let event: ExceptionThrownEvent = serde_json::from_value(json!({
+            "timestamp": 1.0,
+            "exceptionDetails": {
+                "text": "Uncaught",
+                "lineNumber": 1,
+                "columnNumber": 2,
+                "stackTrace": {"callFrames": [{"functionName": "f"}]}
+            }
+        }))
+        .unwrap();
+        let error = event.page_error();
+        assert_eq!(error.text, "Uncaught");
+        assert_eq!(error.url, None);
+        assert_eq!((error.line, error.column), (Some(1), Some(2)));
+    }
+
+    #[test]
+    fn a_partial_stack_trace_does_not_break_evaluate_results() {
+        let result: EvaluateResult = serde_json::from_value(json!({
+            "result": {"type": "object", "subtype": "error"},
+            "exceptionDetails": {
+                "text": "Uncaught",
+                "lineNumber": 1,
+                "columnNumber": 2,
+                "stackTrace": {"callFrames": [{"functionName": "f"}]}
+            }
+        }))
+        .unwrap();
+        let details = result.exception_details.unwrap();
+        assert_eq!(details.text, "Uncaught");
+        assert!(details.stack_trace.unwrap().call_frames[0].url.is_empty());
     }
 }

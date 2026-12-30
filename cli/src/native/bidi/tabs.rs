@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
 use futures_util::future::join_all;
@@ -8,7 +9,7 @@ use super::contexts::Contexts;
 use super::daemon::{reset_page, session};
 use super::emulation;
 use super::navigation::{self, Load, Wait};
-use super::session::FirefoxSession;
+use super::session::BidiSession;
 use crate::native::actions::DaemonState;
 use crate::native::browser::{format_tab_id, is_valid_label, TabRef};
 
@@ -71,7 +72,7 @@ pub async fn tab_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
 
 /// Creates a tab or window in `user_context` and records it, returning its context and tab id.
 async fn create_tab(
-    ff: &mut FirefoxSession,
+    ff: &mut BidiSession,
     kind: &str,
     user_context: Option<&str>,
 ) -> Result<(String, u32), String> {
@@ -91,7 +92,7 @@ async fn create_tab(
 }
 
 /// Fails when `label` is malformed, uses tab-id syntax, or another tab already holds it.
-fn validate_tab_label(ff: &FirefoxSession, label: &str) -> Result<(), String> {
+fn validate_tab_label(ff: &BidiSession, label: &str) -> Result<(), String> {
     if !is_valid_label(label) {
         return Err(format!(
             "Invalid tab label `{label}`; labels must start with a letter and contain only \
@@ -148,27 +149,57 @@ async fn tab_title(bidi: &BidiClient, context: &str) -> Value {
 
 /// Lists top-level tabs as `{tabs: [{tabId, targetId, label, title, url, type, active}]}`.
 pub async fn tab_list(state: &mut DaemonState) -> Result<Value, String> {
-    let ff = session(state)?;
-    let tree = ff
-        .bidi
-        .send_timeout(
-            "browsingContext.getTree",
-            json!({"maxDepth": 0}),
-            TREE_TIMEOUT,
-        )
-        .await?;
-    let contexts = tree["contexts"].as_array().cloned().unwrap_or_default();
-    for info in &contexts {
-        ff.contexts.record(info);
+    let mut reset_page_needed = false;
+    let tabs = {
+        let (firefox, dialog) = (&mut state.bidi, &mut state.pending_dialog);
+        let ff = firefox.as_mut().ok_or("Browser not launched")?;
+        let tree = ff
+            .bidi
+            .send_timeout(
+                "browsingContext.getTree",
+                json!({"maxDepth": 0}),
+                TREE_TIMEOUT,
+            )
+            .await?;
+        if let Some(live) = tree["contexts"].as_array() {
+            for info in live {
+                ff.contexts.record(info);
+            }
+            let live_ids: HashSet<&str> = live
+                .iter()
+                .filter_map(|info| info["context"].as_str())
+                .collect();
+            let missing: Vec<String> = ff
+                .contexts
+                .tabs()
+                .filter(|&(context, _)| !live_ids.contains(context))
+                .map(|(context, _)| context.to_string())
+                .collect();
+            if !missing.is_empty() {
+                let mut active_changed = false;
+                for context in missing {
+                    if ff.forget_context(&context, dialog) {
+                        active_changed = true;
+                    }
+                }
+                if active_changed {
+                    reset_page_needed = true;
+                }
+            }
+        }
+        let contexts = tree["contexts"].as_array().cloned().unwrap_or_default();
+        let titles =
+            join_all(contexts.iter().map(|context| {
+                tab_title(&ff.bidi, context["context"].as_str().unwrap_or_default())
+            }))
+            .await;
+        let active = ff.contexts.active_tab();
+        build_tab_list(&contexts, &titles, &ff.contexts, active)
+    };
+    if reset_page_needed {
+        reset_page(state);
     }
-    let titles = join_all(
-        contexts
-            .iter()
-            .map(|context| tab_title(&ff.bidi, context["context"].as_str().unwrap_or_default())),
-    )
-    .await;
-    let active = ff.contexts.active_tab();
-    Ok(json!({ "tabs": build_tab_list(&contexts, &titles, &ff.contexts, active) }))
+    Ok(json!({ "tabs": tabs }))
 }
 
 /// Builds the dashboard tab list from Firefox, or `None` when it does not answer in time.
@@ -279,7 +310,7 @@ pub async fn tab_close(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
         .send("browsingContext.close", json!({"context": context}))
         .await?;
     let was_active = {
-        let ff = state.firefox.as_mut().ok_or("Browser not launched")?;
+        let ff = state.bidi.as_mut().ok_or("Browser not launched")?;
         ff.forget_context(&context, &mut state.pending_dialog)
     };
     session(state)?.release_unused_user_contexts().await;
@@ -333,7 +364,7 @@ pub async fn window_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
 }
 
 /// Number of top-level browsing contexts (tabs and windows).
-pub(crate) async fn tab_count(ff: &FirefoxSession) -> Result<usize, String> {
+pub(crate) async fn tab_count(ff: &BidiSession) -> Result<usize, String> {
     let tree = ff
         .bidi
         .send("browsingContext.getTree", json!({"maxDepth": 0}))
@@ -423,9 +454,11 @@ fn successor_tab(tabs: &[Value], closed_index: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native::actions::execute_command;
     use crate::native::bidi::session::tests::{
         fake_session, fake_session_with, fake_session_with_replies, FakeReply,
     };
+    use std::sync::{Arc, Mutex};
 
     #[tokio::test]
     async fn stream_and_cli_lists_share_ids_labels_titles_and_active_context() {
@@ -443,10 +476,10 @@ mod tests {
         ff.contexts.record(&json!({"context": "ctx-other"}));
         ff.contexts.set_label("ctx-other", "docs");
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
 
         let cli = tab_list(&mut state).await.unwrap();
-        let ff = state.firefox.as_mut().unwrap();
+        let ff = state.bidi.as_mut().unwrap();
         let stream = stream_tabs(&ff.bidi, &ff.contexts, ff.contexts.active_tab())
             .await
             .unwrap();
@@ -481,10 +514,10 @@ mod tests {
         })
         .await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         let cli = tab_list(&mut state).await.unwrap();
         assert!(cli["tabs"][0]["title"].is_null());
-        let ff = state.firefox.as_mut().unwrap();
+        let ff = state.bidi.as_mut().unwrap();
         let tabs = stream_tabs(&ff.bidi, &ff.contexts, ff.contexts.active_tab())
             .await
             .unwrap();
@@ -547,7 +580,7 @@ mod tests {
             activity,
         );
         state.engine = "firefox".into();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
 
         async fn next_tabs(
             ws: &mut tokio_tungstenite::WebSocketStream<
@@ -648,7 +681,7 @@ mod tests {
     async fn a_blocked_tab_new_creates_no_tab() {
         let (ff, _events, calls) = fake_session().await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         *state.domain_filter.write().await =
             Some(crate::native::network::DomainFilter::new("example.com"));
         let error = tab_new(&json!({ "url": "https://evil.example/" }), &mut state)
@@ -676,7 +709,7 @@ mod tests {
         })
         .await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.active_frame_id = Some("old-frame".into());
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -698,7 +731,7 @@ mod tests {
         assert_eq!(result["targetId"], "ctx-new");
         assert_eq!(result["dialogOpened"], true);
         assert_eq!(result["total"], 2);
-        let contexts = &state.firefox.as_ref().unwrap().contexts;
+        let contexts = &state.bidi.as_ref().unwrap().contexts;
         assert_eq!(contexts.active(), "ctx-new");
         assert_eq!(
             contexts.tab("ctx-new").unwrap().label.as_deref(),
@@ -825,14 +858,14 @@ mod tests {
             super::super::session::tests::fake_session_with_trees(vec![tree.clone(), tree]).await;
         ff.set_pin(true);
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.active_frame_id = Some("old-frame".into());
 
         let result = tab_close(&json!({}), &mut state).await.unwrap();
         assert_eq!(result["closed"], true);
         assert_eq!(result["targetId"], "ctx-active");
         assert!(state.active_frame_id.is_none());
-        let contexts = &state.firefox.as_ref().unwrap().contexts;
+        let contexts = &state.bidi.as_ref().unwrap().contexts;
         assert_eq!(contexts.active(), "");
         assert_eq!(
             contexts.pinned_gone(),
@@ -846,5 +879,356 @@ mod tests {
                 .any(|method| method == "browsingContext.activate"),
             "must not activate a neighbor after closing a pinned tab"
         );
+    }
+    fn tree_handle(contexts: Vec<Value>) -> Arc<Mutex<Vec<Value>>> {
+        Arc::new(Mutex::new(contexts))
+    }
+
+    fn tree_reply(tree: &Arc<Mutex<Vec<Value>>>) -> Value {
+        json!({"contexts": tree.lock().unwrap().clone()})
+    }
+
+    #[tokio::test]
+    async fn background_popup_warning_keeps_refs_valid() {
+        let tree = tree_handle(vec![
+            json!({"context":"ctx-active", "url":"https://one.test/"}),
+        ]);
+        let (ff, events, _calls) = fake_session_with_replies({
+            let tree = tree.clone();
+            move |request| match request["method"].as_str() {
+                Some("browsingContext.getTree") => FakeReply::Result(tree_reply(&tree)),
+                Some("script.callFunction" | "script.evaluate") => {
+                    FakeReply::Result(json!({"type":"success", "result": {
+                        "type":"string", "value": "https://one.test/"
+                    }}))
+                }
+                _ => FakeReply::Result(json!({})),
+            }
+        })
+        .await;
+        let mut seen_events = ff.bidi.subscribe_buffered();
+        let mut state = DaemonState::new();
+        state.engine = "firefox".into();
+        state.bidi = Some(ff);
+        state
+            .ref_map
+            .add("r1".to_string(), None, "button", "submit", None);
+        state
+            .bidi
+            .as_mut()
+            .unwrap()
+            .refs
+            .insert(("ctx-active".into(), "s1".into(), "d1".into()), 7);
+
+        tree.lock()
+            .unwrap()
+            .push(json!({"context":"ctx-popup", "url":"about:blank"}));
+        events
+            .send(
+                json!({"type":"event", "method":"browsingContext.contextCreated", "params":{
+                    "context":"ctx-popup", "parent":null, "originalOpener":"ctx-active"
+                }}),
+            )
+            .unwrap();
+        seen_events.recv().await.unwrap();
+
+        let resp = execute_command(&json!({"id":"1", "action":"url"}), &mut state).await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(
+            resp["warning"].as_str(),
+            Some("New tab t2 opened in the background. Switch to it with `tab t2`.")
+        );
+        assert_eq!(
+            state.bidi.as_ref().unwrap().contexts.active_tab(),
+            "ctx-active"
+        );
+        assert_eq!(state.ref_map.ref_ids().len(), 1);
+        assert!(state.ref_map.ref_ids().contains("r1"));
+        assert_eq!(state.bidi.as_ref().unwrap().refs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn evaluate_follows_the_popup_and_clears_refs() {
+        let tree = tree_handle(vec![
+            json!({"context":"ctx-active", "url":"https://one.test/"}),
+        ]);
+        let (ff, _events, _calls) = fake_session_with_replies({
+            let tree = tree.clone();
+            move |request| match request["method"].as_str() {
+                Some("browsingContext.getTree") => FakeReply::Result(tree_reply(&tree)),
+                Some("script.callFunction" | "script.evaluate") => {
+                    tree.lock()
+                        .unwrap()
+                        .push(json!({"context":"ctx-popup", "url":"about:blank"}));
+                    FakeReply::EventsThenResult {
+                        events: vec![json!({
+                            "type":"event",
+                            "method":"browsingContext.contextCreated",
+                            "params":{
+                                "context":"ctx-popup",
+                                "parent":null,
+                                "originalOpener":"ctx-active"
+                            }
+                        })],
+                        result: json!({"type":"success", "result": {"type":"number", "value": 1}}),
+                    }
+                }
+                _ => FakeReply::Result(json!({})),
+            }
+        })
+        .await;
+        let mut state = DaemonState::new();
+        state.engine = "firefox".into();
+        state.bidi = Some(ff);
+        state
+            .ref_map
+            .add("r1".to_string(), None, "button", "submit", None);
+        state
+            .bidi
+            .as_mut()
+            .unwrap()
+            .refs
+            .insert(("ctx-active".into(), "s1".into(), "d1".into()), 7);
+
+        let resp = execute_command(
+            &json!({"id":"2", "action":"evaluate", "script":"window.open('/popup')"}),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(
+            resp["warning"].as_str(),
+            Some("Active tab is now t2. Refs from the previous tab were cleared; run `snapshot`.")
+        );
+        assert_eq!(
+            state.bidi.as_ref().unwrap().contexts.active_tab(),
+            "ctx-popup"
+        );
+        assert!(state.ref_map.ref_ids().is_empty());
+        assert!(state.bidi.as_ref().unwrap().refs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn popup_opened_and_closed_between_commands_emits_no_warning() {
+        let tree = tree_handle(vec![
+            json!({"context":"ctx-active", "url":"https://one.test/"}),
+        ]);
+        let (ff, events, _calls) = fake_session_with_replies({
+            let tree = tree.clone();
+            move |request| match request["method"].as_str() {
+                Some("browsingContext.getTree") => FakeReply::Result(tree_reply(&tree)),
+                Some("script.callFunction") => {
+                    FakeReply::Result(json!({"type":"success", "result": {
+                        "type":"string", "value": request["params"]["target"]["context"]
+                    }}))
+                }
+                _ => FakeReply::Result(json!({})),
+            }
+        })
+        .await;
+        let mut seen_events = ff.bidi.subscribe_buffered();
+        let mut state = DaemonState::new();
+        state.engine = "firefox".into();
+        state.bidi = Some(ff);
+
+        events
+            .send(
+                json!({"type":"event", "method":"browsingContext.contextCreated", "params":{
+                    "context":"ctx-popup", "parent":null, "originalOpener":"ctx-active"
+                }}),
+            )
+            .unwrap();
+        seen_events.recv().await.unwrap();
+        state.drain_cdp_events_background().await.unwrap();
+
+        events
+            .send(
+                json!({"type":"event", "method":"browsingContext.contextDestroyed", "params":{
+                    "context":"ctx-popup", "parent":null
+                }}),
+            )
+            .unwrap();
+        seen_events.recv().await.unwrap();
+        state.drain_cdp_events_background().await.unwrap();
+
+        let resp = execute_command(&json!({"id":"3", "action":"tab_list"}), &mut state).await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert!(resp.get("warning").is_none(), "{resp}");
+        assert_eq!(resp["data"]["tabs"].as_array().unwrap().len(), 1);
+        assert_eq!(resp["data"]["tabs"][0]["tabId"], "t1");
+    }
+
+    #[tokio::test]
+    async fn popup_followed_then_closed_in_one_drain_restores_the_opener() {
+        let tree = tree_handle(vec![
+            json!({"context":"ctx-active", "url":"https://one.test/"}),
+        ]);
+        let (ff, events, _calls) = fake_session_with_replies({
+            let tree = tree.clone();
+            move |request| match request["method"].as_str() {
+                Some("browsingContext.getTree") => FakeReply::Result(tree_reply(&tree)),
+                Some("script.callFunction") => {
+                    FakeReply::Result(json!({"type":"success", "result": {
+                        "type":"string", "value": request["params"]["target"]["context"]
+                    }}))
+                }
+                _ => FakeReply::Result(json!({})),
+            }
+        })
+        .await;
+        let mut seen_events = ff.bidi.subscribe_buffered();
+        let mut state = DaemonState::new();
+        state.engine = "firefox".into();
+        state.bidi = Some(ff);
+        state
+            .ref_map
+            .add("r1".to_string(), None, "button", "submit", None);
+        state
+            .bidi
+            .as_mut()
+            .unwrap()
+            .refs
+            .insert(("ctx-active".into(), "s1".into(), "d1".into()), 7);
+        state
+            .bidi
+            .as_mut()
+            .unwrap()
+            .contexts
+            .set_follow_opened_tabs(true);
+
+        events
+            .send(
+                json!({"type":"event", "method":"browsingContext.contextCreated", "params":{
+                    "context":"ctx-popup", "parent":null, "originalOpener":"ctx-active"
+                }}),
+            )
+            .unwrap();
+        events
+            .send(
+                json!({"type":"event", "method":"browsingContext.contextDestroyed", "params":{
+                    "context":"ctx-popup", "parent":null
+                }}),
+            )
+            .unwrap();
+        seen_events.recv().await.unwrap();
+        seen_events.recv().await.unwrap();
+        state.drain_cdp_events_background().await.unwrap();
+
+        assert!(state.ref_map.ref_ids().is_empty());
+        assert!(state.bidi.as_ref().unwrap().refs.is_empty());
+        let resp = execute_command(&json!({"id":"4", "action":"tab_list"}), &mut state).await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(
+            resp["warning"].as_str(),
+            Some("Active tab is now t1. Refs from the previous tab were cleared; run `snapshot`.")
+        );
+    }
+
+    #[tokio::test]
+    async fn child_frame_destruction_does_not_emit_an_active_tab_warning() {
+        let tree = tree_handle(vec![json!({
+            "context":"ctx-active",
+            "url":"https://one.test/"
+        })]);
+        let (ff, events, _calls) = fake_session_with_replies({
+            let tree = tree.clone();
+            move |request| match request["method"].as_str() {
+                Some("browsingContext.getTree") => FakeReply::Result(tree_reply(&tree)),
+                Some("script.callFunction") => {
+                    FakeReply::Result(json!({"type":"success", "result": {
+                        "type":"string", "value": request["params"]["target"]["context"]
+                    }}))
+                }
+                _ => FakeReply::Result(json!({})),
+            }
+        })
+        .await;
+        let mut seen_events = ff.bidi.subscribe_buffered();
+        let mut state = DaemonState::new();
+        state.engine = "firefox".into();
+        state.bidi = Some(ff);
+        state.bidi.as_mut().unwrap().contexts.record(&json!({
+            "context": "frame-a",
+            "parent": "ctx-active",
+            "children": [{"context": "frame-a-inner", "children": []}]
+        }));
+        state
+            .bidi
+            .as_mut()
+            .unwrap()
+            .contexts
+            .activate("frame-a-inner");
+
+        events
+            .send(
+                json!({"type":"event", "method":"browsingContext.contextDestroyed", "params":{
+                    "context":"frame-a", "parent":"ctx-active"
+                }}),
+            )
+            .unwrap();
+        seen_events.recv().await.unwrap();
+        state.drain_cdp_events_background().await.unwrap();
+
+        assert_eq!(state.bidi.as_ref().unwrap().contexts.active(), "ctx-active");
+        let resp = execute_command(&json!({"id":"5", "action":"tab_list"}), &mut state).await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert!(resp.get("warning").is_none(), "{resp}");
+    }
+
+    #[tokio::test]
+    async fn explicit_tab_commands_emit_no_background_or_active_warnings() {
+        let tree = tree_handle(vec![
+            json!({"context":"ctx-active", "url":"https://one.test/"}),
+        ]);
+        let (ff, _events, _calls) = fake_session_with_replies({
+            let tree = tree.clone();
+            move |request| match request["method"].as_str() {
+                Some("browsingContext.getTree") => FakeReply::Result(tree_reply(&tree)),
+                Some("browsingContext.create") => {
+                    tree.lock()
+                        .unwrap()
+                        .push(json!({"context":"ctx-new", "url":"about:blank"}));
+                    FakeReply::Result(json!({"context":"ctx-new"}))
+                }
+                Some("browsingContext.activate") => FakeReply::Result(json!({})),
+                Some("browsingContext.close") => {
+                    let context = request["params"]["context"].as_str().unwrap_or("");
+                    tree.lock()
+                        .unwrap()
+                        .retain(|entry| entry["context"] != context);
+                    FakeReply::Result(json!({}))
+                }
+                Some("script.callFunction") => {
+                    FakeReply::Result(json!({"type":"success", "result": {
+                        "type":"string", "value": request["params"]["target"]["context"]
+                    }}))
+                }
+                _ => FakeReply::Result(json!({})),
+            }
+        })
+        .await;
+        let mut state = DaemonState::new();
+        state.engine = "firefox".into();
+        state.bidi = Some(ff);
+
+        let created = execute_command(&json!({"id":"6", "action":"tab_new"}), &mut state).await;
+        assert_eq!(created["success"], true, "{created}");
+        assert!(created.get("warning").is_none(), "{created}");
+
+        let switched = execute_command(
+            &json!({"id":"7", "action":"tab_switch", "tabId":"t1"}),
+            &mut state,
+        )
+        .await;
+        assert_eq!(switched["success"], true, "{switched}");
+        assert!(switched.get("warning").is_none(), "{switched}");
+
+        let closed = execute_command(
+            &json!({"id":"8", "action":"tab_close", "tabId":"t1"}),
+            &mut state,
+        )
+        .await;
+        assert_eq!(closed["success"], true, "{closed}");
+        assert!(closed.get("warning").is_none(), "{closed}");
     }
 }

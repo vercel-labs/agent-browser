@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 use serde_json::{json, Value};
 use std::path::Path;
 use std::time::Duration;

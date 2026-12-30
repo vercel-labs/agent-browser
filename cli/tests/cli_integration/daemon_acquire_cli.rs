@@ -138,3 +138,38 @@ fn concurrent_first_commands_share_one_daemon() {
         kill_daemon(dir.path(), &session);
     }
 }
+
+/// Same-session racers piggyback under a ceiling of one: the ceiling counts
+/// sessions, and the winner's session is never refused by its own commands.
+#[test]
+fn capped_concurrent_first_commands_share_one_daemon() {
+    let dir = socket_dir();
+
+    for round in 0..16 {
+        let session = format!("cap{round}");
+        let run = || {
+            let mut cmd = command(dir.path(), &session);
+            cmd.env("AGENT_BROWSER_MAX_SESSIONS", "1")
+                .args(["get", "cdp-url"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            cmd.spawn().unwrap()
+        };
+        let a = run();
+        let b = run();
+        for child in [a, b] {
+            let out = child.wait_with_output().unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                !text.contains("Session limit reached"),
+                "round {round}: {text}"
+            );
+        }
+        kill_daemon(dir.path(), &session);
+    }
+}

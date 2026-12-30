@@ -105,6 +105,16 @@ Valid rates are 1 to 60. The latest Chrome frame is held between repaints so the
 
 `record stop` reports `frames` written to the file, distinct `capturedFrames` received from Chrome, and `lateFrames`. When a busy machine stalls the encoder, the video holds the last image through the stall instead of failing the take, and `lateFrames` counts the frames written more than 500 ms after their slot.
 
+## Smooth scrolling
+
+agent-browser launches browsers with smooth scrolling disabled, so a page's animated scrolls, including CSS `scroll-behavior: smooth`, reach their destination immediately and the take shows the end position. Pass `--smooth-scrolling` when the recording should show the scroll animation itself; a launched browser picks it up at launch, and an attached browser takes it in place without reconnecting. `scroll` and `scrollintoview` follow the page's CSS `scroll-behavior`, so they animate only on pages that ask for it, while `mouse wheel` uses the browser's native smooth scrolling on any page:
+
+```bash
+agent-browser --smooth-scrolling open https://example.com
+agent-browser record start ./scroll.webm --fps 60
+agent-browser mouse wheel 800
+```
+
 ## Commands
 
 <table>

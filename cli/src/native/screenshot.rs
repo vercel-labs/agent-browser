@@ -57,33 +57,113 @@ pub struct ScreenshotOptions {
     pub path: Option<String>,
     pub full_page: bool,
     pub format: String,
+    /// Set when the path suffix overrode an explicit format request.
+    pub format_warning: Option<String>,
     pub quality: Option<i32>,
     pub annotate: bool,
     pub output_dir: Option<String>,
 }
 
-/// Reads the image format from `format`, then `type`, defaulting to png.
-pub(crate) fn screenshot_format(cmd: &Value) -> String {
-    cmd.get("format")
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedScreenshotFormat {
+    pub format: String,
+    /// Set when an explicit `format` was overridden by the path suffix.
+    pub warning: Option<String>,
+}
+
+fn format_from_path(path: &str) -> Result<Option<&'static str>, String> {
+    let Some(extension) = std::path::Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+    else {
+        return Ok(None);
+    };
+    match extension.to_ascii_lowercase().as_str() {
+        "png" => Ok(Some("png")),
+        "jpg" | "jpeg" => Ok(Some("jpeg")),
+        "webp" => Err("WebP screenshots are not supported; use a .png or .jpg path".to_string()),
+        _ => Ok(None),
+    }
+}
+
+fn normalize_format_flag(value: &str) -> Result<&'static str, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "png" => Ok("png"),
+        "jpeg" | "jpg" => Ok("jpeg"),
+        other => Err(format!(
+            "Unsupported screenshot format '{other}'; use png or jpeg"
+        )),
+    }
+}
+
+/// Chooses the encoder once, from the path suffix when it names one, so a
+/// `.jpg` file never receives PNG bytes or the reverse.
+pub(crate) fn resolve_screenshot_format(
+    path: Option<&str>,
+    requested: Option<&str>,
+) -> Result<ResolvedScreenshotFormat, String> {
+    let path_format = match path {
+        Some(path) => format_from_path(path)?,
+        None => None,
+    };
+    let requested = requested.map(str::trim).filter(|value| !value.is_empty());
+    let requested_format = match requested {
+        Some(value) => match normalize_format_flag(value) {
+            Ok(format) => Some(format),
+            Err(err) if path_format.is_none() => return Err(err),
+            Err(_) => None,
+        },
+        None => None,
+    };
+    if let Some(format) = path_format {
+        let warning = requested.and_then(|raw| {
+            (requested_format != Some(format)).then(|| {
+                format!(
+                    "screenshot format '{raw}' conflicts with the path extension; writing {format} to match the file name"
+                )
+            })
+        });
+        return Ok(ResolvedScreenshotFormat {
+            format: format.to_string(),
+            warning,
+        });
+    }
+    Ok(ResolvedScreenshotFormat {
+        format: requested_format.unwrap_or("png").to_string(),
+        warning: None,
+    })
+}
+
+/// Reads the image format from the path suffix, then `format`/`type`, defaulting to png.
+pub(crate) fn screenshot_format(cmd: &Value) -> Result<String, String> {
+    let path = cmd.get("path").and_then(Value::as_str);
+    let requested = cmd
+        .get("format")
         .or_else(|| cmd.get("type"))
-        .and_then(Value::as_str)
-        .unwrap_or("png")
-        .to_string()
+        .and_then(Value::as_str);
+    resolve_screenshot_format(path, requested).map(|resolved| resolved.format)
 }
 
 /// Builds `ScreenshotOptions` from a screenshot command.
-pub(crate) fn screenshot_options(cmd: &Value) -> ScreenshotOptions {
-    ScreenshotOptions {
+pub(crate) fn screenshot_options(cmd: &Value) -> Result<ScreenshotOptions, String> {
+    let path = cmd.get("path").and_then(Value::as_str);
+    let requested = cmd
+        .get("format")
+        .or_else(|| cmd.get("type"))
+        .and_then(Value::as_str);
+    let resolved = resolve_screenshot_format(path, requested)?;
+    Ok(ScreenshotOptions {
         selector: cmd
             .get("selector")
             .and_then(Value::as_str)
             .map(String::from),
-        path: cmd.get("path").and_then(Value::as_str).map(String::from),
+        path: path.map(String::from),
         full_page: cmd
             .get("fullPage")
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        format: screenshot_format(cmd),
+        format: resolved.format,
+        format_warning: resolved.warning,
         quality: cmd.get("quality").and_then(Value::as_i64).map(|q| q as i32),
         annotate: cmd
             .get("annotate")
@@ -93,7 +173,7 @@ pub(crate) fn screenshot_options(cmd: &Value) -> ScreenshotOptions {
             .get("screenshotDir")
             .and_then(Value::as_str)
             .map(String::from),
-    }
+    })
 }
 
 impl Default for ScreenshotOptions {
@@ -103,6 +183,7 @@ impl Default for ScreenshotOptions {
             path: None,
             full_page: false,
             format: "png".to_string(),
+            format_warning: None,
             quality: None,
             annotate: false,
             output_dir: None,
@@ -251,13 +332,22 @@ async fn capture_screenshot_base64(
             get_document_rect_for_selector(client, session_id, ref_map, selector, iframe_sessions)
                 .await?
         {
-            params.clip = Some(Viewport {
+            let clip = Viewport {
                 x: rect.x,
                 y: rect.y,
                 width: rect.width,
                 height: rect.height,
                 scale: 1.0,
-            });
+            };
+            // A selector capture in the current viewport does not need Chrome to
+            // grow the page, which reflows fixed and lazy content. Only a clip
+            // wholly inside the scrolled visual viewport can skip it.
+            if let Some(metrics) = layout_metrics(client, session_id).await {
+                if clip_fits_visual_viewport(&clip, &metrics) {
+                    params.capture_beyond_viewport = Some(false);
+                }
+            }
+            params.clip = Some(clip);
         }
     }
 
@@ -271,6 +361,44 @@ async fn capture_screenshot_base64(
 
 fn capture_beyond_viewport(options: &ScreenshotOptions) -> Option<bool> {
     (options.full_page || options.selector.is_some()).then_some(true)
+}
+
+/// The optional layout lookup must never delay a capture for long.
+const LAYOUT_METRICS_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(750);
+
+async fn layout_metrics(client: &CdpClient, session_id: &str) -> Option<Value> {
+    tokio::time::timeout(
+        LAYOUT_METRICS_TIMEOUT,
+        client.send_command_no_params("Page.getLayoutMetrics", Some(session_id)),
+    )
+    .await
+    .ok()?
+    .ok()
+}
+
+/// The selector clip is in document-space CSS pixels; `cssVisualViewport` is
+/// page-relative, so it describes which part of the document is on screen after
+/// scrolling. Only a positive-size clip wholly inside it can be captured with
+/// `captureBeyondViewport: false`.
+fn clip_fits_visual_viewport(clip: &Viewport, metrics: &Value) -> bool {
+    let Some(viewport) = metrics.get("cssVisualViewport") else {
+        return false;
+    };
+    let (Some(x), Some(y), Some(width), Some(height)) = (
+        viewport.get("pageX").and_then(Value::as_f64),
+        viewport.get("pageY").and_then(Value::as_f64),
+        viewport.get("clientWidth").and_then(Value::as_f64),
+        viewport.get("clientHeight").and_then(Value::as_f64),
+    ) else {
+        return false;
+    };
+    if !(width > 0.0 && height > 0.0) || !(clip.width > 0.0 && clip.height > 0.0) {
+        return false;
+    }
+    clip.x >= x
+        && clip.y >= y
+        && clip.x + clip.width <= x + width
+        && clip.y + clip.height <= y + height
 }
 
 /// Size of the full-page clip in CSS pixels, which is the unit
@@ -1214,6 +1342,31 @@ pub(crate) fn project_annotations(
         .collect()
 }
 
+fn decode_screenshot_bytes(base64_data: &str) -> Result<Vec<u8>, String> {
+    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, base64_data)
+        .map_err(|e| format!("Failed to decode screenshot: {}", e))
+}
+
+/// W3C WebDriver always returns PNG. Re-encode to JPEG when that was requested,
+/// so a `.jpg` file never holds PNG bytes.
+pub(crate) fn png_screenshot_base64_to_jpeg(
+    base64_data: &str,
+    quality: Option<i32>,
+) -> Result<String, String> {
+    let png = decode_screenshot_bytes(base64_data)?;
+    let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+        .map_err(|e| format!("Failed to decode WebDriver screenshot: {}", e))?;
+    let quality = quality.unwrap_or(80).clamp(1, 100) as u8;
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality)
+        .encode_image(&image)
+        .map_err(|e| format!("Failed to encode JPEG screenshot: {}", e))?;
+    Ok(base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        &jpeg,
+    ))
+}
+
 /// Writes a captured image only after the caller decides it is needed.
 pub fn save_screenshot(base64_data: &str, options: &ScreenshotOptions) -> Result<String, String> {
     let ext = if options.format == "jpeg" {
@@ -1240,8 +1393,7 @@ pub fn save_screenshot(base64_data: &str, options: &ScreenshotOptions) -> Result
         }
     };
 
-    let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, base64_data)
-        .map_err(|e| format!("Failed to decode screenshot: {}", e))?;
+    let bytes = decode_screenshot_bytes(base64_data)?;
 
     std::fs::write(&save_path, &bytes)
         .map_err(|e| format!("Failed to save screenshot to {}: {}", save_path, e))?;
@@ -1280,6 +1432,154 @@ mod tests {
     #[test]
     fn viewport_screenshots_keep_the_default_capture_extent() {
         assert_eq!(capture_beyond_viewport(&ScreenshotOptions::default()), None);
+    }
+
+    #[test]
+    fn screenshot_resolves_png_and_jpeg_from_path() {
+        let resolve = |path: Option<&str>, requested: Option<&str>| {
+            resolve_screenshot_format(path, requested).unwrap()
+        };
+
+        assert_eq!(resolve(Some("shot.png"), None).format, "png");
+        assert_eq!(resolve(Some("shot.JPG"), None).format, "jpeg");
+        assert_eq!(resolve(Some("shot.jpeg"), None).format, "jpeg");
+        assert_eq!(resolve(Some("shot.PnG"), Some("jpeg")).format, "png");
+        assert!(resolve(Some("shot.png"), Some("jpeg")).warning.is_some());
+        assert_eq!(resolve(Some("shot.jpg"), Some("jpg")).format, "jpeg");
+        assert_eq!(resolve(Some("shot.jpg"), Some("jpeg")).format, "jpeg");
+        assert!(resolve(Some("shot.jpg"), Some("jpeg")).warning.is_none());
+        assert_eq!(resolve(None, Some("jpg")).format, "jpeg");
+        assert_eq!(resolve(None, None).format, "png");
+        assert_eq!(resolve(Some("shot"), Some("jpeg")).format, "jpeg");
+        assert_eq!(resolve(Some("shot.bin"), Some("png")).format, "png");
+
+        let webp = resolve_screenshot_format(Some("shot.webp"), None).unwrap_err();
+        assert!(webp.contains("WebP"), "{webp}");
+        let webp_flag = resolve_screenshot_format(None, Some("webp")).unwrap_err();
+        assert!(
+            webp_flag.contains("Unsupported screenshot format"),
+            "{webp_flag}"
+        );
+        let suffix_wins = resolve_screenshot_format(Some("shot.png"), Some("webp")).unwrap();
+        assert_eq!(suffix_wins.format, "png");
+        assert!(suffix_wins.warning.is_some());
+
+        let options = screenshot_options(&serde_json::json!({"path": "shot.jpeg"})).unwrap();
+        assert_eq!(options.format, "jpeg");
+    }
+
+    #[test]
+    fn selector_clip_fits_scrolled_css_visual_viewport() {
+        let clip = |x: f64, y: f64, width: f64, height: f64| Viewport {
+            x,
+            y,
+            width,
+            height,
+            scale: 1.0,
+        };
+        let scrolled = serde_json::json!({
+            "cssVisualViewport": {
+                "pageX": 0.0,
+                "pageY": 503.0,
+                "clientWidth": 800.0,
+                "clientHeight": 600.0
+            }
+        });
+
+        assert!(clip_fits_visual_viewport(
+            &clip(10.0, 700.0, 200.0, 200.0),
+            &scrolled
+        ));
+        assert!(!clip_fits_visual_viewport(
+            &clip(10.0, 1200.0, 200.0, 200.0),
+            &scrolled
+        ));
+        assert!(!clip_fits_visual_viewport(
+            &clip(10.0, 100.0, 200.0, 200.0),
+            &scrolled
+        ));
+        assert!(!clip_fits_visual_viewport(
+            &clip(0.0, 700.0, 900.0, 200.0),
+            &scrolled
+        ));
+        assert!(!clip_fits_visual_viewport(
+            &clip(10.0, 700.0, 0.0, 200.0),
+            &scrolled
+        ));
+        assert!(!clip_fits_visual_viewport(
+            &clip(10.0, 700.0, 200.0, 200.0),
+            &serde_json::json!({})
+        ));
+
+        let horizontal = serde_json::json!({
+            "cssVisualViewport": {
+                "pageX": 400.0,
+                "pageY": 0.0,
+                "clientWidth": 800.0,
+                "clientHeight": 600.0
+            }
+        });
+        assert!(clip_fits_visual_viewport(
+            &clip(450.0, 10.0, 100.0, 100.0),
+            &horizontal
+        ));
+        assert!(!clip_fits_visual_viewport(
+            &clip(300.0, 10.0, 100.0, 100.0),
+            &horizontal
+        ));
+
+        // Containment is strict: 800.25 exceeds an 800px viewport.
+        assert!(clip_fits_visual_viewport(
+            &clip(0.0, 503.0, 800.0, 600.0),
+            &scrolled
+        ));
+        assert!(!clip_fits_visual_viewport(
+            &clip(0.0, 503.0, 800.25, 600.0),
+            &scrolled
+        ));
+        assert!(!clip_fits_visual_viewport(
+            &clip(0.0, 503.0, 200.0, 600.25),
+            &scrolled
+        ));
+        assert!(!clip_fits_visual_viewport(
+            &clip(-0.25, 503.0, 200.0, 200.0),
+            &scrolled
+        ));
+    }
+
+    #[test]
+    fn screenshot_options_carries_suffix_conflict_warning() {
+        let options =
+            screenshot_options(&serde_json::json!({"path": "shot.png", "format": "jpeg"})).unwrap();
+        assert_eq!(options.format, "png");
+        let warning = options.format_warning.unwrap();
+        assert!(warning.contains("conflicts"), "{warning}");
+
+        let quiet = screenshot_options(&serde_json::json!({"path": "shot.jpeg"})).unwrap();
+        assert_eq!(quiet.format, "jpeg");
+        assert!(quiet.format_warning.is_none());
+    }
+
+    #[test]
+    fn webdriver_png_screenshots_are_transcoded_to_jpeg() {
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([0, 255, 0, 255]),
+        ))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        let png_base64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png);
+
+        let jpeg_base64 = png_screenshot_base64_to_jpeg(&png_base64, Some(75)).unwrap();
+        let jpeg = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &jpeg_base64)
+            .unwrap();
+        assert_eq!(&jpeg[..3], &[0xFF, 0xD8, 0xFF]);
+        assert_eq!(&jpeg[jpeg.len() - 2..], &[0xFF, 0xD9]);
+        let decoded = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (2, 2));
     }
 
     #[test]

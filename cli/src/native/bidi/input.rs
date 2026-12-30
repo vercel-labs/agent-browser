@@ -46,7 +46,7 @@ pub(crate) fn key_from_raw(raw: &RawKey<'_>) -> Result<String, String> {
         Some(key) => Ok(key.to_string()),
         None => match raw.code {
             Some(code) => code_key_name(code)
-                .ok_or_else(|| format!("Raw key code {code} is not supported on Firefox")),
+                .ok_or_else(|| format!("Raw key code {code} is not supported on BiDi")),
             None => Ok(raw.text.unwrap_or_default().to_string()),
         },
     }

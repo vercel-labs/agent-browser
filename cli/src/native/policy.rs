@@ -3,6 +3,192 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 
+/// The action categories documented in the security guide
+/// (`docs/content/docs/security.mdx`), with the protocol actions each one
+/// covers. A policy entry or confirmation entry matches an action name or any
+/// category that covers it, so `allow: ["click"]` also allows `dblclick` and
+/// `tap`. An action that no category covers matches its exact name only.
+///
+/// A command with subcommands that mean different things carries one action
+/// name per variant, and [`ACTION_FAMILIES`] maps the command's own name to
+/// both, so a `keyboard` entry keeps covering every `keyboard` variant.
+pub const ACTION_CATEGORIES: &[(&str, &[&str])] = &[
+    (
+        "navigate",
+        &[
+            "navigate",
+            "back",
+            "forward",
+            "reload",
+            "tab_new",
+            "pushstate",
+        ],
+    ),
+    ("click", &["click", "dblclick", "tap"]),
+    (
+        "fill",
+        &[
+            "fill",
+            "type",
+            "keyboard_type",
+            "select",
+            "check",
+            "uncheck",
+            "setvalue",
+            "inserttext",
+            "multiselect",
+            "clear",
+            "selectall",
+        ],
+    ),
+    (
+        "eval",
+        &[
+            "evaluate",
+            "evalhandle",
+            "addscript",
+            "addinitscript",
+            "removeinitscript",
+            "addstyle",
+            "expose",
+            "setcontent",
+        ],
+    ),
+    ("download", &["download", "waitfordownload"]),
+    ("upload", &["upload"]),
+    (
+        "snapshot",
+        &[
+            "snapshot",
+            "screenshot",
+            "pdf",
+            "diff_snapshot",
+            "diff_url",
+            "diff_screenshot",
+        ],
+    ),
+    ("scroll", &["scroll", "scrollintoview"]),
+    (
+        "wait",
+        &["wait", "waitforurl", "waitforloadstate", "waitforfunction"],
+    ),
+    ("read", &["read"]),
+    (
+        "get",
+        &[
+            "gettext",
+            "innertext",
+            "innerhtml",
+            "inputvalue",
+            "getattribute",
+            "url",
+            "title",
+            "count",
+            "isvisible",
+            "isenabled",
+            "ischecked",
+            "getbyrole",
+            "getbytext",
+            "getbylabel",
+            "getbyplaceholder",
+            "getbyalttext",
+            "getbytitle",
+            "getbytestid",
+            "nth",
+            "boundingbox",
+            "styles",
+            "content",
+        ],
+    ),
+    (
+        "interact",
+        &[
+            "hover",
+            "focus",
+            "drag",
+            "press",
+            "keydown",
+            "keyup",
+            "keyboard_key",
+            "mousemove",
+            "mousedown",
+            "mouseup",
+            "mouse",
+            "input_mouse",
+            "input_keyboard",
+            "input_touch",
+            "dispatch",
+            "swipe",
+            "wheel",
+        ],
+    ),
+    (
+        "network",
+        &[
+            "route",
+            "unroute",
+            "requests",
+            "request_detail",
+            "responsebody",
+            "har_start",
+            "har_stop",
+            "offline",
+            "headers",
+            "credentials",
+        ],
+    ),
+    (
+        "state",
+        &[
+            "state_save",
+            "state_load",
+            "state_list",
+            "state_show",
+            "state_clear",
+            "state_clean",
+            "state_rename",
+            "cookies_set",
+            "cookies_get",
+            "cookies_clear",
+            "storage_set",
+            "storage_get",
+            "storage_clear",
+        ],
+    ),
+];
+
+/// Subcommand actions that a policy entry may also name by their command: a
+/// `keyboard` entry covers `keyboard_type` and `keyboard_key`, so a policy that
+/// names `keyboard` gates both variants.
+pub const ACTION_FAMILIES: &[(&str, &[&str])] = &[("keyboard", &["keyboard_type", "keyboard_key"])];
+
+/// The category an action belongs to, if the docs place it in one. Actions
+/// outside every category (session control, tab management, auth vault,
+/// recording and profiling, say) are matched by exact name only.
+pub fn action_category(action: &str) -> Option<&'static str> {
+    ACTION_CATEGORIES
+        .iter()
+        .find(|(_, actions)| actions.iter().any(|name| name.eq_ignore_ascii_case(action)))
+        .map(|(category, _)| *category)
+}
+
+/// The command a subcommand action belongs to, for [`ACTION_FAMILIES`].
+fn action_family(action: &str) -> Option<&'static str> {
+    ACTION_FAMILIES
+        .iter()
+        .find(|(_, actions)| actions.iter().any(|name| name.eq_ignore_ascii_case(action)))
+        .map(|(command, _)| *command)
+}
+
+/// Whether a policy or confirmation entry names `action`: the exact action
+/// name, the category that covers it, or the command a subcommand action
+/// belongs to. Names compare without regard to ASCII case, as `default` does.
+fn entry_matches(entry: &str, action: &str) -> bool {
+    entry.eq_ignore_ascii_case(action)
+        || action_category(action).is_some_and(|category| entry.eq_ignore_ascii_case(category))
+        || action_family(action).is_some_and(|command| entry.eq_ignore_ascii_case(command))
+}
+
 /// Result of a policy check for an action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyResult {
@@ -54,8 +240,14 @@ impl ConfirmActions {
         }
     }
 
+    /// Whether the action, the category that covers it, or the command a
+    /// subcommand action belongs to, asks for confirmation. Both sides fold the
+    /// same way, as `parse` does.
     pub fn requires_confirmation(&self, action: &str) -> bool {
-        self.categories.contains(action)
+        let action = action.to_lowercase();
+        self.categories.contains(&action)
+            || action_category(&action).is_some_and(|category| self.categories.contains(category))
+            || action_family(&action).is_some_and(|command| self.categories.contains(command))
     }
 }
 
@@ -83,6 +275,9 @@ impl ActionPolicy {
     }
 
     /// Check whether an action is allowed, denied, or requires confirmation.
+    ///
+    /// Every list matches an action name or the category that covers it, and
+    /// `deny` always wins over `allow`, whichever list names the action.
     pub fn check(&self, action: &str) -> PolicyResult {
         if let Some(err) = &self.load_error {
             if action == "close" {
@@ -92,19 +287,19 @@ impl ActionPolicy {
         }
 
         if let Some(deny) = &self.deny {
-            if deny.iter().any(|a| a == action) {
+            if deny.iter().any(|entry| entry_matches(entry, action)) {
                 return PolicyResult::Deny(format!("Action '{}' is denied by policy", action));
             }
         }
 
         if let Some(confirm) = &self.confirm {
-            if confirm.iter().any(|a| a == action) {
+            if confirm.iter().any(|entry| entry_matches(entry, action)) {
                 return PolicyResult::RequiresConfirmation;
             }
         }
 
         if let Some(allow) = self.allow.as_ref().filter(|a| !a.is_empty()) {
-            if !allow.iter().any(|a| a == action) {
+            if !allow.iter().any(|entry| entry_matches(entry, action)) {
                 let is_default_deny = self
                     .default
                     .as_deref()
@@ -143,6 +338,513 @@ impl ActionPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The categories the security guide documents, in its order.
+    const DOCUMENTED_CATEGORIES: &[&str] = &[
+        "navigate", "click", "fill", "eval", "download", "upload", "snapshot", "scroll", "wait",
+        "read", "get", "interact", "network", "state",
+    ];
+
+    /// Protocol actions that no documented category covers. They match an
+    /// exact name only, so a `default: "deny"` policy denies them unless it
+    /// names them. `keyboard` is here because its variants carry the category
+    /// and the command name reaches them through `ACTION_FAMILIES`. Mirrors the
+    /// dispatch in `actions.rs`.
+    const UNCATEGORIZED_ACTIONS: &[&str] = &[
+        "a11y",
+        "auth_delete",
+        "auth_list",
+        "auth_login",
+        "auth_save",
+        "auth_show",
+        "bringtofront",
+        "cdp_url",
+        "clipboard",
+        "close",
+        "confirm",
+        "console",
+        "credentials_delete",
+        "credentials_get",
+        "credentials_list",
+        "credentials_set",
+        "deny",
+        "device",
+        "device_list",
+        "dialog",
+        "emulatemedia",
+        "errors",
+        "find",
+        "flow_list",
+        "flow_run",
+        "flow_save",
+        "flow_steps",
+        "frame",
+        "geolocation",
+        "highlight",
+        "inspect",
+        "keyboard",
+        "launch",
+        "locale",
+        "mainframe",
+        "pause",
+        "permissions",
+        "poppy_join",
+        "profiler_start",
+        "profiler_stop",
+        "react_inspect",
+        "react_renders_start",
+        "react_renders_stop",
+        "react_suspense",
+        "react_tree",
+        "recording_restart",
+        "recording_start",
+        "recording_stop",
+        "screencast_start",
+        "screencast_stop",
+        "session_info",
+        "set_media",
+        "stream_disable",
+        "stream_enable",
+        "stream_status",
+        "tab_close",
+        "tab_keep",
+        "tab_list",
+        "tab_switch",
+        "timezone",
+        "trace_start",
+        "trace_stop",
+        "user_agent",
+        "useragent",
+        "video_start",
+        "video_stop",
+        "viewport",
+        "vitals",
+        "webmcp_cancel",
+        "webmcp_invoke",
+        "webmcp_list",
+        "webmcp_result",
+        "window_new",
+    ];
+
+    fn parse_policy(json: &str) -> ActionPolicy {
+        serde_json::from_str(json).unwrap()
+    }
+
+    /// The action names a command can dispatch: the `command_spec` table, which
+    /// decides which shared command an action runs, plus the arms of each
+    /// protocol dispatch match, so a new action cannot skip classification. The
+    /// BiDi dispatch is a macro invocation, so its literal arms are read there.
+    fn dispatched_actions() -> Vec<String> {
+        let mut actions: Vec<String> = include_str!("command_spec.rs")
+            .lines()
+            .filter_map(|line| line.trim_start().strip_prefix("command!(\""))
+            .filter_map(|rest| rest.split('"').next())
+            .map(str::to_string)
+            .collect();
+        for (source, function, scrutinee) in [
+            (
+                include_str!("actions.rs"),
+                "fn dispatch_cdp_action",
+                "match action {",
+            ),
+            (
+                include_str!("webdriver/actions.rs"),
+                "fn execute(",
+                "match action {",
+            ),
+        ] {
+            let start = source
+                .find(function)
+                .unwrap_or_else(|| panic!("the {function} dispatch moved"));
+            actions.extend(match_arm_patterns(source, start, scrutinee));
+        }
+        actions.extend(bidi_dispatch_actions(include_str!("bidi/actions.rs")));
+        actions.sort();
+        actions.dedup();
+        actions
+    }
+
+    /// The action names a `firefox_actions! { ... }` invocation lists. Its macro
+    /// body dispatches through `match $action`, which names no literals, so the
+    /// invocation's literal arms are the BiDi dispatch table.
+    fn bidi_dispatch_actions(source: &str) -> Vec<String> {
+        let start = source
+            .find("firefox_actions! {")
+            .unwrap_or_else(|| panic!("the BiDi firefox_actions! dispatch moved"));
+        let mut actions = Vec::new();
+        let mut arm = String::new();
+        let mut depth = 0usize;
+        let mut previous = '\0';
+        for ch in source[start..].chars() {
+            match ch {
+                '{' => {
+                    depth += 1;
+                    arm.clear();
+                }
+                '}' => {
+                    if depth <= 1 {
+                        break;
+                    }
+                    depth -= 1;
+                    arm.clear();
+                }
+                ',' if depth == 1 => arm.clear(),
+                '>' if previous == '=' && depth == 1 => {
+                    actions.extend(arm.split('"').skip(1).step_by(2).map(str::to_string));
+                    arm.clear();
+                }
+                _ => {
+                    if depth == 1 {
+                        arm.push(ch);
+                    }
+                }
+            }
+            previous = ch;
+        }
+        actions
+    }
+
+    /// The action names the dispatch `match` after `start` names in its arms,
+    /// read at arm level so a nested `matches!` inside an arm body adds nothing.
+    fn match_arm_patterns(source: &str, start: usize, scrutinee: &str) -> Vec<String> {
+        let mut actions = Vec::new();
+        let mut pattern = String::new();
+        let mut depth = 0usize;
+        let mut previous = '\0';
+        let rest = &source[start..];
+        let Some(open) = rest.find(scrutinee) else {
+            panic!("the {scrutinee} dispatch moved");
+        };
+        for ch in rest[open..].chars() {
+            match ch {
+                '{' => {
+                    depth += 1;
+                    pattern.clear();
+                }
+                '}' => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                    pattern.clear();
+                }
+                ',' if depth == 1 => pattern.clear(),
+                '>' if previous == '=' && depth == 1 => {
+                    // An arm may guard its pattern; the guard is not a name.
+                    let arm = pattern.split(" if ").next().unwrap_or_default();
+                    actions.extend(arm.split('"').skip(1).step_by(2).map(str::to_string));
+                    pattern.clear();
+                }
+                _ => {
+                    if depth == 1 {
+                        pattern.push(ch);
+                    }
+                }
+            }
+            previous = ch;
+        }
+        actions
+    }
+
+    #[test]
+    fn documented_categories_are_each_mapped_once() {
+        for category in DOCUMENTED_CATEGORIES {
+            let entry = ACTION_CATEGORIES
+                .iter()
+                .find(|(name, _)| name == category)
+                .unwrap_or_else(|| panic!("category {category} is not mapped"));
+            assert!(!entry.1.is_empty(), "category {category} covers no action");
+        }
+        assert_eq!(
+            ACTION_CATEGORIES.len(),
+            DOCUMENTED_CATEGORIES.len(),
+            "the table has a category the docs do not document"
+        );
+    }
+
+    #[test]
+    fn every_mapped_action_belongs_to_its_category() {
+        let mut seen = HashSet::new();
+        for (category, actions) in ACTION_CATEGORIES {
+            for action in *actions {
+                assert!(
+                    seen.insert(*action),
+                    "{action} is mapped in more than one category"
+                );
+                assert_eq!(
+                    action_category(action),
+                    Some(*category),
+                    "{action} does not resolve to {category}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bidi_dispatch_lists_its_actions() {
+        let actions = bidi_dispatch_actions(include_str!("bidi/actions.rs"));
+        assert!(
+            actions.len() > 70,
+            "only {} BiDi actions parsed from the invocation",
+            actions.len()
+        );
+        for action in [
+            "navigate",
+            "evaluate",
+            "snapshot",
+            "waitfordownload",
+            "useragent",
+        ] {
+            assert!(
+                actions.iter().any(|name| name == action),
+                "{action} missing from the BiDi dispatch"
+            );
+        }
+    }
+
+    #[test]
+    fn every_dispatched_action_is_classified() {
+        let dispatched = dispatched_actions();
+        assert!(
+            dispatched.len() > 150,
+            "only {} actions parsed from the dispatch",
+            dispatched.len()
+        );
+        for action in &dispatched {
+            let categorized = action_category(action).is_some();
+            let uncategorized = UNCATEGORIZED_ACTIONS.contains(&action.as_str());
+            assert!(
+                categorized || uncategorized,
+                "{action} is neither in a category nor listed as uncategorized"
+            );
+            assert!(
+                !(categorized && uncategorized),
+                "{action} is in a category and listed as uncategorized"
+            );
+        }
+        for action in UNCATEGORIZED_ACTIONS {
+            assert!(
+                dispatched.iter().any(|name| name == action),
+                "{action} is listed as uncategorized but is not dispatched"
+            );
+        }
+    }
+
+    #[test]
+    fn category_names_are_case_insensitive() {
+        assert_eq!(action_category("DblClick"), Some("click"));
+        assert_eq!(action_category("EVALHANDLE"), Some("eval"));
+        assert_eq!(action_category("no-such-action"), None);
+    }
+
+    #[test]
+    fn docs_restrictive_example_allows_the_documented_actions() {
+        let policy = parse_policy(
+            r#"{"default":"deny","allow":["navigate","snapshot","click","scroll","wait","get"]}"#,
+        );
+        for action in [
+            "click",
+            "dblclick",
+            "tap",
+            "reload",
+            "back",
+            "screenshot",
+            "pdf",
+            "diff_snapshot",
+            "scrollintoview",
+            "waitforurl",
+            "title",
+            "url",
+            "count",
+            "isvisible",
+            "getbyrole",
+        ] {
+            assert_eq!(
+                policy.check(action),
+                PolicyResult::Allow,
+                "{action} should be allowed by its category"
+            );
+        }
+        for action in [
+            "eval",
+            "evaluate",
+            "evalhandle",
+            "addscript",
+            "addinitscript",
+            "setcontent",
+            "fill",
+            "cookies_set",
+            "upload",
+            "download",
+            "route",
+            "hover",
+        ] {
+            assert!(
+                matches!(policy.check(action), PolicyResult::Deny(_)),
+                "{action} is outside the allowed categories"
+            );
+        }
+    }
+
+    #[test]
+    fn denying_a_category_denies_every_action_it_covers() {
+        let policy = parse_policy(r#"{"default":"allow","deny":["eval"]}"#);
+        for action in [
+            "eval",
+            "evaluate",
+            "evalhandle",
+            "addscript",
+            "addinitscript",
+            "removeinitscript",
+            "addstyle",
+            "expose",
+            "setcontent",
+        ] {
+            assert!(
+                matches!(policy.check(action), PolicyResult::Deny(_)),
+                "{action} should be denied with the eval category"
+            );
+        }
+        assert_eq!(policy.check("click"), PolicyResult::Allow);
+    }
+
+    #[test]
+    fn a_specific_action_deny_overrides_a_category_allow() {
+        let policy =
+            parse_policy(r#"{"default":"deny","allow":["eval"],"deny":["addinitscript"]}"#);
+        assert_eq!(policy.check("evaluate"), PolicyResult::Allow);
+        assert_eq!(policy.check("evalhandle"), PolicyResult::Allow);
+        assert!(matches!(
+            policy.check("addinitscript"),
+            PolicyResult::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn a_specific_action_allow_does_not_override_a_category_deny() {
+        let policy = parse_policy(
+            r#"{"default":"deny","allow":["eval","evaluate","addinitscript"],"deny":["eval"]}"#,
+        );
+        assert!(matches!(policy.check("evaluate"), PolicyResult::Deny(_)));
+        assert!(matches!(
+            policy.check("addinitscript"),
+            PolicyResult::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn a_policy_file_confirmation_matches_categories() {
+        let policy = parse_policy(r#"{"default":"allow","allow":["title"],"confirm":["get"]}"#);
+        assert_eq!(policy.check("title"), PolicyResult::RequiresConfirmation);
+        assert_eq!(policy.check("click"), PolicyResult::Allow);
+    }
+
+    #[test]
+    fn unmapped_actions_fall_back_to_their_exact_name() {
+        let policy = parse_policy(r#"{"default":"deny","allow":["navigate"]}"#);
+        assert!(matches!(
+            policy.check("flow_write:1"),
+            PolicyResult::Deny(_)
+        ));
+        assert!(matches!(policy.check("auth_login"), PolicyResult::Deny(_)));
+
+        let policy = parse_policy(r#"{"default":"deny","allow":["flow_write:1","auth_login"]}"#);
+        assert_eq!(policy.check("flow_write:1"), PolicyResult::Allow);
+        assert_eq!(policy.check("auth_login"), PolicyResult::Allow);
+    }
+
+    #[test]
+    fn policy_entries_compare_without_regard_to_case() {
+        let policy = parse_policy(r#"{"default":"deny","allow":["Navigate","GET"]}"#);
+        assert_eq!(policy.check("BACK"), PolicyResult::Allow);
+        assert_eq!(policy.check("Title"), PolicyResult::Allow);
+        assert!(matches!(policy.check("click"), PolicyResult::Deny(_)));
+
+        let policy = parse_policy(r#"{"default":"allow","deny":["Eval"]}"#);
+        assert!(matches!(policy.check("evalhandle"), PolicyResult::Deny(_)));
+    }
+
+    #[test]
+    fn confirm_actions_match_categories() {
+        let confirm = ConfirmActions::parse("get").unwrap();
+        for action in ["title", "url", "count", "isvisible", "getbyrole"] {
+            assert!(confirm.requires_confirmation(action), "{action}");
+        }
+        assert!(!confirm.requires_confirmation("click"));
+
+        let confirm = ConfirmActions::parse("eval").unwrap();
+        for action in ["eval", "evalhandle", "addinitscript"] {
+            assert!(confirm.requires_confirmation(action), "{action}");
+        }
+        assert!(!confirm.requires_confirmation("screenshot"));
+
+        let confirm = ConfirmActions::parse("click,navigate").unwrap();
+        for action in ["dblclick", "tap", "back", "reload"] {
+            assert!(confirm.requires_confirmation(action), "{action}");
+        }
+    }
+
+    #[test]
+    fn confirm_actions_match_exact_names_without_a_category() {
+        let confirm = ConfirmActions::parse("flow_write:1").unwrap();
+        assert!(confirm.requires_confirmation("flow_write:1"));
+        assert!(!confirm.requires_confirmation("flow_write:2"));
+        assert!(!confirm.requires_confirmation("click"));
+    }
+
+    #[test]
+    fn keyboard_variants_answer_to_their_command_and_category() {
+        assert_eq!(action_category("keyboard_type"), Some("fill"));
+        assert_eq!(action_category("keyboard_key"), Some("interact"));
+
+        // A `keyboard` entry covers both variants.
+        let policy = parse_policy(r#"{"default":"allow","deny":["keyboard"]}"#);
+        for action in ["keyboard_type", "keyboard_key"] {
+            assert!(
+                matches!(policy.check(action), PolicyResult::Deny(_)),
+                "{action} answers to its command"
+            );
+        }
+        let policy = parse_policy(r#"{"default":"deny","allow":["keyboard"]}"#);
+        for action in ["keyboard_type", "keyboard_key"] {
+            assert_eq!(policy.check(action), PolicyResult::Allow, "{action}");
+        }
+
+        // The categories keep the typing and key-event variants apart.
+        let policy = parse_policy(r#"{"default":"deny","allow":["fill"]}"#);
+        assert_eq!(policy.check("keyboard_type"), PolicyResult::Allow);
+        assert!(matches!(
+            policy.check("keyboard_key"),
+            PolicyResult::Deny(_)
+        ));
+        let policy = parse_policy(r#"{"default":"deny","allow":["interact"]}"#);
+        assert_eq!(policy.check("keyboard_key"), PolicyResult::Allow);
+        assert!(matches!(
+            policy.check("keyboard_type"),
+            PolicyResult::Deny(_)
+        ));
+
+        let confirm = ConfirmActions::parse("keyboard").unwrap();
+        assert!(confirm.requires_confirmation("keyboard_type"));
+        assert!(confirm.requires_confirmation("keyboard_key"));
+        let confirm = ConfirmActions::parse("fill").unwrap();
+        assert!(confirm.requires_confirmation("keyboard_type"));
+        assert!(!confirm.requires_confirmation("keyboard_key"));
+    }
+
+    #[test]
+    fn every_subcommand_family_names_categorized_actions() {
+        for (command, subactions) in ACTION_FAMILIES {
+            assert!(!subactions.is_empty(), "{command} covers no action");
+            for action in *subactions {
+                assert!(
+                    action_category(action).is_some(),
+                    "{action} is in no category"
+                );
+                assert_eq!(action_family(action), Some(*command));
+            }
+        }
+    }
 
     #[test]
     fn test_policy_allow_whitelist() {

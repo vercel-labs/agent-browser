@@ -6,6 +6,7 @@
 
 use serde_json::{json, Value};
 
+use super::dom_walk::DOM_ACCESS_JS;
 use super::element::{not_actionable_error, STATE_NOT_VERIFIED};
 
 /// Stable codes for refusals before acting. An error message that starts with
@@ -324,6 +325,19 @@ pub(crate) trait FormControl {
     /// Presses the bound element with the pointer and returns where, refusing
     /// an element another one covers.
     async fn click(&mut self) -> Result<(f64, f64), CallError>;
+    /// Presses a zero-area native checkbox or radio through its associated
+    /// label, returning where it pressed. `None` means the engine has no such
+    /// path or the control has no usable label; an error is a refusal, never a
+    /// reason to fall back to a DOM click.
+    async fn click_hidden_label(&mut self) -> Result<Option<(f64, f64)>, CallError> {
+        Ok(None)
+    }
+    /// Whether the last pointer press went through an associated label. Such a
+    /// press is a real activation, so a page that cancels it must not get a
+    /// second, DOM-level click.
+    fn pressed_through_label(&self) -> bool {
+        false
+    }
 }
 
 /// Runs a check that only reads the page. A script that throws cannot answer,
@@ -945,46 +959,53 @@ impl From<String> for SelectError {
 /// (Radix, Headless UI, ui-sdk) there is no `this.options`, so open the widget
 /// when it is not already expanded, wait for its role=option items, and click
 /// the ones whose accessible name or value matches.
-const SELECT_JS: &str = r#"async function(vals, by) {
+fn select_js() -> String {
+    format!(
+        "async function(vals, by) {{\n{}{}\n}}",
+        DOM_ACCESS_JS, SELECT_BODY
+    )
+}
+
+const SELECT_BODY: &str = r#"
             const normalize = (value) => String(value ?? '')
                 .replace(/[\u200B\u200C\u200D\u2060\uFEFF]/g, '')
                 .replace(/\s+/g, ' ')
                 .trim();
             if (!(this instanceof HTMLSelectElement)) {
-                const role = this.getAttribute('role');
+                const role = call(this, 'getAttribute', 'role');
                 if (role !== 'combobox' && role !== 'listbox') {
                     return { kind: 'not_select' };
                 }
                 const realClick = (el) => {
-                    const r = el.getBoundingClientRect();
+                    const r = call(el, 'getBoundingClientRect');
                     const o = { bubbles: true, cancelable: true, composed: true,
                                 clientX: r.left + r.width / 2, clientY: r.top + r.height / 2,
                                 button: 0, pointerId: 1, isPrimary: true };
-                    el.dispatchEvent(new PointerEvent('pointerdown', o));
-                    el.dispatchEvent(new MouseEvent('mousedown', o));
-                    el.dispatchEvent(new PointerEvent('pointerup', o));
-                    el.dispatchEvent(new MouseEvent('mouseup', o));
-                    el.dispatchEvent(new MouseEvent('click', o));
+                    call(el, 'dispatchEvent', new PointerEvent('pointerdown', o));
+                    call(el, 'dispatchEvent', new MouseEvent('mousedown', o));
+                    call(el, 'dispatchEvent', new PointerEvent('pointerup', o));
+                    call(el, 'dispatchEvent', new MouseEvent('mouseup', o));
+                    call(el, 'dispatchEvent', new MouseEvent('click', o));
                 };
                 // Clicking an open combobox toggles it shut, so only open when collapsed.
-                if (role === 'combobox' && this.getAttribute('aria-expanded') !== 'true') {
+                if (role === 'combobox' && call(this, 'getAttribute', 'aria-expanded') !== 'true') {
                     realClick(this);
                 }
                 const collect = () => {
                     let scope = role === 'listbox' ? this : null;
                     if (!scope) {
-                        const controls = this.getAttribute('aria-controls');
+                        const controls = call(this, 'getAttribute', 'aria-controls');
                         if (controls) {
                             // Radix sets aria-controls before the popup mounts, so a
                             // missing target means "not rendered yet": return nothing
                             // and let the wait loop retry, instead of collecting another
                             // listbox's options from the document.
-                            scope = document.getElementById(controls);
+                            scope = call(document, 'getElementById', controls);
                             if (!scope) return [];
                         }
                     }
-                    const nodes = Array.from((scope || document).querySelectorAll('[role=option]'));
-                    return nodes.filter((o) => o.getClientRects().length > 0);
+                    const nodes = Array.from(call(scope || document, 'querySelectorAll', '[role=option]'));
+                    return nodes.filter((o) => call(o, 'getClientRects').length > 0);
                 };
                 let options = collect();
                 for (let i = 0; i < 40 && options.length === 0; i++) {
@@ -998,16 +1019,16 @@ const SELECT_JS: &str = r#"async function(vals, by) {
                 // content. Option rows often carry an indicator or a description
                 // next to the label, so textContent alone misses their name.
                 const nameOf = (o) => {
-                    const labels = (o.getAttribute('aria-labelledby') || '').trim();
+                    const labels = (call(o, 'getAttribute', 'aria-labelledby') || '').trim();
                     if (labels) {
                         const text = labels.split(/\s+/)
-                            .map((id) => { const el = document.getElementById(id); return el ? el.textContent : ''; })
+                            .map((id) => { const el = call(document, 'getElementById', id); return el ? get(el, 'textContent') : ''; })
                             .join(' ');
                         if (normalize(text)) return normalize(text);
                     }
-                    return normalize(o.getAttribute('aria-label')) || normalize(o.textContent);
+                    return normalize(call(o, 'getAttribute', 'aria-label')) || normalize(get(o, 'textContent'));
                 };
-                const valueOf = (o) => normalize(o.getAttribute('data-value')) || normalize(o.getAttribute('value'));
+                const valueOf = (o) => normalize(call(o, 'getAttribute', 'data-value')) || normalize(call(o, 'getAttribute', 'value'));
                 const wanted = new Set();
                 for (const value of vals) {
                     const want = normalize(value);
@@ -1020,7 +1041,7 @@ const SELECT_JS: &str = r#"async function(vals, by) {
                     }
                     // A disabled option swallows the click, so selecting it would
                     // report success with an unchanged widget.
-                    if (matches[0].getAttribute('aria-disabled') === 'true') {
+                    if (call(matches[0], 'getAttribute', 'aria-disabled') === 'true') {
                         return { kind: 'option_disabled' };
                     }
                     wanted.add(matches[0]);
@@ -1030,10 +1051,10 @@ const SELECT_JS: &str = r#"async function(vals, by) {
                 }
                 // A click toggles selection in a multi-select listbox, so an option
                 // that is already selected must be left alone.
-                const multi = role === 'listbox' && this.getAttribute('aria-multiselectable') === 'true';
+                const multi = role === 'listbox' && call(this, 'getAttribute', 'aria-multiselectable') === 'true';
                 for (const opt of wanted) {
-                    if (multi && opt.getAttribute('aria-selected') === 'true') continue;
-                    opt.scrollIntoView({ block: 'nearest' });
+                    if (multi && call(opt, 'getAttribute', 'aria-selected') === 'true') continue;
+                    call(opt, 'scrollIntoView', { block: 'nearest', behavior: 'instant' });
                     realClick(opt);
                 }
                 return { matched: wanted.size };
@@ -1082,7 +1103,7 @@ const SELECT_JS: &str = r#"async function(vals, by) {
             for (const opt of options) opt.selected = wanted.has(opt);
             this.dispatchEvent(new Event('change', { bubbles: true }));
             return { matched: wanted.size };
-        }"#;
+"#;
 
 /// Selects `values` in a native select or an ARIA combobox or listbox.
 pub(crate) async fn select(
@@ -1091,7 +1112,7 @@ pub(crate) async fn select(
     by: Option<&str>,
 ) -> Result<(), SelectError> {
     let page = match control
-        .call(SELECT_JS, vec![json!(values), json!(by)])
+        .call(&select_js(), vec![json!(values), json!(by)])
         .await
     {
         Ok(page) => page,
@@ -1313,7 +1334,15 @@ async fn toggle(control: &mut impl FormControl, want: bool) -> Result<ToggleOutc
     if probe_now.clickable {
         outcome.position = Some(control.click().await?);
     } else if probe_now.native {
-        control.call(DOM_CLICK_JS, Vec::new()).await?;
+        // A zero-area native input takes no pointer press at its own box. Its
+        // associated label does, so try that before the DOM click; a refusal
+        // from the pointer path is final.
+        match control.click_hidden_label().await? {
+            Some(position) => outcome.position = Some(position),
+            None => {
+                control.call(DOM_CLICK_JS, Vec::new()).await?;
+            }
+        }
     } else {
         return Err(CallError::Failed(not_actionable_error(
             control.target(),
@@ -1327,7 +1356,10 @@ async fn toggle(control: &mut impl FormControl, want: bool) -> Result<ToggleOutc
     // that fails afterwards ends the verification without failing the action.
     let mut after = read_after(probe_target(control)).await?;
     if let AfterRead::Value(probe_now) = &after {
-        if probe_now.checked.unwrap_or(false) != want && probe_now.native {
+        if probe_now.checked.unwrap_or(false) != want
+            && probe_now.native
+            && !control.pressed_through_label()
+        {
             let retried = read_after(async {
                 control
                     .bind(&format!(
@@ -1700,5 +1732,139 @@ mod tests {
     fn test_unknown_probe_never_warns_about_length() {
         let probe = FormProbe::unknown();
         assert!(truncation_warning(&probe, "any length at all").is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Campaign: hidden control label press
+    // -----------------------------------------------------------------------
+
+    fn probe_json(checked: bool, clickable: bool) -> Value {
+        json!({
+            "tag": "input",
+            "type": "checkbox",
+            "checkable": true,
+            "checked": checked,
+            "native": true,
+            "clickable": clickable,
+        })
+    }
+
+    struct FakeControl {
+        target: String,
+        probes: std::collections::VecDeque<Value>,
+        label_press: Option<(f64, f64)>,
+        clickable: bool,
+        through_label: bool,
+        dom_clicks: usize,
+        label_presses: usize,
+    }
+
+    impl FakeControl {
+        fn new(label_press: Option<(f64, f64)>) -> Self {
+            Self {
+                target: "#cb".to_string(),
+                probes: std::collections::VecDeque::new(),
+                label_press,
+                clickable: false,
+                through_label: false,
+                dom_clicks: 0,
+                label_presses: 0,
+            }
+        }
+    }
+
+    impl FormControl for FakeControl {
+        fn target(&self) -> &str {
+            &self.target
+        }
+
+        async fn call(&mut self, js: &str, _args: Vec<Value>) -> Result<Value, CallError> {
+            if js.contains("boxOf(el)") {
+                return Ok(self
+                    .probes
+                    .pop_front()
+                    .unwrap_or_else(|| probe_json(false, self.clickable)));
+            }
+            if js == DOM_CLICK_JS {
+                self.dom_clicks += 1;
+            }
+            Ok(Value::Null)
+        }
+
+        async fn bind(&mut self, _js: &str) -> Result<(), CallError> {
+            Ok(())
+        }
+
+        async fn rebind(&mut self) -> Result<(), CallError> {
+            Ok(())
+        }
+
+        async fn insert_text(&mut self, _text: &str) -> Result<(), CallError> {
+            Ok(())
+        }
+
+        async fn type_text(
+            &mut self,
+            _text: &str,
+            _delay_ms: Option<u64>,
+        ) -> Result<(), CallError> {
+            Ok(())
+        }
+
+        async fn click(&mut self) -> Result<(f64, f64), CallError> {
+            Ok((1.0, 1.0))
+        }
+
+        async fn click_hidden_label(&mut self) -> Result<Option<(f64, f64)>, CallError> {
+            if self.label_press.is_some() {
+                self.label_presses += 1;
+                self.through_label = true;
+            }
+            Ok(self.label_press)
+        }
+
+        fn pressed_through_label(&self) -> bool {
+            self.through_label
+        }
+    }
+
+    #[tokio::test]
+    async fn campaign_label_pointer_press_is_not_retried_with_a_dom_click() {
+        // The page canceled the label click (state unchanged); the dispatched
+        // press must not be followed by a second, DOM-level click.
+        let mut control = FakeControl::new(Some((4.0, 5.0)));
+        control.probes.push_back(probe_json(false, false));
+        control.probes.push_back(probe_json(false, false));
+        let outcome = set_checked(&mut control, true).await.unwrap();
+        assert_eq!(control.label_presses, 1);
+        assert_eq!(control.dom_clicks, 0);
+        assert_eq!(outcome.position, Some((4.0, 5.0)));
+        assert!(outcome
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.starts_with("effect_not_observed")));
+    }
+
+    #[tokio::test]
+    async fn campaign_native_control_without_a_label_keeps_the_dom_click() {
+        let mut control = FakeControl::new(None);
+        control.probes.push_back(probe_json(false, false));
+        control.probes.push_back(probe_json(true, false));
+        let outcome = set_checked(&mut control, true).await.unwrap();
+        assert_eq!(control.label_presses, 0);
+        assert_eq!(control.dom_clicks, 1);
+        assert!(outcome.warning.is_none());
+    }
+
+    #[tokio::test]
+    async fn campaign_plain_pointer_press_still_retries_with_a_dom_click() {
+        let mut control = FakeControl::new(None);
+        control.clickable = true;
+        control.probes.push_back(probe_json(false, true));
+        control.probes.push_back(probe_json(false, true));
+        control.probes.push_back(probe_json(true, true));
+        let outcome = set_checked(&mut control, true).await.unwrap();
+        assert_eq!(control.dom_clicks, 1);
+        assert!(outcome.warning.is_none());
     }
 }

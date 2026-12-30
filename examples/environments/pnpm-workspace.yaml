@@ -1,0 +1,5 @@
+packages:
+  - "."
+allowBuilds:
+  msw: false
+  sharp: false

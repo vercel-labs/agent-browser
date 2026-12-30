@@ -33,12 +33,12 @@ keys! {
     // Launch-shaping.
     Engine, Headed, Profile, Args, ExecutablePath, Extensions, Proxy, ProxyBypass,
     ProxyUsername, ProxyPassword, UserAgent, IgnoreHttpsErrors, AllowFileAccess,
-    HideScrollbars, Webgpu, Webmcp, NoXvfb, CaCert, ClearCaCert, InitScripts, Enable,
-    Plugins, StorageState, ColorScheme, DownloadPath, Capture,
+    HideScrollbars, Webgpu, SmoothScrolling, Webmcp, NoXvfb, CaCert, ClearCaCert, InitScripts,
+    Enable, Plugins, StorageState, ColorScheme, DownloadPath, Capture,
     // Security.
     AllowedDomains, ActionPolicy, ConfirmActions,
     // Lifetimes and per-session behaviour.
-    IdleTimeout, DefaultTimeout, NoAutoDialog, PinTab, Debug,
+    IdleTimeout, DefaultTimeout, NoAutoDialog, PinTab, Debug, FlowAuto,
     RestoreKey, RestoreSave, RestoreCheckUrl, RestoreCheckText, RestoreCheckFn,
 }
 
@@ -300,6 +300,10 @@ fn read_hide_scrollbars(f: &Flags) -> Option<Requested> {
 fn read_webgpu(f: &Flags) -> Option<Requested> {
     (f.webgpu || f.cli_webgpu).then_some(Requested::Set(Value::Bool(f.webgpu)))
 }
+fn read_smooth_scrolling(f: &Flags) -> Option<Requested> {
+    (f.smooth_scrolling || f.cli_smooth_scrolling)
+        .then_some(Requested::Set(Value::Bool(f.smooth_scrolling)))
+}
 fn read_webmcp(f: &Flags) -> Option<Requested> {
     (f.no_webmcp || f.cli_no_webmcp).then_some(Requested::Set(Value::Bool(!f.no_webmcp)))
 }
@@ -393,6 +397,9 @@ fn read_restore_check_text(f: &Flags) -> Option<Requested> {
 }
 fn read_restore_check_fn(f: &Flags) -> Option<Requested> {
     restore_check(f, &f.restore_check_fn)
+}
+fn read_flow_auto(f: &Flags) -> Option<Requested> {
+    string(&f.flow_auto)
 }
 
 macro_rules! row {
@@ -586,6 +593,16 @@ pub static SPECS: &[Spec] = &[
         read_webgpu
     ),
     row!(
+        SmoothScrolling,
+        "smooth-scrolling",
+        "--smooth-scrolling",
+        Launch,
+        Memory,
+        false,
+        Bool,
+        read_smooth_scrolling
+    ),
+    row!(
         Webmcp,
         "webmcp",
         "--no-webmcp",
@@ -766,6 +783,16 @@ pub static SPECS: &[Spec] = &[
         read_pin_tab
     ),
     row!(Debug, "debug", "--debug", Live, Memory, false, Bool, read_debug),
+    row!(
+        FlowAuto,
+        "flow-auto",
+        "",
+        Live,
+        Memory,
+        false,
+        Str,
+        read_flow_auto
+    ),
     row!(
         RestoreKey,
         "restore-key",
