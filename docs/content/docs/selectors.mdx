@@ -56,3 +56,5 @@ agent-browser find label "Email" fill "test@test.com"
 agent-browser find placeholder "Search..." fill "query"
 agent-browser find testid "submit-btn" click
 ```
+
+When `find role` matches more than one element, it returns an error listing the matched names instead of acting on the first match. Narrow the match with `--name` or `--exact`, or run `snapshot` and act on a `@ref`.
