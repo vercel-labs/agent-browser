@@ -1017,7 +1017,7 @@ impl BidiSession {
         self.permissions
             .lock()
             .await
-            .revoke(&self.bidi, ATTACHED_RESET_TIMEOUT)
+            .revoke(&self.bidi, &tabs, ATTACHED_RESET_TIMEOUT)
             .await;
     }
 
@@ -2031,13 +2031,21 @@ pub(crate) mod tests {
         session.close().await;
 
         let messages = messages.lock().unwrap();
-        let last = messages
+        let last_idx = messages
             .iter()
-            .rfind(|message| message["method"] == "permissions.setPermission")
+            .rposition(|message| message["method"] == "permissions.setPermission")
             .expect("close must send permissions.setPermission");
+        let last = &messages[last_idx];
         assert_eq!(last["params"]["state"], "prompt");
         assert_eq!(last["params"]["origin"], "https://example.com");
         assert_eq!(last["params"]["descriptor"]["name"], "geolocation");
+        assert!(
+            messages[last_idx + 1..].iter().any(|message| {
+                message["method"] == "script.getRealms"
+                    && message["params"] == json!({"context": "ctx-active", "type": "window"})
+            }),
+            "close must flush delegated permissions after revoking: {messages:?}"
+        );
     }
 
     #[test]

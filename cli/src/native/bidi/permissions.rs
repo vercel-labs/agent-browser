@@ -66,9 +66,14 @@ impl Grants {
     }
 
     /// Takes back every grant and forgets the granted names, so a browser the session does not
-    /// own keeps none of them.
-    pub async fn revoke(&mut self, bidi: &BidiClient, timeout: Duration) {
+    /// own keeps none of them. Flushes top-level contexts so cross-origin child frames observe
+    /// the revoked permissions.
+    pub async fn revoke(&mut self, bidi: &BidiClient, top_contexts: &[String], timeout: Duration) {
+        let had_grants = !self.held.is_empty();
         for (origin, name) in self.held.drain() {
+            if bidi.is_closed() {
+                break;
+            }
             let _ = bidi
                 .send_timeout(
                     "permissions.setPermission",
@@ -78,6 +83,20 @@ impl Grants {
                 .await;
         }
         self.names.clear();
+        if had_grants {
+            for id in top_contexts {
+                if bidi.is_closed() {
+                    break;
+                }
+                let _ = bidi
+                    .send_timeout(
+                        "script.getRealms",
+                        json!({ "context": id, "type": "window" }),
+                        timeout,
+                    )
+                    .await;
+            }
+        }
     }
 }
 
@@ -90,6 +109,55 @@ fn collect_context_urls(urls: &mut Vec<String>, contexts: &[Value]) {
             collect_context_urls(urls, children);
         }
     }
+}
+
+/// True when the context's document or one of its descendant frames can hold a permission grant.
+fn context_has_grantable_origin(context: &Value) -> bool {
+    if context["url"].as_str().and_then(grantable_origin).is_some() {
+        return true;
+    }
+    context["children"]
+        .as_array()
+        .is_some_and(|children| children.iter().any(context_has_grantable_origin))
+}
+
+/// Flushes Firefox's Fission permission delegation through the parent process so cross-origin child
+/// frames see the updated permissions. Returns a warning for any refresh failure.
+async fn sync_delegated_permissions(bidi: &BidiClient, top_contexts: &[Value]) -> Option<String> {
+    let mut errors: Vec<String> = Vec::new();
+    for context in top_contexts {
+        let Some(id) = context["context"].as_str() else {
+            continue;
+        };
+        if !context_has_grantable_origin(context) {
+            continue;
+        }
+        if let Err(err) = bidi
+            .send_raw(
+                "script.getRealms",
+                json!({ "context": id, "type": "window" }),
+            )
+            .await
+        {
+            if err.code.as_deref() == Some("no such frame") {
+                continue;
+            }
+            let error = err.to_string();
+            if !errors.contains(&error) {
+                errors.push(error);
+            }
+            if bidi.is_closed() {
+                break;
+            }
+        }
+    }
+    if errors.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Permissions were granted, but refreshing delegated permissions in open tabs failed: {}. Cross-origin iframes may not see the updated permissions immediately.",
+        errors.join("; ")
+    ))
 }
 
 /// Grants the requested permissions to the open tabs and to every origin a tab loads later.
@@ -111,15 +179,21 @@ pub async fn grant(cmd: &Value, state: &mut DaemonState) -> Result<Value, String
     let ff = session(state)?;
 
     super::network::ensure_intercept(ff).await?;
-    let mut grants = ff.permissions.lock().await;
+    let bidi = ff.bidi.clone();
 
-    let tree = ff.bidi.send("browsingContext.getTree", json!({})).await?;
-    let mut urls = Vec::new();
-    if let Some(contexts) = tree["contexts"].as_array() {
-        collect_context_urls(&mut urls, contexts);
+    let contexts = {
+        let mut grants = ff.permissions.lock().await;
+        let tree = bidi.send("browsingContext.getTree", json!({})).await?;
+        let contexts: Vec<Value> = tree["contexts"].as_array().cloned().unwrap_or_default();
+        let mut urls = Vec::new();
+        collect_context_urls(&mut urls, &contexts);
+        grants.grant(&bidi, &names, &urls).await?;
+        contexts
+    };
+
+    if let Some(warning) = sync_delegated_permissions(&bidi, &contexts).await {
+        state.push_action_warning(&warning);
     }
-
-    grants.grant(&ff.bidi, &names, &urls).await?;
     Ok(json!({ "granted": names }))
 }
 
@@ -429,5 +503,163 @@ mod tests {
         assert_eq!(grantable_origin("about:blank"), None);
         assert_eq!(grantable_origin("data:text/html,x"), None);
         assert_eq!(grantable_origin("not a url"), None);
+    }
+
+    #[tokio::test]
+    async fn grant_flushes_grantable_contexts_and_ignores_closed_tabs() {
+        let sent: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
+        let log = sent.clone();
+        let (ff, _, _) = fake_session_with_replies(move |v: &Value| {
+            log.lock().unwrap().push(v.clone());
+            if v["method"] == "browsingContext.getTree" {
+                return FakeReply::Result(json!({"contexts": [
+                    {
+                        "context": "ctx-top",
+                        "url": "https://top.example/page",
+                        "children": [{"context": "ctx-child", "url": "https://child.example/frame"}]
+                    },
+                    {
+                        "context": "ctx-blank-parent",
+                        "url": "about:blank",
+                        "children": [{"context": "ctx-frame", "url": "https://frame.example/frame"}]
+                    },
+                    {
+                        "context": "ctx-gone",
+                        "url": "https://gone.example/page"
+                    },
+                    {
+                        "context": "ctx-blank",
+                        "url": "about:blank"
+                    },
+                    {
+                        "url": "https://no-id.example/page"
+                    }
+                ]}));
+            }
+            if v["method"] == "script.getRealms" && v["params"]["context"] == "ctx-gone" {
+                return FakeReply::Error {
+                    error: "no such frame",
+                    message: "BrowsingContext does no longer exist",
+                };
+            }
+            FakeReply::Result(json!({"realms": []}))
+        })
+        .await;
+        let mut state = state_with(ff);
+
+        let result = grant(&json!({"permissions": ["geolocation"]}), &mut state)
+            .await
+            .unwrap();
+
+        assert_eq!(result, json!({"granted": ["geolocation"]}));
+        assert!(state.pending_action_warning().is_none());
+
+        let messages = sent.lock().unwrap().clone();
+        let last_set = messages
+            .iter()
+            .rposition(|m| m["method"] == "permissions.setPermission")
+            .expect("grant must send permissions.setPermission");
+        let realms: Vec<(usize, &Value)> = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m["method"] == "script.getRealms")
+            .collect();
+        assert_eq!(
+            realms
+                .iter()
+                .map(|(_, m)| m["params"].clone())
+                .collect::<Vec<_>>(),
+            vec![
+                json!({"context": "ctx-top", "type": "window"}),
+                json!({"context": "ctx-blank-parent", "type": "window"}),
+                json!({"context": "ctx-gone", "type": "window"}),
+            ]
+        );
+        assert!(
+            realms.iter().all(|(idx, _)| *idx > last_set),
+            "{messages:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn grant_warns_when_a_flush_fails_and_still_flushes_other_tabs() {
+        let sent: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
+        let log = sent.clone();
+        let (ff, _, _) = fake_session_with_replies(move |v: &Value| {
+            log.lock().unwrap().push(v.clone());
+            if v["method"] == "browsingContext.getTree" {
+                return FakeReply::Result(json!({"contexts": [
+                    {"context": "ctx-healthy", "url": "https://healthy.example/page"},
+                    {"context": "ctx-broken", "url": "https://broken.example/page"},
+                    {"context": "ctx-broken-two", "url": "https://broken-two.example/page"},
+                    {"context": "ctx-later", "url": "https://later.example/page"}
+                ]}));
+            }
+            if v["method"] == "script.getRealms"
+                && matches!(
+                    v["params"]["context"].as_str(),
+                    Some("ctx-broken" | "ctx-broken-two")
+                )
+            {
+                return FakeReply::Error {
+                    error: "unknown error",
+                    message: "realm query failed",
+                };
+            }
+            FakeReply::Result(json!({"realms": []}))
+        })
+        .await;
+        let mut state = state_with(ff);
+
+        let result = grant(&json!({"permissions": ["geolocation"]}), &mut state)
+            .await
+            .unwrap();
+
+        assert_eq!(result, json!({"granted": ["geolocation"]}));
+
+        let messages = sent.lock().unwrap().clone();
+        let flushed: Vec<&str> = messages
+            .iter()
+            .filter(|m| m["method"] == "script.getRealms")
+            .filter_map(|m| m["params"]["context"].as_str())
+            .collect();
+        assert_eq!(
+            flushed,
+            vec!["ctx-healthy", "ctx-broken", "ctx-broken-two", "ctx-later"]
+        );
+
+        let warning = state
+            .pending_action_warning()
+            .expect("a broken flush must queue a warning");
+        assert!(warning.contains("Permissions were granted"), "{warning}");
+        assert!(
+            warning.contains("refreshing delegated permissions"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("unknown error: realm query failed"),
+            "{warning}"
+        );
+        assert_eq!(
+            warning.matches("realm query failed").count(),
+            1,
+            "{warning}"
+        );
+        assert!(
+            warning
+                .contains("Cross-origin iframes may not see the updated permissions immediately"),
+            "{warning}"
+        );
+
+        let grants = state.bidi.as_ref().unwrap().permissions.lock().await;
+        assert!(grants.names.contains("geolocation"));
+        assert!(grants.held.contains(&(
+            "https://healthy.example".to_string(),
+            "geolocation".to_string()
+        )));
+        assert!(grants.held.contains(&(
+            "https://broken.example".to_string(),
+            "geolocation".to_string()
+        )));
     }
 }
