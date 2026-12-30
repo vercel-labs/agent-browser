@@ -226,6 +226,34 @@ fn command_specs_cover_documented_actions_and_protocol_handlers() {
     }
 }
 
+/// Network throttling is CDP-only: BiDi's `NetworkConditions` type only
+/// defines the offline condition, and WebDriver Classic has no network
+/// conditions command, so both backends refuse the action.
+#[test]
+fn network_conditions_is_cdp_only() {
+    use super::command_spec::{self, Protocol};
+
+    assert!(command_spec::supports("network_conditions", Protocol::Cdp));
+    assert!(!command_spec::supports(
+        "network_conditions",
+        Protocol::Bidi
+    ));
+    assert!(!command_spec::supports(
+        "network_conditions",
+        Protocol::WebDriver
+    ));
+    assert!(
+        command_spec::unsupported_error("network_conditions", Protocol::Bidi)
+            .unwrap()
+            .contains("requires Chrome (CDP)")
+    );
+    assert!(
+        command_spec::unsupported_error("network_conditions", Protocol::WebDriver)
+            .unwrap()
+            .contains("not supported on the WebDriver backend")
+    );
+}
+
 /// Every action a Classic session dispatches reaches a real handler instead of the unsupported
 /// error, so a spec entry cannot claim a handler that is not there.
 #[tokio::test]
