@@ -340,7 +340,10 @@ fn linux_port_ownership(child_pid: u32, port: u16) -> PortOwnership {
         if !owns_inode {
             continue;
         }
-        if pid == child_pid || linux_pid_in_tree(pid, child_pid) {
+        if pid == child_pid
+            || linux_process_stat(pid)
+                .is_ok_and(|stat| stat.ppid == child_pid || stat.pgrp == child_pid)
+        {
             return PortOwnership::Owned;
         }
         saw_other = true;
@@ -353,17 +356,59 @@ fn linux_port_ownership(child_pid: u32, port: u16) -> PortOwnership {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_pid_in_tree(pid: u32, root_pid: u32) -> bool {
-    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return false;
-    };
-    let Some((_, rest)) = stat.rsplit_once(')') else {
-        return false;
-    };
-    let mut fields = rest.split_whitespace();
-    let ppid = fields.nth(1).and_then(|v| v.parse::<u32>().ok());
-    let pgrp = fields.next().and_then(|v| v.parse::<u32>().ok());
-    ppid == Some(root_pid) || pgrp == Some(root_pid)
+struct LinuxProcessStat {
+    ppid: u32,
+    pgrp: u32,
+    zombie: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_stat(pid: u32) -> std::io::Result<LinuxProcessStat> {
+    use std::io::ErrorKind::InvalidData;
+
+    // The command may contain ')' and non-UTF-8 bytes. Only its suffix is ASCII.
+    let stat = std::fs::read(format!("/proc/{pid}/stat"))?;
+    let end = stat.iter().rposition(|&b| b == b')').ok_or(InvalidData)?;
+    let mut fields = std::str::from_utf8(&stat[end + 1..])
+        .map_err(|_| InvalidData)?
+        .split_ascii_whitespace();
+    let state = fields.next().ok_or(InvalidData)?;
+    let mut next_pid = || fields.next()?.parse().ok();
+    let ppid = next_pid().ok_or(InvalidData)?;
+    let pgrp = next_pid().ok_or(InvalidData)?;
+    // A zombie thread-group leader can still have live threads (field 20).
+    let zombie = state == "Z" && fields.nth(14) == Some("1");
+    Ok(LinuxProcessStat { ppid, pgrp, zombie })
+}
+
+/// Signal zero still finds dead helpers a container's PID 1 hasn't reaped.
+/// Require a positive match and account for every member before confirming exit.
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_group_has_only_zombies(pgid: i32) -> std::io::Result<bool> {
+    let mut found = false;
+    for entry in std::fs::read_dir("/proc")? {
+        let name = entry?.file_name();
+        let Some(pid) = name.to_str().and_then(|s| s.parse::<i32>().ok()) else {
+            continue;
+        };
+        // SAFETY: getpgid only queries membership. Read status only for our group.
+        let group = unsafe { libc::getpgid(pid) };
+        if group == -1 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ESRCH) {
+                return Err(err);
+            }
+        }
+        if group != pgid {
+            continue;
+        }
+        let stat = linux_process_stat(pid as u32)?;
+        if stat.pgrp != pgid as u32 || !stat.zombie {
+            return Ok(false);
+        }
+        found = true;
+    }
+    Ok(found)
 }
 
 #[cfg(target_os = "macos")]

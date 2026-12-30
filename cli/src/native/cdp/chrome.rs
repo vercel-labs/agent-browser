@@ -84,10 +84,9 @@ fn group_signal_error(rc: i32) -> Option<String> {
         .then(|| format!("could not signal the browser process group: {error}"))
 }
 
-/// Waits for every member of the browser's process group to disappear. Only
-/// `ESRCH` confirms the group is empty; any other result, including the `EPERM`
-/// macOS reports while it reaps the killed members, is retried until the bound.
-/// A group that never empties is a kill that cannot be confirmed.
+/// Waits for the browser's process group to disappear. Retry even `EPERM`,
+/// which macOS reports while it reaps the killed members. On Linux, check for
+/// unreaped helpers only at the deadline so ordinary exits never scan procfs.
 #[cfg(unix)]
 fn wait_for_process_group_exit(pgid: i32) -> Result<(), String> {
     let deadline = std::time::Instant::now() + GROUP_EXIT_TIMEOUT;
@@ -98,6 +97,12 @@ fn wait_for_process_group_exit(pgid: i32) -> Result<(), String> {
         match last_error {
             None => {
                 if std::time::Instant::now() >= deadline {
+                    #[cfg(target_os = "linux")]
+                    if crate::native::browser_process::linux_group_has_only_zombies(pgid)
+                        .unwrap_or(false)
+                    {
+                        return Ok(());
+                    }
                     return Err(format!(
                         "the browser process group {pgid} still has live members after {GROUP_EXIT_TIMEOUT:?}"
                     ));
@@ -2691,12 +2696,11 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn kill_and_wait_kills_the_whole_process_group() {
+    fn kill_and_wait_reaps_the_group_leader() {
         use std::os::unix::process::CommandExt;
 
-        let child = std::process::Command::new("sh")
-            .arg("-c")
-            .arg("sleep 60 & sleep 60")
+        let child = Command::new("sleep")
+            .arg("60")
             .process_group(0)
             .spawn()
             .unwrap();
@@ -2716,33 +2720,37 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn kill_and_wait_reports_a_process_group_that_never_empties() {
-        use std::os::unix::process::CommandExt;
+    fn kill_and_wait_distinguishes_a_live_helper_from_a_zombie() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
 
-        // The leader exits but is never reaped, so it stays in the group as a
-        // zombie and the group can never be confirmed empty.
-        let leader = std::process::Command::new("sh")
-            .arg("-c")
-            .arg("exit 0")
+        let leader = Command::new("sleep")
+            .arg("60")
             .process_group(0)
             .spawn()
             .unwrap();
         let group = leader.id() as i32;
-        let child = std::process::Command::new("sh")
-            .arg("-c")
-            .arg("sleep 60")
+        let mut process = ChromeProcess::for_test_in_group(leader, Some(group));
+        let mut helper = Command::new("sleep")
+            .arg("60")
+            .process_group(group)
             .spawn()
             .unwrap();
-        let mut process = ChromeProcess::for_test_in_group(child, Some(group));
 
-        let error = process
-            .kill_and_wait()
-            .expect_err("a group with a live member is not dead");
-        // The message differs by platform: macOS cannot read the zombie group and
-        // Linux sees it as still alive. Both are a failed confirmation.
-        assert!(error.contains("browser process group"), "{error}");
-        process.kill();
-        drop(leader);
+        // Keep the exited leader in the group alongside a live helper.
+        process.child.kill().unwrap();
+        let live = wait_for_process_group_exit(group);
+        let running = helper.try_wait().unwrap().is_none();
+
+        // Like a container's PID 1, don't reap the helper during teardown.
+        let result = process.kill_and_wait();
+        let status = helper.wait().unwrap();
+        assert!(running && live.is_err(), "the helper was still running");
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        #[cfg(target_os = "linux")]
+        result.expect("a dead helper cannot keep the browser alive");
+        #[cfg(not(target_os = "linux"))]
+        assert!(result.unwrap_err().contains("browser process group"));
+        wait_for_process_group_exit(group).unwrap();
     }
 
     #[test]
