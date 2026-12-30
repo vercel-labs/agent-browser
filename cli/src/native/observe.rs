@@ -333,6 +333,9 @@ struct TrackedRequest {
     id: String,
     method: String,
     url: String,
+    /// A document navigation, the only request Chromium can finish on a frame
+    /// session other than the one that started it.
+    document: bool,
 }
 
 /// What the settle step learned about the requests an action started.
@@ -485,6 +488,29 @@ impl SettleTracker<'_> {
             .position(|tracked| tracked.id == id && tracked.session == session)
     }
 
+    /// The request a finish or failure closes. Chromium starts an out-of-process
+    /// frame's document on the parent's session but reports its end on the
+    /// frame's own session, so when the event's session has no match, the one
+    /// open document request with this id on another page session is the one
+    /// that ended. Any other request, or an id two open documents share, only
+    /// ends on its own session. Every entry in `in_flight` already passed the
+    /// session gate in `ingest`.
+    fn finished_request_index(&self, id: &str, session: Option<&str>) -> Option<usize> {
+        if let Some(index) = self.request_index(id, session) {
+            return Some(index);
+        }
+        let mut documents = self
+            .in_flight
+            .iter()
+            .enumerate()
+            .filter(|(_, tracked)| tracked.document && tracked.id == id)
+            .map(|(index, _)| index);
+        match (documents.next(), documents.next()) {
+            (Some(index), None) => Some(index),
+            _ => None,
+        }
+    }
+
     fn request_started(&mut self, params: &Value, session: Option<String>) -> Ingested {
         let Some(id) = params.get("requestId").and_then(Value::as_str) else {
             return Ingested::Ignored;
@@ -531,6 +557,7 @@ impl SettleTracker<'_> {
                         id: id.to_string(),
                         method,
                         url,
+                        document: kind == "Document",
                     });
                 }
             }
@@ -563,7 +590,7 @@ impl SettleTracker<'_> {
         let Some(id) = params.get("requestId").and_then(Value::as_str) else {
             return Ingested::Ignored;
         };
-        let Some(index) = self.request_index(id, session.as_deref()) else {
+        let Some(index) = self.finished_request_index(id, session.as_deref()) else {
             return Ingested::Ignored;
         };
         self.in_flight.remove(index);
@@ -574,7 +601,7 @@ impl SettleTracker<'_> {
         let Some(id) = params.get("requestId").and_then(Value::as_str) else {
             return Ingested::Ignored;
         };
-        let Some(index) = self.request_index(id, session.as_deref()) else {
+        let Some(index) = self.finished_request_index(id, session.as_deref()) else {
             return Ingested::Ignored;
         };
         // A canceled or aborted request is the page changing its mind, which is
@@ -2650,6 +2677,123 @@ mod tests {
         .await;
         assert_eq!(settle.requests, 2);
         assert_eq!(settle.pending.len(), 2, "{:?}", settle.pending);
+    }
+
+    #[tokio::test]
+    async fn settle_finishes_a_frame_document_on_the_frame_session() {
+        tokio::time::pause();
+        // Chromium navigates an out-of-process frame from its parent, so the
+        // document request starts on the parent's session and finishes on the
+        // frame's own session once it commits there.
+        let settle = settle_script(
+            vec![
+                in_session(
+                    request_started("GET", "Document", "https://frame.example/inner", "L1"),
+                    "top",
+                ),
+                in_session(response_received("L1", 200), "top"),
+                in_session(loading_finished("L1"), "frame-a"),
+            ],
+            Vec::new(),
+            &sessions(&["top", "frame-a"]),
+            Some("https://app.example/"),
+        )
+        .await;
+        assert_eq!(settle.requests, 1);
+        assert!(settle.pending.is_empty(), "{:?}", settle.pending);
+        assert!(settle.settled);
+        assert!(settle.waited_ms < 1000, "waited {}ms", settle.waited_ms);
+
+        let failed = settle_script(
+            vec![
+                in_session(
+                    request_started("GET", "Document", "https://frame.example/inner", "L2"),
+                    "top",
+                ),
+                in_session(loading_failed("L2", "net::ERR_FAILED", false), "frame-a"),
+            ],
+            Vec::new(),
+            &sessions(&["top", "frame-a"]),
+            Some("https://app.example/"),
+        )
+        .await;
+        assert!(failed.pending.is_empty(), "{:?}", failed.pending);
+        assert_eq!(failed.failed.len(), 1, "{:?}", failed.failed);
+    }
+
+    #[tokio::test]
+    async fn settle_finishes_a_shared_request_id_only_on_its_own_session() {
+        tokio::time::pause();
+        let settle = settle_script(
+            vec![
+                in_session(
+                    request_started("GET", "XHR", "https://app.example/api/top", "7"),
+                    "top",
+                ),
+                in_session(
+                    request_started("GET", "XHR", "https://frame.example/api/frame", "7"),
+                    "frame-a",
+                ),
+                in_session(loading_finished("7"), "frame-a"),
+            ],
+            Vec::new(),
+            &sessions(&["top", "frame-a"]),
+            Some("https://app.example/"),
+        )
+        .await;
+        assert_eq!(settle.requests, 2);
+        assert_eq!(
+            settle.pending,
+            vec![json!({ "method": "GET", "url": "/api/top" })]
+        );
+    }
+
+    #[tokio::test]
+    async fn settle_keeps_another_sessions_request_on_an_untracked_finish() {
+        tokio::time::pause();
+        // A finish on a frame for an id the frame never started does not close
+        // the parent's request that shares the id.
+        let settle = settle_script(
+            vec![
+                in_session(
+                    request_started("GET", "XHR", "https://app.example/api/top", "7"),
+                    "top",
+                ),
+                in_session(loading_finished("7"), "frame-a"),
+            ],
+            Vec::new(),
+            &sessions(&["top", "frame-a"]),
+            Some("https://app.example/"),
+        )
+        .await;
+        assert_eq!(settle.requests, 1);
+        assert!(!settle.settled);
+        assert_eq!(
+            settle.pending,
+            vec![json!({ "method": "GET", "url": "/api/top" })]
+        );
+
+        // Two open navigations share the id, so the finish cannot name either one.
+        let settle = settle_script(
+            vec![
+                in_session(
+                    request_started("GET", "Document", "https://app.example/a", "8"),
+                    "top",
+                ),
+                in_session(
+                    request_started("GET", "Document", "https://frame.example/b", "8"),
+                    "frame-a",
+                ),
+                in_session(loading_finished("8"), "frame-b"),
+            ],
+            Vec::new(),
+            &sessions(&["top", "frame-a", "frame-b"]),
+            Some("https://app.example/"),
+        )
+        .await;
+        assert_eq!(settle.requests, 2);
+        assert_eq!(settle.pending.len(), 2, "{:?}", settle.pending);
+        assert!(!settle.settled);
     }
 
     #[tokio::test]
