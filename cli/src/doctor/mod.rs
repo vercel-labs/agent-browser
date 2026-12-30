@@ -25,7 +25,7 @@ use serde_json::{json, Value};
 
 use crate::color;
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 pub struct DoctorOptions {
     pub offline: bool,
     pub quick: bool,
@@ -40,6 +40,8 @@ pub struct DoctorOptions {
     /// capture path the probe's own failure hint recommends (auto-Xvfb on
     /// displayless Linux, logged-in desktop on Windows).
     pub headed: bool,
+    /// Effective action policy path from CLI flag, config, or environment.
+    pub action_policy: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -112,7 +114,7 @@ pub fn run_doctor(opts: DoctorOptions) -> i32 {
     ffmpeg::check(&mut checks);
     daemon::check(&mut checks);
     config::check(&mut checks);
-    security::check(&mut checks);
+    security::check(&mut checks, opts.action_policy.as_deref());
     providers::check(&mut checks);
 
     if !opts.offline {

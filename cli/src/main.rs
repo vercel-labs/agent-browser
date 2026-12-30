@@ -2088,6 +2088,7 @@ fn main() {
             // Merged (env/config included) so the probe reflects how the
             // user's sessions actually launch.
             headed: flags.headed,
+            action_policy: flags.action_policy.clone(),
         };
         exit(doctor::run_doctor(opts));
     }
