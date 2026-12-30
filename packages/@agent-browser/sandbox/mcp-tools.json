@@ -972,7 +972,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Diff screenshot against a baseline image. fullPage is not supported over WebDriver Classic.",
+      "description": "Diff screenshot against a baseline image. fullPage is not supported over WebDriver Classic. Relative baseline and output paths resolve against the working directory of the caller.",
       "inputSchema": {
         "properties": {
           "baseline": {
@@ -1138,7 +1138,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Click an element and save the download. Only works with a browser agent-browser launched; rejected over --cdp, --auto-connect, or a provider.",
+      "description": "Click an element and save the download. Only works with a browser agent-browser launched; rejected over --cdp, --auto-connect, or a provider. A relative path resolves against the working directory of the caller.",
       "inputSchema": {
         "properties": {
           "path": {
@@ -2613,7 +2613,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Save the current page as PDF.",
+      "description": "Save the current page as PDF. A relative path resolves against the working directory of the caller.",
       "inputSchema": {
         "properties": {
           "path": {
@@ -2880,7 +2880,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Stop profiler capture.",
+      "description": "Stop profiler capture. A relative path resolves against the working directory of the caller.",
       "inputSchema": {
         "properties": {
           "path": {
@@ -3156,7 +3156,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Restart video recording. Captures 30 fps by default; pass fps up to 60 for motion-heavy takes.",
+      "description": "Restart video recording. Captures 30 fps by default; pass fps up to 60 for motion-heavy takes. A relative path resolves against the working directory of the caller.",
       "inputSchema": {
         "properties": {
           "contactSheet": {
@@ -3207,7 +3207,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Start video recording of the current active page. Captures 30 fps by default; pass fps up to 60 for motion-heavy takes. Pass url to navigate the active tab there first. Use agent_browser_tab_new beforehand to record in a separate tab.",
+      "description": "Start video recording of the current active page. Captures 30 fps by default; pass fps up to 60 for motion-heavy takes. Pass url to navigate the active tab there first. Use agent_browser_tab_new beforehand to record in a separate tab. A relative path resolves against the working directory of the caller.",
       "inputSchema": {
         "properties": {
           "contactSheet": {
@@ -3339,7 +3339,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Capture a screenshot and return the saved path. Small PNG/JPEG screenshots are also returned as image content.",
+      "description": "Capture a screenshot and return the saved path. Small PNG/JPEG screenshots are also returned as image content. A relative path resolves against the working directory of the caller.",
       "inputSchema": {
         "properties": {
           "annotate": {
@@ -4646,7 +4646,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Stop Chrome trace capture.",
+      "description": "Stop Chrome trace capture. A relative path resolves against the working directory of the caller.",
       "inputSchema": {
         "properties": {
           "path": {
@@ -4838,7 +4838,7 @@
         "openWorldHint": true,
         "readOnlyHint": true
       },
-      "description": "Wait for a browser download. A path is rejected over --cdp, --auto-connect, or a provider.",
+      "description": "Wait for a browser download. A path is rejected over --cdp, --auto-connect, or a provider. A relative path resolves against the working directory of the caller.",
       "inputSchema": {
         "properties": {
           "path": {
