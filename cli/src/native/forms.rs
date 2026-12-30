@@ -4,6 +4,8 @@
 //! element a check toggles, and what the page says afterwards. An engine only
 //! supplies the primitives in [`FormControl`].
 
+use std::ops::ControlFlow;
+
 use serde_json::{json, Value};
 
 use super::dom_walk::DOM_ACCESS_JS;
@@ -381,14 +383,20 @@ enum AfterRead<T> {
     Unreadable,
 }
 
+fn classify_read_error<T>(error: CallError) -> Result<AfterRead<T>, CallError> {
+    match error {
+        CallError::Gone => Ok(AfterRead::Gone),
+        CallError::Dialog => Err(CallError::Dialog),
+        CallError::Threw | CallError::Failed(_) => Ok(AfterRead::Unreadable),
+    }
+}
+
 async fn read_after<T>(
-    read: impl std::future::Future<Output = Result<T, CallError>>,
+    fut: impl std::future::Future<Output = Result<T, CallError>>,
 ) -> Result<AfterRead<T>, CallError> {
-    match read.await {
+    match fut.await {
         Ok(value) => Ok(AfterRead::Value(value)),
-        Err(CallError::Gone) => Ok(AfterRead::Gone),
-        Err(CallError::Dialog) => Err(CallError::Dialog),
-        Err(_) => Ok(AfterRead::Unreadable),
+        Err(error) => classify_read_error(error),
     }
 }
 
@@ -403,10 +411,9 @@ fn unverified_warning<T>(read: &AfterRead<T>) -> Option<String> {
     }
 }
 
-/// The warning for a call that failed after the action was dispatched.
-async fn failure_warning(error: CallError) -> Result<String, CallError> {
-    let read = read_after(std::future::ready(Err::<(), CallError>(error))).await?;
-    Ok(unverified_warning(&read).unwrap_or_default())
+/// Returns the verification warning for a call that failed after acting.
+fn failure_warning(error: CallError) -> Result<Option<String>, CallError> {
+    Ok(unverified_warning(&classify_read_error::<()>(error)?))
 }
 
 /// What a text action reports when the page did not end up as requested. The
@@ -548,7 +555,7 @@ async fn clear_control(control: &mut impl FormControl, verb: &str) -> Result<(),
 
 /// Refuses `fill` or `type` on a target that cannot take the text, before
 /// anything is changed. The message names the target as the caller passed it.
-async fn precheck(control: &mut impl FormControl, mode: &str) -> Result<(), CallError> {
+async fn precheck(control: &mut impl FormControl, mode: &str, verb: &str) -> Result<(), CallError> {
     let js = PRECHECK_JS.replace("/*RETARGET*/", RETARGET_JS);
     let Some(value) = inspect(control, &js, vec![json!(mode)]).await? else {
         return Ok(());
@@ -558,11 +565,6 @@ async fn precheck(control: &mut impl FormControl, mode: &str) -> Result<(), Call
     };
     let field = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or("");
     let described = describe_target(field("tag"), field("type"));
-    let verb = match mode {
-        "fill" => "filled",
-        "type-clear" => "cleared and typed into",
-        _ => "typed into",
-    };
     let (code, reason) = refusal(kind, verb);
     Err(CallError::Failed(form_error(
         code,
@@ -757,45 +759,7 @@ pub(crate) async fn fill(
     control: &mut impl FormControl,
     value: &str,
 ) -> Result<FormOutcome, String> {
-    finish(fill_steps(control, value).await)
-}
-
-async fn fill_steps(control: &mut impl FormControl, value: &str) -> Result<FormOutcome, CallError> {
-    bind_control(control).await?;
-    precheck(control, "fill").await?;
-    let before = probe_before(control).await?;
-    if before.value_input {
-        let set = match set_value_input(control, value).await {
-            Ok(set) => set,
-            Err(CallError::Failed(error)) if form_error_code(&error).is_some() => {
-                return Err(CallError::Failed(error))
-            }
-            Err(error) => return Ok(FormOutcome::warn(Some(failure_warning(error).await?))),
-        };
-        if set.snapped.is_some() {
-            return Ok(FormOutcome::warn(set.snapped));
-        }
-        let expected = set.stored.as_deref().unwrap_or(value.trim());
-        let read = read_after(probe(control)).await?;
-        let warning = match &read {
-            AfterRead::Value(after) => fill_warning(after, expected),
-            other => unverified_warning(other),
-        };
-        return Ok(FormOutcome::warn(warning));
-    }
-
-    focus_target(control, "filled", true).await?;
-    clear_control(control, "filled").await?;
-    control.insert_text(value).await?;
-
-    let read = read_after(probe(control)).await?;
-    let warning = match &read {
-        AfterRead::Value(after) => {
-            truncation_warning(&before, value).or_else(|| fill_warning(after, value))
-        }
-        other => unverified_warning(other),
-    };
-    Ok(FormOutcome::warn(warning))
+    finish(run_text_entry(control, TextEntryMode::Fill, value).await)
 }
 
 /// Focuses the control and types `text` key by key, emptying it first with
@@ -806,55 +770,185 @@ pub(crate) async fn type_text(
     clear: bool,
     delay_ms: Option<u64>,
 ) -> Result<FormOutcome, String> {
-    finish(type_steps(control, text, clear, delay_ms).await)
+    finish(run_text_entry(control, TextEntryMode::Type { clear, delay_ms }, text).await)
 }
 
-async fn type_steps(
+/// How a text action sends its text: as one insert or key by key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextEntryMode {
+    Fill,
+    Type { clear: bool, delay_ms: Option<u64> },
+}
+
+impl TextEntryMode {
+    fn precheck_mode(self, text: &str) -> Option<&'static str> {
+        let keys_only = !text.is_empty() && text.chars().all(|c| matches!(c, '\n' | '\r' | '\t'));
+        match self {
+            Self::Fill => Some("fill"),
+            Self::Type { clear: true, .. } => Some("type-clear"),
+            Self::Type { .. } => (!keys_only).then_some("type"),
+        }
+    }
+
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Fill => "filled",
+            Self::Type { clear: true, .. } => "cleared and typed into",
+            Self::Type { .. } => "typed into",
+        }
+    }
+
+    fn clears_existing(self) -> bool {
+        matches!(self, Self::Fill | Self::Type { clear: true, .. })
+    }
+}
+
+/// The step a text action is in, carrying the probe it must keep.
+#[derive(Debug)]
+enum TextEntryPhase {
+    Bind,
+    Precheck(&'static str),
+    ProbeBefore,
+    SetValueInput,
+    Focus(FormProbe),
+    Clear(FormProbe),
+    ReadSelection(FormProbe),
+    Apply(FormProbe),
+    VerifyValueInput(String),
+    Verify(FormProbe),
+}
+
+impl TextEntryPhase {
+    fn after_bind(precheck_mode: Option<&'static str>) -> Self {
+        match precheck_mode {
+            Some(check) => Self::Precheck(check),
+            None => Self::ProbeBefore,
+        }
+    }
+
+    fn after_probe(mode: TextEntryMode, before: FormProbe) -> Self {
+        match mode {
+            TextEntryMode::Fill if before.value_input => Self::SetValueInput,
+            _ => Self::Focus(before),
+        }
+    }
+
+    fn after_value_set(
+        text: &str,
+        result: Result<ValueSet, CallError>,
+    ) -> ControlFlow<Result<FormOutcome, CallError>, Self> {
+        match result {
+            Ok(set) if set.snapped.is_some() => {
+                ControlFlow::Break(Ok(FormOutcome::warn(set.snapped)))
+            }
+            Ok(set) => {
+                let expected = set.stored.unwrap_or_else(|| text.trim().to_string());
+                ControlFlow::Continue(Self::VerifyValueInput(expected))
+            }
+            Err(CallError::Failed(error)) if form_error_code(&error).is_some() => {
+                ControlFlow::Break(Err(CallError::Failed(error)))
+            }
+            Err(error) => ControlFlow::Break(failure_warning(error).map(FormOutcome::warn)),
+        }
+    }
+
+    fn after_focus(mode: TextEntryMode, before: FormProbe) -> Self {
+        if mode.clears_existing() {
+            Self::Clear(before)
+        } else {
+            Self::ReadSelection(before)
+        }
+    }
+
+    fn after_clear(mode: TextEntryMode, before: FormProbe) -> Self {
+        match mode {
+            TextEntryMode::Fill => Self::Apply(before),
+            TextEntryMode::Type { .. } => Self::ReadSelection(before),
+        }
+    }
+}
+
+fn verify_outcome(
+    read: AfterRead<FormProbe>,
+    check: impl FnOnce(&FormProbe) -> Option<String>,
+) -> FormOutcome {
+    let warning = match &read {
+        AfterRead::Value(after) => check(after),
+        other => unverified_warning(other),
+    };
+    FormOutcome::warn(warning)
+}
+
+/// Drives a text action until its phase produces an outcome.
+async fn run_text_entry(
     control: &mut impl FormControl,
+    mode: TextEntryMode,
     text: &str,
-    clear: bool,
-    delay_ms: Option<u64>,
 ) -> Result<FormOutcome, CallError> {
-    bind_control(control).await?;
-
-    // Control characters alone are key events, which any focused target can
-    // receive; any text needs a target that takes it.
-    let keys_only = !text.is_empty() && text.chars().all(|c| matches!(c, '\n' | '\r' | '\t'));
-    // Clearing destroys the value, so `--clear` is checked like `fill`, even
-    // for key-only text.
-    if clear {
-        precheck(control, "type-clear").await?;
-    } else if !keys_only {
-        precheck(control, "type").await?;
+    let check = mode.precheck_mode(text);
+    let verb = mode.verb();
+    let mut phase = TextEntryPhase::Bind;
+    loop {
+        phase = match phase {
+            TextEntryPhase::Bind => {
+                bind_control(control).await?;
+                TextEntryPhase::after_bind(check)
+            }
+            TextEntryPhase::Precheck(precheck_mode) => {
+                precheck(control, precheck_mode, verb).await?;
+                TextEntryPhase::ProbeBefore
+            }
+            TextEntryPhase::ProbeBefore => {
+                TextEntryPhase::after_probe(mode, probe_before(control).await?)
+            }
+            TextEntryPhase::SetValueInput => {
+                let result = set_value_input(control, text).await;
+                match TextEntryPhase::after_value_set(text, result) {
+                    ControlFlow::Continue(next) => next,
+                    ControlFlow::Break(result) => return result,
+                }
+            }
+            TextEntryPhase::Focus(before) => {
+                focus_target(control, verb, check.is_some()).await?;
+                TextEntryPhase::after_focus(mode, before)
+            }
+            TextEntryPhase::Clear(before) => {
+                clear_control(control, verb).await?;
+                TextEntryPhase::after_clear(mode, before)
+            }
+            TextEntryPhase::ReadSelection(before) => {
+                let selected = probe_before(control).await?.selected;
+                TextEntryPhase::Apply(FormProbe { selected, ..before })
+            }
+            TextEntryPhase::Apply(before) => {
+                match mode {
+                    TextEntryMode::Fill => control.insert_text(text).await?,
+                    TextEntryMode::Type { delay_ms, .. } => {
+                        control.type_text(text, delay_ms).await?
+                    }
+                }
+                TextEntryPhase::Verify(before)
+            }
+            TextEntryPhase::VerifyValueInput(expected) => {
+                return Ok(verify_outcome(read_after(probe(control)).await?, |after| {
+                    fill_warning(after, &expected)
+                }));
+            }
+            TextEntryPhase::Verify(before) => {
+                return Ok(verify_outcome(
+                    read_after(probe(control)).await?,
+                    |after| match mode {
+                        TextEntryMode::Fill => {
+                            truncation_warning(&before, text).or_else(|| fill_warning(after, text))
+                        }
+                        TextEntryMode::Type { clear, .. } => {
+                            type_read_warning(&before, after, text, clear)
+                        }
+                    },
+                ));
+            }
+        };
     }
-    let before = probe_before(control).await?;
-
-    let verb = if clear {
-        "cleared and typed into"
-    } else {
-        "typed into"
-    };
-    focus_target(control, verb, clear || !keys_only).await?;
-    if clear {
-        clear_control(control, verb).await?;
-    }
-
-    // A field may select its content on focus; that content is replaced by
-    // the typed text, so it does not count towards the length held afterwards.
-    let before = FormProbe {
-        selected: probe_before(control).await?.selected,
-        ..before
-    };
-
-    control.type_text(text, delay_ms).await?;
-
-    let after = match read_after(probe(control)).await? {
-        AfterRead::Value(after) => after,
-        other => return Ok(FormOutcome::warn(unverified_warning(&other))),
-    };
-    Ok(FormOutcome::warn(type_read_warning(
-        &before, &after, text, clear,
-    )))
 }
 
 /// What the read after `type` says about the page. Control characters are key
