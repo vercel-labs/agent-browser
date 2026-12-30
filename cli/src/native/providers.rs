@@ -460,13 +460,16 @@ async fn connect_browser_use(
     connect_browser_use_at_with_tls(BROWSER_USE_API_BASE, BROWSER_USE_CREATE_DEADLINE, trust).await
 }
 
-fn browser_use_client(trust: &crate::tls::TrustOptions) -> Result<reqwest::Client, String> {
+fn client_without_redirects(
+    provider: &str,
+    trust: &crate::tls::TrustOptions,
+) -> Result<reqwest::Client, String> {
     crate::tls::apply_to_reqwest(
         reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()),
         trust,
     )?
     .build()
-    .map_err(|_| "Browser Use HTTP client could not be initialized".to_string())
+    .map_err(|_| format!("{provider} HTTP client could not be initialized"))
 }
 
 async fn browser_use_response(request: reqwest::RequestBuilder) -> Result<Value, String> {
@@ -506,7 +509,7 @@ async fn connect_browser_use_at_with_tls(
         format!("Browser Use create {error}; the browser may still have been created; inspect Browser Use Cloud before retrying")
     };
     let response = browser_use_response(
-        browser_use_client(trust)?
+        client_without_redirects("Browser Use", trust)?
             .post(format!("{base}/browsers"))
             .header("X-Browser-Use-API-Key", &key)
             .timeout(deadline)
@@ -560,7 +563,7 @@ async fn stop_browser_use_session_at_with_tls(
         return Err("Browser Use session identity matches a credential".to_string());
     }
     let response = browser_use_response(
-        browser_use_client(trust)?
+        client_without_redirects("Browser Use", trust)?
             .patch(format!("{base}/browsers/{id}"))
             .header("X-Browser-Use-API-Key", key)
             .timeout(deadline)
@@ -629,15 +632,29 @@ fn kernel_profile_from_env() -> Option<Value> {
     Some(json!({ "name": name, "save_changes": save_changes }))
 }
 
-async fn connect_kernel(
-    trust: &crate::tls::TrustOptions,
-) -> Result<(String, Option<ProviderSession>), String> {
-    let api_key = env::var("KERNEL_API_KEY").ok();
-    let endpoint =
-        env::var("KERNEL_ENDPOINT").unwrap_or_else(|_| "https://api.onkernel.com".to_string());
+fn kernel_browser_name() -> Result<Option<String>, String> {
+    let name = match env::var("KERNEL_BROWSER_NAME") {
+        Ok(name) if !name.is_empty() => name,
+        Ok(_) | Err(env::VarError::NotPresent) => return Ok(None),
+        Err(_) => return Err("KERNEL_BROWSER_NAME must be ASCII".into()),
+    };
+    // The name must stay a single path segment after URL normalization.
+    if name.len() > 255
+        || matches!(name.as_str(), "." | "..")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(
+            "Invalid KERNEL_BROWSER_NAME. Use up to 255 ASCII letters, digits, dots, \
+                    underscores, or hyphens. The names '.' and '..' are reserved."
+                .into(),
+        );
+    }
+    Ok(Some(name))
+}
 
-    let url = format!("{}/browsers", endpoint.trim_end_matches('/'));
-
+fn kernel_create_body(name: Option<&str>) -> Value {
     let headless = env::var("KERNEL_HEADLESS")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(true);
@@ -656,23 +673,54 @@ async fn connect_kernel(
     });
 
     if let Some(profile) = kernel_profile_from_env() {
-        body.as_object_mut()
-            .unwrap()
-            .insert("profile".to_string(), profile);
+        body["profile"] = profile;
     }
+    if let Some(name) = name {
+        body["name"] = json!(name);
+    }
+    body
+}
 
-    let client = provider_http_client(trust)?;
-    let mut request = client.post(&url).header("Content-Type", "application/json");
-    if let Some(ref key) = api_key {
-        request = request.header("Authorization", format!("Bearer {}", key));
-    }
-    let response = request
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Kernel request failed: {}", e))?;
+/// Named Kernel browsers survive idle shutdown and close so Kernel can put them in standby.
+async fn connect_kernel(
+    trust: &crate::tls::TrustOptions,
+) -> Result<(String, Option<ProviderSession>), String> {
+    let name = kernel_browser_name()?;
+    let api_key = env::var("KERNEL_API_KEY").ok();
+    let endpoint =
+        env::var("KERNEL_ENDPOINT").unwrap_or_else(|_| "https://api.onkernel.com".to_string());
+    let url = format!("{}/browsers", endpoint.trim_end_matches('/'));
+    let client = if name.is_some() {
+        // Only a 404 from the lookup itself permits creation. Never replay a POST.
+        client_without_redirects("Kernel", trust)?
+    } else {
+        provider_http_client(trust)?
+    };
+    let send = async |mut request: reqwest::RequestBuilder| {
+        if let Some(key) = &api_key {
+            request = request.bearer_auth(key);
+        }
+        request
+            .send()
+            .await
+            .map_err(|e| format!("Kernel request failed: {}", e.without_url()))
+    };
+
+    let existing = if let Some(name) = &name {
+        let response = send(client.get(format!("{url}/{name}"))).await?;
+        (response.status() != reqwest::StatusCode::NOT_FOUND).then_some(response)
+    } else {
+        None
+    };
+    let response = match existing {
+        Some(response) => response,
+        None => send(client.post(&url).json(&kernel_create_body(name.as_deref()))).await?,
+    };
 
     let status = response.status();
+    if name.is_some() && !status.is_success() {
+        return Err(format!("Kernel API error ({status})"));
+    }
     let resp_body = response
         .text()
         .await
@@ -689,13 +737,6 @@ async fn connect_kernel(
     let json: Value =
         serde_json::from_str(&resp_body).map_err(|e| format!("Invalid Kernel response: {}", e))?;
 
-    let session_id = json
-        .get("session_id")
-        .or_else(|| json.get("id"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-
     let ws_url = json
         .get("cdp_ws_url")
         .or_else(|| json.get("connectUrl"))
@@ -703,14 +744,34 @@ async fn connect_kernel(
         .or_else(|| json.get("cdpUrl"))
         .or_else(|| json.get("cdp_url"))
         .and_then(|v| v.as_str())
-        .map(String::from)
         .ok_or_else(|| {
             "Kernel response missing cdp_ws_url, connectUrl, connect_url, cdpUrl, or cdp_url"
                 .to_string()
         })?;
 
+    if let Some(name) = name {
+        // Kernel also accepts a session ID here. Never attach to a different browser.
+        if json["name"].as_str() != Some(&name) {
+            return Err("Kernel returned a browser with a different name".to_string());
+        }
+        // A bare port would direct the CDP client to a local browser.
+        let invalid = "Kernel returned an invalid CDP URL";
+        if !ws_url.contains("://") {
+            return Err(invalid.into());
+        }
+        let endpoint = super::connect::Endpoint::parse(ws_url, Vec::new(), trust.clone())
+            .map_err(|_| invalid)?;
+        return Ok((endpoint.url().to_string(), None));
+    }
+
+    let session_id = json
+        .get("session_id")
+        .or_else(|| json.get("id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     Ok((
-        ws_url,
+        ws_url.to_string(),
         Some(ProviderSession {
             provider: "kernel".to_string(),
             session_id,
@@ -1116,6 +1177,7 @@ async fn close_agentcore_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native::test_wire::{spawn_scripted_http, HttpReply};
     use crate::test_utils::EnvGuard;
     use std::io::{Read, Write};
 
@@ -1336,6 +1398,7 @@ mod tests {
         let vars = [
             "KERNEL_API_KEY",
             "KERNEL_ENDPOINT",
+            "KERNEL_BROWSER_NAME",
             "KERNEL_PROFILE_NAME",
             "KERNEL_PROFILE_SAVE_CHANGES",
         ];
@@ -1368,8 +1431,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_kernel_name_rejects_invalid_segments() {
+        let guard = kernel_env();
+        let server = spawn_scripted_http([]).await;
+        guard.set(
+            "KERNEL_ENDPOINT",
+            &format!("http://127.0.0.1:{}", server.port),
+        );
+        for name in [".", "..", "a/b", " ", "a?b", &"a".repeat(256)] {
+            guard.set("KERNEL_BROWSER_NAME", name);
+            let error = connect_kernel(&crate::tls::TrustOptions::default())
+                .await
+                .unwrap_err();
+            assert!(error.contains("KERNEL_BROWSER_NAME"), "{error}");
+        }
+        assert!(server.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_kernel_lookup_errors_do_not_create() {
+        let guard = kernel_env();
+        guard.set("KERNEL_BROWSER_NAME", "review");
+        for replies in [
+            vec![HttpReply::status("401 Unauthorized", "secret")],
+            vec![HttpReply::status("500 Internal Server Error", "secret")],
+            vec![HttpReply::json(
+                r#"{"name":"other","cdp_ws_url":"wss://example.com/secret"}"#,
+            )],
+            vec![HttpReply::json(r#"{"name":"review"}"#)],
+            vec![HttpReply::json(r#"{"name":"review","cdp_ws_url":"9222"}"#)],
+            vec![HttpReply::json(
+                r#"{"name":"review","cdp_ws_url":"invalid://example.com/?token=secret"}"#,
+            )],
+            vec![
+                HttpReply::status("404 Not Found", r#"{"code":"not_found"}"#),
+                HttpReply::status("409 Conflict", "secret"),
+            ],
+        ] {
+            let expected = replies.len();
+            let server = spawn_scripted_http(replies).await;
+            guard.set(
+                "KERNEL_ENDPOINT",
+                &format!("http://127.0.0.1:{}", server.port),
+            );
+            let error = connect_kernel(&crate::tls::TrustOptions::default())
+                .await
+                .unwrap_err();
+            assert!(!error.contains("secret"));
+            let requests = server.requests();
+            assert_eq!(requests[0].method, "GET");
+            assert_eq!(requests.len(), expected);
+            if expected == 2 {
+                assert_eq!(requests[1].method, "POST");
+                assert!(error.contains("409"), "{error}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_named_kernel_does_not_follow_redirects() {
+        let guard = kernel_env();
+        let server = spawn_scripted_http([
+            HttpReply::redirect("/login"),
+            HttpReply::status("404 Not Found", r#"{"code":"not_found"}"#),
+            HttpReply::Response(
+                "307 Temporary Redirect",
+                String::new(),
+                Some("/retry".into()),
+            ),
+        ])
+        .await;
+        guard.set(
+            "KERNEL_ENDPOINT",
+            &format!("http://127.0.0.1:{}", server.port),
+        );
+        guard.set("KERNEL_BROWSER_NAME", "review");
+        for status in ["302", "307"] {
+            let error = connect_kernel(&crate::tls::TrustOptions::default())
+                .await
+                .unwrap_err();
+            assert!(error.contains(status), "{error}");
+        }
+        assert_eq!(server.requests().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_kernel_named_lookup_supports_injected_auth() {
+        let guard = kernel_env();
+        let server = spawn_scripted_http([HttpReply::json(
+            r#"{"name":"ab.test-1_2","session_id":"s1","cdp_ws_url":"WSS://example.com/cdp"}"#,
+        )])
+        .await;
+        guard.set(
+            "KERNEL_ENDPOINT",
+            &format!("http://127.0.0.1:{}/v1/", server.port),
+        );
+        guard.set("KERNEL_BROWSER_NAME", "ab.test-1_2");
+        let (url, session) = connect_kernel(&crate::tls::TrustOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(url, "wss://example.com/cdp");
+        assert!(session.is_none());
+        let requests = server.requests();
+        assert_eq!(requests[0].path, "/v1/browsers/ab.test-1_2");
+        assert!(requests[0].header("authorization").is_none());
+    }
+
+    #[tokio::test]
     async fn test_kernel_sends_profile_as_object() {
         let guard = kernel_env();
+        guard.set("KERNEL_BROWSER_NAME", "");
         guard.set("KERNEL_PROFILE_NAME", "my-profile");
         let (base, server) = browser_use_server(
             200,
@@ -1387,6 +1558,7 @@ mod tests {
         let request = server.join().unwrap();
         let (_, body) = request.split_once("\r\n\r\n").unwrap();
         let body: Value = serde_json::from_str(body).unwrap();
+        assert!(body.get("name").is_none());
         assert_eq!(
             body["profile"],
             json!({ "name": "my-profile", "save_changes": false })
@@ -1749,7 +1921,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             4,
         );
 
-        let guard = EnvGuard::new(&["KERNEL_ENDPOINT", "KERNEL_API_KEY"]);
+        let guard = kernel_env();
         guard.set("KERNEL_ENDPOINT", &format!("https://127.0.0.1:{port}"));
         guard.set("KERNEL_API_KEY", "test-key");
 
@@ -1810,7 +1982,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             1,
         );
 
-        let guard = EnvGuard::new(&["KERNEL_ENDPOINT", "KERNEL_API_KEY"]);
+        let guard = kernel_env();
         guard.set("KERNEL_ENDPOINT", &format!("https://127.0.0.1:{port}"));
         guard.set("KERNEL_API_KEY", "test-key");
 

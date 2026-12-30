@@ -30,6 +30,7 @@ The `-p` flag takes precedence over `AGENT_BROWSER_PROVIDER`.
   </thead>
   <tbody>
     <tr><td><code>KERNEL_API_KEY</code></td><td>API key (required)</td><td></td></tr>
+    <tr><td><code>KERNEL_BROWSER_NAME</code></td><td>Reuse a named browser in your Kernel project, or create it if missing</td><td>(none)</td></tr>
     <tr><td><code>KERNEL_HEADLESS</code></td><td>Run browser in headless mode</td><td><code>true</code></td></tr>
     <tr><td><code>KERNEL_STEALTH</code></td><td>Enable stealth mode to avoid bot detection</td><td><code>false</code></td></tr>
     <tr><td><code>KERNEL_TIMEOUT_SECONDS</code></td><td>Session timeout in seconds</td><td><code>300</code></td></tr>
@@ -43,3 +44,23 @@ The `-p` flag takes precedence over `AGENT_BROWSER_PROVIDER`.
 When enabled, agent-browser connects to a Kernel cloud session instead of launching a local browser. All commands work identically.
 
 Get your API key from the [Kernel Dashboard](https://dashboard.onkernel.com).
+
+## Resume after idle shutdown
+
+Set `KERNEL_BROWSER_NAME` before starting the session to keep open tabs and unsaved page state when the daemon exits. Choose a unique name per task. Two clients using the same name in the same Kernel project share a browser, even with different local `--session` values.
+
+```bash
+export KERNEL_BROWSER_NAME=checkout-review
+export AGENT_BROWSER_IDLE_TIMEOUT_MS=30000
+export KERNEL_TIMEOUT_SECONDS=3600
+
+agent-browser -p kernel open https://example.com
+# After the daemon exits, inspect the page without navigating.
+agent-browser -p kernel snapshot
+```
+
+In this example, the local daemon disconnects after 30 seconds of inactivity. You can also disconnect immediately with `agent-browser close`. Without a browser name, both paths delete the Kernel browser by default.
+
+Kernel can enter [standby](https://www.kernel.sh/docs/browsers/standby) once all clients disconnect. The [Kernel timeout](https://www.kernel.sh/docs/browsers/termination) starts in standby and lasts one hour in this example. Set `KERNEL_TIMEOUT_SECONDS=259200` for the maximum of 72 hours.
+
+If the browser expires or you delete it in Kernel, the next connection creates a new one. Settings such as the timeout and profile apply only at creation. With `KERNEL_PROFILE_SAVE_CHANGES=true`, Kernel saves changes when the browser ends.

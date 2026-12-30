@@ -92,6 +92,10 @@ Security settings (`--allowed-domains`, `--action-policy`, `--confirm-actions`) 
 
 ## Session State Persistence
 
+### Resume a Kernel browser
+
+For `-p kernel`, set `KERNEL_BROWSER_NAME` before starting the daemon. Idle shutdown (`AGENT_BROWSER_IDLE_TIMEOUT_MS`) and `close` disconnect and leave the named browser available for reuse. Run `agent-browser -p kernel snapshot` with the same name to inspect the page without navigating. Kernel deletes the browser after `KERNEL_TIMEOUT_SECONDS` in standby. The next connection then creates a new browser. Use a distinct name per task because local `--session` values can share the same Kernel browser.
+
 ### Automatic Restore
 
 ```bash
