@@ -3259,7 +3259,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Stop video recording.",
+      "description": "Stop video recording. For screenshot takes, captureFps reports average captures per second of video alongside the output fps.",
       "inputSchema": {
         "properties": {
           "session": {
