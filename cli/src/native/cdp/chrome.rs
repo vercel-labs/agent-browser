@@ -1738,9 +1738,19 @@ pub fn read_devtools_active_port(user_data_dir: &Path) -> Option<(u16, String)> 
 }
 
 pub async fn auto_connect_cdp() -> Result<String, String> {
-    let user_data_dirs = get_chrome_user_data_dirs();
+    auto_connect_cdp_within(&get_chrome_user_data_dirs(), &AUTO_CONNECT_PROBE_PORTS).await
+}
 
-    for dir in &user_data_dirs {
+/// Ports probed when no `DevToolsActivePort` file resolves to a live endpoint.
+const AUTO_CONNECT_PROBE_PORTS: [u16; 2] = [9222, 9229];
+
+/// Discovery for `--auto-connect`, over an explicit set of user-data directories
+/// and ports so the failure path can be tested without a real Chrome.
+async fn auto_connect_cdp_within(
+    user_data_dirs: &[PathBuf],
+    probe_ports: &[u16],
+) -> Result<String, String> {
+    for dir in user_data_dirs {
         if let Some((port, ws_path)) = read_devtools_active_port(dir) {
             match resolve_cdp_from_active_port(port, &ws_path).await {
                 Ok(ws_url) => return Ok(ws_url),
@@ -1761,13 +1771,24 @@ pub async fn auto_connect_cdp() -> Result<String, String> {
     }
 
     // Fallback: probe common ports
-    for port in [9222u16, 9229] {
-        if let Ok(ws_url) = discover_cdp_url("127.0.0.1", port, None).await {
+    for port in probe_ports {
+        if let Ok(ws_url) = discover_cdp_url("127.0.0.1", *port, None).await {
             return Ok(ws_url);
         }
     }
 
-    Err("No running Chrome instance found. Launch Chrome with --remote-debugging-port or use --cdp.".to_string())
+    Err(auto_connect_unavailable_error())
+}
+
+/// Guidance for `--auto-connect` when no Chrome endpoint answered.
+///
+/// A running Chrome can refuse CDP discovery until the user allows remote
+/// debugging for that browser instance, which is what the checkbox at
+/// `chrome://inspect/#remote-debugging` does (#1003). Chrome 136+ ignores
+/// `--remote-debugging-port` on the default profile, so restarting with a
+/// debugging port also needs a separate `--user-data-dir`.
+fn auto_connect_unavailable_error() -> String {
+    "No running Chrome instance found. If Chrome is already running, open chrome://inspect/#remote-debugging and enable \"Allow remote debugging for this browser instance\". Otherwise launch Chrome with --remote-debugging-port and a separate --user-data-dir (Chrome 136+ ignores the port on the default profile), or connect with --cdp to a browser that already exposes a debugging port.".to_string()
 }
 
 /// Resolve a CDP WebSocket URL from a DevToolsActivePort entry.
@@ -4541,6 +4562,48 @@ exec sleep 60
             result.args.iter().any(|a| a == "--password-store=basic"),
             "profile path should keep keychain flags"
         );
+    }
+
+    // -------------------------------------------------------------------
+    // auto_connect_cdp failure diagnostics (#1003)
+    // -------------------------------------------------------------------
+
+    /// A loopback port with nothing listening, so probing is refused at once.
+    fn unused_loopback_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    /// Drive the real `auto_connect_cdp` failure path: an empty profile
+    /// directory and a port that refuses connections.
+    async fn auto_connect_failure_message() -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let port = unused_loopback_port();
+        auto_connect_cdp_within(&[dir.path().to_path_buf()], &[port])
+            .await
+            .expect_err("no Chrome endpoint is listening, so auto-connect must fail")
+    }
+
+    #[tokio::test]
+    async fn test_auto_connect_cdp_failure_points_at_remote_debugging_checkbox() {
+        let msg = auto_connect_failure_message().await;
+        assert!(msg.contains("chrome://inspect/#remote-debugging"), "{msg}");
+        assert!(
+            msg.contains("\"Allow remote debugging for this browser instance\""),
+            "{msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_auto_connect_cdp_failure_keeps_recovery_paths() {
+        let msg = auto_connect_failure_message().await;
+        assert!(msg.starts_with("No running Chrome instance found"), "{msg}");
+        assert!(msg.contains("--remote-debugging-port"), "{msg}");
+        // Chrome 136+ ignores the port on the default profile.
+        assert!(msg.contains("--user-data-dir"), "{msg}");
+        assert!(msg.contains("--cdp"), "{msg}");
+        // The CLI prints the error on one line after a single `✗` prefix.
+        assert!(!msg.contains('\n'), "{msg}");
     }
 
     // -------------------------------------------------------------------
