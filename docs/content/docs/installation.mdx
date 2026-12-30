@@ -69,6 +69,12 @@ Headless Chrome runs on a private Windows desktop. This prevents hidden browser 
 
 Use `--headed` to show Chrome on the interactive desktop. Sessions with extensions also use the interactive desktop. Agent-browser owns the Chrome processes it launches: Windows terminates the entire Chrome tree when its daemon exits or is forcibly killed. Browsers attached with `--cdp` or `--auto-connect` remain externally owned.
 
+## Process lifetime
+
+On Linux and macOS, agent-browser passes `--remote-debugging-pipe` alongside the WebSocket debugging port and holds that pipe open without sending CDP traffic over it, so the kernel closes the pipe and Chrome shuts down cleanly (flushing profile state such as cookies) when the daemon exits or is killed. On Windows, Chrome runs inside a Job Object that terminates the browser tree when the daemon exits.
+
+Browsers attached with `--cdp` or `--auto-connect`, cloud providers, and non-Chrome engines are unaffected. If a custom `--executable-path` wrapper closes inherited file descriptors 3 and 4, launch falls back to port-only mode and reports a warning.
+
 ## Linux dependencies
 
 On Linux, install system dependencies:
@@ -111,7 +117,7 @@ It checks:
 </thead>
 <tbody>
 <tr><td>Environment</td><td>CLI version, platform, home directory, state and socket dirs, free disk space</td></tr>
-<tr><td>Chrome</td><td>Chrome install path and version, cache dir, Puppeteer fallback, user-data dir and profile count, optional <code>lightpanda</code> engine</td></tr>
+<tr><td>Chrome</td><td>Chrome install path and version, process lifetime binding, cache dir, Puppeteer fallback, user-data dir and profile count, optional <code>lightpanda</code> engine</td></tr>
 <tr><td>Daemons</td><td>Running daemons per session, stale <code>.sock</code> / <code>.pid</code> / <code>.version</code> / <code>.stream</code> files (auto-cleaned), version mismatch with the CLI, dashboard process liveness</td></tr>
 <tr><td>Config</td><td><code>~/.agent-browser/config.json</code>, <code>./agent-browser.json</code>, and any file at <code>AGENT_BROWSER_CONFIG</code> parse as valid JSON</td></tr>
 <tr><td>Security</td><td>Encryption key env var or <code>~/.agent-browser/.encryption-key</code> (with 0600 permissions on unix), state file count and age vs <code>AGENT_BROWSER_STATE_EXPIRE_DAYS</code>, action policy file</td></tr>

@@ -24,6 +24,7 @@ fn build_doctor_cmd(tmp: &TempDir, args: &[&str]) -> Command {
         // Keep the launch test's skip-logic deterministic across hosts.
         .env_remove("AGENT_BROWSER_PROVIDER")
         .env_remove("AGENT_BROWSER_CDP")
+        .env_remove("AGENT_BROWSER_ENGINE")
         // Don't emit color codes into captured stdout.
         .env("NO_COLOR", "1");
     cmd
@@ -92,6 +93,13 @@ fn doctor_offline_quick_json_emits_valid_payload() {
             c
         );
     }
+
+    let lifetime = checks
+        .iter()
+        .find(|c| c["id"] == "chrome.lifetime")
+        .unwrap_or_else(|| panic!("missing chrome.lifetime check\nfull payload:\n{}", stdout));
+    assert_eq!(lifetime["category"], "Chrome");
+    assert_eq!(lifetime["status"], "info");
 
     // Check IDs must be unique now that providers / sessions / skipped-launch
     // states each carry their own ID suffix.
