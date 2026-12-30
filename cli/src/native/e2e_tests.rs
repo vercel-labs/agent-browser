@@ -21048,7 +21048,7 @@ async fn e2e_recording_cursor_moves_after_release_without_repaint() {
         &execute_command(
             &json!({
                 "action": "navigate",
-                "url": "data:text/html,<style>body{margin:0;background:%23202020}</style>"
+                "url": "data:text/html,<meta http-equiv='Content-Security-Policy' content=\"style-src 'self'\"><body bgcolor='%23202020'>"
             }),
             &mut state,
         )
@@ -21124,6 +21124,10 @@ async fn e2e_recording_cursor_moves_after_release_without_repaint() {
         frame.get_pixel(244, 184).0.iter().all(|value| *value > 180),
         "the released cursor should reach the new position in the encoded video; got {:?}",
         frame.get_pixel(244, 184).0
+    );
+    assert!(
+        frame.get_pixel(300, 240).0.iter().all(|value| *value < 80),
+        "the cursor must stay small when the page disallows inline styles"
     );
     assert!(
         frame.get_pixel(124, 104).0.iter().all(|value| *value < 80),
