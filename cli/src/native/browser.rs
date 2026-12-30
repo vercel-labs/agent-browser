@@ -1260,6 +1260,7 @@ impl BrowserManager {
         Ok(manager)
     }
 
+    #[cfg(test)]
     pub async fn connect_cdp(url: &str) -> Result<Self, String> {
         Self::connect_cdp_with_tls(url, &crate::tls::TrustOptions::default()).await
     }
@@ -1428,10 +1429,13 @@ impl BrowserManager {
     /// Connects with a transport that [`Self::resolve_cdp_target_with_tls`]
     /// already dialed and probed (#2777). The transport stays armed through the
     /// async initialization, so a cancelled or failed attach still closes it.
-    pub async fn connect_cdp_prepared(prepared: PreparedCdp) -> Result<Self, String> {
+    pub async fn connect_cdp_prepared(
+        prepared: PreparedCdp,
+        pin_tab: bool,
+    ) -> Result<Self, String> {
         let ws_url = prepared.ws_url().to_string();
         let client = prepared.clone_client();
-        let manager = Self::from_connected_client(client, ws_url, false).await?;
+        let manager = Self::from_connected_client(client, ws_url, false, pin_tab).await?;
         // The manager owns the socket now; only here is the guard disarmed.
         prepared.disarm();
         Ok(manager)
@@ -1454,13 +1458,14 @@ impl BrowserManager {
         let headers = headers_for_resolved_websocket(url, &ws_url, headers);
         let client =
             Arc::new(CdpClient::connect_with_headers_and_tls(&ws_url, headers, trust).await?);
-        Self::from_connected_client(client, ws_url, direct_page).await
+        Self::from_connected_client(client, ws_url, direct_page, false).await
     }
 
     async fn from_connected_client(
         client: Arc<CdpClient>,
         ws_url: String,
         direct_page: bool,
+        pin_tab: bool,
     ) -> Result<Self, String> {
         let mut manager = Self {
             client,
@@ -1475,7 +1480,7 @@ impl BrowserManager {
             visited_origins: HashSet::new(),
             next_tab_id: 1,
             direct_page,
-            pin_tab: false,
+            pin_tab,
             bound_target_id: None,
             bound_target_gone: None,
             wedge_suspect: None,
@@ -1508,9 +1513,10 @@ impl BrowserManager {
         Ok(manager)
     }
 
-    pub async fn connect_auto() -> Result<Self, String> {
+    pub async fn connect_auto(pin_tab: bool) -> Result<Self, String> {
         let ws_url = auto_connect_cdp().await?;
-        Self::connect_cdp(&ws_url).await
+        let client = Arc::new(CdpClient::connect(&ws_url).await?);
+        Self::from_connected_client(client, ws_url, false, pin_tab).await
     }
 
     async fn discover_and_attach_targets(&mut self) -> Result<(), String> {
@@ -1534,45 +1540,11 @@ impl BrowserManager {
             .collect();
 
         if page_targets.is_empty() {
-            // Create a new tab
-            let result: CreateTargetResult = self
-                .client
-                .send_command_typed(
-                    "Target.createTarget",
-                    &CreateTargetParams {
-                        url: "about:blank".to_string(),
-                        ..Default::default()
-                    },
-                    None,
-                )
-                .await?;
-
-            let attach_result: AttachToTargetResult = self
-                .client
-                .send_command_typed(
-                    "Target.attachToTarget",
-                    &AttachToTargetParams {
-                        target_id: result.target_id.clone(),
-                        flatten: true,
-                    },
-                    None,
-                )
-                .await?;
-
-            let tab_id = self.next_tab_id;
-            self.next_tab_id += 1;
-            self.pages.push(PageInfo {
-                tab_id,
-                label: None,
-                target_id: result.target_id,
-                session_id: attach_result.session_id.clone(),
-                url: "about:blank".to_string(),
-                title: String::new(),
-                target_type: "page".to_string(),
-            });
-            self.active_page_index = 0;
-            self.bind_active_target();
-            self.enable_domains(&attach_result.session_id).await?;
+            // A pinned attach creates its own tab after checking the binding.
+            // A missing persisted target must stay gone until explicit recovery.
+            if !self.pin_tab {
+                self.tab_new(None, None).await?;
+            }
         } else {
             for target in &page_targets {
                 let attach_result: AttachToTargetResult = self
@@ -1598,6 +1570,13 @@ impl BrowserManager {
                     title: target.title.clone(),
                     target_type: target.target_type.clone(),
                 });
+            }
+
+            // A pinned attach selects and initializes its own target after
+            // reading the binding. Don't probe or revive an arbitrary tab
+            // first, even when every existing renderer has been discarded.
+            if self.pin_tab {
+                return Ok(());
             }
 
             // Enable domains on a live tab, not blindly on the first target.
@@ -1812,7 +1791,7 @@ impl BrowserManager {
         self.wedge_suspect = None;
         // Create first: the replacement must exist before the wedged tab
         // closes, or closing the last tab would close the browser.
-        let Ok(replacement) = self.open_blank_target().await else {
+        let Ok(replacement) = self.open_target("about:blank").await else {
             return Some(report);
         };
         let _ = self
@@ -1859,32 +1838,57 @@ impl BrowserManager {
         }
     }
 
-    /// Create and attach a blank target, returning `(target_id, session_id)`.
-    async fn open_blank_target(&self) -> Result<(String, String), String> {
+    /// Create and attach a target, returning `(target_id, session_id)`.
+    async fn open_target(&self, url: &str) -> Result<(String, String), String> {
         let created: CreateTargetResult = self
             .client
             .send_command_typed(
                 "Target.createTarget",
                 &CreateTargetParams {
-                    url: "about:blank".to_string(),
+                    url: url.to_string(),
                     ..Default::default()
                 },
                 None,
             )
             .await?;
+        let target_id = created.target_id;
+        match self.attach_new_target(&target_id).await {
+            Ok(session_id) => Ok((target_id, session_id)),
+            Err(error) => {
+                self.rollback_new_target(&target_id).await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn attach_new_target(&self, target_id: &str) -> Result<String, String> {
         let attach: AttachToTargetResult = self
             .client
             .send_command_typed(
                 "Target.attachToTarget",
                 &AttachToTargetParams {
-                    target_id: created.target_id.clone(),
+                    target_id: target_id.to_string(),
                     flatten: true,
                 },
                 None,
             )
             .await?;
         self.enable_domains(&attach.session_id).await?;
-        Ok((created.target_id, attach.session_id))
+        Ok(attach.session_id)
+    }
+
+    /// Disconnecting from an external browser leaves its targets open.
+    pub(super) async fn rollback_new_target(&self, target_id: &str) {
+        if !self.owns_browser() {
+            let _ = self
+                .client
+                .send_command(
+                    "Target.closeTarget",
+                    Some(json!({ "targetId": target_id })),
+                    None,
+                )
+                .await;
+        }
     }
 
     /// Ensure the tab's renderer can serve commands. A non-responsive renderer
@@ -3147,43 +3151,17 @@ impl BrowserManager {
         }
 
         let target_url = url.unwrap_or("about:blank");
-
-        let result: CreateTargetResult = self
-            .client
-            .send_command_typed(
-                "Target.createTarget",
-                &CreateTargetParams {
-                    url: target_url.to_string(),
-                    ..Default::default()
-                },
-                None,
-            )
-            .await?;
-
-        let attach: AttachToTargetResult = self
-            .client
-            .send_command_typed(
-                "Target.attachToTarget",
-                &AttachToTargetParams {
-                    target_id: result.target_id.clone(),
-                    flatten: true,
-                },
-                None,
-            )
-            .await?;
-
-        self.enable_domains(&attach.session_id).await?;
+        let (target_id, session_id) = self.open_target(target_url).await?;
 
         let tab_id = self.next_tab_id;
         self.next_tab_id += 1;
         let index = self.pages.len();
         let label = label.map(|s| s.to_string());
-        let target_id = result.target_id.clone();
         self.pages.push(PageInfo {
             tab_id,
             label: label.clone(),
-            target_id: result.target_id,
-            session_id: attach.session_id,
+            target_id: target_id.clone(),
+            session_id,
             url: target_url.to_string(),
             title: String::new(),
             target_type: "page".to_string(),
@@ -5282,7 +5260,7 @@ mod tests {
 
             let mut mgr = tokio::time::timeout(
                 Duration::from_secs(5),
-                BrowserManager::connect_cdp_prepared(prepared),
+                BrowserManager::connect_cdp_prepared(prepared, false),
             )
             .await
             .expect("attach must not hang")
