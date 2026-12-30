@@ -739,7 +739,7 @@ fn build_chrome_args_in(
         .iter()
         .any(|a| a.starts_with("--start-maximized") || a.starts_with("--window-size="));
 
-    if !has_window_size && effectively_headless {
+    if !has_window_size {
         let (w, h) = options.viewport_size.unwrap_or((1280, 720));
         args.push(format!("--window-size={},{}", w, h));
     }
@@ -3392,7 +3392,8 @@ exec sleep 60
             .args
             .iter()
             .any(|a| a == "--enable-unsafe-swiftshader"));
-        assert!(!result.args.iter().any(|a| a.starts_with("--window-size=")));
+        // Headed mode gets the same viewport-derived default window size.
+        assert!(result.args.iter().any(|a| a == "--window-size=1280,720"));
         // Temp dir created when no profile
         assert!(result.temp_user_data_dir.is_some());
         let dir = result.temp_user_data_dir.unwrap();
@@ -3560,6 +3561,50 @@ exec sleep 60
         let result = build_chrome_args(&opts).unwrap();
         assert!(!result.args.iter().any(|a| a == "--window-size=1280,720"));
         assert!(result.args.iter().any(|a| a == "--window-size=1920,1080"));
+        if let Some(ref dir) = result.temp_user_data_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn test_build_args_headed_uses_viewport_size_for_window_size() {
+        let opts = LaunchOptions {
+            headless: false,
+            viewport_size: Some((1440, 900)),
+            ..Default::default()
+        };
+        let result = build_chrome_args(&opts).unwrap();
+        assert!(result.args.iter().any(|a| a == "--window-size=1440,900"));
+        if let Some(ref dir) = result.temp_user_data_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn test_build_args_headed_custom_window_size_not_overridden() {
+        let opts = LaunchOptions {
+            headless: false,
+            args: vec!["--window-size=1920,1080".to_string()],
+            ..Default::default()
+        };
+        let result = build_chrome_args(&opts).unwrap();
+        assert!(!result.args.iter().any(|a| a == "--window-size=1280,720"));
+        assert!(result.args.iter().any(|a| a == "--window-size=1920,1080"));
+        if let Some(ref dir) = result.temp_user_data_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn test_build_args_headed_start_maximized_suppresses_default_window_size() {
+        let opts = LaunchOptions {
+            headless: false,
+            args: vec!["--start-maximized".to_string()],
+            ..Default::default()
+        };
+        let result = build_chrome_args(&opts).unwrap();
+        assert!(!result.args.iter().any(|a| a.starts_with("--window-size=")));
+        assert!(result.args.iter().any(|a| a == "--start-maximized"));
         if let Some(ref dir) = result.temp_user_data_dir {
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -3921,8 +3966,8 @@ exec sleep 60
             "scrollbars should remain visible when extensions force headed mode"
         );
         assert!(
-            !result.args.iter().any(|a| a.contains("--window-size")),
-            "window-size should be omitted when extensions force headed mode"
+            result.args.iter().any(|a| a == "--window-size=1280,720"),
+            "default window-size should still apply when extensions force headed mode"
         );
         assert!(result
             .args
