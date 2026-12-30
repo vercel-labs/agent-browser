@@ -1,7 +1,9 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use tempfile::NamedTempFile;
 
 use super::cdp::client::CdpClient;
 use super::cdp::types::session_matches;
@@ -166,7 +168,7 @@ pub async fn trace_stop(
 
     // Collect trace data with timeout
     let mut trace_events: Vec<Value> = Vec::new();
-    let mut stream_handle: Option<String> = None;
+    let stream_handle: Option<String>;
 
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(30);
 
@@ -195,19 +197,29 @@ pub async fn trace_stop(
                     _ => {}
                 }
             }
-            // The tap ends when the CDP reader exits, so the wait ends instead of
-            // running out the deadline.
-            Ok(None) => break,
+            // The tap ends when the CDP reader exits before Tracing.tracingComplete.
+            Ok(None) => {
+                return Err(
+                    "Tracing stop failed: browser connection closed before Tracing.tracingComplete"
+                        .to_string(),
+                );
+            }
             Err(_) => {
                 return Err("Tracing stop timed out after 30s".to_string());
             }
         }
     }
 
-    // If ReturnAsStream mode was used, read trace data from the IO stream
+    // If ReturnAsStream mode was used, stream trace data directly to a temp file
+    // next to the target and atomically rename it into place.
     if let Some(handle) = stream_handle {
-        let stream_data = if trace_events.is_empty() {
-            read_io_stream(client, session_id, &handle).await.map(Some)
+        let stream_result = if trace_events.is_empty() {
+            match resolve_trace_save_path(path) {
+                Ok(save_path) => stream_io_to_file(client, session_id, &handle, &save_path)
+                    .await
+                    .map(|event_count| Some((save_path, event_count))),
+                Err(e) => Err(e),
+            }
         } else {
             Ok(None)
         };
@@ -218,48 +230,22 @@ pub async fn trace_stop(
                 Some(session_id),
             )
             .await;
-        if let Some(stream_data) = stream_data? {
-            if let Ok(parsed) = serde_json::from_str::<Value>(&stream_data) {
-                if let Some(events) = parsed.get("traceEvents").and_then(|v| v.as_array()) {
-                    trace_events.extend(events.iter().cloned());
-                }
-            } else {
-                // Try parsing as newline-delimited JSON
-                for line in stream_data.lines() {
-                    if let Ok(val) = serde_json::from_str::<Value>(line) {
-                        if let Some(events) = val.get("traceEvents").and_then(|v| v.as_array()) {
-                            trace_events.extend(events.iter().cloned());
-                        } else {
-                            trace_events.push(val);
-                        }
-                    }
-                }
-            }
+        if let Some((save_path, event_count)) = stream_result? {
+            return Ok(json!({
+                "path": save_path.to_string_lossy(),
+                "eventCount": event_count,
+            }));
         }
     }
 
-    let save_path = match path {
-        Some(p) => p.to_string(),
-        None => {
-            let dir = get_traces_dir();
-            let _ = std::fs::create_dir_all(&dir);
-            let timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis();
-            dir.join(format!("trace-{}.json", timestamp))
-                .to_string_lossy()
-                .to_string()
-        }
-    };
+    let save_path = resolve_trace_save_path(path)?;
+    let event_count = trace_events.len();
+    write_trace_events_atomically(&save_path, &trace_events)?;
 
-    let trace_json = json!({ "traceEvents": trace_events });
-    let json_str = serde_json::to_string(&trace_json)
-        .map_err(|e| format!("Failed to serialize trace: {}", e))?;
-    std::fs::write(&save_path, json_str)
-        .map_err(|e| format!("Failed to write trace to {}: {}", save_path, e))?;
-
-    Ok(json!({ "path": save_path, "eventCount": trace_events.len() }))
+    Ok(json!({
+        "path": save_path.to_string_lossy(),
+        "eventCount": event_count,
+    }))
 }
 
 pub async fn profiler_start(
@@ -447,13 +433,75 @@ pub async fn profiler_stop(
     Ok(result)
 }
 
-/// Read all data from a CDP IO stream handle.
-async fn read_io_stream(
+fn resolve_trace_save_path(path: Option<&str>) -> Result<PathBuf, String> {
+    match path {
+        Some(p) => Ok(PathBuf::from(p)),
+        None => {
+            let dir = get_traces_dir();
+            std::fs::create_dir_all(&dir).map_err(|e| {
+                format!(
+                    "Failed to create traces directory {}: {}",
+                    dir.display(),
+                    e
+                )
+            })?;
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            Ok(dir.join(format!("trace-{}.json", timestamp)))
+        }
+    }
+}
+
+fn parent_dir_for_temp(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+fn create_temp_trace_file(save_path: &Path) -> Result<NamedTempFile, String> {
+    let parent = parent_dir_for_temp(save_path);
+    NamedTempFile::new_in(parent).map_err(|e| {
+        format!(
+            "Failed to create temporary trace file for {}: {}",
+            save_path.display(),
+            e
+        )
+    })
+}
+
+fn write_trace_events_atomically(save_path: &Path, trace_events: &[Value]) -> Result<(), String> {
+    let temp_file = create_temp_trace_file(save_path)?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, temp_file);
+    serde_json::to_writer(&mut writer, &json!({ "traceEvents": trace_events }))
+        .map_err(|e| format!("Failed to write trace to {}: {}", save_path.display(), e))?;
+    writer
+        .flush()
+        .map_err(|e| format!("Failed to flush trace to {}: {}", save_path.display(), e))?;
+    let temp_file = writer
+        .into_inner()
+        .map_err(|e| format!("Failed to finalize trace for {}: {}", save_path.display(), e.error()))?;
+    temp_file
+        .persist(save_path)
+        .map_err(|e| format!("Failed to write trace to {}: {}", save_path.display(), e.error))?;
+    Ok(())
+}
+
+/// Stream all data from a CDP IO stream handle straight to a temporary file
+/// next to `save_path` (mode 0600 on Unix), counting `traceEvents` in O(1)
+/// memory, then atomically rename it into place.
+async fn stream_io_to_file(
     client: &CdpClient,
     session_id: &str,
     handle: &str,
-) -> Result<String, String> {
-    let mut data = Vec::new();
+    save_path: &Path,
+) -> Result<usize, String> {
+    let temp_file = create_temp_trace_file(save_path)?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, temp_file);
+    let mut counter = TraceEventCounter::new();
+
     loop {
         let result = client
             .send_command(
@@ -466,14 +514,251 @@ async fn read_io_stream(
             )
             .await?;
 
-        data.extend(decode_io_chunk(&result)?);
+        let chunk = decode_io_chunk(&result)?;
+        counter.feed(&chunk);
+        writer
+            .write_all(&chunk)
+            .map_err(|e| format!("Failed to write trace to {}: {}", save_path.display(), e))?;
 
-        let eof = result.get("eof").and_then(|v| v.as_bool()).unwrap_or(true);
+        let eof = result
+            .get("eof")
+            .and_then(|v| v.as_bool())
+            .ok_or_else(|| "Trace IO.read response missing eof flag".to_string())?;
         if eof {
             break;
         }
     }
-    String::from_utf8(data).map_err(|e| format!("Trace stream is not valid UTF-8: {}", e))
+
+    let event_count = counter.finish()?;
+
+    writer
+        .flush()
+        .map_err(|e| format!("Failed to flush trace to {}: {}", save_path.display(), e))?;
+    let temp_file = writer
+        .into_inner()
+        .map_err(|e| format!("Failed to finalize trace for {}: {}", save_path.display(), e.error()))?;
+    temp_file
+        .persist(save_path)
+        .map_err(|e| format!("Failed to write trace to {}: {}", save_path.display(), e.error))?;
+
+    Ok(event_count)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CounterPhase {
+    Start,
+    RootExpectKeyOrEnd,
+    RootInKey,
+    RootExpectColon,
+    RootExpectValue,
+    RootSkipValue,
+    RootExpectCommaOrEnd,
+    CountingArray,
+    TrailingWhitespace,
+    Invalid,
+}
+
+/// Streaming O(1)-memory counter for elements of the top-level `"traceEvents"`
+/// JSON array (or a top-level JSON array) across arbitrary chunk boundaries,
+/// also verifying that the root JSON container closes cleanly before EOF.
+struct TraceEventCounter {
+    phase: CounterPhase,
+    is_root_object: bool,
+    in_string: bool,
+    escape: bool,
+    key_buf: [u8; 16],
+    key_len: usize,
+    key_overflow: bool,
+    matched_key: bool,
+    skip_depth: usize,
+    nested_depth: usize,
+    in_element: bool,
+    count: usize,
+}
+
+impl TraceEventCounter {
+    fn new() -> Self {
+        Self {
+            phase: CounterPhase::Start,
+            is_root_object: false,
+            in_string: false,
+            escape: false,
+            key_buf: [0; 16],
+            key_len: 0,
+            key_overflow: false,
+            matched_key: false,
+            skip_depth: 0,
+            nested_depth: 0,
+            in_element: false,
+            count: 0,
+        }
+    }
+
+    fn finish(&self) -> Result<usize, String> {
+        if self.phase == CounterPhase::TrailingWhitespace && !self.in_string {
+            Ok(self.count)
+        } else {
+            Err("Trace stream ended with incomplete or invalid JSON".to_string())
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.phase == CounterPhase::Invalid {
+                return;
+            }
+            if self.in_string {
+                if self.escape {
+                    self.escape = false;
+                } else if b == b'\\' {
+                    self.escape = true;
+                } else if b == b'"' {
+                    self.in_string = false;
+                    if self.phase == CounterPhase::RootInKey {
+                        self.matched_key = !self.key_overflow
+                            && &self.key_buf[..self.key_len] == b"traceEvents";
+                        self.phase = CounterPhase::RootExpectColon;
+                    } else if self.phase == CounterPhase::RootSkipValue && self.skip_depth == 0 {
+                        self.phase = CounterPhase::RootExpectCommaOrEnd;
+                    }
+                } else if self.phase == CounterPhase::RootInKey {
+                    if self.key_len < self.key_buf.len() {
+                        self.key_buf[self.key_len] = b;
+                        self.key_len += 1;
+                    } else {
+                        self.key_overflow = true;
+                    }
+                }
+                continue;
+            }
+
+            match self.phase {
+                CounterPhase::Start => match b {
+                    b' ' | b'\t' | b'\r' | b'\n' => {}
+                    b'{' => {
+                        self.is_root_object = true;
+                        self.phase = CounterPhase::RootExpectKeyOrEnd;
+                    }
+                    b'[' => {
+                        self.is_root_object = false;
+                        self.phase = CounterPhase::CountingArray;
+                    }
+                    _ => self.phase = CounterPhase::Invalid,
+                },
+                CounterPhase::RootExpectKeyOrEnd => match b {
+                    b' ' | b'\t' | b'\r' | b'\n' => {}
+                    b'"' => {
+                        self.in_string = true;
+                        self.key_len = 0;
+                        self.key_overflow = false;
+                        self.matched_key = false;
+                        self.phase = CounterPhase::RootInKey;
+                    }
+                    b'}' => self.phase = CounterPhase::TrailingWhitespace,
+                    _ => self.phase = CounterPhase::Invalid,
+                },
+                CounterPhase::RootInKey => unreachable!(),
+                CounterPhase::RootExpectColon => match b {
+                    b' ' | b'\t' | b'\r' | b'\n' => {}
+                    b':' => self.phase = CounterPhase::RootExpectValue,
+                    _ => self.phase = CounterPhase::Invalid,
+                },
+                CounterPhase::RootExpectValue => match b {
+                    b' ' | b'\t' | b'\r' | b'\n' => {}
+                    b'[' if self.matched_key => {
+                        self.phase = CounterPhase::CountingArray;
+                    }
+                    b'{' | b'[' => {
+                        self.skip_depth = 1;
+                        self.phase = CounterPhase::RootSkipValue;
+                    }
+                    b'"' => {
+                        self.in_string = true;
+                        self.skip_depth = 0;
+                        self.phase = CounterPhase::RootSkipValue;
+                    }
+                    _ => {
+                        self.skip_depth = 0;
+                        self.phase = CounterPhase::RootSkipValue;
+                    }
+                },
+                CounterPhase::RootSkipValue => {
+                    if self.skip_depth > 0 {
+                        match b {
+                            b'"' => self.in_string = true,
+                            b'{' | b'[' => self.skip_depth += 1,
+                            b'}' | b']' => {
+                                self.skip_depth -= 1;
+                                if self.skip_depth == 0 {
+                                    self.phase = CounterPhase::RootExpectCommaOrEnd;
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        match b {
+                            b',' => self.phase = CounterPhase::RootExpectKeyOrEnd,
+                            b'}' => self.phase = CounterPhase::TrailingWhitespace,
+                            _ => {}
+                        }
+                    }
+                }
+                CounterPhase::RootExpectCommaOrEnd => match b {
+                    b' ' | b'\t' | b'\r' | b'\n' => {}
+                    b',' => self.phase = CounterPhase::RootExpectKeyOrEnd,
+                    b'}' => self.phase = CounterPhase::TrailingWhitespace,
+                    _ => self.phase = CounterPhase::Invalid,
+                },
+                CounterPhase::CountingArray => {
+                    if self.nested_depth > 0 {
+                        match b {
+                            b'"' => self.in_string = true,
+                            b'{' | b'[' => self.nested_depth += 1,
+                            b'}' | b']' => self.nested_depth -= 1,
+                            _ => {}
+                        }
+                    } else {
+                        match b {
+                            b' ' | b'\t' | b'\r' | b'\n' => {}
+                            b']' => {
+                                if self.in_element {
+                                    self.count += 1;
+                                    self.in_element = false;
+                                }
+                                self.phase = if self.is_root_object {
+                                    CounterPhase::RootExpectCommaOrEnd
+                                } else {
+                                    CounterPhase::TrailingWhitespace
+                                };
+                            }
+                            b',' => {
+                                if self.in_element {
+                                    self.count += 1;
+                                    self.in_element = false;
+                                }
+                            }
+                            b'{' | b'[' => {
+                                self.in_element = true;
+                                self.nested_depth = 1;
+                            }
+                            b'"' => {
+                                self.in_element = true;
+                                self.in_string = true;
+                            }
+                            _ => {
+                                self.in_element = true;
+                            }
+                        }
+                    }
+                }
+                CounterPhase::TrailingWhitespace => match b {
+                    b' ' | b'\t' | b'\r' | b'\n' => {}
+                    _ => self.phase = CounterPhase::Invalid,
+                },
+                CounterPhase::Invalid => {}
+            }
+        }
+    }
 }
 
 fn decode_io_chunk(result: &Value) -> Result<Vec<u8>, String> {
@@ -905,6 +1190,246 @@ mod tests {
     fn trace_chunks_reject_malformed_data() {
         assert!(decode_io_chunk(&json!({ "data": "%%%", "base64Encoded": true })).is_err());
         assert!(decode_io_chunk(&json!({ "eof": true })).is_err());
+    }
+
+    #[test]
+    fn trace_event_counter_handles_chunks_nesting_and_metadata() {
+        let cases: &[(&str, usize)] = &[
+            (r#"{"traceEvents":[]}"#, 0),
+            (r#"{"traceEvents":[{"name":"a"}]}"#, 1),
+            (
+                r#"{"metadata":{"traceEvents":[1,2,3],"s":"\"[}],"},"traceEvents":[{"a":"\"[}],","b":[1,{"c":2}]},{"d":"中文"}],"extra":{"ok":true}}"#,
+                2,
+            ),
+            (r#"[{"name":"bare-1"},{"name":"bare-2"}]"#, 2),
+        ];
+
+        for &(doc, expected) in cases {
+            let mut whole = TraceEventCounter::new();
+            whole.feed(doc.as_bytes());
+            assert_eq!(whole.finish().unwrap(), expected, "whole doc: {doc}");
+
+            let mut byte_by_byte = TraceEventCounter::new();
+            for byte in doc.as_bytes() {
+                byte_by_byte.feed(std::slice::from_ref(byte));
+            }
+            assert_eq!(
+                byte_by_byte.finish().unwrap(),
+                expected,
+                "1-byte chunks: {doc}"
+            );
+        }
+
+        let bad_cases = [
+            "",
+            "   ",
+            r#"{"traceEvents":[{"name":"a""#,
+            r#"{"traceEvents":[]"#,
+            r#"{"traceEvents":[],"metadata":{"a":1"#,
+            r#"{"traceEvents":[]} trailing"#,
+            r#"[{"name":"a"}"#,
+        ];
+        for doc in bad_cases {
+            let mut c = TraceEventCounter::new();
+            c.feed(doc.as_bytes());
+            assert!(c.finish().is_err(), "expected error for: {doc}");
+        }
+    }
+
+    #[tokio::test]
+    async fn trace_stop_errors_and_preserves_existing_file_when_browser_disconnects() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(message)) = socket.next().await {
+                let tokio_tungstenite::tungstenite::Message::Text(text) = message else {
+                    break;
+                };
+                let command: Value = serde_json::from_str(&text).unwrap();
+                let method = command["method"].as_str().unwrap();
+                let response = json!({
+                    "id": command["id"],
+                    "sessionId": "test",
+                    "result": {},
+                });
+                socket.send(response.to_string().into()).await.unwrap();
+                if method == "Tracing.end" {
+                    // Drop the WebSocket without sending Tracing.tracingComplete.
+                    break;
+                }
+            }
+        });
+
+        let client = CdpClient::connect(&format!("ws://{address}"))
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing.json");
+        std::fs::write(&path, r#"{"traceEvents":[{"name":"keep-me"}]}"#).unwrap();
+        let mut state = TracingState::new();
+
+        trace_start(&client, "test", &mut state).await.unwrap();
+        let err = trace_stop(&client, "test", &mut state, path.to_str())
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("Tracing.tracingComplete"),
+            "expected disconnect error, got: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            r#"{"traceEvents":[{"name":"keep-me"}]}"#
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        client.close().await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn trace_stop_errors_and_preserves_existing_file_on_truncated_stream_or_missing_eof() {
+        // Case 1: truncated JSON with eof: true
+        let truncated_chunks = vec![json!({
+            "data": r#"{"traceEvents":[{"name":"cut-off""#,
+            "eof": true
+        })];
+        let server = mock_tracing_client(truncated_chunks, false, Vec::new()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing.json");
+        std::fs::write(&path, r#"{"traceEvents":[{"name":"keep-me"}]}"#).unwrap();
+        let mut state = TracingState::new();
+
+        trace_start(&server.client, "test", &mut state)
+            .await
+            .unwrap();
+        let err = trace_stop(&server.client, "test", &mut state, path.to_str())
+            .await
+            .unwrap_err();
+        assert!(err.contains("incomplete or invalid JSON"), "got: {err}");
+        assert!(server.closed.load(Ordering::SeqCst));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            r#"{"traceEvents":[{"name":"keep-me"}]}"#
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        server.client.close().await;
+        server.task.abort();
+
+        // Case 2: IO.read response missing eof flag
+        let no_eof_chunks = vec![json!({
+            "data": r#"{"traceEvents":[]}"#
+        })];
+        let server2 = mock_tracing_client(no_eof_chunks, false, Vec::new()).await;
+        let mut state2 = TracingState::new();
+
+        trace_start(&server2.client, "test", &mut state2)
+            .await
+            .unwrap();
+        let err = trace_stop(&server2.client, "test", &mut state2, path.to_str())
+            .await
+            .unwrap_err();
+        assert!(err.contains("missing eof"), "got: {err}");
+        assert!(server2.closed.load(Ordering::SeqCst));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            r#"{"traceEvents":[{"name":"keep-me"}]}"#
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        server2.client.close().await;
+        server2.task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn trace_stop_writes_mode_0600_and_leaves_no_partial_file_on_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let text = json!({ "traceEvents": [{ "name": "ok" }] }).to_string();
+        let chunks = vec![json!({ "data": text, "eof": true })];
+        let server = mock_tracing_client(chunks, false, Vec::new()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace.json");
+        let mut state = TracingState::new();
+
+        trace_start(&server.client, "test", &mut state)
+            .await
+            .unwrap();
+        let result = trace_stop(&server.client, "test", &mut state, path.to_str())
+            .await
+            .unwrap();
+        assert_eq!(result["eventCount"], 1);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "expected 0600, got {:o}", mode);
+
+        server.client.close().await;
+        server.task.abort();
+
+        // Now verify failed IO.read leaves neither target nor temp files behind.
+        let fail_server = mock_tracing_client(Vec::new(), true, Vec::new()).await;
+        let fail_dir = tempfile::tempdir().unwrap();
+        let fail_path = fail_dir.path().join("failed.json");
+        let mut fail_state = TracingState::new();
+
+        trace_start(&fail_server.client, "test", &mut fail_state)
+            .await
+            .unwrap();
+        let err = trace_stop(
+            &fail_server.client,
+            "test",
+            &mut fail_state,
+            fail_path.to_str(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("read failed"), "got: {err}");
+        assert!(fail_server.closed.load(Ordering::SeqCst));
+        assert!(!fail_path.exists());
+        assert_eq!(
+            std::fs::read_dir(fail_dir.path()).unwrap().count(),
+            0,
+            "expected no leftover temp files"
+        );
+
+        fail_server.client.close().await;
+        fail_server.task.abort();
+
+        // Also verify persist failure (target is an existing directory) closes stream and leaves no temp files.
+        let dir_server = mock_tracing_client(
+            vec![json!({ "data": text, "eof": true })],
+            false,
+            Vec::new(),
+        )
+        .await;
+        let target_dir = tempfile::tempdir().unwrap();
+        let existing_subdir = target_dir.path().join("existing-dir");
+        std::fs::create_dir(&existing_subdir).unwrap();
+        let mut dir_state = TracingState::new();
+
+        trace_start(&dir_server.client, "test", &mut dir_state)
+            .await
+            .unwrap();
+        let err = trace_stop(
+            &dir_server.client,
+            "test",
+            &mut dir_state,
+            existing_subdir.to_str(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("Failed to write trace"), "got: {err}");
+        assert!(dir_server.closed.load(Ordering::SeqCst));
+        assert_eq!(
+            std::fs::read_dir(target_dir.path()).unwrap().count(),
+            1,
+            "expected only existing-dir, no leftover temp files"
+        );
+
+        dir_server.client.close().await;
+        dir_server.task.abort();
     }
 
     fn data_collected(name: &str) -> super::super::cdp::types::CdpEvent {
