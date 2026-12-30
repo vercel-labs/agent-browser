@@ -3523,6 +3523,10 @@ agent-browser type - Type text into an element
 Usage: agent-browser type <selector> [--clear] [--delay <ms>] [--] <text>
 
 Types text into the specified element character by character.
+With Chrome and Firefox, text typed into an input or textarea is added at the
+end of its value, and one that already has focus keeps its caret. With Chrome,
+text that the page selects on focus is replaced. Email and number inputs and
+editable regions keep the caret where focus placed it.
 Disabled fields, and elements that can never take text (select, option, button, a label without a control, checkbox,
 radio, file, hidden, image, button, submit, reset, and the color, range and date-type inputs) are
 refused before any text is typed (disabled, not_editable); use fill for date, time,
