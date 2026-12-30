@@ -62,9 +62,10 @@ export function getSessionTabsPath(port: number): string {
 }
 
 /** Build the same-origin WebSocket URL for a session stream. */
-export function getSessionStreamUrl(port: number): string {
+export function getSessionStreamUrl(port: number, session: string | null = null): string {
   assertValidPort(port);
-  const streamPath = `/api/session/${port}/stream`;
+  const query = session === null ? "" : `?session=${encodeURIComponent(session)}`;
+  const streamPath = `/api/session/${port}/stream${query}`;
   if (typeof window === "undefined") {
     return streamPath;
   }

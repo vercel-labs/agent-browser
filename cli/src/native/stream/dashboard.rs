@@ -17,11 +17,11 @@ use super::origin::{
 };
 
 /// Dashboard same-origin proxy endpoints for session metadata and streams.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum SessionProxyEndpoint {
     Tabs,
     Status,
-    Stream,
+    Stream(Option<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,7 +315,16 @@ fn parse_session_proxy_route(path: &str) -> Result<(u16, SessionProxyEndpoint), 
     let endpoint = match parts.next().ok_or("Missing session proxy endpoint.")? {
         "tabs" => SessionProxyEndpoint::Tabs,
         "status" => SessionProxyEndpoint::Status,
-        "stream" => SessionProxyEndpoint::Stream,
+        "stream" => SessionProxyEndpoint::Stream(None),
+        endpoint if endpoint.starts_with("stream?") => {
+            let mut params = url::form_urlencoded::parse(endpoint["stream?".len()..].as_bytes());
+            match (params.next(), params.next()) {
+                (Some((key, name)), None) if key == "session" && !name.is_empty() => {
+                    SessionProxyEndpoint::Stream(Some(name.into_owned()))
+                }
+                _ => return Err("Expected a single session name for the stream."),
+            }
+        }
         _ => return Err("Unknown session proxy endpoint."),
     };
 
@@ -333,21 +342,26 @@ fn parse_session_proxy_route(path: &str) -> Result<(u16, SessionProxyEndpoint), 
     Ok((port, endpoint))
 }
 
-fn sessions_json_has_active_port(sessions_json: &str, port: u16) -> Result<bool, String> {
+fn sessions_json_has_active_port(
+    sessions_json: &str,
+    port: u16,
+    requested_session: Option<&str>,
+) -> Result<bool, String> {
     let sessions: Vec<Value> = serde_json::from_str(sessions_json)
         .map_err(|e| format!("Failed to parse active sessions: {e}"))?;
     Ok(sessions.iter().any(|session| {
-        session
-            .get("port")
-            .and_then(|value| value.as_u64())
-            .map(|value| value == u64::from(port))
-            .unwrap_or(false)
+        session.get("port").and_then(Value::as_u64) == Some(u64::from(port))
+            && requested_session
+                .is_none_or(|name| session.get("session").and_then(Value::as_str) == Some(name))
     }))
 }
 
-fn require_active_session_port(port: u16) -> Result<(), DashboardProxyError> {
+fn require_active_session_port(
+    port: u16,
+    requested_session: Option<&str>,
+) -> Result<(), DashboardProxyError> {
     let sessions_json = discover_sessions();
-    let is_active = sessions_json_has_active_port(&sessions_json, port)
+    let is_active = sessions_json_has_active_port(&sessions_json, port, requested_session)
         .map_err(DashboardProxyError::bad_gateway)?;
     if is_active {
         Ok(())
@@ -410,12 +424,12 @@ async fn proxy_session_http_route(
         SessionProxyEndpoint::Tabs | SessionProxyEndpoint::Status
     ));
 
-    require_active_session_port(port)?;
+    require_active_session_port(port, None)?;
 
     let upstream_path = match endpoint {
         SessionProxyEndpoint::Tabs => "/api/tabs",
         SessionProxyEndpoint::Status => "/api/status",
-        SessionProxyEndpoint::Stream => unreachable!("stream routes use the WebSocket proxy"),
+        SessionProxyEndpoint::Stream(_) => unreachable!("stream routes use the WebSocket proxy"),
     };
     let request = format!(
         "GET {upstream_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
@@ -463,7 +477,12 @@ async fn proxy_session_http_route(
 }
 
 /// Bridge a dashboard-origin WebSocket upgrade to the loopback session stream.
-async fn proxy_session_stream(mut stream: tokio::net::TcpStream, port: u16, initial: &[u8]) {
+async fn proxy_session_stream(
+    mut stream: tokio::net::TcpStream,
+    port: u16,
+    requested_session: Option<&str>,
+    initial: &[u8],
+) {
     let upstream_url = format!("ws://127.0.0.1:{port}");
     let (upstream_ws, _) = match tokio_tungstenite::connect_async(&upstream_url).await {
         Ok(ws) => ws,
@@ -477,6 +496,14 @@ async fn proxy_session_stream(mut stream: tokio::net::TcpStream, port: u16, init
             return;
         }
     };
+    // The port may have changed hands while connecting. Verify the owner before
+    // accepting the client's upgrade or forwarding any frames or input.
+    if let Some(name) = requested_session {
+        if let Err(error) = require_active_session_port(port, Some(name)) {
+            write_json_error_response_no_cors(&mut stream, error.status, &error.message).await;
+            return;
+        }
+    }
     let (reader, writer) = stream.split();
     let client = tokio::io::join(initial.chain(reader), writer);
     let client_ws = match tokio_tungstenite::accept_async(client).await {
@@ -684,7 +711,7 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
         };
 
         match endpoint {
-            SessionProxyEndpoint::Stream => {
+            SessionProxyEndpoint::Stream(session) => {
                 if method != "GET" {
                     write_json_error_response_no_cors(
                         &mut stream,
@@ -712,12 +739,12 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
                     .await;
                     return;
                 }
-                if let Err(error) = require_active_session_port(port) {
+                if let Err(error) = require_active_session_port(port, session.as_deref()) {
                     write_json_error_response_no_cors(&mut stream, error.status, &error.message)
                         .await;
                     return;
                 }
-                proxy_session_stream(stream, port, &buf[..n]).await;
+                proxy_session_stream(stream, port, session.as_deref(), &buf[..n]).await;
                 return;
             }
             SessionProxyEndpoint::Tabs | SessionProxyEndpoint::Status => {
@@ -1681,12 +1708,18 @@ mod tests {
         );
         assert_eq!(
             parse_session_proxy_route("/api/session/65535/stream"),
-            Ok((65535, SessionProxyEndpoint::Stream))
+            Ok((65535, SessionProxyEndpoint::Stream(None)))
+        );
+        assert_eq!(
+            parse_session_proxy_route("/api/session/9222/stream?session=my%20app"),
+            Ok((9222, SessionProxyEndpoint::Stream(Some("my app".into()))))
         );
     }
 
     #[test]
     fn test_parse_session_proxy_route_invalid() {
+        assert!(parse_session_proxy_route("/api/session/9222/stream?session=").is_err());
+        assert!(parse_session_proxy_route("/api/session/9222/stream?session=a&session=b").is_err());
         assert!(parse_session_proxy_route("/api/session/0/tabs").is_err());
         assert!(parse_session_proxy_route("/api/session/not-a-port/tabs").is_err());
         assert!(parse_session_proxy_route("/api/session/70000/tabs").is_err());
@@ -1730,16 +1763,27 @@ mod tests {
             {"session":"beta","port":9333,"engine":"chrome"}
         ]"#;
 
-        assert_eq!(sessions_json_has_active_port(sessions_json, 9222), Ok(true));
         assert_eq!(
-            sessions_json_has_active_port(sessions_json, 9444),
+            sessions_json_has_active_port(sessions_json, 9222, None),
+            Ok(true)
+        );
+        assert_eq!(
+            sessions_json_has_active_port(sessions_json, 9222, Some("alpha")),
+            Ok(true)
+        );
+        assert_eq!(
+            sessions_json_has_active_port(sessions_json, 9222, Some("beta")),
+            Ok(false)
+        );
+        assert_eq!(
+            sessions_json_has_active_port(sessions_json, 9444, None),
             Ok(false)
         );
     }
 
     #[test]
     fn test_sessions_json_has_active_port_invalid_json() {
-        assert!(sessions_json_has_active_port("{", 9222).is_err());
+        assert!(sessions_json_has_active_port("{", 9222, None).is_err());
     }
 
     #[test]
