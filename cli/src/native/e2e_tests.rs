@@ -41444,6 +41444,58 @@ async fn campaign_open(state: &mut DaemonState, url: &str) {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_invalid_selector_fails_without_typing_into_the_focused_field() {
+    let (url, server) = campaign_serve(concat!(
+        "<!doctype html><body>",
+        "<input id='focused' value='kept'><button>Go</button>",
+        "</body>"
+    ))
+    .await;
+
+    let mut state = DaemonState::new();
+    campaign_open(&mut state, &url).await;
+    assert_success(
+        &execute_command(
+            &json!({"id": "focus", "action": "focus", "selector": "#focused"}),
+            &mut state,
+        )
+        .await,
+    );
+
+    // querySelector and document.evaluate throw on these, and the thrown error
+    // must not stand in for the element.
+    for selector in ["input:has-text('x')", "xpath=//input["] {
+        for command in [
+            json!({"id": "fill", "action": "fill", "selector": selector, "value": "lost"}),
+            json!({"id": "type", "action": "type", "selector": selector, "text": "lost"}),
+            json!({"id": "uncheck", "action": "uncheck", "selector": selector}),
+            json!({"id": "text", "action": "gettext", "selector": selector}),
+        ] {
+            let result = execute_command(&command, &mut state).await;
+            assert_eq!(result["success"], false, "{command}: {result}");
+            assert!(
+                result["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("is not a valid"),
+                "{command}: {result}"
+            );
+        }
+    }
+    assert_evaluate(
+        &mut state,
+        "focused-value",
+        "document.querySelector('#focused').value",
+        json!("kept"),
+    )
+    .await;
+
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_campaign_pseudo_element_own_and_foreign_overlay() {
     let (url, server) = campaign_serve(concat!(
         "<!doctype html><style>",
