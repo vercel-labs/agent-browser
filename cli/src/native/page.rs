@@ -6,8 +6,8 @@ use serde_json::{json, Value};
 use tokio::time::{sleep_until, timeout_at, Instant};
 
 use super::actions::{
-    is_transient_wait_error, poll_scope_once, ref_is_gone, ref_state_function, route_url_matches,
-    DaemonState, Poll, WaitScope, INVALID_SELECTOR_KEY,
+    is_transient_page_wait_error, poll_scope_once, ref_is_gone, ref_state_function,
+    route_url_matches, DaemonState, Poll, WaitScope, INVALID_SELECTOR_KEY,
 };
 use super::bidi::client::SANDBOX;
 use super::bidi::daemon::session;
@@ -492,7 +492,10 @@ impl<'a> Page<'a> {
     /// Whether a poll error should be retried until the wait deadline rather than failing at once.
     fn should_retry_wait_error(&self, error: &str) -> bool {
         match self {
-            Self::Cdp { .. } => is_transient_wait_error(error),
+            // The probes that reach here (URL, element state) read the page's
+            // own session with no frame host to rebind, so a detached session
+            // means the page is gone and the wait must stop.
+            Self::Cdp { .. } => is_transient_page_wait_error(error),
             Self::Classic { .. } => !is_permanent_classic_wait_error(error),
             Self::Bidi(_) => false,
         }
@@ -693,6 +696,82 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, "timed out");
+    }
+
+    /// A page whose own CDP session detached cannot be rebound, so its wait must
+    /// fail at once with the detached error rather than polling to the deadline
+    /// (#2993).
+    #[tokio::test]
+    async fn page_wait_fails_fast_when_its_own_session_detached() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let (client, _) = mock_cdp(move |request| match request["method"].as_str() {
+            Some("Runtime.evaluate") => {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Err("Target closed: CDP session session detached".to_string())
+            }
+            _ => Ok(json!({})),
+        })
+        .await;
+        let mut state = cdp_state(client);
+        state.active_frame_id = None;
+        let mut page = Page::Cdp {
+            state: &mut state,
+            session: "session".into(),
+        };
+        let started = Instant::now();
+        let error = page
+            .poll(Probe::Expr("true"), 5_000, "timed out")
+            .await
+            .unwrap_err();
+
+        assert!(
+            error.contains("detached"),
+            "the detached error must surface: {error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "a detached page must not poll to the deadline, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "the wait must stop after the first poll"
+        );
+    }
+
+    /// A frame that moved to another session still retries: the detached
+    /// session belongs to the frame, not to the page the wait is anchored on.
+    #[tokio::test]
+    async fn frame_wait_still_retries_a_detached_host_session() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let (client, _) = mock_cdp(move |request| match request["method"].as_str() {
+            Some("Page.getFrameTree") => Ok(frame_tree()),
+            Some("Runtime.evaluate") => {
+                if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err("Target closed: CDP session session detached".to_string())
+                } else {
+                    Ok(json!({"result": {"type": "object", "value": {"matched": true, "value": true}}}))
+                }
+            }
+            _ => Ok(json!({})),
+        })
+        .await;
+        let mut state = cdp_state(client);
+        let mut page = Page::Cdp {
+            state: &mut state,
+            session: "session".into(),
+        };
+        page.poll(Probe::Expr("true"), 2_000, "timed out")
+            .await
+            .unwrap();
+
+        assert!(
+            attempts.load(Ordering::SeqCst) >= 2,
+            "the frame scope must retry the detached host session"
+        );
     }
 
     /// Ref wait state predicates must share Chrome's exact `visible`/`hidden` rules with
