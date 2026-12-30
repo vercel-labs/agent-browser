@@ -1641,6 +1641,239 @@ async fn e2e_obscura_auto_launch_can_open_page() {
     verify_obscura_page(true).await;
 }
 
+#[tokio::test]
+async fn test_diting_launch_uses_request_proxy_bypass() {
+    let env = EnvGuard::new(&[
+        "AGENT_BROWSER_PROXY_BYPASS",
+        "AGENT_BROWSER_SOCKET_DIR",
+        "XDG_RUNTIME_DIR",
+        "AGENT_BROWSER_NAMESPACE",
+    ]);
+    env.set("AGENT_BROWSER_PROXY_BYPASS", "stale-daemon-value");
+    let socket_dir = tempfile::tempdir().unwrap();
+    env.set(
+        "AGENT_BROWSER_SOCKET_DIR",
+        socket_dir.path().to_str().unwrap(),
+    );
+    env.remove("XDG_RUNTIME_DIR");
+    env.remove("AGENT_BROWSER_NAMESPACE");
+    for (options, expected, code) in [
+        (json!({"proxyBypass": "localhost"}), "--proxy-bypass", None),
+        (
+            json!({"proxyBypass": null}),
+            "engine_not_installed",
+            Some("engine_not_installed"),
+        ),
+        (
+            json!({"proxy": {"bypass": "localhost"}}),
+            "--proxy-bypass",
+            None,
+        ),
+        (json!({}), "--proxy-bypass", None),
+    ] {
+        let mut state = DaemonState::new();
+        let mut request = json!({
+            "id": "1", "action": "launch", "headless": true,
+            "engine": "diting", "executablePath": "/nonexistent/diting",
+        });
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
+        let resp = execute_command(&request, &mut state).await;
+        assert_eq!(resp["success"], false, "{resp}");
+        assert!(
+            resp["error"]
+                .as_str()
+                .is_some_and(|error| error.contains(expected)),
+            "{resp}"
+        );
+        if let Some(code) = code {
+            assert_eq!(resp["code"], code, "{resp}");
+        }
+    }
+}
+
+fn required_diting_binary() -> String {
+    let path = std::env::var("DITING_BIN")
+        .expect("DITING_BIN is required for explicitly invoked Diting E2E verification");
+    assert!(!path.trim().is_empty(), "DITING_BIN must not be empty");
+    assert!(
+        std::path::Path::new(&path).is_file(),
+        "DITING_BIN must point to an existing executable: {path}"
+    );
+    path
+}
+
+async fn diting_fixture() -> ObscuraFixture {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request).await;
+            let body = include_str!("test_fixtures/diting_probe.html");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+    ObscuraFixture { url, server }
+}
+
+async fn diting_command(state: &mut DaemonState, command: Value) -> Value {
+    tokio::time::timeout(
+        tokio::time::Duration::from_secs(30),
+        execute_command(&command, state),
+    )
+    .await
+    .expect("Diting command must not hang")
+}
+
+fn diting_test_environment() -> EnvGuard<'static> {
+    let env =
+        EnvGuard::new(&[&ENGINE_TEST_ENV_KEYS[..], &["DITING_ALLOW_PRIVATE_NETWORK"]].concat());
+    for key in ENGINE_TEST_ENV_KEYS {
+        env.remove(key);
+    }
+    env.set("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    env
+}
+
+async fn verify_diting_page(auto_launch: bool) {
+    let diting_bin = required_diting_binary();
+    let env = diting_test_environment();
+    let fixture = diting_fixture().await;
+    if auto_launch {
+        env.set("AGENT_BROWSER_ENGINE", "diting");
+        env.set("AGENT_BROWSER_EXECUTABLE_PATH", &diting_bin);
+    }
+    let mut state = DaemonState::new();
+    if !auto_launch {
+        let resp = diting_command(
+            &mut state,
+            json!({
+                "id": "1", "action": "launch", "headless": true,
+                "engine": "diting", "executablePath": diting_bin,
+            }),
+        )
+        .await;
+        assert_success(&resp);
+        assert_eq!(get_data(&resp)["launched"], true);
+    }
+    let resp = diting_command(
+        &mut state,
+        json!({
+            "id": "2", "action": "navigate", "url": fixture.url,
+        }),
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(get_data(&resp)["url"], fixture.url);
+    assert_eq!(get_data(&resp)["title"], "Diting adapter probe");
+    assert_eq!(state.engine, "diting");
+    assert!(
+        state
+            .browser
+            .as_ref()
+            .is_some_and(|manager| manager.owns_diting_process()),
+        "Diting verification must own a Diting process, not an attached browser"
+    );
+
+    let resp = diting_command(
+        &mut state,
+        json!({
+            "id": "3", "action": "evaluate", "script": "document.querySelector('#message').textContent",
+        }),
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(get_data(&resp)["result"], "JavaScript ready");
+
+    let resp = diting_command(&mut state, json!({ "id": "4", "action": "snapshot" })).await;
+    assert_success(&resp);
+    assert!(
+        get_data(&resp)["snapshot"]
+            .as_str()
+            .is_some_and(|text| text.contains("Adapter probe")),
+        "{resp}"
+    );
+
+    let shot_dir = tempfile::tempdir().unwrap();
+    let shot_path = shot_dir.path().join("diting-probe.png");
+    let resp = diting_command(
+        &mut state,
+        json!({
+            "id": "5",
+            "action": "screenshot",
+            "path": shot_path.to_str().unwrap(),
+        }),
+    )
+    .await;
+    assert_success(&resp);
+    let png_bytes = std::fs::read(&shot_path).expect("screenshot file must be written");
+    assert!(
+        png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "screenshot must be valid PNG ({} bytes)",
+        png_bytes.len()
+    );
+
+    let resp = diting_command(&mut state, json!({ "id": "6", "action": "webmcp_list" })).await;
+    assert_success(&resp);
+    let tools = get_data(&resp)["tools"]
+        .as_array()
+        .expect("webmcp_list must return tools array");
+    assert!(
+        tools.iter().any(|t| t["name"] == "probe_ping"),
+        "expected imperative WebMCP tool probe_ping: {resp}"
+    );
+    assert!(
+        tools.iter().any(|t| t["name"] == "probe_echo"),
+        "expected declarative WebMCP tool probe_echo: {resp}"
+    );
+
+    let resp = diting_command(
+        &mut state,
+        json!({
+            "id": "7",
+            "action": "webmcp_invoke",
+            "tool": "probe_ping",
+            "params": {"msg": "hello"},
+            "timeout": 5000,
+        }),
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(get_data(&resp)["status"], "completed", "{resp}");
+    let output = &get_data(&resp)["output"];
+    let parsed_output = match output.as_str() {
+        Some(raw) => serde_json::from_str::<Value>(raw).unwrap_or_else(|_| output.clone()),
+        None => output.clone(),
+    };
+    assert_eq!(parsed_output["pong"], "hello", "{resp}");
+
+    let resp = diting_command(&mut state, json!({ "id": "8", "action": "close" })).await;
+    assert_success(&resp);
+    assert_eq!(get_data(&resp)["closed"], true);
+}
+
+/// Requires a real DITING_BIN; missing binaries fail rather than silently skip verification.
+#[tokio::test]
+#[ignore = "requires DITING_BIN; run serially"]
+async fn e2e_diting_launch_can_open_page() {
+    verify_diting_page(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires DITING_BIN; run serially"]
+async fn e2e_diting_auto_launch_can_open_page() {
+    verify_diting_page(true).await;
+}
+
 // ---------------------------------------------------------------------------
 // Runtime stream lifecycle
 // ---------------------------------------------------------------------------

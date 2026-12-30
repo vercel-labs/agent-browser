@@ -213,9 +213,9 @@
     },
     "engine": {
       "type": "string",
-      "enum": ["chrome", "lightpanda", "firefox", "obscura"],
+      "enum": ["chrome", "lightpanda", "firefox", "obscura", "diting"],
       "default": "chrome",
-      "description": "Browser engine to use. Obscura is experimental and does not support proxy bypass rules."
+      "description": "Browser engine to use. Obscura and Diting are experimental and do not support proxy bypass rules."
     },
     "screenshotDir": {
       "type": "string",

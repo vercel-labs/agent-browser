@@ -101,6 +101,16 @@ export const addedPages = [
     twitterTitle: "Firefox | agent-browser",
   },
   {
+    path: "/engines/diting",
+    markdownTitle: "Diting (experimental)",
+    title: "Diting (experimental) | agent-browser",
+    description: "Browser automation CLI for AI agents",
+    ogTitle: "Diting (experimental) | agent-browser",
+    ogDescription: "Browser automation CLI for AI agents",
+    ogAlt: "Diting (experimental) - agent-browser",
+    twitterTitle: "Diting (experimental) | agent-browser",
+  },
+  {
     path: "/ladybird",
     markdownTitle: "Ladybird",
     title: "Ladybird | agent-browser",

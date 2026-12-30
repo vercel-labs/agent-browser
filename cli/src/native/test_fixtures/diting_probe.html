@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Diting adapter probe</title></head>
+<body>
+<h1>Adapter probe</h1>
+<p id="message">JavaScript pending</p>
+<form toolname="probe_echo" tooldescription="Echo a probe payload">
+  <input name="q" value="ping">
+  <button type="submit">Go</button>
+</form>
+<script>
+document.querySelector('#message').textContent = 'JavaScript ready';
+const mc = document.modelContext || navigator.modelContext;
+if (mc && typeof mc.registerTool === 'function') {
+  mc.registerTool({
+    name: 'probe_ping',
+    description: 'Return pong with input',
+    inputSchema: { type: 'object', properties: { msg: { type: 'string' } } },
+    execute: (input) => ({ pong: (input && input.msg) || 'ok' }),
+  });
+}
+</script>
+</body>
+</html>
