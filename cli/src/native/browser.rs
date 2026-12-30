@@ -1899,16 +1899,16 @@ impl BrowserManager {
         target_id: &str,
         dialog_session: Option<&str>,
     ) -> Result<RendererState, String> {
+        // A recorded dialog is already proof of life. A renderer probe
+        // cannot complete until the command lane can handle that dialog.
+        if dialog_session == Some(session_id) {
+            return Ok(RendererState::DialogBlocked);
+        }
         if self
             .renderer_responds(session_id, renderer_probe_timeout_ms())
             .await
         {
             return Ok(RendererState::Responsive);
-        }
-        // A tab blocked by a JavaScript dialog is alive; its main thread is
-        // paused, so the probe times out without the tab being discarded.
-        if dialog_session == Some(session_id) {
-            return Ok(RendererState::DialogBlocked);
         }
         match tokio::time::timeout(
             Duration::from_millis(REVIVED_RENDERER_TIMEOUT_MS),
@@ -3239,7 +3239,11 @@ impl BrowserManager {
                     e
                 )
             })?;
-        self.enable_domains(&session_id).await?;
+        // The session reporting the dialog already has its domains enabled.
+        // Even Page.enable waits for the dialog to close on Chromium.
+        if !matches!(renderer_state, RendererState::DialogBlocked) {
+            self.enable_domains(&session_id).await?;
+        }
         self.active_page_index = index;
         // An explicit switch re-binds the session and clears any tab_gone.
         self.bind_active_target();
@@ -3382,7 +3386,9 @@ impl BrowserManager {
                 {
                     // Best-effort: enabling domains on the successor must not
                     // turn the completed close into a reported failure either.
-                    let _ = self.enable_domains(&session_id).await;
+                    if !matches!(state, RendererState::DialogBlocked) {
+                        let _ = self.enable_domains(&session_id).await;
+                    }
                     // Surface a reload of the newly active tab, mirroring tab switch.
                     if matches!(state, RendererState::Revived) {
                         result["activeTabRevived"] = json!(true);
@@ -8659,10 +8665,8 @@ mod tests {
         (url, activations)
     }
 
-    /// A live tab blocked by a JavaScript dialog must not be misread as
-    /// discarded: the probe times out because the main thread is paused, but
-    /// when a dialog is known to be open on that tab the switch must succeed
-    /// without reactivation and without hanging on script evaluation.
+    /// A known dialog blocks the renderer but doesn't discard the tab.
+    /// Switching must not wait for the liveness probe or reactivate the page.
     #[tokio::test]
     async fn test_tab_switch_does_not_misclassify_dialog_blocked_tab() {
         let (url, activations) = start_mock_cdp_browser_with_dialog_blocked_tab().await;
@@ -8670,7 +8674,7 @@ mod tests {
         assert_eq!(mgr.pages.len(), 2);
 
         let result = tokio::time::timeout(
-            Duration::from_secs(20),
+            Duration::from_secs(2),
             mgr.tab_switch(1, Some("S-T-BLOCKED")),
         )
         .await

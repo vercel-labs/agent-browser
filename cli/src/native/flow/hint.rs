@@ -8,6 +8,7 @@ pub fn wants_hint(action: &str, resp: &Value) -> bool {
         action,
         "navigate" | "back" | "forward" | "reload" | "tab_switch"
     ) && resp.get("success") == Some(&json!(true))
+        && resp["data"]["dialogBlocked"] != true
 }
 
 /// List the saved flows for the page's site, once per site, so the agent can

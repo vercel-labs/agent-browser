@@ -6486,6 +6486,69 @@ async fn e2e_tab_close_with_tab_id_closes_active_tab() {
 /// write multi-tab workflows without memorizing ids.
 #[tokio::test]
 #[ignore]
+async fn e2e_tab_switch_back_to_prompt_with_and_without_allowed_domains() {
+    let (origin, server) = start_raw_http_server(html_response(
+        r#"<button onclick="window.answer = prompt('Note')">Ask</button>"#,
+    ))
+    .await;
+    for filtered in [false, true] {
+        let mut state = DaemonState::new();
+        let mut launch = json!({ "action": "launch", "headless": true });
+        if filtered {
+            launch["allowedDomains"] = json!(["127.0.0.1"]);
+        }
+        assert_success(&exec(&launch, &mut state).await);
+        assert_success(&exec(&json!({ "action": "navigate", "url": origin }), &mut state).await);
+        let click = exec(
+            &json!({ "action": "click", "selector": "button" }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(click["data"]["dialogOpened"], true, "{click}");
+
+        let new_tab = json!({ "action": "tab_new", "url": format!("{origin}/other") });
+        let opened = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            exec(&new_tab, &mut state),
+        )
+        .await
+        .expect("opening a tab waited on the previous tab's prompt");
+        assert_success(&opened);
+        assert_eq!(opened["data"]["tabId"], "t2");
+        if filtered {
+            // The new document must still have the network policy installed.
+            assert_evaluate(
+                &mut state,
+                "policy",
+                "(() => { try { new WebSocket('ws://blocked.invalid/'); return false; } catch (e) { return e.name === 'SecurityError'; } })()",
+                json!(true),
+            )
+            .await;
+        }
+
+        let switch = json!({ "action": "tab_switch", "tabId": "t1" });
+        let back =
+            tokio::time::timeout(std::time::Duration::from_secs(2), exec(&switch, &mut state))
+                .await
+                .expect("switching back waited on the prompt");
+        assert_eq!(back["data"]["dialogBlocked"], true, "{back}");
+        assert!(back["data"].get("revived").is_none());
+        let status = exec(
+            &json!({ "action": "dialog", "response": "status" }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(status["data"]["message"], "Note", "{status}");
+        let accept = json!({ "action": "dialog", "response": "accept", "promptText": "kept" });
+        assert_success(&exec(&accept, &mut state).await);
+        assert_evaluate(&mut state, "answer", "window.answer", json!("kept")).await;
+        assert_success(&exec(&json!({ "action": "close" }), &mut state).await);
+    }
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_tab_new_with_label_can_be_switched_and_closed() {
     let mut state = DaemonState::new();
 
