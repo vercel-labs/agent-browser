@@ -183,6 +183,108 @@ fn mcp_call_allows_every_tool_unless_profiles_limit_it() {
         .contains("not enabled"));
 }
 
+#[tokio::test]
+async fn cli_and_mcp_preserve_fenced_sections_and_exclude_code_from_outlines() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/guide", listener.local_addr().unwrap());
+    let section = "## Authentication\nUse token.\n\n```sh\n# configure token\nexport TOKEN=abc\n```\n\n~~~sh\n# verify token\necho ok\n~~~\n\nAfter code instructions.";
+    let body = format!("# Guide\n\n{section}\n\n## Other\nNo match.\n");
+    tokio::spawn(async move {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/markdown\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut stream).lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+
+    tokio::task::spawn_blocking(move || {
+        struct ReadSession(TempDir);
+        impl Drop for ReadSession {
+            fn drop(&mut self) {
+                if self.0.path().join("sockets/read-fences.pid").exists() {
+                    let _ = run(
+                        command(&self.0).args(["--session", "read-fences", "close"]),
+                        "",
+                    );
+                }
+            }
+        }
+
+        let home = ReadSession(tempfile::tempdir().unwrap());
+        let invoke = |args: &[&str], input: &str| {
+            let output = run(
+                command(&home.0)
+                    .env("AGENT_BROWSER_SESSION", "read-fences")
+                    .env("NO_PROXY", "*")
+                    .env("no_proxy", "*")
+                    .args(args),
+                input,
+            );
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            serde_json::from_slice::<Value>(&output.stdout).unwrap()
+        };
+        let outline =
+            format!("# Outline\n\nSource: {url}\n\n- Guide\n  - Authentication\n  - Other");
+        for (flags, mut options, expected, source) in [
+            (
+                vec!["--filter", "Authentication"],
+                json!({"filter":"Authentication"}),
+                section,
+                "accept-markdown-filtered",
+            ),
+            (
+                vec!["--filter", "After code instructions"],
+                json!({"filter":"After code instructions"}),
+                section,
+                "accept-markdown-filtered",
+            ),
+            (
+                vec!["--llms", "full", "--filter", "Authentication"],
+                json!({"llms":"full","filter":"Authentication"}),
+                section,
+                "llms-full",
+            ),
+            (
+                vec!["--outline"],
+                json!({"outline":true}),
+                outline.as_str(),
+                "accept-markdown-outline",
+            ),
+        ] {
+            let mut args = vec!["read", &url, "--json", "--timeout", "2000"];
+            args.extend(flags);
+            let cli = invoke(&args, "");
+            assert_eq!(cli["success"], true, "{cli}");
+            assert_eq!(cli["data"]["source"], source);
+            assert_eq!(cli["data"]["content"], expected);
+
+            options["url"] = json!(url);
+            options["readTimeoutMs"] = json!(2000);
+            let request = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "agent_browser_read", "arguments": options}
+            });
+            let mcp = invoke(&["mcp", "--tools", "all"], &format!("{request}\n"));
+            assert_eq!(mcp["result"]["isError"], false, "{mcp}");
+            assert_eq!(mcp["result"]["structuredContent"]["response"], cli);
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn cli_and_mcp_keep_user_config_when_project_settings_require_trust() {
     let home = tempfile::tempdir().unwrap();
