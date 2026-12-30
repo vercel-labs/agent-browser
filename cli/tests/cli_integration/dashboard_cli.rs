@@ -227,6 +227,28 @@ fn dashboard_start_fails_when_another_process_holds_the_port() {
 }
 
 #[test]
+fn dashboard_start_on_port_zero_reports_and_reuses_the_bound_port() {
+    let tmp = TempDir::new().unwrap();
+    let _cleanup = DashboardCleanup(&tmp);
+
+    let started = run_dashboard(&tmp, &["dashboard", "start", "--port", "0", "--json"]);
+    assert!(
+        started.status.success(),
+        "dashboard start failed: {}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let port = json_output(&started)["data"]["port"].as_u64().unwrap();
+    TcpStream::connect((Ipv4Addr::LOCALHOST, port as u16)).unwrap();
+
+    for requested in ["0", &port.to_string()] {
+        let repeated = run_dashboard(&tmp, &["dashboard", "start", "--port", requested, "--json"]);
+        let payload = json_output(&repeated);
+        assert_eq!(payload["data"]["already_running"], true);
+        assert_eq!(payload["data"]["port"], port);
+    }
+}
+
+#[test]
 fn dashboard_start_fails_when_another_process_holds_ipv6_loopback() {
     // No IPv6 means nothing can answer on ::1, so there is nothing to squat.
     let Ok(squatter) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) else {
@@ -284,7 +306,7 @@ fn invalid_dashboard_options_fail_without_starting_a_server() {
             "--json",
         ],
         &["dashboard", "start", "--port", "nope", "--json"],
-        &["dashboard", "start", "--port", "0", "--json"],
+        &["dashboard", "start", "--port", "65536", "--json"],
         &["dashboard", "start", "--port", "--json"],
         &[
             "dashboard",
