@@ -276,6 +276,30 @@ fn parse_max_sessions_value(value: &str, source: &str) -> Option<usize> {
     }
 }
 
+/// Parse a connect timeout in milliseconds (positive integer).
+fn parse_connect_timeout(raw: &str, source: &str) -> Result<u64, String> {
+    match raw.trim().parse::<u64>() {
+        Ok(ms) if ms > 0 => Ok(ms),
+        _ => Err(format!(
+            "Invalid {} '{}': expected a positive integer in milliseconds",
+            source, raw
+        )),
+    }
+}
+
+fn deserialize_connect_timeout<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Number(n) if n.as_u64().is_some_and(|ms| ms > 0) => Ok(n.as_u64()),
+        _ => Err(serde::de::Error::custom(
+            "connectTimeout must be a positive integer in milliseconds",
+        )),
+    }
+}
+
 /// Reads `maxSessions` leniently: an unusable value warns and is dropped, so
 /// the rest of the config still loads, like every other config value.
 fn deserialize_max_sessions<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
@@ -364,6 +388,8 @@ pub struct Config {
     pub screenshot_quality: Option<u32>,
     pub screenshot_format: Option<String>,
     pub idle_timeout: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_connect_timeout")]
+    pub connect_timeout: Option<u64>,
     pub no_auto_dialog: Option<bool>,
     pub model: Option<String>,
     pub plugins: Option<Vec<PluginConfig>>,
@@ -454,6 +480,7 @@ impl Config {
             screenshot_quality: other.screenshot_quality.or(self.screenshot_quality),
             screenshot_format: other.screenshot_format.or(self.screenshot_format),
             idle_timeout: other.idle_timeout.or(self.idle_timeout),
+            connect_timeout: other.connect_timeout.or(self.connect_timeout),
             no_auto_dialog: other.no_auto_dialog.or(self.no_auto_dialog),
             model: other.model.or(self.model),
             plugins: match (self.plugins, other.plugins) {
@@ -634,6 +661,7 @@ pub(crate) fn extract_config_path(args: &[String]) -> Option<Option<String>> {
         "--screenshot-quality",
         "--screenshot-format",
         "--idle-timeout",
+        "--connect-timeout",
         "--ca-cert",
         "--model",
     ];
@@ -764,6 +792,7 @@ pub struct Flags {
     pub screenshot_format: Option<String>,
     pub idle_timeout: Option<String>, // Canonical milliseconds string for AGENT_BROWSER_IDLE_TIMEOUT_MS
     pub default_timeout: Option<u64>, // AGENT_BROWSER_DEFAULT_TIMEOUT in ms
+    pub connect_timeout: Option<u64>, // --connect-timeout / AGENT_BROWSER_CONNECT_TIMEOUT in ms
     pub no_auto_dialog: bool,
     /// `--relaunch`: relaunch the session's browser even when no setting changed.
     pub relaunch: bool,
@@ -1158,6 +1187,7 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         default_timeout: env::var("AGENT_BROWSER_DEFAULT_TIMEOUT")
             .ok()
             .and_then(|s| s.parse::<u64>().ok()),
+        connect_timeout: None,
         no_auto_dialog: env_var_is_truthy("AGENT_BROWSER_NO_AUTO_DIALOG")
             || config.no_auto_dialog.unwrap_or(false),
         relaunch: false,
@@ -1194,6 +1224,7 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
     };
 
     let mut i = 0;
+    let mut cli_connect_timeout: Option<u64> = None;
     let mut seen_command = false;
     let mut wait_command_seen = false;
     let mut plugin_command_seen = false;
@@ -1335,6 +1366,17 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
                     }
                     i += 1;
                 }
+            }
+            "--connect-timeout" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or("--connect-timeout requires a positive integer in milliseconds")?;
+                cli_connect_timeout = Some(parse_connect_timeout(raw, "--connect-timeout")?);
+                i += 1;
+            }
+            s if s.starts_with("--connect-timeout=") => {
+                let raw = s.strip_prefix("--connect-timeout=").unwrap_or_default();
+                cli_connect_timeout = Some(parse_connect_timeout(raw, "--connect-timeout")?);
             }
             "--headers" => {
                 if let Some(h) = args.get(i + 1) {
@@ -1747,6 +1789,16 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         }
         i += 1;
     }
+    flags.connect_timeout = match cli_connect_timeout {
+        Some(ms) => Some(ms),
+        None => match env::var("AGENT_BROWSER_CONNECT_TIMEOUT") {
+            Ok(raw) => Some(parse_connect_timeout(
+                &raw,
+                "AGENT_BROWSER_CONNECT_TIMEOUT",
+            )?),
+            Err(_) => config.connect_timeout,
+        },
+    };
     flags.proxy = resolve_proxy(explicit_proxy.as_deref(), configured_proxy.as_deref());
 
     // The policy is stored with the session and read again by later daemons,
@@ -1869,6 +1921,7 @@ pub(crate) const GLOBAL_FLAGS_WITH_VALUE: &[&str] = &[
     "--screenshot-quality",
     "--screenshot-format",
     "--idle-timeout",
+    "--connect-timeout",
     "--ca-cert",
     "--model",
 ];
@@ -1894,7 +1947,10 @@ pub fn clean_args(args: &[String]) -> Vec<String> {
             result.extend_from_slice(&args[i..]);
             break;
         }
-        if arg.starts_with("--restore=") || arg.starts_with("--cdp-headers=") {
+        if arg.starts_with("--restore=")
+            || arg.starts_with("--cdp-headers=")
+            || arg.starts_with("--connect-timeout=")
+        {
             i += 1;
             continue;
         }
@@ -3786,5 +3842,109 @@ mod tests {
         let flags = parse_flags(&args("click @e1"));
         assert_eq!(flags.input_mode, "instant");
         assert!(!flags.cli_input_mode);
+    }
+
+    #[test]
+    fn test_connect_timeout_flag_env_config_precedence_and_cleaning() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_CONNECT_TIMEOUT"]);
+        guard.remove("AGENT_BROWSER_CONNECT_TIMEOUT");
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        std::fs::write(&config, r#"{"connectTimeout": 30000}"#).unwrap();
+        let cfg = config.to_string_lossy().into_owned();
+        let argv = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        // Config provides the base value, env overrides config, flag overrides env.
+        assert_eq!(
+            try_parse_flags(&argv(&["--config", &cfg, "snapshot"]))
+                .unwrap()
+                .connect_timeout,
+            Some(30_000)
+        );
+        guard.set("AGENT_BROWSER_CONNECT_TIMEOUT", "45000");
+        assert_eq!(
+            try_parse_flags(&argv(&["--config", &cfg, "snapshot"]))
+                .unwrap()
+                .connect_timeout,
+            Some(45_000)
+        );
+        assert_eq!(
+            try_parse_flags(&argv(&[
+                "--config",
+                &cfg,
+                "--connect-timeout",
+                "90000",
+                "snapshot"
+            ]))
+            .unwrap()
+            .connect_timeout,
+            Some(90_000)
+        );
+        assert_eq!(
+            try_parse_flags(&argv(&[
+                "--config",
+                &cfg,
+                "--connect-timeout=120000",
+                "snapshot"
+            ]))
+            .unwrap()
+            .connect_timeout,
+            Some(120_000)
+        );
+
+        assert_eq!(
+            clean_args(&args("--connect-timeout 90000 open https://example.com")),
+            args("open https://example.com")
+        );
+        assert_eq!(
+            clean_args(&args("--connect-timeout=90000 open https://example.com")),
+            args("open https://example.com")
+        );
+        assert!(is_global_flag("--connect-timeout"));
+        assert!(is_global_flag("--connect-timeout=90000"));
+    }
+
+    #[test]
+    fn test_connect_timeout_rejects_invalid_values() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_CONNECT_TIMEOUT"]);
+        guard.remove("AGENT_BROWSER_CONNECT_TIMEOUT");
+        let argv = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        for bad in ["0", "-5", "abc", "12.5", ""] {
+            for case in [
+                argv(&["--connect-timeout", bad, "snapshot"]),
+                vec![format!("--connect-timeout={bad}"), "snapshot".to_string()],
+            ] {
+                let err = try_parse_flags(&case).expect_err("invalid --connect-timeout must fail");
+                assert!(
+                    err.contains("--connect-timeout") && err.contains("positive integer"),
+                    "bad={bad:?}, err={err}"
+                );
+            }
+        }
+
+        let missing = try_parse_flags(&argv(&["--connect-timeout"]))
+            .expect_err("missing --connect-timeout value must fail");
+        assert!(missing.contains("--connect-timeout"), "{missing}");
+
+        for bad in ["0", "-1", "soon", ""] {
+            guard.set("AGENT_BROWSER_CONNECT_TIMEOUT", bad);
+            let err = try_parse_flags(&argv(&["snapshot"]))
+                .expect_err("invalid AGENT_BROWSER_CONNECT_TIMEOUT must fail");
+            assert!(
+                err.contains("AGENT_BROWSER_CONNECT_TIMEOUT") && err.contains("positive integer"),
+                "bad={bad:?}, err={err}"
+            );
+        }
+
+        // An explicit valid CLI flag still overrides an invalid env value.
+        guard.set("AGENT_BROWSER_CONNECT_TIMEOUT", "invalid");
+        assert_eq!(
+            try_parse_flags(&argv(&["--connect-timeout", "60000", "snapshot"]))
+                .unwrap()
+                .connect_timeout,
+            Some(60_000)
+        );
     }
 }

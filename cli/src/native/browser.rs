@@ -6,12 +6,13 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, Mutex};
 
 use super::cdp::chrome::{
-    auto_connect_cdp, launch_chrome, ChromeProcess, LaunchOptions, CHROME_STARTUP_BUDGET,
+    auto_connect_cdp_prepared, launch_chrome, AutoConnectCdp, ChromeProcess, LaunchOptions,
+    CHROME_STARTUP_BUDGET,
 };
 use super::cdp::client::{
     is_session_detached_error, is_target_crashed_error, is_transport_failure_error, CdpClient,
 };
-use super::cdp::discovery::{discover_cdp_target_with_tls, discover_cdp_url_with_headers_and_tls};
+use super::cdp::discovery::discover as discover_cdp;
 use super::cdp::lightpanda::{launch_lightpanda, LightpandaLaunchOptions, LightpandaProcess};
 use super::cdp::obscura::{
     launch_obscura, stealth_from_env as obscura_stealth_from_env, ObscuraLaunchOptions,
@@ -1268,7 +1269,7 @@ impl BrowserManager {
         url: &str,
         trust: &crate::tls::TrustOptions,
     ) -> Result<Self, String> {
-        Self::connect_cdp_inner(url, false, None, trust).await
+        Self::connect_cdp_inner(url, false, None, trust, None).await
     }
 
     /// Resolves and probes a CDP target without creating or attaching pages.
@@ -1287,7 +1288,7 @@ impl BrowserManager {
         headers: Option<Vec<(String, String)>>,
         trust: &crate::tls::TrustOptions,
     ) -> Result<PreparedCdp, String> {
-        Self::resolve_cdp_target_with_discovery(input, headers, trust, false).await
+        Self::resolve_cdp_target_with_discovery(input, headers, trust, false, None).await
     }
 
     pub(crate) async fn resolve_cdp_target_with_discovery(
@@ -1295,7 +1296,9 @@ impl BrowserManager {
         headers: Option<Vec<(String, String)>>,
         trust: &crate::tls::TrustOptions,
         explicit_port: bool,
+        connect_timeout: Option<Duration>,
     ) -> Result<PreparedCdp, String> {
+        let deadline = connect_timeout.map(|budget| Instant::now() + budget);
         let address = cdp_port_address(input).or_else(|| {
             if !explicit_port {
                 return None;
@@ -1313,9 +1316,10 @@ impl BrowserManager {
             trust,
             true,
             !explicit_port,
+            deadline.map(|d| d.saturating_duration_since(Instant::now())),
         )
         .await?;
-        Self::prepare_cdp_target(input, ws_url, headers, trust, address).await
+        Self::prepare_cdp_target(input, ws_url, headers, trust, address, deadline).await
     }
 
     /// Resolves CDP with HTTP discovery on the URL's authority, even for a root
@@ -1324,7 +1328,9 @@ impl BrowserManager {
         input: &str,
         headers: Option<Vec<(String, String)>>,
         trust: &crate::tls::TrustOptions,
+        connect_timeout: Option<Duration>,
     ) -> Result<PreparedCdp, String> {
+        let deadline = connect_timeout.map(|budget| Instant::now() + budget);
         let address = cdp_port_address(input);
         let ws_url = resolve_cdp_url(
             input,
@@ -1332,41 +1338,57 @@ impl BrowserManager {
             trust,
             true,
             false,
+            deadline.map(|d| d.saturating_duration_since(Instant::now())),
         )
         .await?;
-        Self::prepare_cdp_target(input, ws_url, headers, trust, address).await
+        Self::prepare_cdp_target(input, ws_url, headers, trust, address, deadline).await
     }
 
     /// Dials a resolved CDP WebSocket and verifies it answers `Browser.getVersion`.
+    /// When `deadline` is `Some`, both the handshake and the probe share that
+    /// deadline; when `None`, each gets [`CDP_PROBE_TIMEOUT`].
     async fn prepare_cdp_target(
         input: &str,
         ws_url: String,
         headers: Option<Vec<(String, String)>>,
         trust: &crate::tls::TrustOptions,
         address: Option<String>,
+        deadline: Option<Instant>,
     ) -> Result<PreparedCdp, String> {
         let headers = headers_for_resolved_websocket(input, &ws_url, headers);
+        let connect_err = || match &address {
+            Some(address) => format!("CDP connect to {address} timed out"),
+            None => "CDP connect timed out".to_string(),
+        };
+        let Some(connect_budget) = super::connect::remaining_budget(deadline, CDP_PROBE_TIMEOUT)
+        else {
+            return Err(connect_err());
+        };
         let client = tokio::time::timeout(
-            CDP_PROBE_TIMEOUT,
+            connect_budget,
             CdpClient::connect_with_headers_and_tls(&ws_url, headers, trust),
         )
         .await
-        .map_err(|_| match &address {
-            Some(address) => format!("CDP connect to {address} timed out"),
-            None => "CDP connect timed out".to_string(),
-        })??;
+        .map_err(|_| connect_err())??;
         // Guard the socket from the upgrade on: a dropped or failed probe closes
         // the transport instead of leaving it to the `Drop` fallback.
         let prepared = PreparedCdp::from_client(client, ws_url);
-        let probe = tokio::time::timeout(
-            CDP_PROBE_TIMEOUT,
-            prepared
-                .client()
-                .send_command("Browser.getVersion", None, None),
-        )
-        .await;
+        // Bound the probe solely by `probe_budget` so a configured connect
+        // timeout above `DEFAULT_CDP_COMMAND_TIMEOUT_SECS` (30s) is not cut
+        // short by `CdpClient::send_command`'s default command timeout.
+        let probe = match super::connect::remaining_budget(deadline, CDP_PROBE_TIMEOUT) {
+            Some(probe_budget) => tokio::time::timeout(
+                probe_budget,
+                prepared
+                    .client()
+                    .send_command_with_timeout("Browser.getVersion", None, None, None),
+            )
+            .await
+            .ok(),
+            None => None,
+        };
         match probe {
-            Ok(Ok(value))
+            Some(Ok(value))
                 if value.get("ready").and_then(|v| v.as_bool()).is_some()
                     && value.get("protocolVersion").is_none()
                     && value.get("product").is_none() =>
@@ -1379,14 +1401,14 @@ impl BrowserManager {
                     None => "Target returned a non-CDP reply to Browser.getVersion".to_string(),
                 })
             }
-            Ok(Ok(_)) => Ok(prepared),
+            Some(Ok(_)) => Ok(prepared),
             // A rejected or unanswered probe leaves nothing to reuse, so the
             // candidate socket is closed here.
-            Ok(Err(error)) => {
+            Some(Err(error)) => {
                 prepared.close().await;
                 Err(error)
             }
-            Err(_) => {
+            None => {
                 prepared.close().await;
                 Err(match &address {
                     Some(address) => {
@@ -1414,7 +1436,7 @@ impl BrowserManager {
         headers: Option<Vec<(String, String)>>,
         trust: &crate::tls::TrustOptions,
     ) -> Result<Self, String> {
-        Self::connect_cdp_inner(url, true, headers, trust).await
+        Self::connect_cdp_inner(url, true, headers, trust, None).await
     }
 
     pub async fn connect_cdp_with_headers_and_tls(
@@ -1422,7 +1444,7 @@ impl BrowserManager {
         headers: Option<Vec<(String, String)>>,
         trust: &crate::tls::TrustOptions,
     ) -> Result<Self, String> {
-        Self::connect_cdp_inner(url, false, headers, trust).await
+        Self::connect_cdp_inner(url, false, headers, trust, None).await
     }
 
     /// Connects with a transport that [`Self::resolve_cdp_target_with_tls`]
@@ -1442,19 +1464,33 @@ impl BrowserManager {
         direct_page: bool,
         headers: Option<Vec<(String, String)>>,
         trust: &crate::tls::TrustOptions,
+        connect_timeout: Option<Duration>,
     ) -> Result<Self, String> {
+        let deadline = connect_timeout.map(|budget| Instant::now() + budget);
         let ws_url = resolve_cdp_url(
             url,
             headers.as_deref().unwrap_or_default(),
             trust,
             false,
             true,
+            deadline.map(|d| d.saturating_duration_since(Instant::now())),
         )
         .await?;
         let headers = headers_for_resolved_websocket(url, &ws_url, headers);
-        let client =
-            Arc::new(CdpClient::connect_with_headers_and_tls(&ws_url, headers, trust).await?);
-        Self::from_connected_client(client, ws_url, direct_page).await
+        let connect = CdpClient::connect_with_headers_and_tls(&ws_url, headers, trust);
+        let client = match deadline {
+            Some(d) => {
+                let remaining = d.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err("CDP connect timed out".to_string());
+                }
+                tokio::time::timeout(remaining, connect)
+                    .await
+                    .map_err(|_| "CDP connect timed out".to_string())??
+            }
+            None => connect.await?,
+        };
+        Self::from_connected_client(Arc::new(client), ws_url, direct_page).await
     }
 
     async fn from_connected_client(
@@ -1509,8 +1545,29 @@ impl BrowserManager {
     }
 
     pub async fn connect_auto() -> Result<Self, String> {
-        let ws_url = auto_connect_cdp().await?;
-        Self::connect_cdp(&ws_url).await
+        Self::connect_auto_with_timeout(None).await
+    }
+
+    pub async fn connect_auto_with_timeout(
+        connect_timeout: Option<Duration>,
+    ) -> Result<Self, String> {
+        match auto_connect_cdp_prepared(connect_timeout).await? {
+            AutoConnectCdp::Stream { ws_url, stream } => {
+                let client = CdpClient::from_stream(*stream)?;
+                let prepared = PreparedCdp::from_client(client, ws_url);
+                Self::connect_cdp_prepared(prepared).await
+            }
+            AutoConnectCdp::Url(ws_url) => {
+                Self::connect_cdp_inner(
+                    &ws_url,
+                    false,
+                    None,
+                    &crate::tls::TrustOptions::default(),
+                    connect_timeout,
+                )
+                .await
+            }
+        }
     }
 
     async fn discover_and_attach_targets(&mut self) -> Result<(), String> {
@@ -4516,6 +4573,7 @@ async fn resolve_cdp_url(
     trust: &crate::tls::TrustOptions,
     retain_probe: bool,
     provider_root: bool,
+    connect_timeout: Option<Duration>,
 ) -> Result<String, String> {
     if input.starts_with("ws://") || input.starts_with("wss://") {
         return Ok(input.to_string());
@@ -4540,37 +4598,32 @@ async fn resolve_cdp_url(
         let query = parsed.query().map(|q| q.to_string());
         // Preserve the input's encryption: an https:// CDP URL must discover
         // over https/wss so CDP auth headers are never sent in plaintext.
-        return if retain_probe {
-            discover_cdp_target_with_tls(
-                &authority.host,
-                authority.port,
-                query.as_deref(),
-                headers,
-                authority.secure,
-                trust,
-            )
-            .await
-        } else {
-            discover_cdp_url_with_headers_and_tls(
-                &authority.host,
-                authority.port,
-                query.as_deref(),
-                headers,
-                authority.secure,
-                trust,
-            )
-            .await
-        };
+        return discover_cdp(
+            &authority.host,
+            authority.port,
+            query.as_deref(),
+            connect_timeout,
+            headers,
+            authority.secure,
+            trust,
+            !retain_probe,
+        )
+        .await;
     }
 
     // Try as numeric port
     if let Ok(port) = input.parse::<u16>() {
-        return if retain_probe {
-            discover_cdp_target_with_tls("127.0.0.1", port, None, headers, false, trust).await
-        } else {
-            discover_cdp_url_with_headers_and_tls("127.0.0.1", port, None, headers, false, trust)
-                .await
-        };
+        return discover_cdp(
+            "127.0.0.1",
+            port,
+            None,
+            connect_timeout,
+            headers,
+            false,
+            trust,
+            !retain_probe,
+        )
+        .await;
     }
 
     Err(format!(
@@ -4961,6 +5014,149 @@ mod tests {
             format!("ws://127.0.0.1:{}/devtools/browser/from-http", port)
         );
         assert_eq!(*methods.lock().unwrap(), ["Browser.getVersion"]);
+    }
+
+    async fn spawn_delayed_cdp_server(
+        serve_http: bool,
+        handshake_delay: Duration,
+        probe_delay: Duration,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            if serve_http {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let body = format!(
+                        r#"{{"webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/browser/slow"}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::time::sleep(handshake_delay).await;
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            if let Some(Ok(Message::Text(text))) = ws.next().await {
+                let cmd: Value = serde_json::from_str(&text).unwrap();
+                tokio::time::sleep(probe_delay).await;
+                let reply = json!({
+                    "id": cmd["id"],
+                    "result": {"protocolVersion": "1.3", "product": "Chrome/148"}
+                });
+                let _ = ws.send(Message::Text(reply.to_string())).await;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(500), ws.next()).await;
+        });
+        (port, handle)
+    }
+
+    #[tokio::test]
+    async fn resolve_cdp_target_honors_custom_connect_timeout_against_slow_ws() {
+        let trust = crate::tls::TrustOptions::default();
+
+        // Short connect timeout fails while WebSocket handshake is still held.
+        let (short_port, short_server) =
+            spawn_delayed_cdp_server(false, Duration::from_millis(350), Duration::ZERO).await;
+        let short_url = format!("ws://127.0.0.1:{short_port}/devtools/browser/slow");
+        let err = BrowserManager::resolve_cdp_target_with_discovery(
+            &short_url,
+            None,
+            &trust,
+            false,
+            Some(Duration::from_millis(100)),
+        )
+        .await
+        .expect_err("short connect timeout should time out");
+        assert!(err.contains("timed out"), "{err}");
+        let _ = short_server.await;
+
+        // Raised connect timeout succeeds across delayed handshake + delayed Browser.getVersion.
+        let (long_port, long_server) = spawn_delayed_cdp_server(
+            false,
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+        )
+        .await;
+        let long_url = format!("ws://127.0.0.1:{long_port}/devtools/browser/slow");
+        let prepared = BrowserManager::resolve_cdp_target_with_discovery(
+            &long_url,
+            None,
+            &trust,
+            false,
+            Some(Duration::from_secs(2)),
+        )
+        .await
+        .expect("raised connect timeout should succeed");
+        assert_eq!(prepared.ws_url(), long_url);
+        prepared.close().await;
+        let _ = long_server.await;
+    }
+
+    #[tokio::test]
+    async fn resolve_http_cdp_target_honors_connect_timeout_past_default_cdp_command_timeout() {
+        let trust = crate::tls::TrustOptions::default();
+
+        // Compress the default 30s CDP command timeout to 100ms in this task only so
+        // the test proves Browser.getVersion waits past it when connect_timeout is larger.
+        crate::native::cdp::client::TEST_CDP_COMMAND_TIMEOUT
+            .scope(Duration::from_millis(100), async {
+                let (port, server) =
+                    spawn_delayed_cdp_server(true, Duration::ZERO, Duration::from_millis(300))
+                        .await;
+                let prepared = BrowserManager::resolve_cdp_target_with_discovery(
+                    &format!("http://127.0.0.1:{port}"),
+                    None,
+                    &trust,
+                    true,
+                    Some(Duration::from_secs(2)),
+                )
+                .await
+                .expect(
+                    "HTTP CDP probe should honor connect_timeout beyond default CDP command timeout",
+                );
+                assert_eq!(
+                    prepared.ws_url(),
+                    format!("ws://127.0.0.1:{port}/devtools/browser/slow")
+                );
+                prepared.close().await;
+                let _ = server.await;
+
+                // When connect_timeout itself is shorter than probe_delay, the probe fails
+                // with the expected Browser.getVersion timeout error.
+                let (short_port, short_server) =
+                    spawn_delayed_cdp_server(true, Duration::ZERO, Duration::from_millis(350))
+                        .await;
+                let err = BrowserManager::resolve_cdp_target_with_discovery(
+                    &format!("http://127.0.0.1:{short_port}"),
+                    None,
+                    &trust,
+                    true,
+                    Some(Duration::from_millis(120)),
+                )
+                .await
+                .expect_err("probe exceeding connect_timeout should fail");
+                assert!(
+                    err.contains("did not answer Browser.getVersion"),
+                    "unexpected error: {err}"
+                );
+                let _ = short_server.await;
+            })
+            .await;
     }
 
     #[tokio::test]
@@ -6494,14 +6690,14 @@ mod tests {
     ) {
         let (url, server) = initialization_server(fail_method, existing, 2, false).await;
         let trust = crate::tls::TrustOptions::default();
-        let error = BrowserManager::connect_cdp_inner(&url, direct, None, &trust)
+        let error = BrowserManager::connect_cdp_inner(&url, direct, None, &trust, None)
             .await
             .err()
             .expect("initialization should fail");
         assert!(error.contains("injected initialization failure"), "{error}");
         let mut manager = tokio::time::timeout(
             Duration::from_secs(4),
-            BrowserManager::connect_cdp_inner(&url, direct, None, &trust),
+            BrowserManager::connect_cdp_inner(&url, direct, None, &trust, None),
         )
         .await
         .expect("retry should succeed after cleanup")

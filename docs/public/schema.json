@@ -228,6 +228,11 @@
       "type": "string",
       "description": "Auto-shutdown the daemon after inactivity (e.g., '30s', '5m', '1h', or raw milliseconds like '60000')."
     },
+    "connectTimeout": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Maximum time in milliseconds to wait for CDP discovery, WebSocket handshake/probe, or Chrome remote-debugging approval (--auto-connect)."
+    },
     "model": {
       "type": "string",
       "description": "AI model for chat command (e.g., 'openai/gpt-4o')."

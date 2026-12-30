@@ -84,6 +84,7 @@ pub(super) fn check(checks: &mut Vec<Check>, opts: &DoctorOptions) {
         pin_tab: false,
         idle_timeout: None,
         default_timeout: None,
+        connect_timeout: None,
         no_auto_dialog: false,
         plugins: None,
         max_sessions: None,

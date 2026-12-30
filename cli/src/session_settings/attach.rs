@@ -76,6 +76,7 @@ pub fn placement(key: Key) -> Where {
         | Key::ConfirmActions
         | Key::IdleTimeout
         | Key::DefaultTimeout
+        | Key::ConnectTimeout
         | Key::NoAutoDialog
         | Key::PinTab
         | Key::Debug

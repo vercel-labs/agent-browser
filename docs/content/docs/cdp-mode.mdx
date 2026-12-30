@@ -20,7 +20,7 @@ agent-browser --cdp 9222 snapshot
 
 The session stays attached until `agent-browser close`. Later commands without a connection flag run against the same browser, as if you passed `--cdp` again. If that browser goes away, commands fail instead of launching a local one.
 
-If the debugging port is not open yet, `connect` and `--cdp` wait up to 2 seconds for it before failing.
+If the debugging port is not open yet, `connect` and `--cdp` wait up to 2 seconds for it before failing. Pass `--connect-timeout <ms>` (or set `AGENT_BROWSER_CONNECT_TIMEOUT`) to extend the wait across port readiness, HTTP discovery, WebSocket handshake, and the `Browser.getVersion` probe, for example when attaching to a socket-activated or slow-starting browser.
 
 ## Remote WebSocket URLs
 
@@ -93,7 +93,9 @@ Auto-connect discovers Chrome by:
 1. Reading Chrome's `DevToolsActivePort` file from the default user data directory and connecting to its WebSocket endpoint, then HTTP discovery (`/json/version`, `/json/list`) for older Chrome versions
 2. Falling back to probing common debugging ports (9222, 9229)
 
-Chrome 144+ shows a remote-debugging permission prompt on the first connection. Auto-connect waits up to 20 seconds for approval. If the prompt is still open after that, the command fails with a message asking you to approve it and retry, without opening a second prompt.
+Chrome 144+ shows a remote-debugging permission prompt on the first connection. Auto-connect keeps a single WebSocket handshake open and waits up to 20 seconds by default for approval.
+
+Pass `--connect-timeout <ms>` (or set `AGENT_BROWSER_CONNECT_TIMEOUT`) if you need more time. If the prompt is still open when the timeout expires, the command fails without opening a second prompt and advises you to approve the prompt in Chrome or increase `--connect-timeout` instead of retrying automatically.
 
 This is useful when:
 
@@ -175,6 +177,7 @@ This enables control of:
     <tr><td><code>--exact</code></td><td>Exact, case-sensitive match (accessible name for role)</td></tr>
     <tr><td><code>--headed</code></td><td>Show browser window</td></tr>
     <tr><td><code>--cdp &lt;port|url&gt;</code></td><td>CDP, WebDriver BiDi, or WebDriver Classic connection (port, <code>http(s)</code> URL, or WebSocket URL)</td></tr>
+    <tr><td><code>--connect-timeout &lt;ms&gt;</code></td><td>Maximum milliseconds to wait for <code>--cdp</code> discovery/probe or <code>--auto-connect</code> approval (positive integer; or <code>AGENT_BROWSER_CONNECT_TIMEOUT</code>)</td></tr>
     <tr><td><code>--capabilities &lt;json&gt;</code></td><td>W3C WebDriver capabilities for a WebDriver server, such as Selenium Grid or Appium</td></tr>
     <tr><td><code>--auto-connect</code></td><td>Auto-discover and connect to running Chrome</td></tr>
     <tr><td><code>--no-auto-connect</code></td><td>Return a session attached with <code>--auto-connect</code> to a local launch; also <code>--auto-connect false</code>. Overrides <code>AGENT_BROWSER_AUTO_CONNECT</code> and config <code>autoConnect</code></td></tr>

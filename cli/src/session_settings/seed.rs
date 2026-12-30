@@ -128,6 +128,13 @@ impl Running {
             r.set(Key::DefaultTimeout, Value::from(v));
         }
 
+        if let Some(v) = lookup("AGENT_BROWSER_CONNECT_TIMEOUT")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+        {
+            r.set(Key::ConnectTimeout, Value::from(v));
+        }
+
         // The plugin registry the CLI handed the daemon; an empty one sets nothing.
         if let Some(plugins) = lookup("AGENT_BROWSER_PLUGINS")
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
