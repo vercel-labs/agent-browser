@@ -5,7 +5,7 @@ use serde_json::Value;
 use super::cdp::client::CdpClient;
 use super::cdp::types::{AXNode, AXProperty, AXValue, GetFullAXTreeResult};
 use super::dom_walk::DOM_ACCESS_JS;
-use super::element::{normalize_ax_role, resolve_ax_session, RefMap};
+use super::element::{normalize_ax_role, parse_ref, resolve_ax_session, unrendered_ref, RefMap};
 
 #[cfg(test)]
 mod document_identity_regressions {
@@ -55,6 +55,7 @@ mod document_identity_regressions {
                 &client,
                 "parent-session",
                 &SnapshotOptions::default(),
+                &RefMap::new(),
                 &mut refs,
                 Some("child"),
                 &HashMap::from([("child".into(), session.to_string())]),
@@ -682,6 +683,7 @@ pub async fn stage_snapshot(
         client,
         session_id,
         options,
+        ref_map,
         &mut staged,
         frame_id,
         iframe_sessions,
@@ -693,10 +695,14 @@ pub async fn stage_snapshot(
 pub(crate) const MAX_IFRAME_SNAPSHOT_DEPTH: usize = 4;
 pub(crate) const MAX_SNAPSHOT_TREE_DEPTH: usize = 512;
 
+/// Renders the page, or the subtree `options.selector` names, and records its refs in `ref_map`.
+/// A `-s @ref` scope is looked up in `issued` and always walks from the main frame, so the
+/// refs outside it stay issued.
 pub async fn take_snapshot(
     client: &CdpClient,
     session_id: &str,
     options: &SnapshotOptions,
+    issued: &RefMap,
     ref_map: &mut RefMap,
     frame_id: Option<&str>,
     iframe_sessions: &HashMap<String, String>,
@@ -708,8 +714,13 @@ pub async fn take_snapshot(
         .send_command_no_params("Accessibility.enable", Some(session_id))
         .await?;
 
-    let selector_backend_ids: Option<HashMap<i64, usize>> =
-        if let Some(ref selector) = options.selector {
+    let scope_ref = options.selector.as_deref().and_then(parse_ref);
+    let selector_scope = match (options.selector.as_deref(), &scope_ref) {
+        (Some(selector), Some(ref_id)) => Some(SelectorScope {
+            frame: issued.resolve_entry(session_id, ref_id)?.frame_id.clone(),
+            ids: ref_backend_ids(client, session_id, issued, selector, iframe_sessions).await?,
+        }),
+        (Some(selector), None) => {
             let resolved = resolve_selector_backend_ids(client, session_id, selector).await;
             let _ = client
                 .send_command(
@@ -718,10 +729,14 @@ pub async fn take_snapshot(
                     Some(session_id),
                 )
                 .await;
-            Some(resolved?)
-        } else {
-            None
-        };
+            Some(SelectorScope {
+                frame: frame_id.map(str::to_string),
+                ids: resolved?,
+            })
+        }
+        (None, _) => None,
+    };
+    let frame_id = if scope_ref.is_some() { None } else { frame_id };
 
     let mut visited = HashSet::new();
     let parent_session = match frame_id {
@@ -751,7 +766,7 @@ pub async fn take_snapshot(
         session_id,
         &parent_session,
         options,
-        selector_backend_ids.as_ref(),
+        selector_scope.as_ref(),
         ref_map,
         frame_id,
         iframe_sessions,
@@ -760,6 +775,12 @@ pub async fn take_snapshot(
     )
     .await?;
     Ok(finish_snapshot(lines, options))
+}
+
+/// The DOM subtrees a `-s` scope renders, in the frame whose document holds them.
+struct SelectorScope {
+    frame: Option<String>,
+    ids: HashMap<i64, usize>,
 }
 
 /// Whether a modal dialog candidate is on screen. Chrome drops the dialogs it hides with
@@ -1003,19 +1024,25 @@ fn ax_document_order(nodes: &[AXNode]) -> Vec<usize> {
     order
 }
 
+/// Renders one frame and the iframes below it. A frame above the one `selector_scope` belongs to
+/// renders nothing itself and returns the scoped lines from the frame below it that holds them.
 #[allow(clippy::too_many_arguments)]
 async fn take_snapshot_inner(
     client: &CdpClient,
     session_id: &str,
     parent_session_id: &str,
     options: &SnapshotOptions,
-    selector_backend_ids: Option<&HashMap<i64, usize>>,
+    selector_scope: Option<&SelectorScope>,
     ref_map: &mut RefMap,
     frame_id: Option<&str>,
     iframe_sessions: &HashMap<String, String>,
     depth: usize,
     visited: &mut HashSet<String>,
 ) -> Result<Vec<RenderedLine>, String> {
+    let selector_backend_ids = selector_scope
+        .filter(|scope| scope.frame.as_deref() == frame_id)
+        .map(|scope| &scope.ids);
+    let pass_through = selector_scope.is_some() && selector_backend_ids.is_none();
     let (ax_params, effective_session_id) =
         resolve_ax_session(frame_id, parent_session_id, iframe_sessions);
     // Same-origin children share a CDP session but have separate loaders;
@@ -1157,12 +1184,15 @@ async fn take_snapshot_inner(
         });
 
         if roots.is_empty() {
-            return Err(format!(
-                "No accessibility node found for selector '{}'",
-                options.selector.as_deref().unwrap_or("")
-            ));
+            let selector = options.selector.as_deref().unwrap_or("");
+            return Err(match parse_ref(selector) {
+                Some(_) => unrendered_ref(selector),
+                None => format!("No accessibility node found for selector '{selector}'"),
+            });
         }
         roots
+    } else if pass_through {
+        Vec::new()
     } else if let Some(root) = modal_root {
         vec![root]
     } else {
@@ -1192,7 +1222,7 @@ async fn take_snapshot_inner(
         document_is_known,
     );
 
-    let rendered = (selector_backend_ids.is_some() || modal_root.is_some())
+    let rendered = (selector_scope.is_some() || modal_root.is_some())
         .then(|| reachable_indices(&tree_nodes, &effective_roots));
     let hint_nodes = hint_targets(&tree_nodes, rendered.as_deref());
     for (idx, hint) in call_on_nodes(client, effective_session_id, &hint_nodes, HINT_FUNCTION).await
@@ -1253,6 +1283,7 @@ async fn take_snapshot_inner(
     // Recurse into every child iframe so its refs stay assigned in the page-wide ref table even
     // when the Iframe line is filtered out of this view. Only frames whose Iframe line rendered
     // and fit the remaining depth budget are inlined and reported in `SnapshotOutput::refs`.
+    let mut scoped_below = None;
     if depth < MAX_IFRAME_SNAPSHOT_DEPTH {
         let mut insertions: Vec<(String, Vec<RenderedLine>)> = Vec::new();
         for (node_idx, metadata) in iframe_metadata {
@@ -1267,9 +1298,11 @@ async fn take_snapshot_inner(
             }
             let iframe_indent = rendered_iframes.get(&ref_id).copied().unwrap_or(0);
             let mut child_options = options.clone();
-            child_options.depth = options
-                .depth
-                .map(|max| max.saturating_sub(iframe_indent + 1));
+            if !pass_through {
+                child_options.depth = options
+                    .depth
+                    .map(|max| max.saturating_sub(iframe_indent + 1));
+            }
             // Snapshot the child frame; errors are silently ignored
             // (e.g. cross-origin iframes)
             if let Ok(child_lines) = Box::pin(take_snapshot_inner(
@@ -1277,7 +1310,7 @@ async fn take_snapshot_inner(
                 session_id,
                 effective_session_id,
                 &child_options,
-                None,
+                selector_scope.filter(|_| pass_through),
                 ref_map,
                 Some(&child_fid),
                 iframe_sessions,
@@ -1286,7 +1319,9 @@ async fn take_snapshot_inner(
             ))
             .await
             {
-                if rendered_iframes.contains_key(&ref_id) && !child_lines.is_empty() {
+                if pass_through {
+                    scoped_below = Some(child_lines);
+                } else if rendered_iframes.contains_key(&ref_id) && !child_lines.is_empty() {
                     insertions.push((ref_id, child_lines));
                 }
             }
@@ -1295,6 +1330,10 @@ async fn take_snapshot_inner(
         lines = inline_iframe_lines(lines, insertions, options.depth);
     }
 
+    if pass_through {
+        return scoped_below
+            .ok_or_else(|| unrendered_ref(options.selector.as_deref().unwrap_or("")));
+    }
     Ok(lines)
 }
 
@@ -1836,10 +1875,53 @@ async fn resolve_selector_backend_ids(
     if matches.is_empty() {
         return Err(format!("Selector '{}' did not match any element", selector));
     }
+    subtree_backend_ids(client, session_id, &matches, selector).await
+}
 
+/// backendNodeIds of the DOM subtree under the element a snapshot ref points at, resolved the
+/// way every ref command resolves it, so a gone element fails with `stale_ref`.
+async fn ref_backend_ids(
+    client: &CdpClient,
+    session_id: &str,
+    issued: &RefMap,
+    selector: &str,
+    iframe_sessions: &HashMap<String, String>,
+) -> Result<HashMap<i64, usize>, String> {
+    let (object_id, host_session) = super::element::resolve_element_object_id(
+        client,
+        session_id,
+        issued,
+        selector,
+        iframe_sessions,
+    )
+    .await?;
+    let ids = subtree_backend_ids(
+        client,
+        &host_session,
+        std::slice::from_ref(&object_id),
+        selector,
+    )
+    .await;
+    let _ = client
+        .send_command(
+            "Runtime.releaseObject",
+            Some(serde_json::json!({ "objectId": object_id })),
+            Some(&host_session),
+        )
+        .await;
+    ids
+}
+
+/// backendNodeIds under each element in `object_ids`, mapped to that element's index.
+async fn subtree_backend_ids(
+    client: &CdpClient,
+    session_id: &str,
+    object_ids: &[String],
+    selector: &str,
+) -> Result<HashMap<i64, usize>, String> {
     // Request the full DOM subtree (depth: -1), including shadow roots
     // (pierce), so we can collect all backendNodeIds that live under each match.
-    let describes = futures_util::future::join_all(matches.iter().map(|object_id| {
+    let describes = futures_util::future::join_all(object_ids.iter().map(|object_id| {
         client.send_command(
             "DOM.describeNode",
             Some(serde_json::json!({ "objectId": object_id, "depth": -1, "pierce": true })),
@@ -4110,12 +4192,16 @@ mod cdp_scope_regressions {
     ) -> (SnapshotOutput, RefMap) {
         let mut ref_map = RefMap::new();
         let mut visited = HashSet::new();
+        let scope = selector_backend_ids.map(|ids| SelectorScope {
+            frame: None,
+            ids: ids.clone(),
+        });
         let lines = take_snapshot_inner(
             client,
             "session",
             "session",
             options,
-            selector_backend_ids,
+            scope.as_ref(),
             &mut ref_map,
             None,
             &HashMap::new(),
@@ -4215,6 +4301,50 @@ mod cdp_scope_regressions {
         let inner = ref_named(&ref_map, "Inner");
         assert!(!output.refs.contains(&inner), "{:?}", output.refs);
         assert!(ref_map.resolve_entry("session", &inner).is_ok());
+    }
+
+    /// A scope inside a child frame renders only that frame's subtree, unindented, while the
+    /// main frame is still walked so its refs stay issued.
+    #[tokio::test]
+    async fn take_snapshot_inner_renders_a_child_frame_scope_from_the_main_frame() {
+        let (client, requests) = mock_cdp().await;
+        let mut ref_map = RefMap::new();
+        let scope = SelectorScope {
+            frame: Some("child".to_string()),
+            ids: HashMap::from([(901_i64, 0_usize)]),
+        };
+        let options = SnapshotOptions {
+            selector: Some("@e9".to_string()),
+            depth: Some(0),
+            ..SnapshotOptions::default()
+        };
+        let lines = take_snapshot_inner(
+            &client,
+            "session",
+            "session",
+            &options,
+            Some(&scope),
+            &mut ref_map,
+            None,
+            &HashMap::new(),
+            0,
+            &mut HashSet::new(),
+        )
+        .await
+        .unwrap();
+        let output = finish_snapshot(lines, &options);
+
+        assert!(
+            output.tree.starts_with("- button \"Inner\""),
+            "{}",
+            output.tree
+        );
+        assert!(!output.tree.contains("Iframe"), "{}", output.tree);
+        assert_eq!(child_captures(&requests), 1);
+        assert!(ref_map
+            .entries_sorted()
+            .iter()
+            .any(|(_, entry)| entry.role == "Iframe" && entry.frame_id.is_none()));
     }
 
     /// The iframe line itself fits, but the inlined block would cross the depth limit, so the
