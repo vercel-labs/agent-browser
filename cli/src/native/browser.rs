@@ -826,6 +826,12 @@ impl PreparedCdp {
         &self.ws_url
     }
 
+    /// Turns stealth attach on for the attach that will use this transport,
+    /// before it sends anything to the browser's pages.
+    pub fn set_stealth_attach(&self, enabled: bool) {
+        self.client().set_stealth_attach(enabled);
+    }
+
     /// The probed client, while the transport is still armed.
     fn client(&self) -> &CdpClient {
         self.client
@@ -1268,7 +1274,7 @@ impl BrowserManager {
         url: &str,
         trust: &crate::tls::TrustOptions,
     ) -> Result<Self, String> {
-        Self::connect_cdp_inner(url, false, None, trust).await
+        Self::connect_cdp_inner(url, false, None, trust, false).await
     }
 
     /// Resolves and probes a CDP target without creating or attaching pages.
@@ -1414,7 +1420,7 @@ impl BrowserManager {
         headers: Option<Vec<(String, String)>>,
         trust: &crate::tls::TrustOptions,
     ) -> Result<Self, String> {
-        Self::connect_cdp_inner(url, true, headers, trust).await
+        Self::connect_cdp_inner(url, true, headers, trust, false).await
     }
 
     pub async fn connect_cdp_with_headers_and_tls(
@@ -1422,7 +1428,7 @@ impl BrowserManager {
         headers: Option<Vec<(String, String)>>,
         trust: &crate::tls::TrustOptions,
     ) -> Result<Self, String> {
-        Self::connect_cdp_inner(url, false, headers, trust).await
+        Self::connect_cdp_inner(url, false, headers, trust, false).await
     }
 
     /// Connects with a transport that [`Self::resolve_cdp_target_with_tls`]
@@ -1442,6 +1448,7 @@ impl BrowserManager {
         direct_page: bool,
         headers: Option<Vec<(String, String)>>,
         trust: &crate::tls::TrustOptions,
+        stealth_attach: bool,
     ) -> Result<Self, String> {
         let ws_url = resolve_cdp_url(
             url,
@@ -1454,6 +1461,7 @@ impl BrowserManager {
         let headers = headers_for_resolved_websocket(url, &ws_url, headers);
         let client =
             Arc::new(CdpClient::connect_with_headers_and_tls(&ws_url, headers, trust).await?);
+        client.set_stealth_attach(stealth_attach);
         Self::from_connected_client(client, ws_url, direct_page).await
     }
 
@@ -1508,9 +1516,19 @@ impl BrowserManager {
         Ok(manager)
     }
 
-    pub async fn connect_auto() -> Result<Self, String> {
+    /// Attaches to a running Chrome found by auto-discovery. With
+    /// `stealth_attach`, the attach never enables Runtime and evaluates in an
+    /// isolated world (see [`CdpClient::set_stealth_attach`]).
+    pub async fn connect_auto(stealth_attach: bool) -> Result<Self, String> {
         let ws_url = auto_connect_cdp().await?;
-        Self::connect_cdp(&ws_url).await
+        Self::connect_cdp_inner(
+            &ws_url,
+            false,
+            None,
+            &crate::tls::TrustOptions::default(),
+            stealth_attach,
+        )
+        .await
     }
 
     async fn discover_and_attach_targets(&mut self) -> Result<(), String> {
@@ -2376,6 +2394,12 @@ impl BrowserManager {
         session_id: &str,
         frame_id: &str,
     ) -> Result<i64, String> {
+        // Stealth attach never enables Runtime, so no context events arrive;
+        // evaluate in an isolated world of the frame instead.
+        if self.client.stealth_attach() {
+            return super::element::create_frame_isolated_world(&self.client, session_id, frame_id)
+                .await;
+        }
         let mut rx = self
             .client
             .subscribe_methods(&["Runtime.executionContextCreated"]);
@@ -6494,14 +6518,14 @@ mod tests {
     ) {
         let (url, server) = initialization_server(fail_method, existing, 2, false).await;
         let trust = crate::tls::TrustOptions::default();
-        let error = BrowserManager::connect_cdp_inner(&url, direct, None, &trust)
+        let error = BrowserManager::connect_cdp_inner(&url, direct, None, &trust, false)
             .await
             .err()
             .expect("initialization should fail");
         assert!(error.contains("injected initialization failure"), "{error}");
         let mut manager = tokio::time::timeout(
             Duration::from_secs(4),
-            BrowserManager::connect_cdp_inner(&url, direct, None, &trust),
+            BrowserManager::connect_cdp_inner(&url, direct, None, &trust, false),
         )
         .await
         .expect("retry should succeed after cleanup")

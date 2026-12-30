@@ -155,6 +155,7 @@ fn default_value(key: Key) -> Option<Value> {
         | Key::NoXvfb
         | Key::NoAutoDialog
         | Key::PinTab
+        | Key::StealthAttach
         | Key::Debug => Some(Value::Bool(false)),
         Key::RestoreSave => Some(Value::from("auto")),
         _ => None,

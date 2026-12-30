@@ -63,6 +63,7 @@ pub fn placement(key: Key) -> Where {
         | Key::AutoConnect
         | Key::Provider
         | Key::Device
+        | Key::StealthAttach
         | Key::IgnoreHttpsErrors
         | Key::Webmcp
         | Key::CaCert

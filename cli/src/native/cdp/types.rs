@@ -455,6 +455,8 @@ pub struct DomResolveNodeParams {
     pub node_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub object_group: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_context_id: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
