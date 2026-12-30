@@ -172,6 +172,14 @@
       {
         "from": "launch.mutate: append local launch args, extensions, or init scripts before Chrome starts",
         "to": "launch.mutate: append local launch args, extensions, or init scripts before a local Chrome launch starts"
+      },
+      {
+        "from": "agent-browser tab close [t<N>|label]           # Close a tab (defaults to active)\nagent-browser window new                       # Open new browser window",
+        "to": "agent-browser tab close [t<N>|label]           # Close a tab (defaults to active)\nagent-browser bringtofront                     # Show the active tab's window\nagent-browser window new                       # Open new browser window"
+      },
+      {
+        "from": "agent-browser tab close [t<N>|label] # Close a tab (defaults to active) agent-browser window new # Open new browser window",
+        "to": "agent-browser tab close [t<N>|label] # Close a tab (defaults to active) agent-browser bringtofront # Show the active tab's window agent-browser window new # Open new browser window"
       }
     ],
     "/configuration": [

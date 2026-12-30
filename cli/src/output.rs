@@ -4175,6 +4175,24 @@ Examples:
 "##
         }
 
+        "bringtofront" => {
+            r##"
+agent-browser bringtofront - Bring the active tab to the front
+
+Raises the active tab's window to the front. With --background, tabs open and
+switch without taking the foreground; use this command to show the tab the
+session is driving when a person needs to see it.
+
+Global Options:
+  --json               Output as JSON
+  --session <name>     Session name: Unicode letters/numbers, hyphens, and underscores only
+
+Examples:
+  agent-browser open example.com
+  agent-browser bringtofront
+"##
+        }
+
         // === Get ===
         "get" => {
             r##"
@@ -5957,6 +5975,7 @@ Storage:
 Tabs:
   tab [new|list|close|<n>]   Manage tabs
   tab keep <mode> [<n>]      Keep a background tab live, throttled, or frozen
+  bringtofront               Bring the active tab's window to the front
 
 Diff:
   diff snapshot              Compare current vs last snapshot

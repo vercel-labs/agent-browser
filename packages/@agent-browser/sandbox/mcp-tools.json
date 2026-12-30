@@ -273,6 +273,27 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
+      "description": "Bring the active tab's window to the front. With background mode, tabs open and switch without taking the foreground; use this when a person needs to see the tab the session is driving.",
+      "inputSchema": {
+        "properties": {
+          "session": {
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "agent_browser_bringtofront",
+      "profiles": [
+        "tabs"
+      ],
+      "title": "Bring to front"
+    },
+    {
+      "annotations": {
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
       "description": "Run a single-shot natural-language browser instruction.",
       "inputSchema": {
         "properties": {

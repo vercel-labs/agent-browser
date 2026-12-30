@@ -104,7 +104,7 @@ pub const SPECS: &[CommandSpec] = &[
     command!("auth_show", false, Protocols::ALL),
     command!("back", true, Protocols::ALL),
     command!("boundingbox", true, Protocols::ALL, BoundingBox),
-    command!("bringtofront", true, Protocols::CDP_WEBDRIVER),
+    command!("bringtofront", true, Protocols::ALL),
     command!("cdp_url", false, Protocols::CDP),
     command!("check", true, Protocols::ALL),
     command!("clear", true, Protocols::ALL, Clear),

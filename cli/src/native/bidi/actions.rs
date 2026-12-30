@@ -97,6 +97,7 @@ firefox_actions! { action, cmd, state;
     "tab_list" => tabs::tab_list(state).await,
     "tab_switch" => tabs::tab_switch(cmd, state).await,
     "tab_close" => tabs::tab_close(cmd, state).await,
+    "bringtofront" => tabs::bring_to_front(state).await,
     "window_new" => tabs::window_new(cmd, state).await,
     "cookies_get" => storage::cookies_get(cmd, state).await,
     "cookies_set" => storage::cookies_set(cmd, state).await,

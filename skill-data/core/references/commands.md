@@ -364,6 +364,7 @@ agent-browser tab close docs                   # Close tab by label
 agent-browser tab keep live [t<N>|label]       # Keep a tab at full speed in the background
 agent-browser tab keep throttled [t<N>|label]  # Return a tab to the default throttling
 agent-browser tab keep frozen <t<N>|label>     # Pause a background tab until you switch to it
+agent-browser bringtofront                     # Show the active tab's window
 agent-browser window new                       # New window
 ```
 
