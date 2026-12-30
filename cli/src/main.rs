@@ -32,6 +32,7 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{exit, Command};
+use std::thread;
 use std::time::Duration;
 
 #[cfg(windows)]
@@ -989,6 +990,96 @@ fn run_session(args: &[String], session: &str, json_mode: bool) {
                 println!("{}", session);
             }
         }
+    }
+}
+
+/// Returns the entries of `data[key]` logged since `last_logged`, then advances it.
+///
+/// The daemon keeps a bounded log, so the array length stops growing once it is full. Its
+/// `logged` count never does. A count below `last_logged` means a new daemon answered.
+fn unseen_entries<'a>(
+    data: &'a serde_json::Value,
+    key: &str,
+    last_logged: &mut u64,
+) -> &'a [serde_json::Value] {
+    let Some(entries) = data.get(key).and_then(|v| v.as_array()) else {
+        return &[];
+    };
+    let logged = data
+        .get("logged")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(entries.len() as u64);
+    let unseen = logged.checked_sub(*last_logged).unwrap_or(logged);
+    *last_logged = logged;
+    &entries[entries.len() - entries.len().min(unseen as usize)..]
+}
+
+/// Streams new log entries until Ctrl+C. With `clear`, the stored log is cleared
+/// before the first read, so only entries logged after that are printed.
+fn run_console_follow(flags: &flags::Flags, is_errors: bool, mut clear: bool) {
+    let action = if is_errors { "errors" } else { "console" };
+    let mut last_logged: u64 = 0;
+    let mut reported_failure = false;
+
+    loop {
+        let cmd = json!({ "id": gen_id(), "action": action, "clear": clear });
+        match send_command(cmd, &flags.session) {
+            Ok(resp) if resp.success => {
+                reported_failure = false;
+                if clear {
+                    clear = false;
+                    continue;
+                }
+                if let Some(data) = &resp.data {
+                    if is_errors {
+                        for entry in unseen_entries(data, "errors", &mut last_logged) {
+                            if flags.json {
+                                println!("{}", serde_json::to_string(entry).unwrap_or_default());
+                            } else {
+                                let text = entry.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                                let url = entry.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                                let line = entry.get("line").and_then(|v| v.as_i64()).unwrap_or(0);
+                                let col = entry.get("column").and_then(|v| v.as_i64()).unwrap_or(0);
+                                if url.is_empty() {
+                                    println!("{}", text);
+                                } else {
+                                    println!("{} ({}:{}:{})", text, url, line, col);
+                                }
+                            }
+                        }
+                    } else {
+                        for entry in unseen_entries(data, "messages", &mut last_logged) {
+                            if flags.json {
+                                println!("{}", serde_json::to_string(entry).unwrap_or_default());
+                            } else {
+                                let level =
+                                    entry.get("type").and_then(|v| v.as_str()).unwrap_or("log");
+                                let text = entry.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                                println!("{} {}", color::console_level_prefix(level), text);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(resp) => {
+                // Command failed (e.g., no browser running). Keep retrying, but
+                // say so once instead of staying silent.
+                if !reported_failure {
+                    reported_failure = true;
+                    eprintln!(
+                        "{} {}",
+                        color::error_indicator(),
+                        resp.error.as_deref().unwrap_or("Command failed, retrying")
+                    );
+                }
+            }
+            Err(e) => {
+                // Connection error - daemon may have stopped
+                eprintln!("{} {}", color::error_indicator(), e);
+                exit(1);
+            }
+        }
+        thread::sleep(Duration::from_millis(500));
     }
 }
 
@@ -2556,6 +2647,15 @@ fn main() {
         cmd["settings"] = wire;
     }
 
+    // Handle --follow for console/errors commands
+    if cmd.get("follow").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let action = cmd.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        let is_errors = action == "errors";
+        let clear = cmd.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+        run_console_follow(&flags, is_errors, clear);
+        return;
+    }
+
     // Handle batch command: from args or stdin
     if cmd.get("action").and_then(|v| v.as_str()) == Some("batch") {
         let bail = cmd.get("bail").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -3595,6 +3695,41 @@ mod tests {
             Some(env),
         );
         assert_eq!(envelope, Some(serde_json::json!({"Y": "own"})));
+    }
+
+    #[test]
+    fn unseen_entries_keep_arriving_after_the_log_is_full() {
+        let data = |entries: &[&str], logged: u64| json!({ "messages": entries, "logged": logged });
+        let mut last = 0;
+        assert_eq!(
+            unseen_entries(&data(&["a", "b"], 2), "messages", &mut last),
+            ["a", "b"]
+        );
+        assert!(unseen_entries(&data(&["a", "b"], 2), "messages", &mut last).is_empty());
+        // Full: the length stays 2 while the oldest entry drops out.
+        assert_eq!(
+            unseen_entries(&data(&["b", "c"], 3), "messages", &mut last),
+            ["c"]
+        );
+        // More arrived between reads than the log keeps.
+        assert_eq!(
+            unseen_entries(&data(&["g", "h"], 8), "messages", &mut last),
+            ["g", "h"]
+        );
+        // Another command cleared the log.
+        assert_eq!(
+            unseen_entries(&data(&["i"], 9), "messages", &mut last),
+            ["i"]
+        );
+        // A restarted daemon counts from zero.
+        assert_eq!(
+            unseen_entries(&data(&["j"], 1), "messages", &mut last),
+            ["j"]
+        );
+        // A daemon that does not report the count.
+        let mut last = 1;
+        let old = json!({ "messages": ["a", "b"] });
+        assert_eq!(unseen_entries(&old, "messages", &mut last), ["b"]);
     }
 
     #[test]
