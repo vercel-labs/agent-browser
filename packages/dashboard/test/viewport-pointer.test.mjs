@@ -5,6 +5,7 @@ import {
   mapCanvasPointToViewport,
   recordRightMouseEvent,
   shouldSynthesizeContextMenuRightClick,
+  touchMouseEvents,
 } from "../src/lib/viewport-pointer.ts";
 
 test("mapCanvasPointToViewport ignores nonzero offsetTop because canvas draws bitmap from (0, 0)", () => {
@@ -84,4 +85,29 @@ test("contextmenu while right button is held >100ms does not synthesize, and rel
 
   // Right button released outside canvas (no mouseReleased event), later two-finger tap
   assert.equal(shouldSynthesizeContextMenuRightClick(state, 0, 1500), true);
+});
+
+test("touch taps tolerate jitter and dispatch one click on release", () => {
+  const start = { x: 20, y: 30 };
+  const remote = { x: 60, y: 90 };
+  const gesture = { pointerId: 1, start, previous: remote, scrolling: false };
+  const client = { x: 21, y: 31 };
+  assert.deepEqual(touchMouseEvents(gesture, client, remote, false), []);
+  assert.deepEqual(touchMouseEvents(gesture, client, remote, true), [
+    { eventType: "mousePressed", ...remote, button: "left", buttons: 1, clickCount: 1 },
+    { eventType: "mouseReleased", ...remote, button: "left", buttons: 0, clickCount: 1 },
+  ]);
+});
+
+test("touch drags scroll in remote coordinates and never click, even after reversing", () => {
+  const start = { x: 20, y: 30 };
+  const remote = { x: 60, y: 90 };
+  const gesture = { pointerId: 1, start, previous: remote, scrolling: false };
+  const next = { x: 54, y: 60 };
+  assert.deepEqual(touchMouseEvents(gesture, { x: 18, y: 20 }, next, false), [
+    { eventType: "mouseWheel", ...next, button: "none", deltaX: 6, deltaY: 30 },
+  ]);
+  assert.deepEqual(touchMouseEvents(gesture, start, remote, true), [
+    { eventType: "mouseWheel", ...remote, button: "none", deltaX: -6, deltaY: -30 },
+  ]);
 });
