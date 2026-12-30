@@ -299,6 +299,14 @@ impl RefMap {
             .map(String::as_str)
     }
 
+    /// The page session whose snapshot issued `ref_id` for a DOM node.
+    pub fn issuing_page(&self, ref_id: &str) -> Option<&str> {
+        self.documents
+            .iter()
+            .find(|(_, document)| document.refs.values().any(|issued| issued == ref_id))
+            .map(|((page_session, _), _)| page_session.as_str())
+    }
+
     pub fn remember_durable_ref(
         &mut self,
         page_session: &str,
