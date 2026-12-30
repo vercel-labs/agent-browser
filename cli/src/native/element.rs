@@ -1481,52 +1481,22 @@ pub async fn resolve_element_object_id(
     }
 
     // Selector fallback (CSS or XPath): honor an active `frame <sel>` selection.
-    if let Some(frame_id) = active_frame() {
-        let host_session =
-            find_frame_host_session(client, session_id, &frame_id, iframe_sessions).await?;
-        if iframe_sessions.get(&frame_id).map(String::as_str) == Some(host_session.as_str()) {
-            let js = build_find_element_js(selector_or_ref);
-            let result: EvaluateResult = client
-                .send_command_typed(
-                    "Runtime.evaluate",
-                    &EvaluateParams {
-                        expression: js,
-                        return_by_value: Some(false),
-                        await_promise: Some(false),
-                    },
-                    Some(host_session.as_str()),
-                )
-                .await?;
-            let object_id = result
-                .result
-                .object_id
-                .ok_or_else(|| format!("Element not found: {}", selector_or_ref))?;
-            return Ok((object_id, host_session));
-        }
-        let object_id =
-            resolve_object_in_same_process_frame(client, &host_session, &frame_id, selector_or_ref)
-                .await?;
-        return Ok((object_id, host_session));
-    }
-
-    let js = build_find_element_js(selector_or_ref);
-    let result: EvaluateResult = client
-        .send_command_typed(
-            "Runtime.evaluate",
-            &EvaluateParams {
-                expression: js,
-                return_by_value: Some(false),
-                await_promise: Some(false),
-            },
-            Some(session_id),
-        )
-        .await?;
-
-    let object_id = result
-        .result
-        .object_id
-        .ok_or_else(|| format!("Element not found: {}", selector_or_ref))?;
-    Ok((object_id, session_id.to_string()))
+    let frame_id = active_frame();
+    query_selector_object_in_frame(
+        client,
+        session_id,
+        frame_id.as_deref(),
+        selector_or_ref,
+        iframe_sessions,
+    )
+    .await?
+    .ok_or_else(|| match frame_id {
+        Some(_) => format!(
+            "Element not found in the selected frame: {}",
+            selector_or_ref
+        ),
+        None => format!("Element not found: {}", selector_or_ref),
+    })
 }
 
 pub(crate) const IS_CONNECTED_JS: &str = "function() { return this.isConnected; }";
