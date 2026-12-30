@@ -11,6 +11,7 @@ Multiple isolated browser sessions with state persistence and concurrent browsin
 - [Attaching to a Running Firefox](#attaching-to-a-running-firefox)
 - [Tab Pinning in a Shared Browser](#tab-pinning-in-a-shared-browser)
 - [Limiting Concurrent Sessions](#limiting-concurrent-sessions)
+- [Command Deadlines](#command-deadlines)
 - [Changing settings on a running session](#changing-settings-on-a-running-session)
 - [Session State Persistence](#session-state-persistence)
 - [Common Patterns](#common-patterns)
@@ -187,6 +188,14 @@ agent-browser close  # Closes default session
 `--max-sessions <n>`, `AGENT_BROWSER_MAX_SESSIONS=<n>`, or `"maxSessions": <n>` in a trusted config caps the live session daemons in the socket directory. It is opt-in: unset or `0` is unlimited, and a flag beats the env var, which beats config. The cap is enforced when a daemon starts, so a running session keeps answering commands at the cap and `close` (including `close --all`) always runs. A daemon a `close` started is exempt only while it runs, so the next command for that session is refused at the cap instead of reusing an uncapped daemon. A new session is refused rather than evicting another one, and a crashed session's slot is reclaimed on the next start.
 
 The cap is per socket directory, so namespaces are capped separately, and every caller sharing a directory should use the same value. MCP tool calls are CLI subprocesses, so the MCP server passes the cap it resolved from its own flags, environment, or config to every call it starts; `extraArgs` cannot raise the cap, and a capped server refuses a tool's `namespace` argument because a namespace keeps its own sessions. When a command or tool fails with `type: session_limit`, close a session you no longer need or reuse a running one, then retry.
+
+## Command Deadlines
+
+A session runs one command at a time. The daemon gives each command a deadline one second under the read timeout the CLI waits with (30 seconds, or longer for a command with its own `--timeout`, a cold browser start, or `--observe`), so a command stuck on a page that stopped answering never holds the session past the point where the CLI gives up. A command still running at its deadline is dropped and fails with code `command_timeout`; `data.action` and `data.deadlineMs` name the command and its deadline. The next command runs normally. Whatever the dropped command already sent to the page may have landed, so inspect the page before you retry a write.
+
+When the dropped command was waiting on the page, the daemon checks the page after replying. If the page is still not answering, the next command fails with `page_wedged`, whatever it is, and only that command. In a browser agent-browser launched, a second dropped command on the same tab replaces it with a blank one, as two `page_wedged` timeouts in a row do, so navigate again and snapshot. With `--cdp` or `--auto-connect` the tab is left as is. A dropped `tab new`, `tab switch`, `tab close`, or `click --new-tab` is finished by the next command, so it acts on the tab the browser left active, with the session's settings applied to a new tab.
+
+`close` waits for the session up to the ordinary deadline and then has 20 more seconds to tear it down, and the CLI waits for both. It fails with `command_timeout` in two cases: another command held the session the whole time, so nothing was closed and you can retry, or the teardown ran past its 20 seconds, in which case the browser agent-browser launched was killed and the daemon finishes closing and exits on its own. A browser you attached with `--cdp` or `--auto-connect` is never killed. `confirm` of a parked `close` follows the same rules.
 
 ## Session Cleanup
 

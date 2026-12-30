@@ -34,10 +34,10 @@ use windows_sys::Win32::System::StationsAndDesktops::{
 };
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, UpdateProcThreadAttribute, WaitForSingleObject,
-    EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW,
+    InitializeProcThreadAttributeList, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject, EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 
 /// Windows equivalent of the small `std::process::Child` surface Chrome uses.
@@ -212,6 +212,49 @@ impl Drop for Child {
     }
 }
 
+/// A duplicate of the handle that ends a launched browser: its job for Chrome,
+/// or its process for an engine started without one. It lets the daemon kill
+/// the tree from outside the teardown that owns the `Child`, the way a process
+/// group does on Unix. The duplicate keeps the job open, so the owner's own
+/// cleanup still terminates it explicitly before its handle closes.
+pub(crate) struct TreeKiller {
+    handle: OwnedHandle,
+    job: bool,
+}
+
+impl TreeKiller {
+    /// The job this Chrome tree runs in.
+    pub(crate) fn for_job(child: &Child) -> io::Result<Self> {
+        Ok(Self {
+            handle: duplicate(raw(&child.job), false)?,
+            job: true,
+        })
+    }
+
+    /// A single launched process, for an engine that runs without a job.
+    pub(crate) fn for_process(child: &std::process::Child) -> io::Result<Self> {
+        Ok(Self {
+            handle: duplicate(child.as_raw_handle() as HANDLE, false)?,
+            job: false,
+        })
+    }
+
+    /// Terminates the tree; false when Windows refused, for example because
+    /// the process already exited.
+    pub(crate) fn kill(&self) -> bool {
+        // SAFETY: the handle is our own live duplicate of a job or process
+        // handle this daemon created.
+        let result = unsafe {
+            if self.job {
+                TerminateJobObject(raw(&self.handle), 1)
+            } else {
+                TerminateProcess(raw(&self.handle), 1)
+            }
+        };
+        result != 0
+    }
+}
+
 /// Attribute storage must be aligned and must outlive CreateProcessW.
 struct AttributeList<'a>(Vec<usize>, PhantomData<&'a [HANDLE]>);
 
@@ -279,6 +322,10 @@ fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
 }
 
 fn inheritable(handle: HANDLE) -> io::Result<OwnedHandle> {
+    duplicate(handle, true)
+}
+
+fn duplicate(handle: HANDLE, inherit: bool) -> io::Result<OwnedHandle> {
     let mut duplicate = 0;
     // SAFETY: Duplicate into our process; ownership is transferred below.
     check(unsafe {
@@ -288,7 +335,7 @@ fn inheritable(handle: HANDLE) -> io::Result<OwnedHandle> {
             GetCurrentProcess(),
             &mut duplicate,
             0,
-            1,
+            i32::from(inherit),
             DUPLICATE_SAME_ACCESS,
         )
     })?;
@@ -534,6 +581,43 @@ mod tests {
         assert!(other.try_wait().unwrap().is_none());
         other.kill().unwrap();
         other.wait().unwrap();
+    }
+
+    /// The daemon kills an overrun teardown's browser through a duplicate of
+    /// its job, while the teardown still owns the `Child`: the whole tree must
+    /// die, and a process launched without a job dies through its own handle.
+    #[test]
+    fn a_tree_killer_ends_the_tree_while_another_owner_holds_the_child() {
+        let guard = EnvGuard::new(&[TEST_DIR]);
+        let dir = tempfile::tempdir().unwrap();
+        guard.set(TEST_DIR, dir.path().to_str().unwrap());
+        let mut child = Child::spawn(
+            &std::env::current_exe().unwrap(),
+            &helper_args("tree_helper"),
+            true,
+        )
+        .unwrap();
+        let leaf_pid: u32 = wait_for_file(&dir.path().join("leaf.pid")).parse().unwrap();
+        let leaf = process(leaf_pid);
+        let root = process(child.id());
+        let killer = TreeKiller::for_job(&child).unwrap();
+        assert!(killer.kill());
+        assert_exited(&root);
+        assert_exited(&leaf);
+        let _ = child.wait();
+
+        let other_dir = tempfile::tempdir().unwrap();
+        let mut single = Command::new(std::env::current_exe().unwrap())
+            .args(helper_args("leaf_helper"))
+            .env(TEST_DIR, other_dir.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let killer = TreeKiller::for_process(&single).unwrap();
+        assert!(killer.kill());
+        let _ = single.wait();
+        assert!(single.try_wait().unwrap().is_some());
     }
 
     #[test]

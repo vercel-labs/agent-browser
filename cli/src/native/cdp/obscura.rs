@@ -33,6 +33,12 @@ impl ObscuraProcess {
     pub fn kill(&mut self) {
         browser_process::kill_process_tree(&mut self.child);
     }
+
+    /// Kills the tree from outside this handle: the child leads its own group
+    /// (`browser_process::own_process_group`).
+    pub(crate) fn tree_killer(&self) -> Option<browser_process::TreeKiller> {
+        browser_process::TreeKiller::for_group_leader(&self.child)
+    }
 }
 
 impl Drop for ObscuraProcess {

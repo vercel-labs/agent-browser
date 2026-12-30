@@ -139,6 +139,53 @@ pub(crate) fn own_process_group(command: &mut Command) {
 #[cfg(not(unix))]
 pub(crate) fn own_process_group(_command: &mut Command) {}
 
+/// Kills a browser tree this daemon launched without holding the handle that
+/// owns it, so a teardown that overruns its budget can still be stopped from
+/// outside: the tree's process group on Unix, and a duplicate of its job (or,
+/// for an engine without one, its process) handle on Windows.
+pub(crate) enum TreeKiller {
+    #[cfg(unix)]
+    Group(i32),
+    #[cfg(windows)]
+    Handle(super::cdp::windows_process::TreeKiller),
+}
+
+impl TreeKiller {
+    /// The process group a child leads, as `own_process_group` set it up.
+    #[cfg(unix)]
+    pub(crate) fn for_group_leader(child: &Child) -> Option<Self> {
+        Some(Self::Group(child.id() as i32))
+    }
+
+    /// The child's own process: engines without a job object launch a single
+    /// process on Windows, and `kill_process_tree` stops only that one too.
+    #[cfg(windows)]
+    pub(crate) fn for_group_leader(child: &Child) -> Option<Self> {
+        super::cdp::windows_process::TreeKiller::for_process(child)
+            .ok()
+            .map(Self::Handle)
+    }
+
+    /// Kills the tree; false when nothing was signalled, such as a tree the
+    /// teardown already reaped.
+    pub(crate) fn kill(&self) -> bool {
+        match self {
+            #[cfg(unix)]
+            Self::Group(pgid) => {
+                if *pgid <= 1 {
+                    return false;
+                }
+                // SAFETY: a plain signal to the browser's own process group.
+                // Unix does not hand a group id to a new process while any
+                // member of the group lives, so this reaches only that tree.
+                unsafe { libc::kill(-*pgid, libc::SIGKILL) == 0 }
+            }
+            #[cfg(windows)]
+            Self::Handle(killer) => killer.kill(),
+        }
+    }
+}
+
 /// Stops the child and every process it started, so nothing keeps its pipes
 /// open, then reaps it.
 #[cfg(unix)]
