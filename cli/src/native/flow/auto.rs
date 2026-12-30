@@ -482,6 +482,7 @@ mod tests {
                 input_type: "text".to_string(),
                 autocomplete: String::new(),
                 hint: hint.to_string(),
+                opaque: false,
             };
             self.recorder
                 .begin_command(

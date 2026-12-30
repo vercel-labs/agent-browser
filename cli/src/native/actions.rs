@@ -4873,9 +4873,8 @@ fn dispatch_cdp_action<'a>(
             "diff_screenshot" => handle_diff_screenshot(cmd, state).await,
             "video_start" => handle_video_start(cmd, state).await,
             "video_stop" => handle_video_stop(state).await,
-            "flow_steps" | "flow_save" | "flow_run" | "flow_list" => {
-                handle_flow_command(action, cmd, state, run_flow).await
-            }
+            "flow_steps" | "flow_save" | "flow_run" | "flow_list" | "flow_delete"
+            | "flow_clear" => handle_flow_command(action, cmd, state, run_flow).await,
             "har_start" => handle_har_start(cmd, state).await,
             "har_stop" => handle_har_stop(cmd, state).await,
             "route" => handle_route(cmd, state).await,
@@ -4923,6 +4922,8 @@ async fn run_flow_command(
             Some(flow) => handle_flow_run(cmd, state, *flow).await,
             None => Err("flow run requires a name".to_string()),
         },
+        "flow_delete" => handle_flow_delete(cmd),
+        "flow_clear" => handle_flow_clear(cmd),
         _ => handle_flow_list(cmd),
     }
 }
@@ -19563,16 +19564,31 @@ async fn handle_flow_save(cmd: &Value, state: &mut DaemonState) -> Result<Value,
     Ok(report)
 }
 
-/// The single write gate: the first write a run sends that `--allow-write`
-/// does not cover and no confirmation has approved.
-fn uncovered_flow_write<'a>(
+/// The write gate: every write a run would send that `--allow-write` does not
+/// cover and no confirmation has approved, in run order.
+fn uncovered_flow_writes<'a>(
     flow: &'a super::flow::Flow,
     allow: &super::flow::AllowWrite,
     confirmed: &HashSet<String>,
-) -> Option<&'a super::flow::Write> {
+) -> Vec<&'a super::flow::Write> {
     flow.run_writes()
         .into_iter()
-        .find(|w| !allow.covers(&w.id) && !confirmed.contains(&w.action()))
+        .filter(|w| !allow.covers(&w.id) && !confirmed.contains(&w.action()))
+        .collect()
+}
+
+/// The refusal a run with uncovered writes gets: one message naming every
+/// write it would send, so an agent does not discover them one run at a time.
+fn writes_refusal(name: &str, writes: &[&super::flow::Write]) -> String {
+    let listed = super::flow::listed_writes(writes);
+    let ids: Vec<&str> = writes.iter().map(|w| w.id.as_str()).collect();
+    format!(
+        "flow '{}' sends {}; rerun with --allow-write {} to send {}",
+        name,
+        listed,
+        ids.join(","),
+        if ids.len() == 1 { "it" } else { "them" }
+    )
 }
 
 /// The policy action to confirm before the run starts. An id the flow does
@@ -19584,7 +19600,8 @@ fn unconfirmed_flow_write(
 ) -> Option<String> {
     let allow = super::flow::AllowWrite::parse(cmd.get("allowWrite")).ok()?;
     allow.check(flow).ok()?;
-    uncovered_flow_write(flow, &allow, &state.confirmed_policy_actions).map(|w| w.action())
+    let uncovered = uncovered_flow_writes(flow, &allow, &state.confirmed_policy_actions);
+    uncovered.first().map(|w| w.action())
 }
 
 async fn handle_flow_run(
@@ -19612,18 +19629,9 @@ async fn handle_flow_run_inner(
     let requests = super::flow::prepare(&flow, &params)?;
     let allow = super::flow::AllowWrite::parse(cmd.get("allowWrite"))?;
     allow.check(&flow)?;
-    if let Some(w) = uncovered_flow_write(&flow, &allow, &state.confirmed_policy_actions) {
-        return Err(format!(
-            "flow '{}' sends {} {} ({}); rerun with --allow-write {} to send it",
-            name,
-            w.method,
-            w.url,
-            match w.kind {
-                super::flow::WriteKind::Explicit => "explicit",
-                super::flow::WriteKind::Suspected => "suspected",
-            },
-            w.id
-        ));
+    let uncovered = uncovered_flow_writes(&flow, &allow, &state.confirmed_policy_actions);
+    if !uncovered.is_empty() {
+        return Err(writes_refusal(name, &uncovered));
     }
 
     let filter = state.domain_filter.read().await.clone();
@@ -19740,22 +19748,58 @@ async fn flow_active_field_value(state: &DaemonState) -> Option<String> {
     .map(String::from)
 }
 
-/// What the focused element says about itself.
+/// What the focused element says about itself. Focus is followed into open
+/// shadow roots and same-origin frames; when it rests on a frame or a custom
+/// element whose inside cannot be read, the field is reported as opaque so its
+/// keys are treated as a secret.
 async fn flow_active_field_traits(state: &DaemonState) -> Option<super::flow::FieldTraits> {
     let mgr = state.browser.as_ref()?;
-    let value = mgr
-        .evaluate(
-            "(() => { const e = document.activeElement; if (!e) return null; \
-             const label = (e.labels && e.labels[0] && e.labels[0].innerText) || ''; \
-             const a = (n) => (e.getAttribute && e.getAttribute(n)) || ''; \
-             return { type: e.type || '', autocomplete: a('autocomplete'), \
-             hint: [a('name'), e.id, a('aria-label'), a('placeholder'), label].filter(Boolean).join(' ') }; })()",
-            None,
-        )
-        .await
-        .ok()?;
+    let value = mgr.evaluate(FLOW_ACTIVE_FIELD_TRAITS_JS, None).await.ok()?;
     (!value.is_null()).then(|| super::flow::FieldTraits::from_value(&value))
 }
+
+/// Reads the focused field's type, autocomplete, and the names and labels it
+/// carries, descending through open shadow roots and same-origin frames.
+///
+/// Every shadow host and frame passed on the way down is described as well,
+/// and its description is merged with the focused element's: a custom field
+/// named or labelled as a password whose inner input is a plain text box
+/// still reads as a password field. The merge only ever adds: hints and
+/// autocomplete tokens are joined, the type is `password` when any element
+/// on the path is a password input, and `opaque` is kept once set.
+const FLOW_ACTIVE_FIELD_TRAITS_JS: &str = "(() => { \
+    const describe = (e) => { \
+        const a = (n) => (e.getAttribute && e.getAttribute(n)) || ''; \
+        const root = e.getRootNode ? e.getRootNode() : document; \
+        const byId = (id) => { const n = id && root.getElementById ? root.getElementById(id) : null; return n ? n.textContent || '' : ''; }; \
+        const labelledBy = a('aria-labelledby').split(/\\s+/).map(byId).join(' '); \
+        const wrap = e.closest ? e.closest('label') : null; \
+        const label = (e.labels && e.labels[0] && e.labels[0].innerText) || (wrap && wrap.innerText) || ''; \
+        return { type: (typeof e.type === 'string' && e.type) || a('type'), autocomplete: a('autocomplete'), \
+            hint: [a('name'), e.id, a('aria-label'), labelledBy, a('placeholder'), a('title'), a('data-testid'), label] \
+                .filter(Boolean).join(' ') }; \
+    }; \
+    const path = []; \
+    let e = document.activeElement; let opaque = false; \
+    for (let i = 0; e && i < 32; i++) { \
+        if (e.shadowRoot && e.shadowRoot.activeElement) { path.push(describe(e)); e = e.shadowRoot.activeElement; continue; } \
+        const tag = (e.localName || '').toLowerCase(); \
+        if (tag === 'iframe' || tag === 'frame') { \
+            let d = null; try { d = e.contentDocument; } catch (_) { d = null; } \
+            if (d && d.activeElement) { path.push(describe(e)); e = d.activeElement; continue; } \
+            opaque = true; \
+        } else if (tag.includes('-') && !e.shadowRoot && !('value' in e) && !e.isContentEditable) { \
+            opaque = true; \
+        } \
+        break; \
+    } \
+    if (!e) return null; \
+    const own = describe(e); \
+    path.push(own); \
+    const password = path.some((p) => String(p.type || '').trim().toLowerCase() === 'password'); \
+    return { type: password ? 'password' : own.type, opaque, \
+        autocomplete: path.map((p) => p.autocomplete).filter(Boolean).join(' '), \
+        hint: path.map((p) => p.hint).filter(Boolean).join(' ') }; })()";
 
 /// Whether a passive step writes a field a selector names, so the field can be
 /// read before the step runs: the read follows the frame the selector resolves
@@ -19775,8 +19819,10 @@ async fn flow_field_traits(
     let pastes =
         action == "clipboard" && cmd.get("operation").and_then(|v| v.as_str()) == Some("paste");
     let is_text_entry = pastes
-        || matches!(action, "inserttext" | "press" | "keydown" | "keyup")
-        || (action == "keyboard" && keyboard_types_text(cmd));
+        || matches!(
+            action,
+            "inserttext" | "press" | "keydown" | "keyup" | "keyboard" | "input_keyboard"
+        );
     if is_text_entry {
         return flow_active_field_traits(state).await;
     }
@@ -19863,33 +19909,42 @@ async fn flow_ensure_browser(state: &mut DaemonState) -> Result<(), String> {
 fn replay_write_approved(
     state: &DaemonState,
     allow: &super::flow::AllowWrite,
-    write: &super::flow::Write,
+    writes: &[&super::flow::Write],
 ) -> Result<(), String> {
-    let action = write.action();
-    let confirmed = state.confirmed_policy_actions.contains(&action);
-    if let Some(policy) = state.policy.as_ref() {
-        match policy.check(&action) {
-            PolicyResult::Allow => {}
-            PolicyResult::Deny(reason) => return Err(format!("denied by policy: {}", reason)),
-            PolicyResult::RequiresConfirmation if !confirmed => {
-                return Err("the policy requires confirmation".to_string())
+    let mut uncovered = Vec::new();
+    for write in writes {
+        let action = write.action();
+        let confirmed = state.confirmed_policy_actions.contains(&action);
+        if let Some(policy) = state.policy.as_ref() {
+            match policy.check(&action) {
+                PolicyResult::Allow => {}
+                PolicyResult::Deny(reason) => return Err(format!("denied by policy: {}", reason)),
+                PolicyResult::RequiresConfirmation if !confirmed => {
+                    return Err("the policy requires confirmation".to_string())
+                }
+                PolicyResult::RequiresConfirmation => {}
             }
-            PolicyResult::RequiresConfirmation => {}
+        }
+        if !confirmed
+            && state
+                .confirm_actions
+                .as_ref()
+                .is_some_and(|ca| ca.requires_confirmation(&action))
+        {
+            return Err("--confirm-actions requires confirmation".to_string());
+        }
+        if !(allow.covers(&write.id) || confirmed) {
+            uncovered.push(write.id.clone());
         }
     }
-    if !confirmed
-        && state
-            .confirm_actions
-            .as_ref()
-            .is_some_and(|ca| ca.requires_confirmation(&action))
-    {
-        return Err("--confirm-actions requires confirmation".to_string());
+    if uncovered.is_empty() {
+        return Ok(());
     }
-    if allow.covers(&write.id) || confirmed {
-        Ok(())
-    } else {
-        Err(format!("rerun with --allow-write {} to allow it", write.id))
-    }
+    Err(format!(
+        "rerun with --allow-write {} to allow {}",
+        uncovered.join(","),
+        if uncovered.len() == 1 { "it" } else { "them" }
+    ))
 }
 
 /// The daemon behind the flow ports: the browser session, its cookies and
@@ -20018,8 +20073,8 @@ impl super::flow::Browser for FlowWiring<'_> {
         }
     }
 
-    fn write_approved(&self, write: &super::flow::Write) -> Result<(), String> {
-        replay_write_approved(self.state, self.allow, write)
+    fn writes_approved(&self, writes: &[&super::flow::Write]) -> Result<(), String> {
+        replay_write_approved(self.state, self.allow, writes)
     }
 
     fn protocol(&self) -> Option<Protocol> {
@@ -20127,6 +20182,22 @@ async fn add_flow_availability(resp: &mut Value, action: &str, state: &mut Daemo
 fn handle_flow_list(cmd: &Value) -> Result<Value, String> {
     let origin = cmd.get("origin").and_then(|v| v.as_str());
     Ok(json!({ "flows": super::flow::list_flows(origin) }))
+}
+
+fn handle_flow_delete(cmd: &Value) -> Result<Value, String> {
+    let name = cmd
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| "flow delete requires a name".to_string())?;
+    let origin = cmd.get("origin").and_then(|v| v.as_str());
+    super::flow::delete_flow(name, origin)
+}
+
+fn handle_flow_clear(cmd: &Value) -> Result<Value, String> {
+    let origin = cmd.get("origin").and_then(|v| v.as_str());
+    let auto_only = cmd.get("auto") == Some(&json!(true));
+    super::flow::clear_flows(origin, auto_only)
 }
 
 // ---------------------------------------------------------------------------
@@ -38077,6 +38148,148 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         port
     }
 
+    /// A checkout flow: two writes, in two steps, both needed by the output.
+    fn two_write_flow() -> Value {
+        let cart = "https://a.test/api/cart/add";
+        let order = "https://a.test/api/order";
+        json!({
+            "version": 1, "name": "checkout", "origin": "a.test",
+            "startUrl": "https://a.test/", "allowedHosts": ["a.test"],
+            "params": [], "output": "s2r1", "itemFields": [], "verifiedAt": null,
+            "writes": [
+                { "id": "s1r1", "method": "POST", "url": cart, "kind": "explicit", "step": 1 },
+                { "id": "s2r1", "method": "POST", "url": order, "kind": "explicit", "step": 2 },
+            ],
+            "steps": [
+                { "seq": 1, "ok": true, "command": { "action": "click" }, "requests": [{
+                    "id": "s1r1", "method": "POST", "url": cart, "headers": {}, "body": "{}",
+                    "expect": { "status": 200, "mime": "application/json",
+                        "signature": super::super::flow::signature(&json!({ "ok": true })),
+                        "bytes": 11, "itemFields": [], "extract": null }
+                }] },
+                { "seq": 2, "ok": true, "command": { "action": "click" }, "requests": [{
+                    "id": "s2r1", "method": "POST", "url": order, "headers": {}, "body": "{}",
+                    "expect": { "status": 200, "mime": "application/json",
+                        "signature": super::super::flow::signature(&json!({ "ok": true })),
+                        "bytes": 11, "itemFields": [], "extract": null }
+                }] },
+            ]
+        })
+    }
+
+    #[tokio::test]
+    async fn a_run_refusal_names_every_uncovered_write_in_one_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        save_flow_json(two_write_flow());
+        let flow = super::super::flow::load_flow("checkout", None).unwrap();
+        let mut state = DaemonState::new();
+        let err = handle_flow_run(
+            &json!({ "name": "checkout", "params": {} }),
+            &mut state,
+            flow,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("POST https://a.test/api/cart/add (s1r1)"),
+            "{err}"
+        );
+        assert!(
+            err.contains("POST https://a.test/api/order (s2r1)"),
+            "{err}"
+        );
+        assert!(err.contains("--allow-write s1r1,s2r1"), "{err}");
+        assert!(err.ends_with("to send them"), "{err}");
+        // One covered write still leaves a single refusal naming only the other.
+        let flow = super::super::flow::load_flow("checkout", None).unwrap();
+        let err = handle_flow_run(
+            &json!({ "name": "checkout", "params": {}, "allowWrite": "s1r1" }),
+            &mut state,
+            flow,
+        )
+        .await
+        .unwrap_err();
+        assert!(!err.contains("(s1r1)"), "{err}");
+        assert!(err.contains("--allow-write s2r1 to send it"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn flow_delete_and_flow_clear_run_without_a_browser() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        save_flow_json(json!({
+            "version": 1, "name": "keep", "origin": "a.test", "startUrl": "https://a.test/",
+            "params": [], "output": "s1r1", "itemFields": [], "verifiedAt": null,
+            "steps": [{ "seq": 1, "ok": true, "command": { "action": "navigate" }, "requests": [] }]
+        }));
+        save_flow_json(json!({
+            "version": 1, "name": "drop", "origin": "a.test", "startUrl": "https://a.test/",
+            "params": [], "output": "", "itemFields": [], "verifiedAt": null,
+            "provenance": "auto",
+            "steps": [{ "seq": 1, "ok": true, "command": { "action": "navigate" }, "requests": [] }]
+        }));
+        let mut state = DaemonState::new();
+
+        let cleared = execute_command(
+            &json!({ "id": "c1", "action": "flow_clear", "origin": "a.test", "auto": true }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(cleared["success"], true, "{cleared}");
+        assert_eq!(cleared["data"]["deleted"], 1, "{cleared}");
+        assert_eq!(cleared["data"]["names"], json!(["drop"]));
+
+        let deleted = execute_command(
+            &json!({ "id": "d1", "action": "flow_delete", "name": "keep" }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(deleted["success"], true, "{deleted}");
+        assert_eq!(deleted["data"]["deleted"], 1, "{deleted}");
+
+        let again = execute_command(
+            &json!({ "id": "d2", "action": "flow_delete", "name": "keep" }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(again["success"], false, "{again}");
+        assert!(state.browser.is_none() && state.webdriver.is_none() && state.bidi.is_none());
+    }
+
+    #[test]
+    fn a_replay_only_refusal_lists_every_write_it_needs() {
+        use super::super::flow::{AllowWrite, Write, WriteKind};
+        let state = DaemonState::new();
+        let writes: Vec<Write> = ["s1w1", "s2w1"]
+            .iter()
+            .map(|id| Write {
+                id: id.to_string(),
+                method: "POST".to_string(),
+                url: format!("https://a.test/api/{}", id),
+                kind: WriteKind::Explicit,
+                step: 1,
+            })
+            .collect();
+        let refs: Vec<&Write> = writes.iter().collect();
+        let err = replay_write_approved(&state, &AllowWrite::default(), &refs).unwrap_err();
+        assert_eq!(
+            err, "rerun with --allow-write s1w1,s2w1 to allow them",
+            "{err}"
+        );
+        let allow = AllowWrite::parse(Some(&json!("s1w1"))).unwrap();
+        let err = replay_write_approved(&state, &allow, &refs).unwrap_err();
+        assert_eq!(err, "rerun with --allow-write s2w1 to allow it", "{err}");
+        assert!(replay_write_approved(
+            &state,
+            &AllowWrite::parse(Some(&json!("all"))).unwrap(),
+            &refs
+        )
+        .is_ok());
+    }
+
     #[tokio::test]
     async fn flow_writes_go_through_confirmation_as_policy_actions() {
         let dir = tempfile::tempdir().unwrap();
@@ -45981,6 +46194,7 @@ mod passive_flow_tests {
             input_type: "search".to_string(),
             autocomplete: String::new(),
             hint: "search items".to_string(),
+            opaque: false,
         };
         typed.begin(
             "fill",
@@ -45999,6 +46213,7 @@ mod passive_flow_tests {
             input_type: "password".to_string(),
             autocomplete: "current-password".to_string(),
             hint: "password".to_string(),
+            opaque: false,
         };
         secret.begin(
             "fill",
@@ -46084,6 +46299,7 @@ mod passive_flow_tests {
                 input_type: "search".to_string(),
                 autocomplete: String::new(),
                 hint: "search items".to_string(),
+                opaque: false,
             }),
         );
         let mut rows = entry("rows", &format!("{page}api/rows?q=Kettle"), "Fetch");
@@ -47379,5 +47595,145 @@ mod passive_flow_tests {
             "AGENT_BROWSER_FLOW_AUTO=1 retains opt-in recording"
         );
         assert!(files_under(flows.path()).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod flow_field_traits_tests {
+    use super::*;
+    use crate::native::flow::{FieldTraits, FlowRecorder};
+
+    /// Runs the focused-field traits script against a small stand-in DOM in
+    /// node and returns what it reports for each named case.
+    fn traits_by_case() -> Option<Value> {
+        const HARNESS: &str = r#"
+const SCRIPT = __TRAITS_JS__;
+const el = (tag, attrs = {}, props = {}) => {
+    const e = {
+        localName: tag,
+        id: attrs.id || '',
+        getAttribute: (n) => (n in attrs ? attrs[n] : null),
+        closest: () => null,
+        labels: null,
+        ...props,
+    };
+    return e;
+};
+const input = (attrs = {}) => el('input', attrs, { type: attrs.type || 'text', value: '' });
+const host = (attrs, inner) => el(attrs.tag || 'x-field', attrs, { shadowRoot: { activeElement: inner } });
+const frame = (attrs, inner) => el('iframe', attrs, { contentDocument: { activeElement: inner } });
+const documentWith = (active, ids = {}) => ({
+    activeElement: active,
+    getElementById: (id) => ids[id] || null,
+});
+const cases = {
+    hostName: () => documentWith(host({ name: 'password' }, input({ name: 'value' }))),
+    hostAriaLabel: () => documentWith(host({ 'aria-label': 'API token' }, input())),
+    hostLabelledBy: () => documentWith(
+        host({ 'aria-labelledby': 'lbl' }, input({ name: 'value' })),
+        { lbl: { textContent: 'Password' } },
+    ),
+    hostAutocomplete: () => documentWith(host({ autocomplete: 'current-password' }, input())),
+    hostType: () => documentWith(host({ type: 'password' }, input({ name: 'value' }))),
+    frameTitle: () => documentWith(frame({ title: 'Verification code' }, input({ name: 'q' }))),
+    nestedHosts: () => documentWith(
+        host({ name: 'login-form' }, host({ name: 'userPassword' }, input({ name: 'value' }))),
+    ),
+    hostAroundFrame: () => documentWith(
+        host({ name: 'api_key' }, frame({ title: 'field' }, input({ name: 'value' }))),
+    ),
+    unreadableFrame: () => documentWith(
+        host({ name: 'search' }, Object.defineProperty(el('iframe'), 'contentDocument', {
+            get() { throw new Error('cross-origin'); },
+        })),
+    ),
+    innerPassword: () => documentWith(host({ name: 'login' }, input({ type: 'password' }))),
+    plain: () => documentWith(host({ name: 'search-box' }, input({ type: 'search', name: 'q' }))),
+};
+const results = {};
+for (const [name, make] of Object.entries(cases)) {
+    globalThis.document = make();
+    results[name] = eval(SCRIPT);
+}
+console.log(JSON.stringify(results));
+"#;
+        let node_available = std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        if !node_available {
+            return None;
+        }
+        let script = HARNESS.replace(
+            "__TRAITS_JS__",
+            &serde_json::to_string(FLOW_ACTIVE_FIELD_TRAITS_JS).unwrap(),
+        );
+        let output = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node runs the field traits harness");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Some(serde_json::from_slice(&output.stdout).expect("harness prints JSON"))
+    }
+
+    /// Records one key typed into a field with these traits, as the daemon
+    /// does, and returns whether the key was kept out of the step.
+    fn key_redacted(traits: &FieldTraits) -> bool {
+        let mut flow = FlowRecorder::default();
+        flow.begin_passive(None);
+        flow.begin(
+            "press",
+            &json!({ "action": "press", "key": "k" }),
+            &RefMap::new(),
+            None,
+            Some(traits),
+            0,
+        );
+        let (_, cmd) = flow.commands().last().expect("the key is a step");
+        let redacted = cmd["key"] != "k";
+        assert_eq!(redacted, flow.touched_secret(), "{cmd}");
+        redacted
+    }
+
+    #[test]
+    fn focus_inside_a_credential_host_or_frame_keeps_the_host_traits() {
+        let Some(results) = traits_by_case() else {
+            return;
+        };
+        for case in [
+            "hostName",
+            "hostAriaLabel",
+            "hostLabelledBy",
+            "hostAutocomplete",
+            "hostType",
+            "frameTitle",
+            "nestedHosts",
+            "hostAroundFrame",
+            "unreadableFrame",
+            "innerPassword",
+        ] {
+            let traits = FieldTraits::from_value(&results[case]);
+            assert!(key_redacted(&traits), "{case}: {}", results[case]);
+        }
+        assert_eq!(results["hostType"]["type"], "password");
+        assert_eq!(results["innerPassword"]["type"], "password");
+        assert_eq!(results["unreadableFrame"]["opaque"], true);
+        assert_eq!(
+            results["hostAutocomplete"]["autocomplete"],
+            "current-password"
+        );
+        // The host's names come first, then the focused input's.
+        assert_eq!(results["hostName"]["hint"], "password value");
+
+        let plain = &results["plain"];
+        assert_eq!(plain["type"], "search");
+        assert_eq!(plain["opaque"], false);
+        assert!(!key_redacted(&FieldTraits::from_value(plain)), "{plain}");
     }
 }
