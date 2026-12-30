@@ -563,15 +563,13 @@ pub(crate) const ORIGIN_STORAGE_JS: &str = r#"() => {
     return result;
 }"#;
 
-pub async fn save_state(
+pub async fn collect_storage_state(
     client: &CdpClient,
     session_id: &str,
-    path: Option<&str>,
-    session_name: Option<&str>,
     session_id_str: &str,
     visited_origins: &HashSet<String>,
     target_scope: &TargetOriginScope,
-) -> Result<String, String> {
+) -> Result<StorageState, String> {
     let cookies = cookies::get_all_cookies(client, session_id).await?;
 
     let origin_js = format!("({ORIGIN_STORAGE_JS})()");
@@ -616,8 +614,16 @@ pub async fn save_state(
         origins.extend(temp_origins);
     }
 
-    let state = StorageState { cookies, origins };
-    let json_str = serde_json::to_string_pretty(&state)
+    Ok(StorageState { cookies, origins })
+}
+
+pub fn write_storage_state(
+    storage: &StorageState,
+    path: Option<&str>,
+    session_name: Option<&str>,
+    session_id_str: &str,
+) -> Result<String, String> {
+    let json_str = serde_json::to_string_pretty(storage)
         .map_err(|e| format!("Failed to serialize state: {}", e))?;
 
     let save_path = match path {
@@ -633,6 +639,26 @@ pub async fn save_state(
     };
 
     write_state_json(&save_path, &json_str)
+}
+
+pub async fn save_state(
+    client: &CdpClient,
+    session_id: &str,
+    path: Option<&str>,
+    session_name: Option<&str>,
+    session_id_str: &str,
+    visited_origins: &HashSet<String>,
+    target_scope: &TargetOriginScope,
+) -> Result<String, String> {
+    let storage = collect_storage_state(
+        client,
+        session_id,
+        session_id_str,
+        visited_origins,
+        target_scope,
+    )
+    .await?;
+    write_storage_state(&storage, path, session_name, session_id_str)
 }
 
 pub(crate) fn write_state_json(path: &str, json_str: &str) -> Result<String, String> {
@@ -725,27 +751,20 @@ pub(crate) fn promote_auto_state_candidate(
     Ok(final_path.to_string_lossy().to_string())
 }
 
-pub async fn save_auto_state_transactional(
-    client: &CdpClient,
-    session_id: &str,
+pub fn write_auto_state_transactional(
+    storage: &StorageState,
     session_name: &str,
     session_id_str: &str,
-    visited_origins: &HashSet<String>,
-    target_scope: &TargetOriginScope,
 ) -> Result<String, String> {
     let (candidate_json_path, final_path) = auto_state_paths(session_name, session_id_str)?;
     let candidate_arg = candidate_json_path.to_string_lossy().to_string();
 
-    let candidate_path = save_state(
-        client,
-        session_id,
+    let candidate_path = write_storage_state(
+        storage,
         Some(&candidate_arg),
         Some(session_name),
         session_id_str,
-        visited_origins,
-        target_scope,
-    )
-    .await?;
+    )?;
 
     promote_auto_state_candidate(&candidate_path, &final_path)
 }
@@ -788,6 +807,22 @@ pub fn validate_state_file(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Reads and parses a saved storage state file once.
+pub(crate) fn read_storage_state(path: &str) -> Result<StorageState, String> {
+    let json_str = read_state_json(path)?;
+    serde_json::from_str(&json_str).map_err(|e| format!("Invalid state file: {}", e))
+}
+
+/// Returns the saved storage origins that replaying `state` will navigate to.
+pub(crate) fn storage_state_origins(state: &StorageState) -> Vec<String> {
+    state
+        .origins
+        .iter()
+        .filter(|origin| !origin.local_storage.is_empty() || !origin.session_storage.is_empty())
+        .map(|origin| origin.origin.clone())
+        .collect()
+}
+
 /// Restore cookies and per-origin storage from a state file.
 ///
 /// Storage is written through CDP DOMStorage, so no page script sees the values and Chrome only accepts the write when a frame is at the saved origin. Origins that redirect elsewhere or fail to load are skipped and returned.
@@ -805,11 +840,15 @@ pub async fn load_state_with_origins(
     session_id: &str,
     path: &str,
 ) -> Result<(Vec<String>, Vec<String>), String> {
-    let json_str = read_state_json(path)?;
+    let state = read_storage_state(path)?;
+    load_storage_state_with_origins(client, session_id, state).await
+}
 
-    let state: StorageState =
-        serde_json::from_str(&json_str).map_err(|e| format!("Invalid state file: {}", e))?;
-
+pub(crate) async fn load_storage_state_with_origins(
+    client: &CdpClient,
+    session_id: &str,
+    state: StorageState,
+) -> Result<(Vec<String>, Vec<String>), String> {
     if !state.cookies.is_empty() {
         let cookie_values: Vec<Value> = state
             .cookies

@@ -568,3 +568,542 @@ pub(crate) fn effective_frame_origin(
     }
     (None, true)
 }
+
+pub(crate) fn confirmation_key(
+    action: &str,
+    frame: Option<&str>,
+    origin: Option<&str>,
+    url: Option<&str>,
+) -> String {
+    let mut key = action.to_string();
+    if let Some(f) = frame.filter(|v| !v.is_empty()) {
+        key.push_str(&format!("|frame={f:?}"));
+    }
+    if let Some(o) = origin.filter(|v| !v.is_empty()) {
+        key.push_str(&format!("|origin={o:?}"));
+    }
+    if let Some(u) = url.filter(|v| !v.is_empty()) {
+        key.push_str(&format!("|url={u:?}"));
+    }
+    key
+}
+
+pub(crate) fn evaluate_actions_without_origin(
+    policy: &ActionPolicy,
+    confirmed: &HashSet<String>,
+    policy_actions: &[String],
+) -> OriginPolicyDecision {
+    let mut pending = None;
+    for a in policy_actions {
+        match policy.check(a) {
+            PolicyResult::Deny(r) => {
+                return OriginPolicyDecision::Deny(format!("Action '{a}' denied by policy: {r}"))
+            }
+            PolicyResult::RequiresConfirmation if !confirmed.contains(a) && pending.is_none() => {
+                pending = Some(a.clone())
+            }
+            _ => {}
+        }
+    }
+    pending.map_or(OriginPolicyDecision::Allow, |action| {
+        OriginPolicyDecision::RequiresConfirmation {
+            approval_key: confirmation_key(&action, None, None, None),
+            action,
+            frame: None,
+            origin: None,
+        }
+    })
+}
+
+pub(crate) fn evaluate_resolution(
+    policy: &ActionPolicy,
+    confirmed: &HashSet<String>,
+    command_action: &str,
+    policy_actions: &[String],
+    resolution: &FrameResolution,
+) -> OriginPolicyDecision {
+    match resolution {
+        FrameResolution::NoFrame => {
+            evaluate_actions_without_origin(policy, confirmed, policy_actions)
+        }
+        FrameResolution::StaleRef {
+            ref_id,
+            frame_label,
+            origin,
+        } => {
+            if policy_actions
+                .iter()
+                .any(|a| policy.could_be_restricted_by_origin(a))
+            {
+                let suffix = origin
+                    .as_deref()
+                    .map(|o| format!(" (origin '{o}')"))
+                    .unwrap_or_default();
+                return OriginPolicyDecision::Deny(format!(
+                    "Action '{command_action}' denied by policy: stale ref '@{ref_id}' on frame '{frame_label}'{suffix}"
+                ));
+            }
+            OriginPolicyDecision::Allow
+        }
+        FrameResolution::Unresolved { frame, reason } => {
+            if let Some(a) = policy_actions
+                .iter()
+                .find(|a| policy.could_be_restricted_by_origin(a))
+            {
+                return OriginPolicyDecision::Deny(format!(
+                    "Action '{command_action}' denied by policy: unresolved frame '{frame}' for action '{a}': {reason}"
+                ));
+            }
+            OriginPolicyDecision::Allow
+        }
+        FrameResolution::Resolved(frame) => {
+            if frame.origin.is_none() {
+                if let Some(a) = policy_actions
+                    .iter()
+                    .find(|a| policy.could_be_restricted_by_origin(a))
+                {
+                    return OriginPolicyDecision::Deny(format!(
+                        "Action '{command_action}' denied by policy: frame '{}' has unresolved origin for action '{a}'",
+                        frame.frame_id
+                    ));
+                }
+            }
+            let disp = frame.origin.as_deref().unwrap_or("unknown");
+            let mut pending = None;
+            for a in policy_actions {
+                match policy.check_for_origin(a, frame.origin.as_deref()) {
+                    PolicyResult::Deny(r) => {
+                        return OriginPolicyDecision::Deny(format!(
+                            "Action '{command_action}' denied by policy on frame '{}' (origin '{disp}'): {r}",
+                            frame.frame_id
+                        ));
+                    }
+                    PolicyResult::RequiresConfirmation => {
+                        let key = confirmation_key(
+                            a,
+                            Some(&frame.frame_id),
+                            frame.origin.as_deref(),
+                            None,
+                        );
+                        if !confirmed.contains(&key) && pending.is_none() {
+                            pending = Some((a.clone(), key));
+                        }
+                    }
+                    PolicyResult::Allow => {}
+                }
+            }
+            pending.map_or(OriginPolicyDecision::Allow, |(action, approval_key)| {
+                OriginPolicyDecision::RequiresConfirmation {
+                    action,
+                    frame: Some(frame.frame_id.clone()),
+                    origin: frame.origin.clone(),
+                    approval_key,
+                }
+            })
+        }
+    }
+}
+
+pub(crate) fn evaluate_urls(
+    policy: &ActionPolicy,
+    confirmed: &HashSet<String>,
+    command_action: &str,
+    policy_actions: &[String],
+    urls: &[String],
+) -> OriginPolicyDecision {
+    if urls.is_empty() {
+        return evaluate_actions_without_origin(policy, confirmed, policy_actions);
+    }
+    let mut pending = None;
+    for url in urls {
+        let origin = url_origin(url);
+        if origin.is_none() {
+            if let Some(a) = policy_actions
+                .iter()
+                .find(|a| policy.could_be_restricted_by_origin(a))
+            {
+                return OriginPolicyDecision::Deny(format!(
+                    "Action '{command_action}' denied by policy: destination has unresolved origin for action '{a}'"
+                ));
+            }
+        }
+        let disp = origin.as_deref().unwrap_or("unknown");
+        for a in policy_actions {
+            match policy.check_for_origin(a, origin.as_deref()) {
+                PolicyResult::Deny(r) => {
+                    return OriginPolicyDecision::Deny(format!(
+                        "Action '{command_action}' denied by policy for origin '{disp}': {r}"
+                    ));
+                }
+                PolicyResult::RequiresConfirmation => {
+                    let key = confirmation_key(a, None, origin.as_deref(), Some(url.as_str()));
+                    if !confirmed.contains(&key) && pending.is_none() {
+                        pending = Some((a.clone(), origin.clone(), key));
+                    }
+                }
+                PolicyResult::Allow => {}
+            }
+        }
+    }
+    pending.map_or(
+        OriginPolicyDecision::Allow,
+        |(action, origin, approval_key)| OriginPolicyDecision::RequiresConfirmation {
+            action,
+            frame: None,
+            origin,
+            approval_key,
+        },
+    )
+}
+
+pub(crate) fn evaluate_cookie_targets(
+    policy: &ActionPolicy,
+    confirmed: &HashSet<String>,
+    command_action: &str,
+    policy_actions: &[String],
+    urls: &[String],
+    domains: &[(String, bool)],
+) -> OriginPolicyDecision {
+    let mut pending = None;
+    if !urls.is_empty() {
+        let decision = evaluate_urls(policy, confirmed, command_action, policy_actions, urls);
+        if let Some(deny) = merge_decision(&mut pending, decision) {
+            return deny;
+        }
+    }
+    for (domain, secure) in domains {
+        let origin_str = format!(
+            "{}://{}",
+            if *secure { "https" } else { "http" },
+            domain.trim().trim_start_matches('.').to_ascii_lowercase()
+        );
+        for pa in policy_actions {
+            let approval_key = confirmation_key(pa, None, Some(&origin_str), None);
+            let decision = match policy.cookie_domain_decision(pa, domain, *secure, confirmed) {
+                PolicyResult::Allow => OriginPolicyDecision::Allow,
+                PolicyResult::Deny(r) => OriginPolicyDecision::Deny(format!(
+                    "Action '{command_action}' denied by policy for cookie domain '{domain}': {r}"
+                )),
+                PolicyResult::RequiresConfirmation => {
+                    if confirmed.contains(&approval_key) || confirmed.contains(pa) {
+                        OriginPolicyDecision::Allow
+                    } else {
+                        OriginPolicyDecision::RequiresConfirmation {
+                            action: pa.clone(),
+                            frame: None,
+                            origin: Some(origin_str.clone()),
+                            approval_key,
+                        }
+                    }
+                }
+            };
+            if let Some(deny) = merge_decision(&mut pending, decision) {
+                return deny;
+            }
+        }
+    }
+    pending.unwrap_or(OriginPolicyDecision::Allow)
+}
+
+fn deferred_destination_decision(
+    policy: &ActionPolicy,
+    confirmed: &HashSet<String>,
+    command_action: &str,
+    policy_actions: &[String],
+) -> OriginPolicyDecision {
+    let (non_dest, dest): (Vec<String>, Vec<String>) =
+        policy_actions.iter().cloned().partition(|a| {
+            !matches!(
+                a.as_str(),
+                "auth_login"
+                    | "state_load"
+                    | "navigate"
+                    | "responsebody"
+                    | "request_detail"
+                    | "requests"
+            )
+        });
+    if !non_dest.is_empty() {
+        let decision = evaluate_resolution(
+            policy,
+            confirmed,
+            command_action,
+            &non_dest,
+            &FrameResolution::NoFrame,
+        );
+        if !matches!(decision, OriginPolicyDecision::Allow) {
+            return decision;
+        }
+    }
+    global_denial(policy, command_action, &dest).unwrap_or(OriginPolicyDecision::Allow)
+}
+
+pub(crate) fn global_denial(
+    policy: &ActionPolicy,
+    command_action: &str,
+    policy_actions: &[String],
+) -> Option<OriginPolicyDecision> {
+    for a in policy_actions {
+        if policy.is_globally_denied(a) {
+            let r = match policy.check_for_origin(a, None) {
+                PolicyResult::Deny(r) => r,
+                _ => format!("Action '{a}' is denied by policy"),
+            };
+            return Some(OriginPolicyDecision::Deny(format!(
+                "Action '{command_action}' denied by policy: {r}"
+            )));
+        }
+        if !policy.could_be_allowed_or_confirmed(a) {
+            return Some(OriginPolicyDecision::Deny(format!(
+                "Action '{command_action}' denied by policy: action '{a}' is not allowed on any origin"
+            )));
+        }
+    }
+    None
+}
+
+fn session_wide_denial(
+    policy: &ActionPolicy,
+    command_action: &str,
+    policy_actions: &[String],
+) -> Option<OriginPolicyDecision> {
+    if !policy.has_origins() {
+        return None;
+    }
+    for pa in policy_actions {
+        if matches!(
+            pa.as_str(),
+            "cookies_clear"
+                | "addinitscript"
+                | "removeinitscript"
+                | "route"
+                | "unroute"
+                | "har_start"
+                | "har_stop"
+                | "console"
+                | "errors"
+                | "headers"
+                | "credentials"
+                | "offline"
+                | "permissions"
+                | "recording_start"
+                | "recording_restart"
+                | "screencast_start"
+                | "trace_start"
+                | "profiler_start"
+                | "stream_enable"
+                | "geolocation"
+                | "timezone"
+                | "locale"
+                | "useragent"
+                | "user_agent"
+                | "set_media"
+                | "device"
+                | "viewport"
+                | "expose"
+                | "dialog"
+        ) && policy.any_origin_restricts(pa)
+        {
+            return Some(OriginPolicyDecision::Deny(format!(
+                "Action '{command_action}' denied by policy: session-wide action '{pa}' cannot run while origin rules restrict it"
+            )));
+        }
+    }
+    None
+}
+
+pub(crate) fn merge_decision(
+    pending: &mut Option<OriginPolicyDecision>,
+    decision: OriginPolicyDecision,
+) -> Option<OriginPolicyDecision> {
+    match decision {
+        OriginPolicyDecision::Allow => None,
+        deny @ OriginPolicyDecision::Deny(_) => Some(deny),
+        confirm @ OriginPolicyDecision::RequiresConfirmation { .. } => {
+            if pending.is_none() {
+                *pending = Some(confirm);
+            }
+            None
+        }
+    }
+}
+
+/// Evaluates global, URL, cookie, and deferred-destination decisions before launching a browser.
+pub(crate) fn check_before_launch(
+    state: &mut DaemonState,
+    action: &str,
+    cmd: &Value,
+    policy_actions: &[String],
+) -> OriginPolicyDecision {
+    if let Some(policy) = state.policy.as_mut() {
+        policy.reload();
+    }
+    let Some(policy) = state.policy.clone() else {
+        return OriginPolicyDecision::Allow;
+    };
+    if !policy.has_origins() || policy.has_load_error() {
+        return evaluate_actions_without_origin(
+            &policy,
+            &state.confirmed_policy_actions,
+            policy_actions,
+        );
+    }
+    if let Some(deny) = global_denial(&policy, action, policy_actions) {
+        return deny;
+    }
+    if let Some(deny) = session_wide_denial(&policy, action, policy_actions) {
+        return deny;
+    }
+    let pre_launch: Vec<String> = policy_actions
+        .iter()
+        .filter(|a| a.starts_with("plugin:") || matches!(a.as_str(), "launch" | "har_start"))
+        .cloned()
+        .collect();
+    if !pre_launch.is_empty() {
+        let decision = evaluate_resolution(
+            &policy,
+            &state.confirmed_policy_actions,
+            action,
+            &pre_launch,
+            &FrameResolution::NoFrame,
+        );
+        if !matches!(decision, OriginPolicyDecision::Allow) {
+            return decision;
+        }
+    }
+    match classify_target(action, cmd, omitted_pointer(state), state) {
+        ActionTarget::GlobalOnly => evaluate_resolution(
+            &policy,
+            &state.confirmed_policy_actions,
+            action,
+            policy_actions,
+            &FrameResolution::NoFrame,
+        ),
+        ActionTarget::Urls(urls) => evaluate_urls(
+            &policy,
+            &state.confirmed_policy_actions,
+            action,
+            policy_actions,
+            &urls,
+        ),
+        ActionTarget::CookieTargets { urls, domains, .. } => evaluate_cookie_targets(
+            &policy,
+            &state.confirmed_policy_actions,
+            action,
+            policy_actions,
+            &urls,
+            &domains,
+        ),
+        ActionTarget::DeferredDestination => deferred_destination_decision(
+            &policy,
+            &state.confirmed_policy_actions,
+            action,
+            policy_actions,
+        ),
+        _ => OriginPolicyDecision::Allow,
+    }
+}
+
+/// Evaluates policy decisions across multiple destination URLs and policy actions (deny beats confirm).
+pub(crate) fn check_urls_for_actions(
+    state: &DaemonState,
+    command_action: &str,
+    policy_actions: &[&str],
+    urls: &[String],
+) -> OriginPolicyDecision {
+    let Some(policy) = state.policy.as_ref() else {
+        return OriginPolicyDecision::Allow;
+    };
+    let actions: Vec<String> = policy_actions.iter().map(|s| (*s).to_string()).collect();
+    if policy.has_load_error() || !policy.has_origins() {
+        return evaluate_actions_without_origin(policy, &state.confirmed_policy_actions, &actions);
+    }
+    evaluate_urls(
+        policy,
+        &state.confirmed_policy_actions,
+        command_action,
+        &actions,
+        urls,
+    )
+}
+
+pub(crate) fn check_url(
+    state: &DaemonState,
+    action: &str,
+    policy_action: &str,
+    url: &str,
+) -> OriginPolicyDecision {
+    check_urls_for_actions(state, action, &[policy_action], &[url.to_string()])
+}
+
+/// Drops saved-state origins and cookies the current policy does not allow for `state_save`.
+pub(crate) fn filter_storage_state_for_save(
+    state: &DaemonState,
+    storage: &mut super::state::StorageState,
+) {
+    let Some(policy) = state.policy.as_ref() else {
+        return;
+    };
+    if !policy.has_origins() {
+        return;
+    }
+    storage.origins.retain(|origin_entry| {
+        matches!(
+            check_url(state, "state_save", "state_save", &origin_entry.origin),
+            OriginPolicyDecision::Allow
+        )
+    });
+    let confirmed = &state.confirmed_policy_actions;
+    storage.cookies.retain(|cookie| {
+        matches!(
+            policy.cookie_domain_decision("state_save", &cookie.domain, cookie.secure, confirmed),
+            PolicyResult::Allow
+        )
+    });
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FrameNode {
+    pub(crate) frame_id: String,
+    pub(crate) parent_id: Option<String>,
+    pub(crate) session_id: String,
+    pub(crate) name: Option<String>,
+    pub(crate) url: String,
+    pub(crate) loader_id: Option<String>,
+    pub(crate) security_origin: Option<String>,
+    pub(crate) effective_origin: Option<String>,
+}
+
+impl FrameNode {
+    pub(crate) fn to_frame_origin(&self) -> FrameOrigin {
+        FrameOrigin {
+            frame_id: self.frame_id.clone(),
+            origin: self.effective_origin.clone(),
+        }
+    }
+
+    fn fill_missing_from(&mut self, other: &FrameNode) {
+        if self.parent_id.is_none() {
+            self.parent_id.clone_from(&other.parent_id);
+        }
+        if self.name.is_none() {
+            self.name.clone_from(&other.name);
+        }
+        if self.url.is_empty() {
+            self.url.clone_from(&other.url);
+        }
+        if self.security_origin.is_none() {
+            self.security_origin.clone_from(&other.security_origin);
+        }
+        if self.loader_id.is_none() {
+            self.loader_id.clone_from(&other.loader_id);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FrameTreeIndex {
+    pub(crate) top_frame_id: String,
+    pub(crate) top_session_id: String,
+    pub(crate) frames: HashMap<String, FrameNode>,
+}
