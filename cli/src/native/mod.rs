@@ -40,6 +40,7 @@ pub mod interaction;
 #[allow(dead_code)]
 pub mod network;
 pub(crate) mod observe;
+pub(crate) mod origin_policy;
 pub(crate) mod page;
 pub(crate) mod page_commands;
 #[allow(dead_code)]
