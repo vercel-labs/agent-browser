@@ -389,7 +389,8 @@ fi
 
 1. **Never commit state files** - They contain session tokens
    ```bash
-   echo "*.auth-state.json" >> .gitignore
+   # The trailing * also matches encrypted .json.enc files
+   printf '%s\n' '*auth-state.json*' '*auth.json*' '2fa-state.json*' >> .gitignore
    ```
 
 2. **Use environment variables for credentials**

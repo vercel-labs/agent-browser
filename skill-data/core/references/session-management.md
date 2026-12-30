@@ -223,7 +223,8 @@ agent-browser --session scrape close
 
 ```bash
 # Don't commit state files (contain auth tokens!)
-echo "*.auth-state.json" >> .gitignore
+# The trailing * also matches encrypted .json.enc files
+printf '%s\n' '*auth-state.json*' '*auth.json*' '2fa-state.json*' >> .gitignore
 
 # Delete after use
 rm /tmp/auth-state.json
