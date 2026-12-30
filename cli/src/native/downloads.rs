@@ -17,6 +17,8 @@ pub struct DownloadRecord {
     /// Where the browser saved the file. Chrome only reports it on the
     /// completed `Browser.downloadProgress` event when `eventsEnabled` is set.
     pub file_path: Option<String>,
+    pub context: Option<String>,
+    pub suggested_filename: Option<String>,
     /// Set once any `Browser.*` event arrives for this download. From then on
     /// only `Browser.downloadProgress` finishes it: `Page.downloadProgress`
     /// reports completion first, before the path is known.
@@ -36,19 +38,32 @@ impl DownloadLedger {
         self.records.clear();
     }
 
-    /// Record a download event. `Page.*` and `Browser.*` events for one
-    /// download share a guid; only `Browser.downloadProgress` carries the file
-    /// path, and only when `eventsEnabled` is set. Provider connections that
-    /// never enable it still report completion through `Page.*`.
-    /// Returns false for any other method.
+    /// Records a download event across Chrome, provider, and Firefox BiDi protocols.
+    /// Returns false for unsupported methods or missing download identifiers.
     pub fn observe(&mut self, method: &str, params: &Value) -> bool {
-        let Some(guid) = params.get("guid").and_then(|v| v.as_str()) else {
+        let Some(guid) = params
+            .get("guid")
+            .or_else(|| params.get("download"))
+            .or_else(|| params.get("navigation"))
+            .and_then(|v| v.as_str())
+        else {
             return false;
         };
         match method {
-            "Browser.downloadWillBegin" | "Page.downloadWillBegin" => {
+            "Browser.downloadWillBegin"
+            | "Page.downloadWillBegin"
+            | "browsingContext.downloadWillBegin" => {
                 let record = self.record_mut(guid);
                 record.browser_events |= method.starts_with("Browser.");
+                if let Some(context) = params.get("context").and_then(|value| value.as_str()) {
+                    record.context = Some(context.to_string());
+                }
+                if let Some(filename) = params
+                    .get("suggestedFilename")
+                    .and_then(|value| value.as_str())
+                {
+                    record.suggested_filename = Some(filename.to_string());
+                }
                 true
             }
             "Browser.downloadProgress" | "Page.downloadProgress" => {
@@ -70,16 +85,42 @@ impl DownloadLedger {
                 }
                 true
             }
+            "browsingContext.downloadEnd" => {
+                let record = self.record_mut(guid);
+                match params.get("status").and_then(|v| v.as_str()) {
+                    Some("complete") => record.state = DownloadState::Completed,
+                    Some("canceled") => record.state = DownloadState::Canceled,
+                    _ => {}
+                }
+                if let Some(path) = params.get("filepath").and_then(|v| v.as_str()) {
+                    record.file_path = Some(path.to_string());
+                }
+                true
+            }
             _ => false,
         }
     }
 
     /// Claim the oldest finished download that no earlier wait has claimed.
     pub fn claim_finished(&mut self) -> Option<DownloadRecord> {
-        let record = self
-            .records
-            .iter_mut()
-            .find(|r| !r.claimed && r.state != DownloadState::InProgress)?;
+        self.claim_finished_since(0, &[])
+    }
+
+    pub fn cursor(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn claim_finished_since(
+        &mut self,
+        cursor: usize,
+        contexts: &[&str],
+    ) -> Option<DownloadRecord> {
+        let record = self.records.iter_mut().skip(cursor).find(|record| {
+            !record.claimed
+                && record.state != DownloadState::InProgress
+                && (contexts.is_empty()
+                    || contexts.contains(&record.context.as_deref().unwrap_or_default()))
+        })?;
         record.claimed = true;
         Some(record.clone())
     }
@@ -106,6 +147,8 @@ impl DownloadLedger {
             guid: guid.to_string(),
             state: DownloadState::InProgress,
             file_path: None,
+            context: None,
+            suggested_filename: None,
             browser_events: false,
             claimed: false,
         });
@@ -204,6 +247,41 @@ mod tests {
             Some("/dl/g.bin")
         );
         assert!(ledger.claim_finished().is_none());
+    }
+
+    #[test]
+    fn keeps_metadata_when_a_later_event_omits_it() {
+        let mut ledger = DownloadLedger::default();
+        ledger.observe(
+            "Page.downloadWillBegin",
+            &json!({ "guid": "g", "suggestedFilename": "report.pdf", "context": "ctx-1" }),
+        );
+        ledger.observe("Browser.downloadWillBegin", &json!({ "guid": "g" }));
+        ledger.observe(
+            "Browser.downloadProgress",
+            &json!({ "guid": "g", "state": "completed", "filePath": "/dl/report.pdf" }),
+        );
+        let record = ledger
+            .claim_finished_since(0, &["ctx-1"])
+            .expect("download should keep its context");
+        assert_eq!(record.suggested_filename.as_deref(), Some("report.pdf"));
+        assert_eq!(record.context.as_deref(), Some("ctx-1"));
+    }
+
+    #[test]
+    fn later_events_still_update_provided_metadata() {
+        let mut ledger = DownloadLedger::default();
+        ledger.observe(
+            "Page.downloadWillBegin",
+            &json!({ "guid": "g", "suggestedFilename": "first.pdf", "context": "ctx-1" }),
+        );
+        ledger.observe(
+            "Browser.downloadWillBegin",
+            &json!({ "guid": "g", "suggestedFilename": "second.pdf", "context": "ctx-2" }),
+        );
+        let record = ledger.record_mut("g").clone();
+        assert_eq!(record.suggested_filename.as_deref(), Some("second.pdf"));
+        assert_eq!(record.context.as_deref(), Some("ctx-2"));
     }
 
     #[test]
