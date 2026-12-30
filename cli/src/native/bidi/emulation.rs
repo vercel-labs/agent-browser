@@ -9,6 +9,7 @@ use super::client::BidiClient;
 use super::daemon::session;
 use super::session::BidiSession;
 use crate::native::actions::{DaemonState, EmulatedMedia, SessionSetup, ViewportSetup};
+use crate::native::network::{NetworkConditions, NetworkEvent};
 
 type Viewport = (i64, i64, f64);
 
@@ -66,11 +67,18 @@ impl From<&SessionSetup> for Settings {
             locale: setup.locale.clone(),
             timezone: setup.timezone.clone(),
             geolocation: setup.geolocation,
-            offline: setup.offline,
             media: setup.emulated_media.clone(),
             ..Self::default()
         }
     }
+}
+
+/// Settings for a session started from the daemon's session state: the
+/// persisted setup plus the session's network state.
+pub fn settings_from_session(setup: &SessionSetup, conditions: NetworkConditions) -> Settings {
+    let mut settings: Settings = setup.into();
+    settings.offline = conditions.is_offline().then_some(true);
+    settings
 }
 
 /// Holds live emulation and serializes viewport writes from commands and context events.
@@ -556,7 +564,9 @@ pub async fn set_offline(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     let context = session(state)?.contexts.active_tab().to_string();
     send_scoped(session(state)?, &context, self::offline(offline)).await?;
     session(state)?.emulation.settings.write().unwrap().offline = Some(offline);
-    state.session_setup.offline = offline.then_some(true);
+    state
+        .advance_network_conditions(NetworkEvent::Offline(offline))
+        .await;
     Ok(json!({ "offline": offline }))
 }
 
@@ -1336,7 +1346,10 @@ mod tests {
         assert!(!replay_net(&state).needs_request_intercept().await);
 
         let (mut next, bidi) = message_session().await;
-        next.emulation = Arc::new(Emulation::new((&state.session_setup).into()));
+        next.emulation = Arc::new(Emulation::new(settings_from_session(
+            &state.session_setup,
+            *state.network_conditions.read().await,
+        )));
         apply_to_context(&next, "ctx-active").await.unwrap();
         let bidi = bidi.lock().unwrap();
         for (method, key, value) in [

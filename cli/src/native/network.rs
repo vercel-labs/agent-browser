@@ -25,16 +25,54 @@ pub async fn set_extra_headers(
     Ok(())
 }
 
-pub async fn set_offline(
+/// A session's network state.
+///
+/// `set offline` and `set network` move this value between states. Chrome keeps
+/// the offline flag and the throttling shape in one
+/// `Network.emulateNetworkConditions` record per target, so they are one state
+/// here instead of two fields that can drift.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum NetworkConditions {
+    #[default]
+    Online,
+    Offline,
+}
+
+/// A command event that moves [`NetworkConditions`] to another state.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum NetworkEvent {
+    Offline(bool),
+}
+
+impl NetworkConditions {
+    /// Applies one event and returns the resulting state.
+    pub fn apply(self, event: NetworkEvent) -> Self {
+        match event {
+            NetworkEvent::Offline(true) => Self::Offline,
+            NetworkEvent::Offline(false) => Self::Online,
+        }
+    }
+
+    pub fn is_offline(self) -> bool {
+        self == Self::Offline
+    }
+
+    pub fn is_online(self) -> bool {
+        self == Self::Online
+    }
+}
+
+/// Applies a session's network state to one CDP target session.
+pub async fn apply_network_conditions(
     client: &CdpClient,
     session_id: &str,
-    offline: bool,
+    conditions: NetworkConditions,
 ) -> Result<(), String> {
     client
         .send_command(
             "Network.emulateNetworkConditions",
             Some(json!({
-                "offline": offline,
+                "offline": conditions.is_offline(),
                 "latency": 0,
                 "downloadThroughput": -1,
                 "uploadThroughput": -1,
@@ -1910,5 +1948,19 @@ mod tests {
             json!({"type": "string", "value": "after"}),
         ];
         assert_eq!(format_console_args(&args), "before after");
+    }
+
+    #[test]
+    fn network_conditions_follow_offline_events() {
+        let online = NetworkConditions::default();
+        assert!(online.is_online());
+        assert!(!online.is_offline());
+
+        let offline = online.apply(NetworkEvent::Offline(true));
+        assert_eq!(offline, NetworkConditions::Offline);
+        assert!(offline.is_offline());
+        assert!(!offline.is_online());
+
+        assert_eq!(offline.apply(NetworkEvent::Offline(false)), online);
     }
 }
