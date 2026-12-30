@@ -255,6 +255,8 @@ agent-browser set viewport <w> <h> [scale]  # Set viewport size (scale for retin
 agent-browser set device <name>       # Emulate a device ("iPhone 14"): viewport, user agent and touch input (touch events exist after the next navigation)
 agent-browser set geo <lat> <lng>     # Set geolocation
 agent-browser set offline [on|off]    # Toggle offline mode; also blocks browser-initiated downloads on every tab, popup and iframe
+agent-browser set network slow-4g     # Throttle the connection: slow-3g, slow-4g, fast-4g, or off
+agent-browser set network 300 500 250 # Custom: latency (ms), download (kbps), upload (kbps)
 agent-browser set headers <json>      # Extra HTTP headers
 agent-browser set credentials <u> <p> # HTTP basic auth for current and future tabs
 agent-browser set media [dark|light] [reduced-motion]  # Emulate color scheme or reduced motion (persists for session)
@@ -263,6 +265,8 @@ agent-browser set media [dark|light] [reduced-motion]  # Emulate color scheme or
 Firefox does not support mobile viewport mode or `set device`. Use `set viewport` plus the `--user-agent` launch flag (or `AGENT_BROWSER_USER_AGENT`) instead of `set device`. Over WebDriver BiDi, `set media` sends `prefers-color-scheme` (`dark`, `light`, `no-preference`) and `prefers-reduced-motion` (`reduce`, `no-preference`) through `emulation.setMediaFeaturesOverride`. Firefox supports `prefers-color-scheme` and rejects `prefers-reduced-motion` with an error. Print media emulation is not supported over BiDi.
 
 Viewport scales and geolocation coordinates must be finite numbers.
+
+`set network` shapes the connection for the session's tabs, attached iframes, and tabs opened later, so loading states, skeletons, and layout shifts can be watched. The `slow-3g`, `slow-4g`, and `fast-4g` presets use Chrome DevTools' throttling values (2000, 562.5, and 165 ms added latency with their matching throughputs); a custom shape takes latency in milliseconds and download and upload in kbps. `set network off` clears it. It requires Chrome (CDP).
 
 Use `--color-scheme` for persistent dark/light mode across all commands:
 
