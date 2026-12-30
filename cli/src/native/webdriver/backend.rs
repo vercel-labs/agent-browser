@@ -79,6 +79,24 @@ if (el instanceof HTMLInputElement && el.type === 'number' && isDelayed) {
 }
 if (focusFirst) el.focus();
 if (!ownsFocus()) return focusFirst ? 'Element could not receive focus' : 'Element lost focus while typing';
+if (focusFirst && !clearFirst) {
+    if (isField) {
+        try {
+            if (typeof el.selectionStart === 'number' && el.selectionStart === el.selectionEnd) {
+                el.setSelectionRange(el.value.length, el.value.length);
+            }
+        } catch (_) {}
+    } else if (el.isContentEditable) {
+        const sel = el.ownerDocument.getSelection();
+        if (sel && (sel.rangeCount === 0 || !el.contains(sel.getRangeAt(0).commonAncestorContainer) || sel.isCollapsed)) {
+            const range = el.ownerDocument.createRange();
+            range.selectNodeContents(el);
+            range.collapse(false);
+            sel.removeAllRanges();
+            sel.addRange(range);
+        }
+    }
+}
 const setter = isField
     ? Object.getOwnPropertyDescriptor(
         el instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype,

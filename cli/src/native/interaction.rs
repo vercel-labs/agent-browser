@@ -240,6 +240,15 @@ impl<'a> CdpControl<'a> {
         }
         Ok(result)
     }
+
+    async fn press_key(&self, key: &str) -> Result<(), CallError> {
+        for kind in ["keyDown", "keyUp"] {
+            dispatch_single_key_event(self.client, self.page_session, key, kind, None)
+                .await
+                .map_err(cdp_error)?;
+        }
+        Ok(())
+    }
 }
 
 /// Sorts a CDP failure: a document or element that is gone is not a failure
@@ -307,6 +316,14 @@ impl FormControl for CdpControl<'_> {
             .await
             .map_err(cdp_error)?;
         Ok(())
+    }
+
+    async fn delete_selection(&mut self) -> Result<(), CallError> {
+        self.press_key("Backspace").await
+    }
+
+    async fn collapse_selection_to_end(&mut self) -> Result<(), CallError> {
+        self.press_key("ArrowRight").await
     }
 
     async fn type_text(&mut self, text: &str, delay_ms: Option<u64>) -> Result<(), CallError> {
@@ -1308,25 +1325,38 @@ pub async fn scroll(
     Ok(scroll_outcome(&response))
 }
 
-pub(crate) const CLEAR_VALUE_JS: &str = r#"function() {
-                    this.focus();
-                    this.value = '';
-                    this.dispatchEvent(new Event('input', { bubbles: true }));
-                    this.dispatchEvent(new Event('change', { bubbles: true }));
-                }"#;
+pub(crate) const CLEAR_VALUE_JS: &str = concat!(
+    "function() { this.focus();",
+    super::forms::selection_js!(),
+    r#"
+    const isText = this.localName === 'input' || this.localName === 'textarea';
+    if (!isText && this.isContentEditable) {
+        const { doc } = selectContents(this, false);
+        if (!(doc.execCommand && doc.execCommand('delete'))) {
+            this.textContent = '';
+            this.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        this.dispatchEvent(new Event('change', { bubbles: true }));
+        return;
+    }
+    const desc = isText
+        ? Object.getOwnPropertyDescriptor(
+            this.localName === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype,
+            'value',
+        )
+        : null;
+    if (desc && desc.set) desc.set.call(this, '');
+    else this.value = '';
+    this.dispatchEvent(new Event('input', { bubbles: true }));
+    this.dispatchEvent(new Event('change', { bubbles: true }));
+}"#
+);
 
-pub(crate) const SELECT_ALL_JS: &str = r#"function() {
-                    this.focus();
-                    if (typeof this.select === 'function') {
-                        this.select();
-                    } else {
-                        const range = document.createRange();
-                        range.selectNodeContents(this);
-                        const sel = window.getSelection();
-                        sel.removeAllRanges();
-                        sel.addRange(range);
-                    }
-                }"#;
+pub(crate) const SELECT_ALL_JS: &str = concat!(
+    "function() { this.focus();",
+    super::forms::selection_js!(),
+    "if (typeof this.select === 'function') this.select(); else selectContents(this, false); }"
+);
 
 pub(crate) const SCROLL_INTO_VIEW_JS: &str = "function(smooth) { const o = smooth ? { block: 'center', inline: 'center' } : { block: 'center', inline: 'center', behavior: 'instant' }; try { this.scrollIntoView(o); } catch (e) { this.scrollIntoView({ block: 'center', inline: 'center' }); } }";
 
