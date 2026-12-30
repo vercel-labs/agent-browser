@@ -81,6 +81,7 @@ const TOOL_SET_VIEWPORT: &str = "agent_browser_set_viewport";
 const TOOL_SET_DEVICE: &str = "agent_browser_set_device";
 const TOOL_SET_GEO: &str = "agent_browser_set_geo";
 const TOOL_SET_OFFLINE: &str = "agent_browser_set_offline";
+const TOOL_SET_NETWORK: &str = "agent_browser_set_network";
 const TOOL_SET_HEADERS: &str = "agent_browser_set_headers";
 const TOOL_SET_CREDENTIALS: &str = "agent_browser_set_credentials";
 const TOOL_SET_MEDIA: &str = "agent_browser_set_media";
@@ -396,6 +397,7 @@ const NETWORK_PROFILE_TOOLS: &[&str] = &[
     TOOL_SET_HEADERS,
     TOOL_SET_CREDENTIALS,
     TOOL_SET_OFFLINE,
+    TOOL_SET_NETWORK,
     TOOL_NETWORK_ROUTE,
     TOOL_NETWORK_UNROUTE,
     TOOL_NETWORK_REQUESTS,
@@ -1342,6 +1344,26 @@ fn parity_tools() -> Vec<Value> {
             "Toggle offline mode.",
             json!({ "enabled": { "type": "boolean" } }),
             &["enabled"],
+        ),
+        tool(
+            TOOL_SET_NETWORK,
+            "Set network throttling",
+            "Throttle network speed using a preset (slow-3g, fast-3g, slow-4g, fast-4g), custom latency/downloadKbps/uploadKbps values, or off to disable throttling.",
+            json!({
+                "preset": {
+                    "type": "string",
+                    "enum": ["slow-3g", "fast-3g", "slow-4g", "fast-4g", "off"],
+                    "description": "Named throttling preset or 'off' to restore full speed."
+                },
+                "latency": number_schema(),
+                "downloadKbps": number_schema(),
+                "uploadKbps": number_schema(),
+                "noCache": {
+                    "type": "boolean",
+                    "description": "Disable the browser HTTP cache while throttling is active."
+                }
+            }),
+            &[],
         ),
         tool(
             TOOL_SET_HEADERS,
@@ -2672,6 +2694,7 @@ fn call_tool(params: Option<&Value>, config: &McpConfig) -> Result<Value, Protoc
         TOOL_SET_DEVICE => call_one_string(arguments, "set device", "device"),
         TOOL_SET_GEO => call_set_geo(arguments),
         TOOL_SET_OFFLINE => call_set_bool(arguments, "offline", "enabled"),
+        TOOL_SET_NETWORK => call_set_network(arguments),
         TOOL_SET_HEADERS => call_set_headers(arguments),
         TOOL_SET_CREDENTIALS => call_set_credentials(arguments),
         TOOL_SET_MEDIA => call_set_media(arguments),
@@ -4203,6 +4226,42 @@ fn call_set_bool(arguments: &Value, setting: &str, key: &str) -> Result<Value, P
     )
 }
 
+fn set_network_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
+    let mut args = vec!["set".to_string(), "network".to_string()];
+    let no_cache = optional_bool(arguments, "noCache")?.unwrap_or(false);
+    if let Some(preset) = optional_string(arguments, "preset")? {
+        args.push(preset);
+    } else {
+        let latency = optional_f64(arguments, "latency")?;
+        let download_kbps = optional_f64(arguments, "downloadKbps")?;
+        let upload_kbps = optional_f64(arguments, "uploadKbps")?;
+        match (latency, download_kbps, upload_kbps) {
+            (Some(latency), Some(download_kbps), Some(upload_kbps)) => {
+                args.push(latency.to_string());
+                args.push(download_kbps.to_string());
+                args.push(upload_kbps.to_string());
+            }
+            (None, None, None) => {
+                args.push("off".to_string());
+            }
+            _ => {
+                return Err(ProtocolError::invalid_params(
+                    "set_network custom throttling requires 'latency', 'downloadKbps', and 'uploadKbps'",
+                ));
+            }
+        }
+    }
+    if no_cache {
+        args.push("--no-cache".to_string());
+    }
+    Ok(args)
+}
+
+fn call_set_network(arguments: &Value) -> Result<Value, ProtocolError> {
+    let args = set_network_args(arguments)?;
+    call_cli_tool(arguments, args, None)
+}
+
 fn call_set_headers(arguments: &Value) -> Result<Value, ProtocolError> {
     let headers = optional_value(arguments, "headers")?
         .ok_or_else(|| ProtocolError::invalid_params("headers must be an object"))?;
@@ -5064,6 +5123,19 @@ fn optional_i64(arguments: &Value, key: &str) -> Result<Option<i64>, ProtocolErr
             .as_i64()
             .map(Some)
             .ok_or_else(|| ProtocolError::invalid_params(format!("{} must be an integer", key))),
+        None => Ok(None),
+    }
+}
+
+fn optional_f64(arguments: &Value, key: &str) -> Result<Option<f64>, ProtocolError> {
+    match optional_value(arguments, key)? {
+        Some(v) => v
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .map(Some)
+            .ok_or_else(|| {
+                ProtocolError::invalid_params(format!("{} must be a finite number", key))
+            }),
         None => Ok(None),
     }
 }
@@ -11231,5 +11303,41 @@ mod flag_shaped_values {
                 );
             }
         }
+    }
+
+    #[test]
+    fn set_network_tool_builds_canonical_cli_args() {
+        assert_eq!(
+            set_network_args(&json!({ "preset": "slow-4g", "noCache": true })).unwrap(),
+            vec!["set", "network", "slow-4g", "--no-cache"]
+        );
+        assert_eq!(
+            set_network_args(&json!({
+                "latency": 150,
+                "downloadKbps": 1600,
+                "uploadKbps": 750
+            }))
+            .unwrap(),
+            vec!["set", "network", "150", "1600", "750"]
+        );
+        assert_eq!(
+            set_network_args(&json!({ "preset": "off" })).unwrap(),
+            vec!["set", "network", "off"]
+        );
+        assert_eq!(
+            set_network_args(&json!({})).unwrap(),
+            vec!["set", "network", "off"]
+        );
+        assert!(set_network_args(&json!({ "latency": 150 })).is_err());
+
+        let (result, runs) = record_call(
+            TOOL_SET_NETWORK,
+            json!({ "preset": "slow-3g", "noCache": true }),
+        );
+        assert!(result.is_ok());
+        let (_, command) = parsed_run(&runs[0]);
+        assert_eq!(command["action"], "network_conditions");
+        assert_eq!(command["preset"], "slow-3g");
+        assert_eq!(command["noCache"], true);
     }
 }

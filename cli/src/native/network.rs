@@ -25,24 +25,114 @@ pub async fn set_extra_headers(
     Ok(())
 }
 
-pub async fn set_offline(
+/// Network throttling profile applied via CDP `Network.emulateNetworkConditions`
+/// and optional `Network.setCacheDisabled`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NetworkThrottle {
+    pub preset: Option<String>,
+    pub latency_ms: f64,
+    pub download_throughput: f64,
+    pub upload_throughput: f64,
+    pub disable_cache: bool,
+}
+
+impl NetworkThrottle {
+    /// Resolve a DevTools-compatible preset name (`slow-3g`, `fast-3g`,
+    /// `slow-4g`, `fast-4g`).
+    pub fn from_preset(name: &str, disable_cache: bool) -> Option<Self> {
+        let normalized = name.trim().to_ascii_lowercase();
+        let (preset, latency_ms, download_kbps, upload_kbps) = match normalized.as_str() {
+            "slow-3g" => ("slow-3g", 2000.0, 400.0, 400.0),
+            "fast-3g" => ("fast-3g", 562.5, 1440.0, 675.0),
+            "slow-4g" => ("slow-4g", 562.5, 1440.0, 675.0),
+            "fast-4g" => ("fast-4g", 150.0, 9000.0, 1350.0),
+            _ => return None,
+        };
+        Some(Self {
+            preset: Some(preset.to_string()),
+            latency_ms,
+            download_throughput: kbps_to_bytes_per_sec(download_kbps),
+            upload_throughput: kbps_to_bytes_per_sec(upload_kbps),
+            disable_cache,
+        })
+    }
+
+    /// Build custom throttling conditions from latency (ms) and bandwidth
+    /// limits in kilobits per second (`-1` disables that direction's cap).
+    pub fn from_custom(
+        latency_ms: f64,
+        download_kbps: f64,
+        upload_kbps: f64,
+        disable_cache: bool,
+    ) -> Self {
+        Self {
+            preset: None,
+            latency_ms,
+            download_throughput: kbps_to_bytes_per_sec(download_kbps),
+            upload_throughput: kbps_to_bytes_per_sec(upload_kbps),
+            disable_cache,
+        }
+    }
+}
+
+/// Convert kilobits per second to CDP's bytes-per-second throughput unit.
+/// Negative values pass through as `-1.0` (unlimited in CDP).
+pub fn kbps_to_bytes_per_sec(kbps: f64) -> f64 {
+    if kbps < 0.0 {
+        -1.0
+    } else {
+        kbps * 1000.0 / 8.0
+    }
+}
+
+pub async fn emulate_network_conditions(
     client: &CdpClient,
     session_id: &str,
     offline: bool,
+    throttle: Option<&NetworkThrottle>,
 ) -> Result<(), String> {
+    let (latency, download, upload) = match throttle {
+        Some(t) => (t.latency_ms, t.download_throughput, t.upload_throughput),
+        None => (0.0, -1.0, -1.0),
+    };
     client
         .send_command(
             "Network.emulateNetworkConditions",
             Some(json!({
                 "offline": offline,
-                "latency": 0,
-                "downloadThroughput": -1,
-                "uploadThroughput": -1,
+                "latency": latency,
+                "downloadThroughput": download,
+                "uploadThroughput": upload,
             })),
             Some(session_id),
         )
         .await?;
     Ok(())
+}
+
+pub async fn set_cache_disabled(
+    client: &CdpClient,
+    session_id: &str,
+    cache_disabled: bool,
+) -> Result<(), String> {
+    client
+        .send_command(
+            "Network.setCacheDisabled",
+            Some(json!({
+                "cacheDisabled": cache_disabled,
+            })),
+            Some(session_id),
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn set_offline(
+    client: &CdpClient,
+    session_id: &str,
+    offline: bool,
+) -> Result<(), String> {
+    emulate_network_conditions(client, session_id, offline, None).await
 }
 
 /// Whether a paused `Fetch.requestPaused` is a browser-initiated download.
@@ -1910,5 +2000,36 @@ mod tests {
             json!({"type": "string", "value": "after"}),
         ];
         assert_eq!(format_console_args(&args), "before after");
+    }
+
+    #[test]
+    fn test_network_throttle_presets_and_kbps_conversion() {
+        let slow_3g = NetworkThrottle::from_preset("slow-3g", false).unwrap();
+        assert_eq!(slow_3g.preset.as_deref(), Some("slow-3g"));
+        assert_eq!(slow_3g.latency_ms, 2000.0);
+        assert_eq!(slow_3g.download_throughput, 50_000.0);
+        assert_eq!(slow_3g.upload_throughput, 50_000.0);
+        assert!(!slow_3g.disable_cache);
+
+        let slow_4g = NetworkThrottle::from_preset("SLOW-4G", true).unwrap();
+        assert_eq!(slow_4g.preset.as_deref(), Some("slow-4g"));
+        assert_eq!(slow_4g.latency_ms, 562.5);
+        assert_eq!(slow_4g.download_throughput, 180_000.0);
+        assert_eq!(slow_4g.upload_throughput, 84_375.0);
+        assert!(slow_4g.disable_cache);
+
+        let fast_4g = NetworkThrottle::from_preset("fast-4g", false).unwrap();
+        assert_eq!(fast_4g.latency_ms, 150.0);
+        assert_eq!(fast_4g.download_throughput, 1_125_000.0);
+        assert_eq!(fast_4g.upload_throughput, 168_750.0);
+
+        assert!(NetworkThrottle::from_preset("unknown", false).is_none());
+
+        let custom = NetworkThrottle::from_custom(100.0, 1600.0, -1.0, true);
+        assert_eq!(custom.preset, None);
+        assert_eq!(custom.latency_ms, 100.0);
+        assert_eq!(custom.download_throughput, 200_000.0);
+        assert_eq!(custom.upload_throughput, -1.0);
+        assert!(custom.disable_cache);
     }
 }
