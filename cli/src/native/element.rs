@@ -23,6 +23,13 @@ pub struct RefEntry {
     loader_id: Option<String>,
 }
 
+impl RefEntry {
+    /// The loader of the document the ref was issued in, when one was recorded.
+    pub(crate) fn loader_id(&self) -> Option<&str> {
+        self.loader_id.as_deref()
+    }
+}
+
 #[derive(Clone)]
 struct DocumentRefs {
     loader: String,
@@ -167,6 +174,14 @@ impl RefMap {
             return Err(stale_document_error(ref_id));
         }
         Err(format!("Unknown ref: {ref_id}"))
+    }
+
+    /// Returns the most recently archived entry for a ref that became stale after navigation.
+    pub fn stale_entry(&self, page_session: &str, ref_id: &str) -> Option<&RefEntry> {
+        self.history
+            .bfcache
+            .get(page_session)
+            .and_then(|docs| docs.iter().rev().find_map(|doc| doc.map.get(ref_id)))
     }
 
     pub fn entries_sorted(&self) -> Vec<(String, RefEntry)> {
