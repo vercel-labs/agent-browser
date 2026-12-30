@@ -26,7 +26,7 @@ The default unnamed session is one browser shared with every other agent on the 
 
 ```bash
 agent-browser open <url>            # 1. Open a page
-agent-browser snapshot -i           # 2. See what's on it (interactive elements only)
+agent-browser snapshot -i           # 2. See what's on it (interactive elements and headings)
 agent-browser click @e3 --observe   # 3. Act, and on Chrome/CDP get the delta after its requests settle
 agent-browser snapshot -i           # 4. Re-snapshot when you need the whole tree again
 ```
@@ -88,7 +88,7 @@ Load another skill with `agent-browser skills get <name>` when the task is outsi
 ## Reading a page
 
 ```bash
-agent-browser snapshot -i                 # interactive elements (preferred)
+agent-browser snapshot -i                 # interactive elements and headings (preferred)
 agent-browser snapshot                    # full tree
 agent-browser snapshot -i -u              # include link hrefs
 agent-browser snapshot -i -c              # compact: drop empty structural nodes

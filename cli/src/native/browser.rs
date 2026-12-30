@@ -2868,6 +2868,60 @@ impl BrowserManager {
             .collect()
     }
 
+    /// Refresh cached page titles from the live documents. Target-info
+    /// titles lag the real document title (they report the URL host until
+    /// the title is parsed, and stay blank for freshly opened tabs), so
+    /// `tab list` would otherwise show hostnames instead of titles.
+    /// Best-effort: a page that cannot answer (still loading, dialog
+    /// blocked, discarded) keeps its cached title.
+    pub async fn refresh_page_titles(&mut self) {
+        let sessions: Vec<(usize, String)> = self
+            .pages
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (i, p.session_id.clone()))
+            .filter(|(_, session_id)| !session_id.is_empty())
+            .collect();
+        for (index, session_id) in sessions {
+            let params = EvaluateParams {
+                expression: "document.title".to_string(),
+                return_by_value: Some(true),
+                await_promise: Some(false),
+            };
+            // A just-opened tab can answer before its <title> is parsed;
+            // retry briefly on an empty read instead of caching the blank.
+            for _attempt in 0..5 {
+                let read = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    self.client
+                        .send_command_typed::<EvaluateParams, EvaluateResult>(
+                            "Runtime.evaluate",
+                            &params,
+                            Some(&session_id),
+                        ),
+                )
+                .await;
+                let title = match read {
+                    Ok(Ok(result)) if result.exception_details.is_none() => result
+                        .result
+                        .value
+                        .as_ref()
+                        .and_then(Value::as_str)
+                        .filter(|t| !t.is_empty())
+                        .map(str::to_string),
+                    _ => None,
+                };
+                if let Some(title) = title {
+                    if let Some(page) = self.pages.get_mut(index) {
+                        page.title = title;
+                    }
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+
     /// Whether `index` is the tab commands act on. No tab is while the bound
     /// tab is gone, and an observed page this session does not control is
     /// never the active command target.
