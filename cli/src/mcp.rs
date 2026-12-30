@@ -1318,14 +1318,14 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_SET_VIEWPORT,
             "Set viewport",
-            "Set viewport size. The optional scale must be finite. Firefox does not support mobile mode.",
+            "Set viewport size. After set device, it also restores the user agent that was active before the device. The optional scale must be finite. Firefox does not support mobile mode.",
             json!({ "width": int_schema(), "height": int_schema(), "scale": number_schema() }),
             &["width", "height"],
         ),
         tool(
             TOOL_SET_DEVICE,
             "Set device",
-            "Emulate a device by name. Firefox does not support set device; use set viewport plus the --user-agent launch flag or AGENT_BROWSER_USER_AGENT instead of set device.",
+            "Emulate a device by name. A later set viewport drops the device user agent. Firefox does not support set device; use set viewport plus the --user-agent launch flag or AGENT_BROWSER_USER_AGENT instead of set device.",
             json!({ "device": { "type": "string" } }),
             &["device"],
         ),
