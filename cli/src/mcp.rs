@@ -1163,7 +1163,7 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_UPLOAD,
             "Upload files",
-            "Upload files through a file input. Relative paths resolve against the working directory of the caller and `~` expands to the home directory. A missing path fails with file_not_found, a target that is not a file input with not_file_input. A directory is accepted for webkitdirectory inputs. With a browser on another machine, a path missing locally only warns.",
+            "Upload files through a file input. Relative paths resolve against the working directory of the caller and `~` expands to the home directory. A missing path fails with file_not_found, a target that is not a file input with not_file_input. A directory is accepted for webkitdirectory inputs. With a browser on another machine, or one reporting a different OS than the daemon, files readable on the daemon host are transferred as bytes and attached in the page; a path missing on the daemon host is passed through for the browser to read on its own host and only warns.",
             json!({ "selector": selector_schema(), "files": string_array_schema("File paths to upload.") }),
             &["selector", "files"],
         ),
