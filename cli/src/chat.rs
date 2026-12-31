@@ -441,15 +441,10 @@ where
     let mut tool_call_args: std::collections::HashMap<usize, (String, String, String)> =
         std::collections::HashMap::new();
     let mut byte_stream = chunk_stream;
-    let mut buffer = String::new();
+    let mut buffer = Vec::new();
 
     'stream: while let Some(chunk) = byte_stream.next().await {
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
-
-        while let Some(newline_pos) = buffer.find('\n') {
-            let line = buffer[..newline_pos].trim_end_matches('\r').to_string();
-            buffer = buffer[newline_pos + 1..].to_string();
-
+        for line in chat::take_gateway_lines(&mut buffer, &chunk) {
             if line.is_empty() {
                 continue;
             }
