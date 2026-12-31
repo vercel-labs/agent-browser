@@ -9,27 +9,13 @@ agent-browser manages Lightpanda the same way it manages Chrome -- spawning the 
 
 ## Installation
 
-Install the Lightpanda binary before using it with agent-browser:
+agent-browser requires Lightpanda 1.0.9 or newer. Install the latest release on Linux or macOS, or on Windows through WSL2:
 
-<table>
-  <thead>
-    <tr><th>Platform</th><th>Command</th></tr>
-  </thead>
-  <tbody>
-    <tr>
-      <td>macOS (Apple Silicon)</td>
-      <td><code>curl -L -o lightpanda https://github.com/lightpanda-io/browser/releases/download/nightly/lightpanda-aarch64-macos && chmod a+x ./lightpanda</code></td>
-    </tr>
-    <tr>
-      <td>Linux (x86_64)</td>
-      <td><code>curl -L -o lightpanda https://github.com/lightpanda-io/browser/releases/download/nightly/lightpanda-x86_64-linux && chmod a+x ./lightpanda</code></td>
-    </tr>
-  </tbody>
-</table>
+```bash
+curl -fsSL https://pkg.lightpanda.io/install.sh | bash
+```
 
-Move the binary somewhere in your `PATH` (e.g. `/usr/local/bin/lightpanda` or `~/.local/bin/lightpanda`).
-
-See the [Lightpanda installation docs](https://lightpanda.io/docs/open-source/installation) for more options.
+For package managers such as Homebrew and APT, and other options, see the [Lightpanda installation docs](https://lightpanda.io/docs/run-locally/installation/package-managers).
 
 ## Usage
 
@@ -64,6 +50,12 @@ If the `lightpanda` binary is not in your `PATH`, use `--executable-path`:
 agent-browser --engine lightpanda --executable-path /path/to/lightpanda open example.com
 ```
 
+## Iframes, stylesheets, and workers
+
+Lightpanda does not load iframes or external stylesheets, or run workers, by default. agent-browser starts it with `--load-resources iframe --load-resources stylesheet --load-resources worker`, so iframe content appears in snapshots, styles from `<link rel="stylesheet">` apply, and Web Workers run, as in Chrome.
+
+Lightpanda versions older than 0.4.0 do not support `--load-resources` and exit at startup. agent-browser then fails with an `engine_unsupported_version` error that names the minimum version and the install command. Run the install command again to update.
+
 ## Differences from Chrome
 
 Lightpanda is a purpose-built headless engine. Some Chrome-specific features are not available:
@@ -75,7 +67,6 @@ Lightpanda is a purpose-built headless engine. Some Chrome-specific features are
   <tbody>
     <tr><td>Extensions (<code>--extension</code>)</td><td>Not supported</td></tr>
     <tr><td>Persistent profiles (<code>--profile</code>)</td><td>Not supported</td></tr>
-    <tr><td>Storage state (<code>--state</code>)</td><td>Not supported</td></tr>
     <tr><td>File access (<code>--allow-file-access</code>)</td><td>Not supported</td></tr>
     <tr><td>Headed mode (<code>--headed</code>)</td><td>Not applicable (headless only)</td></tr>
     <tr><td>Screenshots</td><td>Depends on Lightpanda CDP support</td></tr>

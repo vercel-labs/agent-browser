@@ -97,9 +97,6 @@ fn validate_lightpanda_options(options: &LaunchOptions) -> Result<(), String> {
     if options.profile.is_some() {
         return Err("Profiles are not supported with Lightpanda".to_string());
     }
-    if options.storage_state.is_some() {
-        return Err("Storage state is not supported with Lightpanda".to_string());
-    }
     if options.allow_file_access {
         return Err("File access is not supported with Lightpanda".to_string());
     }
@@ -1159,7 +1156,7 @@ impl BrowserManager {
         };
 
         let mut manager = if engine == "lightpanda" {
-            initialize_lightpanda_manager(ws_url, process).await?
+            initialize_lightpanda_manager(ws_url, process, download_path.clone()).await?
         } else if engine == "obscura" {
             initialize_obscura_manager(ws_url, process).await?
         } else {
@@ -4209,6 +4206,7 @@ async fn connect_cdp_with_retry(
 async fn initialize_lightpanda_manager(
     ws_url: String,
     process: BrowserProcess,
+    download_path: Option<String>,
 ) -> Result<BrowserManager, String> {
     let deadline = Instant::now() + LIGHTPANDA_TARGET_INIT_TIMEOUT;
     let mut process = Some(process);
@@ -4239,7 +4237,7 @@ async fn initialize_lightpanda_manager(
             tab_keep: HashMap::new(),
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
-            download_path: None,
+            download_path: download_path.clone(),
             ignore_https_errors: false,
             visited_origins: HashSet::new(),
             next_tab_id: 1,
@@ -6678,7 +6676,7 @@ mod tests {
         .unwrap();
         let mut manager = tokio::time::timeout(
             Duration::from_secs(4),
-            initialize_lightpanda_manager(url, BrowserProcess::Chrome(process)),
+            initialize_lightpanda_manager(url, BrowserProcess::Chrome(process), None),
         )
         .await
         .expect("Lightpanda should release the failed connection and retry")

@@ -10,6 +10,8 @@ agent-browser drives Chrome over CDP and Firefox over WebDriver BiDi from the co
 
 Pass `--engine firefox` when opening a session to use Firefox 150 or newer, or Zen Browser, a Gecko fork found on `PATH` and in standard install locations as a fallback to Firefox. See the [Firefox engine guide](https://agent-browser.dev/engines/firefox).
 
+Pass `--engine lightpanda` to use Lightpanda 1.0.9 or newer, a headless browser that loads iframes, stylesheets, and workers like Chrome. See the [Lightpanda engine guide](https://agent-browser.dev/engines/lightpanda).
+
 ## Always use your own session
 
 Before your first command, get a session name for the task. It is stable for the worktree, so running it again prints the same name:
