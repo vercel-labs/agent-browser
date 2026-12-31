@@ -3940,7 +3940,7 @@
           },
           "delta": {
             "default": false,
-            "description": "Return full state once, then unchanged or bounded structural deltas. Apply changes to refs and treeChange (zero-based startLine, deleteCount, lines) to the previous tree.",
+            "description": "Return full state once, then unchanged or bounded structural deltas. A plain snapshot also records the baseline for the next delta. Apply changes to refs and treeChange (zero-based startLine, deleteCount, lines) to the previous tree.",
             "type": "boolean"
           },
           "depth": {
