@@ -4046,7 +4046,8 @@ BFCache or navigates within the same document, its previous refs remain valid
 and are validated lazily on use. History commands report refsValid: true when
 refs are available. Ref preservation across BFCache is Chrome CDP only; BiDi
 and WebDriver Classic return refsValid: false. A ref from a document that is
-no longer loaded fails; take a fresh snapshot.
+no longer loaded, or whose element is gone and cannot be recovered, fails with
+the code stale_ref; take a fresh snapshot.
 A snapshot taken while the document is being replaced
 fails with "The document changed while the snapshot was being captured"; run it
 again. After a BFCache restore, a replaced element fails as stale. Otherwise,
@@ -4060,10 +4061,14 @@ Options:
   -u, --urls           Include href URLs for link elements
   -c, --compact        Remove empty structural elements
   -d, --depth <n>      Limit tree depth
-  -s, --selector <sel> Scope snapshot to a CSS selector (BiDi also accepts text= and xpath=)
+  -s, --selector <sel> Scope snapshot to a CSS selector or @ref (BiDi also accepts text= and xpath=)
       --delta          Return full state once, then unchanged or structural deltas
                        Deltas include ref changes and an exact treeChange line splice
       --full           Force full state and update the delta baseline
+
+A @ref from an earlier snapshot scopes to that element's subtree, including one
+inside an iframe or a closed shadow root, and refs outside it stay valid. A ref
+whose element is gone or hidden fails with the code stale_ref.
 
 Compact snapshots keep visible text, status text, and their direct ancestors.
 Empty sibling branches are removed. Interactive snapshots filter out noninteractive content. MCP snapshots default to interactive; set
@@ -4087,6 +4092,7 @@ Examples:
   agent-browser snapshot -i --urls
   agent-browser snapshot --compact --depth 5
   agent-browser snapshot -s "#main-content"
+  agent-browser snapshot -s @e4 -i
   agent-browser snapshot --delta
   agent-browser snapshot --delta --full
 "##

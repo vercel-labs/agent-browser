@@ -6,7 +6,7 @@ use super::client::{Script, SANDBOX};
 use super::daemon::session;
 use super::session::BidiSession;
 use crate::native::actions::DaemonState;
-use crate::native::element::{build_find_element_js, parse_ref, RefEntry};
+use crate::native::element::{build_find_element_js, parse_ref, RefEntry, RefMap};
 
 /// A node handle: the BiDi browsing context that owns it and its `sharedId`.
 #[derive(Debug, Clone, PartialEq)]
@@ -102,16 +102,24 @@ pub async fn resolve_target(
         };
         return Ok(Target { context, shared_id });
     };
-    let entry = state
-        .ref_map
-        .get(&ref_id)
+    let ff = state.bidi.as_mut().ok_or("Browser not launched")?;
+    resolve_ref(ff, &state.ref_map, &ref_id).await
+}
+
+/// Resolves a ref issued in `ref_map` to a live node, recovering it as [`resolve_target`] does.
+pub(crate) async fn resolve_ref(
+    ff: &mut BidiSession,
+    ref_map: &RefMap,
+    ref_id: &str,
+) -> Result<Target, String> {
+    let entry = ref_map
+        .get(ref_id)
         .ok_or_else(|| format!("Unknown ref: {ref_id}"))?
         .clone();
     let (role, name) = (&entry.role, &entry.name);
     let id = entry.backend_node_id.ok_or_else(|| {
-        format!("Stale ref for role={role} name={name}: no node was recorded. Run snapshot again and use a fresh ref.")
+        format!("stale_ref: Stale ref for role={role} name={name}: no node was recorded. Run snapshot again and use a fresh ref.")
     })?;
-    let ff = session(state)?;
     let target = ff
         .refs
         .iter()
@@ -123,13 +131,13 @@ pub async fn resolve_target(
             }, document_id.clone())
         })
         .ok_or_else(|| {
-            format!("Stale ref for role={role} name={name}: no node was recorded. Run snapshot again and use a fresh ref.")
+            format!("stale_ref: Stale ref for role={role} name={name}: no node was recorded. Run snapshot again and use a fresh ref.")
         })?;
     if is_connected(ff, &target.0).await {
         if current_document_id(ff, &target.0.context).await.as_deref() == Some(target.1.as_str()) {
             return Ok(target.0);
         }
-        return Err(format!("Stale ref for role={role} name={name}: the page changed since the snapshot. Run snapshot again and use a fresh ref."));
+        return Err(format!("stale_ref: Stale ref for role={role} name={name}: the page changed since the snapshot. Run snapshot again and use a fresh ref."));
     }
     recover(ff, &entry, &target.0.context, &target.1).await
 }
@@ -145,13 +153,13 @@ async fn recover(
         .backend_node_id
         .is_some_and(|id| ff.shadow_ids.contains(&id))
     {
-        return Err(format!("Stale ref for role={role} name={name}: the element was inside a shadow root and is gone. Run snapshot again and use a fresh ref."));
+        return Err(format!("stale_ref: Stale ref for role={role} name={name}: the element was inside a shadow root and is gone. Run snapshot again and use a fresh ref."));
     }
     if entry.nth.is_some() {
-        return Err(format!("Stale ref for role={role} name={name} cannot be recovered: the snapshot had several matching elements. Run snapshot again and use a fresh ref."));
+        return Err(format!("stale_ref: Stale ref for role={role} name={name} cannot be recovered: the snapshot had several matching elements. Run snapshot again and use a fresh ref."));
     }
     if current_document_id(ff, context).await.as_deref() != Some(document_id) {
-        return Err(format!("Stale ref for role={role} name={name}: the page changed since the snapshot. Run snapshot again and use a fresh ref."));
+        return Err(format!("stale_ref: Stale ref for role={role} name={name}: the page changed since the snapshot. Run snapshot again and use a fresh ref."));
     }
     let found = ff
         .bidi
@@ -166,10 +174,10 @@ async fn recover(
         .await?;
     let nodes = found["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     match nodes {
-        [] => Err(format!("Could not locate element with role={role} name={name}: the ref is stale. Run snapshot again and use a fresh ref.")),
+        [] => Err(format!("stale_ref: Could not locate element with role={role} name={name}: the ref is stale. Run snapshot again and use a fresh ref.")),
         [node] => {
             if current_document_id(ff, context).await.as_deref() != Some(document_id) {
-                return Err(format!("Stale ref for role={role} name={name}: the page changed since the snapshot. Run snapshot again and use a fresh ref."));
+                return Err(format!("stale_ref: Stale ref for role={role} name={name}: the page changed since the snapshot. Run snapshot again and use a fresh ref."));
             }
             let shared_id = node["sharedId"]
                 .as_str()
@@ -187,7 +195,7 @@ async fn recover(
                 shared_id,
             })
         }
-        _ => Err(format!("Stale ref for role={role} name={name} cannot be recovered: several elements now match. Run snapshot again and use a fresh ref.")),
+        _ => Err(format!("stale_ref: Stale ref for role={role} name={name} cannot be recovered: several elements now match. Run snapshot again and use a fresh ref.")),
     }
 }
 
