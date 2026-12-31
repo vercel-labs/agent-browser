@@ -98,6 +98,8 @@ agent-browser snapshot -i --delta         # full state once, then only changes
 agent-browser snapshot -i --json          # machine-readable
 ```
 
+With `-u`, very long link targets are truncated in the `url=` field; fetch the full href with `get attr @<ref> href`.
+
 Snapshot output looks like:
 
 ```

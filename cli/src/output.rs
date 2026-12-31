@@ -1355,7 +1355,7 @@ fn format_compact_number(value: f64) -> String {
     }
 }
 
-fn truncate_field(value: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_field(value: &str, max_chars: usize) -> String {
     if value.chars().count() <= max_chars {
         return value.to_string();
     }
@@ -6592,6 +6592,18 @@ pub fn print_version() {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn test_truncate_field_caps_long_values() {
+        let short = "https://example.com/page";
+        assert_eq!(super::truncate_field(short, 96), short);
+
+        let long = format!("https://example.com/{}", "a".repeat(500));
+        let out = super::truncate_field(&long, 96);
+        assert_eq!(out.chars().count(), 96);
+        assert!(out.starts_with("https://example.com/"));
+        assert!(out.ends_with("..."));
+    }
 
     #[test]
     fn flow_save_text_shows_why_a_flow_is_not_local() {

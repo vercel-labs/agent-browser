@@ -6,6 +6,7 @@ use super::cdp::client::CdpClient;
 use super::cdp::types::{AXNode, AXProperty, AXValue, GetFullAXTreeResult};
 use super::dom_walk::DOM_ACCESS_JS;
 use super::element::{normalize_ax_role, parse_ref, resolve_ax_session, unrendered_ref, RefMap};
+use crate::output::truncate_field;
 
 #[cfg(test)]
 mod document_identity_regressions {
@@ -170,6 +171,10 @@ const ZERO_WIDTH_CHARS: &[char] = &[
     '\u{200D}', // Zero Width Joiner
     '\u{2060}', // Word Joiner
 ];
+
+// Link hrefs longer than this are truncated in `--urls` output so long redirect
+// targets don't dominate the snapshot; the full URL stays reachable via `get attr`.
+const MAX_URL_CHARS: usize = 200;
 
 fn normalize_snapshot_name(name: &str) -> String {
     name.chars()
@@ -2637,7 +2642,7 @@ fn render_tree(
         }
 
         if let Some(ref url) = node.url {
-            attrs.push(format!("url={}", url));
+            attrs.push(format!("url={}", truncate_field(url, MAX_URL_CHARS)));
         }
 
         if !attrs.is_empty() {
