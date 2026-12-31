@@ -428,6 +428,48 @@ pub fn auth_show(name: &str) -> Result<Value, String> {
     }))
 }
 
+/// Whether `action` only reads or writes saved profiles. These touch files and
+/// no browser, so the CLI answers them itself when no daemon is running.
+/// `auth login` drives a page and is not one of them.
+pub fn is_profile_action(action: &str) -> bool {
+    matches!(
+        action,
+        "auth_save" | "auth_show" | "auth_delete" | "auth_list"
+    )
+}
+
+/// Runs an action [`is_profile_action`] accepts, or returns `None` for any
+/// other. The CLI runs them through here without a daemon, the daemon with one.
+pub fn dispatch_profile_command(cmd: &Value) -> Option<Result<Value, String>> {
+    let action = cmd
+        .get("action")
+        .and_then(Value::as_str)
+        .filter(|action| is_profile_action(action))?;
+    let field = |key: &str| {
+        cmd.get(key)
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("Missing '{}'", key))
+    };
+    let optional = |key: &str| cmd.get(key).and_then(Value::as_str);
+    Some(match action {
+        "auth_list" => credentials_list(),
+        "auth_show" => field("name").and_then(auth_show),
+        "auth_delete" => field("name").and_then(credentials_delete),
+        "auth_save" => (|| {
+            auth_save(
+                field("name")?,
+                field("url")?,
+                field("username")?,
+                field("password")?,
+                optional("usernameSelector"),
+                optional("passwordSelector"),
+                optional("submitSelector"),
+            )
+        })(),
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
