@@ -4063,6 +4063,7 @@ Options:
   -d, --depth <n>      Limit tree depth
   -s, --selector <sel> Scope snapshot to a CSS selector or @ref (BiDi also accepts text= and xpath=)
       --delta          Return full state once, then unchanged or structural deltas
+                       A plain snapshot also records the baseline for the next delta
                        Deltas include ref changes and an exact treeChange line splice
       --full           Force full state and update the delta baseline
 
