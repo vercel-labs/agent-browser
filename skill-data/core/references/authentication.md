@@ -60,7 +60,33 @@ agent-browser state load ./my-auth.json
 agent-browser open https://app.example.com/dashboard
 ```
 
-This works for any site, including those with complex OAuth flows, SSO, or 2FA, as long as Chrome already has valid session cookies.
+This works for most sites, including those with complex OAuth flows, SSO, or 2FA, as long as Chrome already has valid session cookies.
+
+> **Google sign-in exception:** Google sessions can be bound to the profile that created them (device-bound session credentials), so imported Google cookies may come back signed out, and signing in inside the bundled Chrome for Testing can be rejected by Google ("This browser or app may not be secure"). For Google, launch installed Chrome yourself with a dedicated profile and a debugging port, sign in there once by hand, and attach agent-browser to it instead of importing state:
+>
+> ```bash
+> # macOS
+> "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+>   --user-data-dir="$HOME/.agent-chrome/google" \
+>   --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222
+> # Linux
+> google-chrome --user-data-dir="$HOME/.agent-chrome/google" \
+>   --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222
+> ```
+>
+> ```powershell
+> # Windows (PowerShell)
+> & "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" `
+>   --user-data-dir="$HOME\.agent-chrome\google" `
+>   --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222
+> ```
+>
+> ```bash
+> # After signing in by hand in that window:
+> agent-browser --cdp 9222 open https://myaccount.google.com/
+> ```
+>
+> Keep the profile dedicated (never your daily profile) and the port on `127.0.0.1`: any local process can control a browser with a debugging port, so close that Chrome when you are done. On first launch a new profile may open `chrome://intro/` (Chrome's own sign-in) before the page you asked for; finish or skip that screen first. Keep the profile where it is — copying it or exporting its cookies can lose the Google session again.
 
 `state load` needs a browser agent-browser launched: in a session attached over `--cdp` or `--auto-connect` it is refused, because the file would replace that browser's own login. Saved localStorage and sessionStorage are written through Chrome DevTools, not page JavaScript, and only while the page is on the saved origin. If an origin redirects elsewhere or fails to load, its storage is skipped, the rest still loads, and `state load` lists it under `skippedOrigins`. For `--state` and `--restore` at launch, `session info` lists it under `restoreSkippedOrigins`.
 
