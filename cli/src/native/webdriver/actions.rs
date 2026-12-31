@@ -2233,6 +2233,7 @@ fn cookie_from_w3c(value: &Value) -> Cookie {
         secure: value["secure"].as_bool().unwrap_or(false),
         session: value.get("expiry").is_none(),
         same_site: value["sameSite"].as_str().map(String::from),
+        partition_key: None,
     }
 }
 
@@ -4184,6 +4185,7 @@ mod tests {
             secure: false,
             session: true,
             same_site: None,
+            partition_key: None,
         });
         assert!(saved_session.get("expiry").is_none());
     }
@@ -4471,6 +4473,7 @@ mod tests {
             secure: false,
             session: true,
             same_site: None,
+            partition_key: None,
         };
         assert!(!super::appium_name_delete_targets_cookie(
             &[mk("..", "app.test", "/")],
