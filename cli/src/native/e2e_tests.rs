@@ -41594,6 +41594,188 @@ async fn e2e_campaign_pseudo_element_own_and_foreign_overlay() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_enclosing_control_pseudo_element_click() {
+    let (url, server) = campaign_serve(concat!(
+        "<!doctype html><style>",
+        ".card{position:relative;padding:24px;margin:12px;width:260px;background:#f5f5f5}",
+        ".card a::after,.btn-wrap button::after{content:'';position:absolute;inset:0;background:rgba(0,0,0,.05)}",
+        ".btn-wrap{position:relative;display:inline-block;margin:12px}",
+        ".btn-wrap button{position:relative;padding:12px 24px;border:0}",
+        "</style><body style='margin:0'>",
+        // Positive 1 + Negative 1: exact #3139 stretched card link + sibling paragraph
+        "<div class='card'>",
+        "<a href='#hit'><span id='inlink'>Quarterly report</span></a>",
+        "<p>Updated today</p>",
+        "</div>",
+        // Positive 2: button with own ::after covering inner span
+        "<div class='btn-wrap'>",
+        "<button id='save-btn' onclick=\"window.__save=(window.__save||0)+1\"><span id='lbl'>Save</span></button>",
+        "</div>",
+        // Positive 3: deeper non-interactive nesting inside stretched link
+        "<div class='card'>",
+        "<a href='#deep'><div class='title'><span id='deep-inlink'>Deep title</span></div></a>",
+        "</div>",
+        // Negative 2, 3, 4: interactive controls inside enclosing link covered by outer a::after
+        "<div class='card'>",
+        "<a href='#outer' onclick=\"window.__outer=(window.__outer||0)+1\">",
+        "<button id='inner-btn' onclick=\"window.__innerBtn=(window.__innerBtn||0)+1\">Delete</button>",
+        "<span role='button' id='inner-role-btn'>Close</span>",
+        "<span role='button'><span id='nested-lbl'>Nested action</span></span>",
+        "<input id='inner-input' aria-label='Inner input' value='x'>",
+        "</a>",
+        "</div>",
+        // Negative 5: disabled enclosing button covered by button::after
+        "<div class='btn-wrap'>",
+        "<button id='disabled-btn' disabled><span id='disabled-lbl'>Disabled action</span></button>",
+        "</div>",
+        // Negative 6: <a> without href covered by a::after
+        "<div class='card'>",
+        "<a class='no-href'><span id='no-href-lbl'>No href</span></a>",
+        "</div>",
+        "</body>"
+    ))
+    .await;
+
+    let mut state = DaemonState::new();
+    campaign_open(&mut state, &url).await;
+
+    // Positive 1: find text inside stretched link succeeds and navigates to #hit.
+    assert_success(
+        &execute_command(
+            &json!({"id": "inlink", "action": "getbytext", "text": "Quarterly report", "exact": true, "subaction": "click"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(&mut state, "hash-hit", "location.hash", json!("#hit")).await;
+
+    // Positive 2: find text inside button covered by button::after succeeds.
+    assert_success(
+        &execute_command(
+            &json!({"id": "save", "action": "getbytext", "text": "Save", "exact": true, "subaction": "click"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(&mut state, "save-count", "window.__save || 0", json!(1)).await;
+
+    // Positive 3: deeper non-interactive nesting inside stretched link succeeds.
+    assert_success(
+        &execute_command(
+            &json!({"id": "deep", "action": "getbytext", "text": "Deep title", "exact": true, "subaction": "click"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(&mut state, "hash-deep", "location.hash", json!("#deep")).await;
+
+    // Negative 1: sibling text outside <a> covered by .card a::after stays refused.
+    let sibling = execute_command(
+        &json!({"id": "sibling", "action": "getbytext", "text": "Updated today", "exact": true, "subaction": "click"}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        sibling["success"], false,
+        "expected sibling covered by card link ::after to be refused: {sibling}"
+    );
+    assert!(
+        sibling["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("covered by <::after>"),
+        "expected pseudo-element blocker in sibling refusal: {sibling}"
+    );
+    assert_evaluate(
+        &mut state,
+        "hash-still-deep",
+        "location.hash",
+        json!("#deep"),
+    )
+    .await;
+
+    // Negative 2 & 3: nested interactive descendants and text inside an intermediate
+    // interactive ancestor must stay refused when covered by outer a::after.
+    for (id, label) in [
+        ("inner-btn", "Delete"),
+        ("inner-role", "Close"),
+        ("nested-action", "Nested action"),
+    ] {
+        let resp = execute_command(
+            &json!({"id": id, "action": "getbytext", "text": label, "exact": true, "subaction": "click"}),
+            &mut state,
+        )
+        .await;
+        assert_eq!(
+            resp["success"], false,
+            "expected nested interactive target '{label}' to be refused: {resp}"
+        );
+        assert!(
+            resp["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("covered by <::after>"),
+            "expected pseudo-element blocker for '{label}': {resp}"
+        );
+    }
+
+    // Negative 4: nested <input> inside <a> covered by outer a::after stays refused by ref.
+    let snapshot = execute_command(&json!({"id": "snap", "action": "snapshot"}), &mut state).await;
+    assert_success(&snapshot);
+    let refs = get_data(&snapshot)["refs"]
+        .as_object()
+        .expect("snapshot refs should be an object");
+    let input_ref = refs
+        .iter()
+        .find(|(_, metadata)| metadata["name"].as_str() == Some("Inner input"))
+        .map(|(reference, _)| reference.clone())
+        .unwrap_or_else(|| panic!("no ref named Inner input: {snapshot}"));
+    let inner_input = execute_command(
+        &json!({"id": "inner-input", "action": "click", "selector": format!("@{input_ref}")}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        inner_input["success"], false,
+        "expected nested input covered by outer a::after to be refused: {inner_input}"
+    );
+    assert_evaluate(&mut state, "outer-count", "window.__outer || 0", json!(0)).await;
+    assert_evaluate(
+        &mut state,
+        "inner-btn-count",
+        "window.__innerBtn || 0",
+        json!(0),
+    )
+    .await;
+
+    // Negative 5: disabled enclosing button stays refused.
+    let disabled = execute_command(
+        &json!({"id": "disabled", "action": "getbytext", "text": "Disabled action", "exact": true, "subaction": "click"}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        disabled["success"], false,
+        "expected disabled enclosing button to be refused: {disabled}"
+    );
+
+    // Negative 6: <a> without href stays refused.
+    let no_href = execute_command(
+        &json!({"id": "no-href", "action": "getbytext", "text": "No href", "exact": true, "subaction": "click"}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        no_href["success"], false,
+        "expected <a> without href to be refused: {no_href}"
+    );
+
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_campaign_clipped_checkbox_wrapper_and_canceled_label_press() {
     let (url, server) = campaign_serve(concat!(
         "<!doctype html><body style='margin:0'>",

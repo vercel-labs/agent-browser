@@ -33,7 +33,8 @@ struct Receiver {
 /// How a receiver is judged to deliver the press to the element.
 #[derive(Clone, Copy)]
 pub(crate) enum Relation {
-    /// The element, anything inside it, or a label that activates it.
+    /// The element, anything inside it, an enclosing link or enabled button
+    /// covering a non-interactive descendant, or a label that activates it.
     Element,
     /// Form controls: the control, a non-interactive descendant of it, or an
     /// associated label with no interactive element in between.
@@ -602,6 +603,19 @@ const ELEMENT_RELATION_BODY_JS: &str = r#"
     if (receiver === this) return 'self';
     const up = (n) => n.parentNode || n.host || (n.getRootNode && n.getRootNode().host) || null;
     for (let n = receiver; n; n = up(n)) { if (n === this) return 'self'; }
+    const INTERACTIVE = 'a[href], area[href], button, input, select, textarea, summary, details, iframe, embed, object, video[controls], audio[controls], [onclick], [tabindex]:not([tabindex="-1"]), [contenteditable]:not([contenteditable="false"]), [role="button"], [role="link"], [role="checkbox"], [role="combobox"], [role="listbox"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="option"], [role="radio"], [role="searchbox"], [role="slider"], [role="spinbutton"], [role="switch"], [role="tab"], [role="textbox"], [role="treeitem"]';
+    const isInteractive = (n) => Boolean(n && n.nodeType === 1 && ((n.matches && n.matches(INTERACTIVE)) || typeof n.onclick === 'function'));
+    const isEnclosingControl = (n) => Boolean(n && n.nodeType === 1 && !n.disabled && n.matches && n.matches('a[href], button:not(:disabled)'));
+    if (!isInteractive(this)) {
+        for (let n = up(this); n; n = up(n)) {
+            if (n.nodeType !== 1) continue;
+            if (n === receiver) {
+                if (isEnclosingControl(n)) return 'self';
+                break;
+            }
+            if (isInteractive(n)) break;
+        }
+    }
     const receiverLabel = receiver.closest ? receiver.closest('label') : null;
     if (receiverLabel && (receiverLabel.control === this || receiverLabel.contains(this))) return 'label';
     const refLabel = this.closest ? this.closest('label') : null;
@@ -882,6 +896,41 @@ mod tests {
             assert!(js.contains("return 'label';"));
             assert!(js.contains("return '';"));
         }
+    }
+
+    #[test]
+    fn campaign_element_relation_accepts_enclosing_control_for_non_interactive_descendant() {
+        let element_js = Relation::Element.source();
+        assert!(
+            element_js.contains("a[href], button:not(:disabled)"),
+            "element relation should accept enclosing links with href and enabled buttons"
+        );
+        assert!(
+            element_js.contains("!n.disabled"),
+            "disabled enclosing buttons must stay blocked"
+        );
+        assert!(
+            element_js.contains("if (!isInteractive(this))"),
+            "interactive targets inside an enclosing control must stay blocked"
+        );
+        assert!(
+            element_js.contains("if (isInteractive(n)) break;"),
+            "intermediate interactive ancestors between target and enclosing control must stay blocked"
+        );
+        assert!(
+            element_js.contains(r#"[tabindex]:not([tabindex="-1"])"#),
+            "focusable interactive descendants must stay blocked"
+        );
+        assert!(
+            element_js.contains(r#"[contenteditable]:not([contenteditable="false"])"#),
+            "contenteditable descendants must stay blocked"
+        );
+
+        let form_js = Relation::FormControl.source();
+        assert!(
+            !form_js.contains("isEnclosingControl"),
+            "strict form control relation must not accept an enclosing link or button"
+        );
     }
 
     #[test]
