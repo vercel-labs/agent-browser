@@ -27,7 +27,7 @@ macOS uses the hardware Metal backend; Windows uses D3D. Nothing extra to instal
 
 The Windows/Linux screenshot gap is an upstream headless-Chrome limitation: WebGPU canvas *presentation* never reaches the headless compositor, even though rendering itself works (verified by pixel readback). It is not an agent-browser or flag problem — no known flag combination fixes it. Rendering, `eval`-based pixel readbacks, and compute all work headless everywhere.
 
-On Linux, `--headed` is all you need even on displayless servers and containers: when no `DISPLAY` is set and Xvfb is installed (`apt-get install -y xvfb`), agent-browser starts a private virtual display for the browser and tears it down with it. Set `AGENT_BROWSER_NO_XVFB=1` to opt out. Do not wrap the CLI in `xvfb-run`: it removes the display when the CLI exits while the browser keeps running.
+On Linux, `--headed` is all you need even on displayless servers and containers: when no `DISPLAY` is set and Xvfb is installed (`apt-get install -y xvfb` on Debian/Ubuntu, `zypper install xorg-x11-server-Xvfb` on openSUSE), agent-browser starts a private virtual display for the browser and tears it down with it. Set `AGENT_BROWSER_NO_XVFB=1` to opt out. Do not wrap the CLI in `xvfb-run`: it removes the display when the CLI exits while the browser keeps running.
 
 ```bash
 agent-browser --webgpu --headed open https://my-webgpu-app.example.com
@@ -54,7 +54,8 @@ Add `--headed` (`agent-browser doctor --webgpu --headed`) to validate the captur
 The SwiftShader Vulkan path needs the system Vulkan loader and Mesa ICD. Without them `requestAdapter()` returns null (or fails with "A valid external Instance reference no longer exists"):
 
 ```bash
-apt-get install -y libvulkan1 mesa-vulkan-drivers
+apt-get install -y libvulkan1 mesa-vulkan-drivers   # Debian/Ubuntu
+zypper install -y libvulkan1 libvulkan_intel libvulkan_radeon libvulkan_lvp   # openSUSE
 ```
 
 Container recipe (Debian/Ubuntu base; xvfb needed only for the screenshot path). Verified with both Chrome for Testing and Debian's `chromium` package (set `AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium` for the latter):

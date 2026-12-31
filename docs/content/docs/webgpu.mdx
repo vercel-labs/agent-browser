@@ -45,7 +45,7 @@ macOS uses the hardware Metal backend and Windows uses D3D — nothing extra to 
 
 The Windows/Linux screenshot gap is an upstream headless-Chrome limitation: WebGPU canvas *presentation* never reaches the headless compositor even though rendering works (verifiable by pixel readback). No flag combination is known to fix it.
 
-On Linux, `--headed` is all you need even on displayless servers and containers: when no `DISPLAY` is set and Xvfb is installed (`apt-get install -y xvfb`), agent-browser starts a private virtual display for the browser and tears it down with it (`AGENT_BROWSER_NO_XVFB=1` opts out):
+On Linux, `--headed` is all you need even on displayless servers and containers: when no `DISPLAY` is set and Xvfb is installed (`apt-get install -y xvfb` on Debian/Ubuntu, `zypper install xorg-x11-server-Xvfb` on openSUSE), agent-browser starts a private virtual display for the browser and tears it down with it (`AGENT_BROWSER_NO_XVFB=1` opts out):
 
 ```bash
 agent-browser --webgpu --headed open https://my-webgpu-app.example.com
@@ -79,7 +79,8 @@ On macOS both checks pass headless; on Windows/Linux the second check tells you 
 The SwiftShader Vulkan path needs the system Vulkan loader and Mesa ICD. Without them `requestAdapter()` returns `null`:
 
 ```bash
-apt-get install -y libvulkan1 mesa-vulkan-drivers
+apt-get install -y libvulkan1 mesa-vulkan-drivers   # Debian/Ubuntu
+zypper install -y libvulkan1 libvulkan_intel libvulkan_radeon libvulkan_lvp   # openSUSE
 ```
 
 Container recipe (xvfb only needed for the screenshot path):
