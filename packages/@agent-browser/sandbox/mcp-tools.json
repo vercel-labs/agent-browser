@@ -64,6 +64,58 @@
     {
       "annotations": {
         "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "description": "Fill a single credential field ('username' or 'password') from a saved auth profile or credential provider on the active top-level HTTP(S) page without navigating or submitting. Use for multi-step login flows.",
+      "inputSchema": {
+        "properties": {
+          "credentialItem": {
+            "description": "Provider-specific vault item reference.",
+            "type": "string"
+          },
+          "credentialProvider": {
+            "description": "Resolve credentials from a configured credential provider plugin.",
+            "type": "string"
+          },
+          "field": {
+            "description": "Which credential field to fill.",
+            "enum": [
+              "username",
+              "password"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "selector": {
+            "description": "Optional snapshot ref (for example @e1) or CSS selector. Omit to auto-locate the field.",
+            "type": "string"
+          },
+          "session": {
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "type": "string"
+          },
+          "url": {
+            "description": "Expected origin URL override.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "field"
+        ],
+        "type": "object"
+      },
+      "name": "agent_browser_auth_fill",
+      "profiles": [
+        "state"
+      ],
+      "title": "Auth fill"
+    },
+    {
+      "annotations": {
+        "openWorldHint": true,
         "readOnlyHint": true
       },
       "description": "List auth profiles.",

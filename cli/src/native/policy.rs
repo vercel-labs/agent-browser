@@ -353,6 +353,7 @@ mod tests {
     const UNCATEGORIZED_ACTIONS: &[&str] = &[
         "a11y",
         "auth_delete",
+        "auth_fill",
         "auth_list",
         "auth_login",
         "auth_save",

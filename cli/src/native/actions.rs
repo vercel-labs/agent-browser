@@ -79,6 +79,18 @@ const AUTH_LOGIN_SELECTOR_POLL_INTERVAL_MS: u64 = 100;
 const AUTH_LOGIN_PREFERRED_SELECTOR_WINDOW_MS: u64 = 5_000;
 
 const AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR: &str = "auth login --no-navigate requires an existing active HTTP(S) browser page; open the login page first";
+const AUTH_FILL_PAGE_ERROR: &str =
+    "auth fill requires an existing active HTTP(S) browser page; open the login page first";
+const AUTH_FILL_TOP_LEVEL_FRAME_ERROR: &str =
+    "auth fill only targets elements in the top-level document; iframe refs are not supported";
+const AUTH_FILL_STALE_REF_ERROR: &str =
+    "Target ref is from a different document; run snapshot -i on the current login page and retry";
+const AUTH_FILL_UNRESOLVED_REF_ERROR: &str =
+    "Target ref does not resolve to a specific DOM node; run snapshot -i or pass a CSS selector";
+const AUTH_FILL_WRONG_USERNAME_FIELD_ERROR: &str =
+    "Target element is not an editable username input (expected text, email, tel, url, or search input)";
+const AUTH_FILL_WRONG_PASSWORD_FIELD_ERROR: &str =
+    "Target element is not an editable password input (expected input[type=password])";
 
 /// Fail-closed diagnostics for credential writes that cannot prove the live
 /// top-level document. They never include URL paths, queries, or secrets.
@@ -4653,15 +4665,18 @@ async fn close_after_network_control_failure(
     })
 }
 
-/// Returns whether an action can run without implicitly launching a browser.
-/// `auth login --no-navigate` must never launch a browser or manufacture an
-/// about:blank page to satisfy the command.
+/// Returns whether an action binds to the active page without launching a browser.
+/// `auth login --no-navigate` and `auth fill` must never launch a browser or
+/// manufacture an about:blank page to satisfy the command.
 fn is_auth_login_no_navigate(cmd: &Value) -> bool {
-    cmd.get("action").and_then(Value::as_str) == Some("auth_login")
-        && cmd
+    match cmd.get("action").and_then(Value::as_str) {
+        Some("auth_fill") => true,
+        Some("auth_login") => cmd
             .get("noNavigate")
             .and_then(Value::as_bool)
-            .unwrap_or(false)
+            .unwrap_or(false),
+        _ => false,
+    }
 }
 
 /// Whether `cmd` may launch or relaunch the session's browser. Commands that
@@ -4886,6 +4901,7 @@ fn dispatch_cdp_action<'a>(
             "emulatemedia" => handle_set_media(cmd, state).await,
             "auth_save" => handle_auth_save(cmd).await,
             "auth_login" => handle_auth_login(cmd, state).await,
+            "auth_fill" => handle_auth_fill(cmd, state).await,
             "auth_list" => handle_credentials_list().await,
             "auth_delete" => handle_credentials_delete(cmd).await,
             "auth_show" => handle_auth_show(cmd).await,
@@ -5110,7 +5126,7 @@ fn policy_actions_for_command(
     if let Some(flow) = flow.filter(|_| action == "flow_run") {
         actions.extend(flow.run_writes().iter().map(|w| w.action()));
     }
-    if action == "auth_login" {
+    if matches!(action, "auth_login" | "auth_fill") {
         if let Some(provider) = cmd.get("credentialProvider").and_then(|v| v.as_str()) {
             let plugins = plugins_from_command_or_env(cmd);
             append_credential_policy_action_for(&mut actions, provider, &plugins);
@@ -5296,18 +5312,19 @@ pub(crate) fn dialog_block_error(action: &str, cmd: &Value, state: &DaemonState)
             .get("requireMd")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-    let safe_during_dialog = (skip_launch_action(action) && !read_touches_active_tab)
-        || matches!(
-            action,
-            "dialog"
-                | "screenshot"
-                | "url"
-                | "title"
-                | "tab_list"
-                | "tab_new"
-                | "tab_switch"
-                | "tab_close"
-        );
+    let safe_during_dialog =
+        (skip_launch_action(action) && !read_touches_active_tab && action != "auth_fill")
+            || matches!(
+                action,
+                "dialog"
+                    | "screenshot"
+                    | "url"
+                    | "title"
+                    | "tab_list"
+                    | "tab_new"
+                    | "tab_switch"
+                    | "tab_close"
+            );
     (!safe_during_dialog).then(|| {
         format!(
             "A JavaScript {} dialog is blocking the page: \"{}\". Resolve it with `dialog accept` or `dialog dismiss`, then retry `{}`.",
@@ -5925,10 +5942,12 @@ async fn execute_command_inner(
 
     if no_navigate_key_switch {
         close_prepared(prepared.take()).await;
-        let mut resp = error_response(
-            &id,
-            "auth login --no-navigate cannot switch restore sessions; select the session containing the active login page",
-        );
+        let msg = if action == "auth_fill" {
+            "auth fill cannot switch restore sessions; select the session containing the active login page"
+        } else {
+            "auth login --no-navigate cannot switch restore sessions; select the session containing the active login page"
+        };
+        let mut resp = error_response(&id, msg);
         attach_settings_outcome(&mut resp, &settings_outcome);
         return resp;
     }
@@ -9272,6 +9291,7 @@ fn command_uses_credentials(action: &str, cmd: &Value) -> bool {
     if matches!(
         action,
         "auth_login"
+            | "auth_fill"
             | "auth_save"
             | "cookies_set"
             // A saved state file carries the cookies and storage of a signed-in
@@ -21384,9 +21404,67 @@ const AUTH_LOGIN_PROBE_JS: &str = r#"function() {
         ? 'ready-exec' : 'ready-native';
 }"#;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthFillField {
+    Username,
+    Password,
+}
+
+impl AuthFillField {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "username" => Ok(Self::Username),
+            "password" => Ok(Self::Password),
+            _ => Err("Invalid 'field': expected 'username' or 'password'".to_string()),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Username => "username",
+            Self::Password => "password",
+        }
+    }
+
+    fn wrong_target_error(self) -> &'static str {
+        match self {
+            Self::Username => AUTH_FILL_WRONG_USERNAME_FIELD_ERROR,
+            Self::Password => AUTH_FILL_WRONG_PASSWORD_FIELD_ERROR,
+        }
+    }
+}
+
+/// Isolated-world target guard for `auth fill`. Runs before focusing the node
+/// so a wrong ref (for example a text input or button passed to a password fill)
+/// fails closed without touching the page.
+const AUTH_FILL_VERIFY_TARGET_JS: &str = r#"function(expectedOrigin, expectedField) {
+    const doc = this.ownerDocument;
+    const win = doc && doc.defaultView;
+    if (!win || win !== window) return 'document-changed';
+    if (!this.isConnected) return 'document-changed';
+    if (String(doc.location.origin) !== expectedOrigin) return 'origin-mismatch';
+    const rect = this.getBoundingClientRect();
+    const style = win.getComputedStyle(this);
+    const opacity = parseFloat(style.opacity || '1');
+    const visible = rect.width > 0 && rect.height > 0 &&
+        style.visibility !== 'hidden' && style.display !== 'none' &&
+        (!Number.isFinite(opacity) || opacity > 0);
+    if (!visible || this.matches(':disabled') || this.readOnly) return 'unusable';
+    if (!(this instanceof HTMLInputElement)) return 'wrong-field-type';
+    const inputType = String(this.type || 'text').toLowerCase();
+    if (expectedField === 'password') {
+        if (inputType !== 'password') return 'wrong-field-type';
+    } else if (expectedField === 'username') {
+        if (!['text', 'email', 'tel', 'url', 'search'].includes(inputType)) {
+            return 'wrong-field-type';
+        }
+    }
+    return 'ok';
+}"#;
+
 /// Isolated-world write. Page globals and page wrappers cannot alter these
 /// checks or intercept the insertion.
-const AUTH_LOGIN_FILL_JS: &str = r#"function(value, expectedOrigin, useNativeEdit) {
+const AUTH_LOGIN_FILL_JS: &str = r#"function(value, expectedOrigin, useNativeEdit, expectedField) {
     const doc = this.ownerDocument;
     const win = doc && doc.defaultView;
     if (!win || win !== window) return 'document-changed';
@@ -21396,9 +21474,30 @@ const AUTH_LOGIN_FILL_JS: &str = r#"function(value, expectedOrigin, useNativeEdi
         !this.matches(':disabled') && !this.readOnly;
     const focused = () => editable() &&
         this.ownerDocument.activeElement === this;
+    const fieldMatches = () => {
+        if (expectedField !== 'password' && expectedField !== 'username') return 'ok';
+        const rect = this.getBoundingClientRect();
+        const style = win.getComputedStyle(this);
+        const opacity = parseFloat(style.opacity || '1');
+        const visible = rect.width > 0 && rect.height > 0 &&
+            style.visibility !== 'hidden' && style.display !== 'none' &&
+            (!Number.isFinite(opacity) || opacity > 0);
+        if (!visible) return 'unusable';
+        if (!(this instanceof HTMLInputElement)) return 'wrong-field-type';
+        const inputType = String(this.type || 'text').toLowerCase();
+        if (expectedField === 'password') {
+            return inputType === 'password' ? 'ok' : 'wrong-field-type';
+        }
+        return ['text', 'email', 'tel', 'url', 'search'].includes(inputType)
+            ? 'ok' : 'wrong-field-type';
+    };
+    const initialKind = fieldMatches();
+    if (initialKind !== 'ok') return initialKind;
     if (!editable()) return 'unusable';
     this.focus();
     if (!focused()) return 'unusable';
+    const postFocusKind = fieldMatches();
+    if (postFocusKind !== 'ok') return postFocusKind;
     if (typeof this.select === 'function') {
         this.select();
     } else if (this.isContentEditable ||
@@ -21413,11 +21512,17 @@ const AUTH_LOGIN_FILL_JS: &str = r#"function(value, expectedOrigin, useNativeEdi
         return 'unusable';
     }
     if (!focused()) return 'unusable';
+    const preWriteKind = fieldMatches();
+    if (preWriteKind !== 'ok') return preWriteKind;
     if (!useNativeEdit && typeof this.ownerDocument.execCommand === 'function') {
         const inserted = this.ownerDocument.execCommand(
             value === '' ? 'delete' : 'insertText', false, value
         );
         if (!inserted) return 'unusable';
+        if ((expectedField === 'password' || expectedField === 'username') &&
+            this instanceof HTMLInputElement && this.value !== value) {
+            return 'unusable';
+        }
         return this.isConnected ? 'filled' : 'document-changed';
     }
     if (this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement) {
@@ -21429,6 +21534,10 @@ const AUTH_LOGIN_FILL_JS: &str = r#"function(value, expectedOrigin, useNativeEdi
     }
     this.dispatchEvent(new Event('input', { bubbles: true }));
     this.dispatchEvent(new Event('change', { bubbles: true }));
+    if ((expectedField === 'password' || expectedField === 'username') &&
+        this instanceof HTMLInputElement && this.value !== value) {
+        return 'unusable';
+    }
     return this.isConnected ? 'filled' : 'document-changed';
 }"#;
 
@@ -21626,6 +21735,44 @@ impl AuthLoginElement {
         world: &AuthLoginPinnedWorld,
         value: &str,
     ) -> Result<(), String> {
+        self.fill_field(client, session_id, expected_origin, world, value, None)
+            .await
+    }
+
+    async fn fill_field(
+        &self,
+        client: &super::cdp::client::CdpClient,
+        session_id: &str,
+        expected_origin: &AuthLoginOrigin,
+        world: &AuthLoginPinnedWorld,
+        value: &str,
+        expected_field: Option<AuthFillField>,
+    ) -> Result<(), String> {
+        if let Some(field) = expected_field {
+            let verified = self
+                .call(
+                    client,
+                    session_id,
+                    Some(world.execution_context_id),
+                    AUTH_FILL_VERIFY_TARGET_JS,
+                    vec![
+                        auth_login_argument(json!(expected_origin.0)),
+                        auth_login_argument(json!(field.as_str())),
+                    ],
+                )
+                .await
+                .map_err(|_| AUTH_LOGIN_FILL_ERROR.to_string())?;
+            match verified.as_deref() {
+                Some("ok") => {}
+                Some("origin-mismatch") => {
+                    return Err(AUTH_LOGIN_PAGE_ORIGIN_CHANGED_ERROR.to_string())
+                }
+                Some("document-changed") => return Err(AUTH_LOGIN_PAGE_CHANGED_ERROR.to_string()),
+                Some("wrong-field-type") => return Err(field.wrong_target_error().to_string()),
+                _ => return Err(AUTH_LOGIN_FILL_ERROR.to_string()),
+            }
+        }
+
         let probe = self
             .call(client, session_id, None, AUTH_LOGIN_PROBE_JS, Vec::new())
             .await
@@ -21637,6 +21784,10 @@ impl AuthLoginElement {
             _ => return Err(AUTH_LOGIN_FILL_ERROR.to_string()),
         };
 
+        let expected_field_arg = match expected_field {
+            Some(field) => auth_login_argument(json!(field.as_str())),
+            None => auth_login_argument(Value::Null),
+        };
         let outcome = self
             .call(
                 client,
@@ -21647,6 +21798,7 @@ impl AuthLoginElement {
                     auth_login_argument(json!(value)),
                     auth_login_argument(json!(expected_origin.0)),
                     auth_login_argument(json!(use_native_edit)),
+                    expected_field_arg,
                 ],
             )
             .await
@@ -21656,6 +21808,10 @@ impl AuthLoginElement {
             Some("filled") => Ok(()),
             Some("origin-mismatch") => Err(AUTH_LOGIN_PAGE_ORIGIN_CHANGED_ERROR.to_string()),
             Some("document-changed") => Err(AUTH_LOGIN_PAGE_CHANGED_ERROR.to_string()),
+            Some("wrong-field-type") => match expected_field {
+                Some(field) => Err(field.wrong_target_error().to_string()),
+                None => Err(AUTH_LOGIN_FILL_ERROR.to_string()),
+            },
             _ => Err(AUTH_LOGIN_FILL_ERROR.to_string()),
         }
     }
@@ -22180,6 +22336,264 @@ fn ensure_auth_login_origin_matches(
     ))
 }
 
+const PREFERRED_AUTH_USERNAME_SELECTORS: &[&str] = &[
+    "input[type=email]",
+    "input[name=email]",
+    "input[id=email]",
+    "input[autocomplete=email]",
+    "input[autocomplete=username]",
+    "input[name=username]",
+    "input[name*=email i]",
+    "input[name*=user i]",
+    "input[id*=email i]",
+    "input[id*=user i]",
+    "input[type=text][name*=email i]",
+    "input[type=text][name*=user i]",
+    "input[type=text][id*=email i]",
+    "input[type=text][id*=user i]",
+    "input[type=text][autocomplete=email]",
+    "input[type=text][autocomplete=username]",
+];
+const FALLBACK_AUTH_USERNAME_SELECTORS: &[&str] = &["input[type=text]", "input:not([type])"];
+
+async fn resolve_auth_credentials(
+    cmd: &Value,
+    name: &str,
+    url_override: Option<&str>,
+) -> Result<auth::AuthProfile, String> {
+    if let Some(provider) = cmd.get("credentialProvider").and_then(|v| v.as_str()) {
+        let command_plugins = cmd
+            .get("plugins")
+            .and_then(|v| {
+                serde_json::from_value::<Vec<crate::plugins::PluginConfig>>(v.clone()).ok()
+            })
+            .unwrap_or_else(crate::plugins::plugins_from_env);
+        let resolved = crate::plugins::resolve_credential_with_plugins(
+            provider,
+            &command_plugins,
+            crate::plugins::CredentialResolveRequest {
+                profile_name: name,
+                item_ref: cmd.get("credentialItem").and_then(|v| v.as_str()),
+                url: url_override,
+            },
+        )
+        .await?;
+        Ok(auth::AuthProfile {
+            name: name.to_string(),
+            url: auth_login_credential_url(url_override, resolved.url),
+            username: resolved.username,
+            password: resolved.password,
+            username_selector: resolved.username_selector,
+            password_selector: resolved.password_selector,
+            submit_selector: resolved.submit_selector,
+            created_at: None,
+            last_login_at: None,
+        })
+    } else {
+        let mut profile = auth::credentials_get_full(name)?;
+        profile.url = auth_login_credential_url(url_override, Some(profile.url));
+        Ok(profile)
+    }
+}
+
+async fn locate_auth_username_field(
+    client: &super::cdp::client::CdpClient,
+    session_id: &str,
+    explicit_selector: Option<&str>,
+    auth_timeout_ms: u64,
+) -> Result<AuthLoginElement, String> {
+    if let Some(s) = explicit_selector {
+        return auth_login_locate(
+            client,
+            session_id,
+            &[s],
+            auth_timeout_ms,
+            AUTH_LOGIN_USERNAME_FIELD_ERROR,
+        )
+        .await;
+    }
+    let preferred_window_ms = auth_timeout_ms.min(AUTH_LOGIN_PREFERRED_SELECTOR_WINDOW_MS);
+    let fallback_window_ms = auth_timeout_ms.saturating_sub(preferred_window_ms);
+
+    match auth_login_locate(
+        client,
+        session_id,
+        PREFERRED_AUTH_USERNAME_SELECTORS,
+        preferred_window_ms,
+        AUTH_LOGIN_USERNAME_FIELD_ERROR,
+    )
+    .await
+    {
+        Ok(element) => Ok(element),
+        Err(error) if error == AUTH_LOGIN_SESSION_CLOSED_ERROR => Err(error),
+        Err(_) => {
+            if fallback_window_ms == 0 {
+                return Err(AUTH_LOGIN_USERNAME_FIELD_ERROR.to_string());
+            }
+
+            auth_login_locate(
+                client,
+                session_id,
+                FALLBACK_AUTH_USERNAME_SELECTORS,
+                fallback_window_ms,
+                AUTH_LOGIN_USERNAME_FIELD_ERROR,
+            )
+            .await
+        }
+    }
+}
+
+async fn handle_auth_fill(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let name = cmd
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or("Missing 'name'")?;
+    let field_raw = cmd
+        .get("field")
+        .and_then(|v| v.as_str())
+        .ok_or("Missing 'field'")?;
+    let field = AuthFillField::parse(field_raw)?;
+    if cmd.get("credentialItem").and_then(Value::as_str).is_some()
+        && cmd
+            .get("credentialProvider")
+            .and_then(Value::as_str)
+            .is_none()
+    {
+        return Err("credentialItem requires credentialProvider".to_string());
+    }
+    let explicit_target = match cmd.get("selector") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("Invalid 'selector': selector cannot be empty".to_string());
+            }
+            Some(trimmed)
+        }
+        Some(_) => return Err("Invalid 'selector': expected a string".to_string()),
+    };
+
+    let (bound_page, bound_live_page) = bind_auth_login_active_page(state)
+        .await
+        .map_err(|_| AUTH_FILL_PAGE_ERROR.to_string())?;
+    let url_override = cmd.get("url").and_then(|v| v.as_str());
+    let override_origin = url_override
+        .map(|url| auth_login_origin(url, "credential"))
+        .transpose()?;
+    if let Some(override_origin) = &override_origin {
+        let mgr = state.browser.as_ref().ok_or(AUTH_FILL_PAGE_ERROR)?;
+        validate_auth_login_live_page(mgr, &bound_page, override_origin, Some(&bound_live_page))
+            .await?;
+    }
+
+    let cred = resolve_auth_credentials(cmd, name, url_override).await?;
+    if cred.url.is_empty() {
+        return Err("Credential has no URL".to_string());
+    }
+    let auth::AuthProfile {
+        url,
+        username,
+        password,
+        username_selector: stored_username_selector,
+        password_selector: stored_password_selector,
+        ..
+    } = cred;
+    let expected_origin = auth_login_origin(&url, "credential")?;
+
+    // Keep the stored password out of flow captures even when only username is filled.
+    state.flow.add_secret(&password);
+    let auth_timeout_ms = state.timeout_ms(cmd);
+
+    // Resolve any explicit @ref before borrowing `state.browser` mutably,
+    // verifying it belongs to the top-level authorized document.
+    let resolved_ref_element = if let Some(target) = explicit_target {
+        if let Some(ref_id) = super::element::parse_ref(target) {
+            let entry = state
+                .ref_map
+                .resolve_entry(&bound_page.session_id, &ref_id)?;
+            if entry.frame_id.is_some() {
+                return Err(AUTH_FILL_TOP_LEVEL_FRAME_ERROR.to_string());
+            }
+            if let Some(ref_loader) = entry.loader_id() {
+                if ref_loader != bound_live_page.loader_id {
+                    return Err(AUTH_FILL_STALE_REF_ERROR.to_string());
+                }
+            }
+            let backend_node_id = entry
+                .backend_node_id
+                .ok_or_else(|| AUTH_FILL_UNRESOLVED_REF_ERROR.to_string())?;
+            Some(AuthLoginElement { backend_node_id })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mgr = state.browser.as_mut().ok_or(AUTH_FILL_PAGE_ERROR)?;
+
+    // Auth fill always operates on the top-level document.
+    super::element::set_active_frame(None);
+
+    let authorized_page =
+        validate_auth_login_live_page(mgr, &bound_page, &expected_origin, Some(&bound_live_page))
+            .await?;
+    let session_id = mgr
+        .active_session_id()
+        .map_err(|_| AUTH_LOGIN_ACTIVE_PAGE_CHANGED_ERROR.to_string())?
+        .to_string();
+
+    let element = if let Some(el) = resolved_ref_element {
+        el
+    } else {
+        match field {
+            AuthFillField::Username => {
+                let selector = explicit_target.or(stored_username_selector.as_deref());
+                locate_auth_username_field(&mgr.client, &session_id, selector, auth_timeout_ms)
+                    .await?
+            }
+            AuthFillField::Password => {
+                let selector = explicit_target
+                    .or(stored_password_selector.as_deref())
+                    .unwrap_or("input[type=password]");
+                auth_login_locate(
+                    &mgr.client,
+                    &session_id,
+                    &[selector],
+                    auth_timeout_ms,
+                    AUTH_LOGIN_PASSWORD_FIELD_ERROR,
+                )
+                .await?
+            }
+        }
+    };
+
+    validate_auth_login_live_page(mgr, &bound_page, &expected_origin, Some(&authorized_page))
+        .await?;
+    let world = pin_auth_login_world(&mgr.client, &authorized_page, None).await?;
+    let secret_value = match field {
+        AuthFillField::Username => username.as_str(),
+        AuthFillField::Password => password.as_str(),
+    };
+    element
+        .fill_field(
+            &mgr.client,
+            &session_id,
+            &expected_origin,
+            &world,
+            secret_value,
+            Some(field),
+        )
+        .await?;
+
+    Ok(json!({
+        "filled": true,
+        "name": name,
+        "field": field.as_str(),
+        "origin": expected_origin.0,
+    }))
+}
+
 async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let name = cmd
         .get("name")
@@ -22215,39 +22629,7 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         validate_auth_login_live_page(mgr, &bound_page, override_origin, bound_live_page.as_ref())
             .await?;
     }
-    let cred = if let Some(provider) = cmd.get("credentialProvider").and_then(|v| v.as_str()) {
-        let command_plugins = cmd
-            .get("plugins")
-            .and_then(|v| {
-                serde_json::from_value::<Vec<crate::plugins::PluginConfig>>(v.clone()).ok()
-            })
-            .unwrap_or_else(crate::plugins::plugins_from_env);
-        let resolved = crate::plugins::resolve_credential_with_plugins(
-            provider,
-            &command_plugins,
-            crate::plugins::CredentialResolveRequest {
-                profile_name: name,
-                item_ref: cmd.get("credentialItem").and_then(|v| v.as_str()),
-                url: url_override,
-            },
-        )
-        .await?;
-        auth::AuthProfile {
-            name: name.to_string(),
-            url: auth_login_credential_url(url_override, resolved.url),
-            username: resolved.username,
-            password: resolved.password,
-            username_selector: resolved.username_selector,
-            password_selector: resolved.password_selector,
-            submit_selector: resolved.submit_selector,
-            created_at: None,
-            last_login_at: None,
-        }
-    } else {
-        let mut profile = auth::credentials_get_full(name)?;
-        profile.url = auth_login_credential_url(url_override, Some(profile.url));
-        profile
-    };
+    let cred = resolve_auth_credentials(cmd, name, url_override).await?;
     if cred.url.is_empty() {
         return Err("Credential has no URL".to_string());
     }
@@ -22299,25 +22681,6 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         .to_string();
     let mut pinned_world: Option<AuthLoginPinnedWorld> = None;
 
-    let preferred_user_selectors = [
-        "input[type=email]",
-        "input[name=email]",
-        "input[id=email]",
-        "input[autocomplete=email]",
-        "input[autocomplete=username]",
-        "input[name=username]",
-        "input[name*=email i]",
-        "input[name*=user i]",
-        "input[id*=email i]",
-        "input[id*=user i]",
-        "input[type=text][name*=email i]",
-        "input[type=text][name*=user i]",
-        "input[type=text][id*=email i]",
-        "input[type=text][id*=user i]",
-        "input[type=text][autocomplete=email]",
-        "input[type=text][autocomplete=username]",
-    ];
-    let fallback_user_selectors = ["input[type=text]", "input:not([type])"];
     let auto_submit_selectors = [
         "button[type=submit]",
         "input[type=submit]",
@@ -22341,46 +22704,13 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         .or(stored_submit_selector);
 
     // Find and fill username
-    let user_element = if let Some(s) = username_sel {
-        auth_login_locate(
-            &mgr.client,
-            &session_id,
-            &[s.as_str()],
-            auth_timeout_ms,
-            AUTH_LOGIN_USERNAME_FIELD_ERROR,
-        )
-        .await?
-    } else {
-        let preferred_window_ms = auth_timeout_ms.min(AUTH_LOGIN_PREFERRED_SELECTOR_WINDOW_MS);
-        let fallback_window_ms = auth_timeout_ms.saturating_sub(preferred_window_ms);
-
-        match auth_login_locate(
-            &mgr.client,
-            &session_id,
-            &preferred_user_selectors,
-            preferred_window_ms,
-            AUTH_LOGIN_USERNAME_FIELD_ERROR,
-        )
-        .await
-        {
-            Ok(element) => element,
-            Err(error) if error == AUTH_LOGIN_SESSION_CLOSED_ERROR => return Err(error),
-            Err(_) => {
-                if fallback_window_ms == 0 {
-                    return Err(AUTH_LOGIN_USERNAME_FIELD_ERROR.to_string());
-                }
-
-                auth_login_locate(
-                    &mgr.client,
-                    &session_id,
-                    &fallback_user_selectors,
-                    fallback_window_ms,
-                    AUTH_LOGIN_USERNAME_FIELD_ERROR,
-                )
-                .await?
-            }
-        }
-    };
+    let user_element = locate_auth_username_field(
+        &mgr.client,
+        &session_id,
+        username_sel.as_deref(),
+        auth_timeout_ms,
+    )
+    .await?;
     // Pin the document that holds the form now that the username field is
     // found. A same-origin replacement before this point is accepted; a
     // replacement after it fails closed.
@@ -41352,6 +41682,95 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         client.close().await;
     }
 
+    #[tokio::test]
+    async fn test_auth_fill_field_guards_and_launch_policy() {
+        assert!(!command_launches_browser(&json!({
+            "action": "auth_fill",
+            "name": "ecotrak",
+            "field": "password",
+            "selector": "@e1"
+        })));
+        assert_eq!(
+            AuthFillField::parse("username"),
+            Ok(AuthFillField::Username)
+        );
+        assert_eq!(
+            AuthFillField::parse("password"),
+            Ok(AuthFillField::Password)
+        );
+        assert!(AuthFillField::parse("email").is_err());
+
+        let origin = auth_login_origin("https://example.com/login", "credential").unwrap();
+        let world = AuthLoginPinnedWorld {
+            execution_context_id: 7,
+            loader_id: "loader-1".to_string(),
+        };
+        let element = AuthLoginElement {
+            backend_node_id: 42,
+        };
+        let credential = "super-secret-password-sentinel";
+
+        // Reject wrong-field-type before touching the main world probe.
+        let (client, _) = mock_cdp(move |request| match request["method"].as_str() {
+            Some("DOM.resolveNode") => Ok(json!({ "object": { "objectId": "auth-field" } })),
+            Some("Runtime.callFunctionOn") => {
+                assert_eq!(
+                    request["params"]["functionDeclaration"],
+                    AUTH_FILL_VERIFY_TARGET_JS
+                );
+                Ok(json!({ "result": { "type": "string", "value": "wrong-field-type" } }))
+            }
+            Some("Runtime.releaseObject") => Ok(json!({})),
+            other => panic!("Unexpected command: {other:?}"),
+        })
+        .await;
+        let err = element
+            .fill_field(
+                &client,
+                "session",
+                &origin,
+                &world,
+                credential,
+                Some(AuthFillField::Password),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, AUTH_FILL_WRONG_PASSWORD_FIELD_ERROR);
+        assert!(!err.contains(credential));
+        client.close().await;
+
+        // Explicitly empty selector must fail closed instead of falling back.
+        let mut state = DaemonState::new();
+        let empty_err = handle_auth_fill(
+            &json!({
+                "action": "auth_fill",
+                "name": "ecotrak",
+                "field": "password",
+                "selector": "   ",
+            }),
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+        assert!(empty_err.contains("selector cannot be empty"));
+
+        // Active-tab JS dialogs must block auth_fill rather than stalling.
+        state.pending_dialog = Some(PendingDialog {
+            dialog_type: "alert".to_string(),
+            message: "confirm".to_string(),
+            url: "https://example.com/login".to_string(),
+            default_prompt: None,
+            session_id: None,
+            owner_context: None,
+        });
+        assert!(dialog_block_error(
+            "auth_fill",
+            &json!({ "action": "auth_fill", "name": "ecotrak", "field": "password" }),
+            &state,
+        )
+        .is_some());
+    }
+
     #[test]
     fn test_parse_key_chord_plain_key() {
         let (key, mods) = parse_key_chord("a");
@@ -46172,6 +46591,10 @@ mod passive_flow_tests {
             (
                 "auth_login",
                 json!({ "action": "auth_login", "name": "shop", "url": "https://shop.test/" }),
+            ),
+            (
+                "auth_fill",
+                json!({ "action": "auth_fill", "name": "shop", "field": "password" }),
             ),
             (
                 "headers",

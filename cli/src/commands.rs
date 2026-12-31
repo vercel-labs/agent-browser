@@ -1998,6 +1998,123 @@ fn parse_command_inner(
                     }
                     Ok(cmd)
                 }
+                Some("fill") => {
+                    const AUTH_FILL_USAGE: &str = "auth fill <name> <username|password> [selector] [--credential-provider <plugin>] [--item <ref>] [--url <url>]";
+                    let name = rest.get(1).ok_or_else(|| ParseError::MissingArguments {
+                        context: "auth fill".to_string(),
+                        usage: AUTH_FILL_USAGE,
+                    })?;
+                    let field = rest.get(2).ok_or_else(|| ParseError::MissingArguments {
+                        context: "auth fill".to_string(),
+                        usage: AUTH_FILL_USAGE,
+                    })?;
+                    if !matches!(*field, "username" | "password") {
+                        return Err(ParseError::InvalidValue {
+                            message: format!(
+                                "invalid field '{}' for auth fill (expected 'username' or 'password')",
+                                field
+                            ),
+                            usage: AUTH_FILL_USAGE,
+                        });
+                    }
+                    let mut selector: Option<String> = None;
+                    let mut credential_provider: Option<String> = None;
+                    let mut credential_item: Option<String> = None;
+                    let mut url: Option<String> = None;
+
+                    let mut j = 3;
+                    while j < rest.len() {
+                        match rest[j] {
+                            "--credential-provider" => {
+                                let Some(value) = rest.get(j + 1).filter(|v| !v.starts_with("--"))
+                                else {
+                                    return Err(ParseError::MissingArguments {
+                                        context: "auth fill --credential-provider".to_string(),
+                                        usage: AUTH_FILL_USAGE,
+                                    });
+                                };
+                                credential_provider = Some((*value).to_string());
+                                j += 1;
+                            }
+                            "--item" => {
+                                let Some(value) = rest.get(j + 1).filter(|v| !v.starts_with("--"))
+                                else {
+                                    return Err(ParseError::MissingArguments {
+                                        context: "auth fill --item".to_string(),
+                                        usage: AUTH_FILL_USAGE,
+                                    });
+                                };
+                                credential_item = Some((*value).to_string());
+                                j += 1;
+                            }
+                            "--url" => {
+                                let Some(value) = rest.get(j + 1).filter(|v| !v.starts_with("--"))
+                                else {
+                                    return Err(ParseError::MissingArguments {
+                                        context: "auth fill --url".to_string(),
+                                        usage: AUTH_FILL_USAGE,
+                                    });
+                                };
+                                url = Some((*value).to_string());
+                                j += 1;
+                            }
+                            other => {
+                                if other.starts_with("--") {
+                                    return Err(ParseError::InvalidValue {
+                                        message: format!("unknown flag '{}' for auth fill", other),
+                                        usage: AUTH_FILL_USAGE,
+                                    });
+                                }
+                                if other.trim().is_empty() {
+                                    return Err(ParseError::InvalidValue {
+                                        message: "selector for auth fill cannot be empty"
+                                            .to_string(),
+                                        usage: AUTH_FILL_USAGE,
+                                    });
+                                }
+                                if selector.is_some() {
+                                    return Err(ParseError::InvalidValue {
+                                        message: format!(
+                                            "unexpected argument '{}' for auth fill",
+                                            other
+                                        ),
+                                        usage: AUTH_FILL_USAGE,
+                                    });
+                                }
+                                selector = Some(other.to_string());
+                            }
+                        }
+                        j += 1;
+                    }
+
+                    if credential_item.is_some() && credential_provider.is_none() {
+                        return Err(ParseError::InvalidValue {
+                            message: "--item requires --credential-provider for auth fill"
+                                .to_string(),
+                            usage: AUTH_FILL_USAGE,
+                        });
+                    }
+
+                    let mut cmd = json!({
+                        "id": id,
+                        "action": "auth_fill",
+                        "name": name,
+                        "field": field,
+                    });
+                    if let Some(sel) = selector {
+                        cmd["selector"] = json!(sel);
+                    }
+                    if let Some(provider) = credential_provider {
+                        cmd["credentialProvider"] = json!(provider);
+                    }
+                    if let Some(item) = credential_item {
+                        cmd["credentialItem"] = json!(item);
+                    }
+                    if let Some(url) = url {
+                        cmd["url"] = json!(url);
+                    }
+                    Ok(cmd)
+                }
                 Some("list") => Ok(json!({ "id": id, "action": "auth_list" })),
                 Some("delete") | Some("remove") => {
                     let name = rest.get(1).ok_or_else(|| ParseError::MissingArguments {
@@ -2015,7 +2132,7 @@ fn parse_command_inner(
                 }
                 _ => Err(ParseError::UnknownSubcommand {
                     subcommand: sub.unwrap_or("(none)").to_string(),
-                    valid_options: &["save", "login", "list", "delete", "show"],
+                    valid_options: &["save", "login", "fill", "list", "delete", "show"],
                 }),
             }
         }
@@ -9862,6 +9979,9 @@ mod tests {
             "auth save github --url",
             "auth login",
             "auth login github --no-navigate true",
+            "auth fill",
+            "auth fill github",
+            "auth fill github email",
             "auth show",
             "auth delete",
             "confirm",
@@ -9903,6 +10023,92 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(err, ParseError::MissingArguments { .. }));
+    }
+
+    #[test]
+    fn test_auth_fill_username_and_password_with_ref() {
+        let user_cmd =
+            parse_command(&args("auth fill ecotrak username @e1"), &default_flags()).unwrap();
+        assert_eq!(user_cmd["action"], "auth_fill");
+        assert_eq!(user_cmd["name"], "ecotrak");
+        assert_eq!(user_cmd["field"], "username");
+        assert_eq!(user_cmd["selector"], "@e1");
+        assert!(user_cmd.get("url").is_none());
+
+        let pass_cmd = parse_command(
+            &args("auth fill ecotrak password @e4 --url https://identity.example.com/login"),
+            &default_flags(),
+        )
+        .unwrap();
+        assert_eq!(pass_cmd["action"], "auth_fill");
+        assert_eq!(pass_cmd["name"], "ecotrak");
+        assert_eq!(pass_cmd["field"], "password");
+        assert_eq!(pass_cmd["selector"], "@e4");
+        assert_eq!(pass_cmd["url"], "https://identity.example.com/login");
+    }
+
+    #[test]
+    fn test_auth_fill_without_selector_and_with_provider() {
+        let cmd = parse_command(
+            &args("auth fill work password --credential-provider vault --item Work --url https://id.example.com/login"),
+            &default_flags(),
+        )
+        .unwrap();
+        assert_eq!(cmd["action"], "auth_fill");
+        assert_eq!(cmd["name"], "work");
+        assert_eq!(cmd["field"], "password");
+        assert!(cmd.get("selector").is_none());
+        assert_eq!(cmd["credentialProvider"], "vault");
+        assert_eq!(cmd["credentialItem"], "Work");
+        assert_eq!(cmd["url"], "https://id.example.com/login");
+    }
+
+    #[test]
+    fn test_auth_fill_rejects_invalid_field_and_extra_positionals() {
+        let err =
+            parse_command(&args("auth fill ecotrak email @e1"), &default_flags()).unwrap_err();
+        assert!(matches!(err, ParseError::InvalidValue { .. }));
+
+        let err = parse_command(
+            &args("auth fill ecotrak username @e1 @e2"),
+            &default_flags(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ParseError::InvalidValue { .. }));
+
+        let err = parse_command(
+            &args("auth fill ecotrak password --unknown"),
+            &default_flags(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ParseError::InvalidValue { .. }));
+
+        let empty_sel = vec![
+            "auth".to_string(),
+            "fill".to_string(),
+            "ecotrak".to_string(),
+            "password".to_string(),
+            "".to_string(),
+        ];
+        let err = parse_command(&empty_sel, &default_flags()).unwrap_err();
+        assert!(matches!(err, ParseError::InvalidValue { .. }));
+
+        let blank_sel = vec![
+            "auth".to_string(),
+            "fill".to_string(),
+            "ecotrak".to_string(),
+            "password".to_string(),
+            "   ".to_string(),
+        ];
+        let err = parse_command(&blank_sel, &default_flags()).unwrap_err();
+        assert!(matches!(err, ParseError::InvalidValue { .. }));
+
+        let err = parse_command(
+            &args("auth fill work password --item OtherAccount"),
+            &default_flags(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ParseError::InvalidValue { .. }));
     }
 
     #[test]

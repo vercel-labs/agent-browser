@@ -168,6 +168,7 @@ const DOCUMENTED_ACTIONS: &[&str] = &[
     "credentials",
     "auth_save",
     "auth_login",
+    "auth_fill",
     "auth_list",
     "auth_delete",
     "auth_show",
@@ -376,6 +377,11 @@ fn minimal_command(action: &str, id: &str) -> Value {
         }
         "auth_login" => {
             obj.insert("name".to_string(), json!("parity-test-cred"));
+            obj.insert("credentialProvider".to_string(), json!("missing-provider"));
+        }
+        "auth_fill" => {
+            obj.insert("name".to_string(), json!("parity-test-cred"));
+            obj.insert("field".to_string(), json!("username"));
             obj.insert("credentialProvider".to_string(), json!("missing-provider"));
         }
         "route" => {

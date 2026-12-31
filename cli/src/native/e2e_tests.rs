@@ -16975,6 +16975,279 @@ async fn e2e_auth_login_no_navigate_requires_usable_active_page() {
     .await;
 }
 
+async fn start_two_step_auth_fill_server() -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = if path.starts_with("/step2") {
+                    r#"<!doctype html><html><body>
+                        <form id="step2-form" onsubmit="event.preventDefault(); window.__loginResult = { email: document.getElementById('email-display').value, pass: document.getElementById('password').value, notes: document.getElementById('notes').value };">
+                            <input id="email-display" type="email" value="locked@example.com" disabled />
+                            <input id="notes" type="text" placeholder="Notes" />
+                            <input id="password" type="password" placeholder="Password" />
+                            <button id="signin" type="submit">Log In</button>
+                        </form>
+                    </body></html>"#
+                } else {
+                    r#"<!doctype html><html><body>
+                        <form id="step1-form" onsubmit="event.preventDefault(); const email = document.getElementById('email').value; window.location.href = '/step2?email=' + encodeURIComponent(email);">
+                            <input id="email" type="email" placeholder="Email" />
+                            <button id="next" type="submit">Next</button>
+                        </form>
+                    </body></html>"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    (format!("http://127.0.0.1:{}", addr.port()), handle)
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_auth_fill_two_step_login_and_safety_guards() {
+    let (base_url, _server) = start_two_step_auth_fill_server().await;
+    let (other_origin, _other_server) = start_two_step_auth_fill_server().await;
+    let mut state = DaemonState::new();
+    let profile_name = unique_auth_profile_name("two-step-fill");
+
+    // 1. Fails closed with no active page and never launches a browser.
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "1",
+                "action": "auth_save",
+                "name": profile_name.clone(),
+                "url": format!("{}/step1", base_url),
+                "username": "ops@example.com",
+                "password": "two-step-secret-password",
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    let no_page = execute_command(
+        &json!({ "id": "2", "action": "auth_fill", "name": profile_name.clone(), "field": "username" }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(no_page["success"], false);
+    assert!(
+        state.browser.is_none(),
+        "auth fill must not launch a browser"
+    );
+
+    // 2. Launch, open step 1, snapshot -i, and locate refs.
+    assert_success(
+        &execute_command(
+            &json!({ "id": "3", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "4", "action": "navigate", "url": format!("{}/step1", base_url) }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "5", "action": "snapshot", "interactive": true }),
+            &mut state,
+        )
+        .await,
+    );
+    let email_ref = state
+        .ref_map
+        .entries_sorted()
+        .into_iter()
+        .find(|(_, entry)| entry.role == "textbox")
+        .map(|(ref_id, _)| format!("@{ref_id}"))
+        .expect("step 1 email ref");
+
+    // 3. Refuses to fill password into the email input.
+    let wrong_target = execute_command(
+        &json!({
+            "id": "6",
+            "action": "auth_fill",
+            "name": profile_name.clone(),
+            "field": "password",
+            "selector": email_ref.clone(),
+        }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(wrong_target["success"], false);
+    assert!(!serde_json::to_string(&wrong_target)
+        .unwrap()
+        .contains("two-step-secret-password"));
+
+    // 4. Fill username via @ref and advance to step 2.
+    let fill_user = execute_command(
+        &json!({
+            "id": "7",
+            "action": "auth_fill",
+            "name": profile_name.clone(),
+            "field": "username",
+            "selector": email_ref.clone(),
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&fill_user);
+    assert_eq!(get_data(&fill_user)["filled"], true);
+    assert_eq!(get_data(&fill_user)["field"], "username");
+    assert!(!serde_json::to_string(&fill_user)
+        .unwrap()
+        .contains("ops@example.com"));
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "8", "action": "click", "selector": "#next" }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "9", "action": "waitforurl", "url": "**/step2*" }),
+            &mut state,
+        )
+        .await,
+    );
+
+    // 5. Stale ref from step 1 fails closed on step 2.
+    let stale_ref = execute_command(
+        &json!({
+            "id": "10",
+            "action": "auth_fill",
+            "name": profile_name.clone(),
+            "field": "password",
+            "selector": email_ref,
+        }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(stale_ref["success"], false);
+
+    // 6. Snapshot step 2: refuses filling password into #notes (type=text), succeeds on #password.
+    assert_success(
+        &execute_command(
+            &json!({ "id": "11", "action": "snapshot", "interactive": true }),
+            &mut state,
+        )
+        .await,
+    );
+    let wrong_pass_css = execute_command(
+        &json!({
+            "id": "12",
+            "action": "auth_fill",
+            "name": profile_name.clone(),
+            "field": "password",
+            "selector": "#notes",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(wrong_pass_css["success"], false);
+
+    let fill_pass = execute_command(
+        &json!({
+            "id": "13",
+            "action": "auth_fill",
+            "name": profile_name.clone(),
+            "field": "password",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&fill_pass);
+    assert_eq!(get_data(&fill_pass)["filled"], true);
+    assert_eq!(get_data(&fill_pass)["field"], "password");
+    assert!(!serde_json::to_string(&fill_pass)
+        .unwrap()
+        .contains("two-step-secret-password"));
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "14", "action": "click", "selector": "#signin" }),
+            &mut state,
+        )
+        .await,
+    );
+    let verify = execute_command(
+        &json!({
+            "id": "15",
+            "action": "evaluate",
+            "script": "window.__loginResult",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&verify);
+    assert_eq!(
+        get_data(&verify)["result"]["pass"],
+        "two-step-secret-password"
+    );
+    assert_eq!(get_data(&verify)["result"]["notes"], "");
+
+    // 7. Cross-origin page rejects auth fill before touching any field.
+    assert_success(
+        &execute_command(
+            &json!({ "id": "16", "action": "navigate", "url": format!("{}/step2", other_origin) }),
+            &mut state,
+        )
+        .await,
+    );
+    let cross_origin = execute_command(
+        &json!({
+            "id": "17",
+            "action": "auth_fill",
+            "name": profile_name.clone(),
+            "field": "password",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(cross_origin["success"], false);
+    assert!(cross_origin["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("does not match credential origin"));
+    assert!(!serde_json::to_string(&cross_origin)
+        .unwrap()
+        .contains("two-step-secret-password"));
+
+    assert_success(&execute_command(&json!({ "id": "98", "action": "close" }), &mut state).await);
+    let _ = execute_command(
+        &json!({ "id": "99", "action": "auth_delete", "name": profile_name }),
+        &mut state,
+    )
+    .await;
+}
+
 #[tokio::test]
 #[ignore]
 async fn e2e_auth_login_waits_for_delayed_spa_form_render() {
