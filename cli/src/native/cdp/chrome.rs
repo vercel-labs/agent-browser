@@ -31,26 +31,53 @@ pub struct ChromeProcess {
     xvfb: Option<XvfbServer>,
 }
 
+const TEMP_DIR_REMOVE_ATTEMPTS: usize = 3;
+const TEMP_DIR_REMOVE_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+fn remove_dir_all_with_retries(
+    dir: &Path,
+    attempts: usize,
+    retry_delay: Duration,
+    mut remove_dir_all: impl FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let attempts = attempts.max(1);
+    for attempt in 0..attempts {
+        match remove_dir_all(dir) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) if attempt + 1 < attempts => std::thread::sleep(retry_delay),
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("attempts >= 1 always returns in loop")
+}
+
+fn remove_temp_dir_with_retries(dir: &Path, label: &str) {
+    if let Err(e) = remove_dir_all_with_retries(
+        dir,
+        TEMP_DIR_REMOVE_ATTEMPTS,
+        TEMP_DIR_REMOVE_RETRY_DELAY,
+        |p| std::fs::remove_dir_all(p),
+    ) {
+        // Use write! instead of eprintln! to avoid panicking
+        // if the daemon's stderr pipe is broken (parent dropped it).
+        let _ = writeln!(
+            std::io::stderr(),
+            "Warning: failed to clean up {} {}: {}",
+            label,
+            dir.display(),
+            e
+        );
+    }
+}
+
 struct PreparedNssHomeInner {
     path: PathBuf,
 }
 
 impl Drop for PreparedNssHomeInner {
     fn drop(&mut self) {
-        for attempt in 0..3 {
-            match std::fs::remove_dir_all(&self.path) {
-                Ok(()) => break,
-                Err(_) if attempt < 2 => std::thread::sleep(Duration::from_millis(100)),
-                Err(e) => {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "Warning: failed to clean up temporary CA trust store {}: {}",
-                        self.path.display(),
-                        e
-                    );
-                }
-            }
-        }
+        remove_temp_dir_with_retries(&self.path, "temporary CA trust store");
     }
 }
 
@@ -285,24 +312,7 @@ impl Drop for ChromeProcess {
     fn drop(&mut self) {
         self.kill();
         if let Some(ref dir) = self.temp_user_data_dir {
-            for attempt in 0..3 {
-                match std::fs::remove_dir_all(dir) {
-                    Ok(()) => break,
-                    Err(_) if attempt < 2 => {
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
-                    Err(e) => {
-                        // Use write! instead of eprintln! to avoid panicking
-                        // if the daemon's stderr pipe is broken (parent dropped it).
-                        let _ = writeln!(
-                            std::io::stderr(),
-                            "Warning: failed to clean up temp profile {}: {}",
-                            dir.display(),
-                            e
-                        );
-                    }
-                }
-            }
+            remove_temp_dir_with_retries(dir, "temp profile");
         }
     }
 }
@@ -1068,8 +1078,13 @@ const CHROME_READINESS_POLL: Duration = Duration::from_millis(50);
 
 /// How long to keep polling for a DevTools endpoint after Chrome exits with
 /// status 0. On Windows, the launcher process can exit 0 after handing off to
-/// a relaunched browser process before DevToolsActivePort is written (#1710).
+/// a relaunched browser process in the same job object before
+/// DevToolsActivePort is written (#1710). Non-Windows platforms do not use a
+/// job object to track relaunched descendants, so exit 0 fails fast there.
+#[cfg(windows)]
 const EXIT_ZERO_ENDPOINT_GRACE: Duration = Duration::from_secs(10);
+#[cfg(not(windows))]
+const EXIT_ZERO_ENDPOINT_GRACE: Duration = Duration::ZERO;
 
 /// Prefix Chrome writes to stderr once the DevTools endpoint is listening.
 const DEVTOOLS_LISTENING_PREFIX: &str = "DevTools listening on ";
@@ -1179,7 +1194,7 @@ pub fn launch_chrome(
 
     // All retries failed: clean up profile temp dir if we created one
     if let Some(ref dir) = profile_temp_dir {
-        let _ = std::fs::remove_dir_all(dir);
+        remove_temp_dir_with_retries(dir, "temp profile");
     }
 
     if last_err.is_empty() {
@@ -1210,7 +1225,7 @@ fn try_launch_chrome_with_seed(
 
     let cleanup_temp_dir = |dir: &Option<PathBuf>| {
         if let Some(ref d) = dir {
-            let _ = std::fs::remove_dir_all(d);
+            remove_temp_dir_with_retries(d, "temp profile");
         }
     };
 
@@ -1414,13 +1429,30 @@ fn wait_for_devtools_endpoint(
     ws_rx: &mpsc::Receiver<String>,
     deadline: std::time::Instant,
 ) -> Result<String, String> {
+    let mut exit_status: Option<std::process::ExitStatus> = None;
     wait_for_devtools_endpoint_with(
         ws_rx,
         deadline,
         CHROME_READINESS_POLL,
         EXIT_ZERO_ENDPOINT_GRACE,
         || read_devtools_active_port(user_data_dir),
-        || child.try_wait(),
+        || {
+            let status = match exit_status {
+                Some(s) => s,
+                None => match child.try_wait()? {
+                    Some(s) => {
+                        exit_status = Some(s);
+                        s
+                    }
+                    None => return Ok(None),
+                },
+            };
+            #[cfg(windows)]
+            let job_empty = status.success() && matches!(child.active_job_processes(), Ok(0));
+            #[cfg(not(windows))]
+            let job_empty = true;
+            Ok(Some((status, job_empty)))
+        },
     )
 }
 
@@ -1430,7 +1462,7 @@ fn wait_for_devtools_endpoint_with(
     poll_interval: Duration,
     exit_zero_grace: Duration,
     mut read_port: impl FnMut() -> Option<(u16, String)>,
-    mut try_wait: impl FnMut() -> std::io::Result<Option<std::process::ExitStatus>>,
+    mut try_wait: impl FnMut() -> std::io::Result<Option<(std::process::ExitStatus, bool)>>,
 ) -> Result<String, String> {
     let mut stderr_closed = false;
     let mut exit_zero_deadline: Option<std::time::Instant> = None;
@@ -1467,26 +1499,39 @@ fn wait_for_devtools_endpoint_with(
             return Ok(format!("ws://127.0.0.1:{}{}", port, ws_path));
         }
 
-        if exit_zero_deadline.is_some() {
-            continue;
-        }
-
-        if let Ok(Some(status)) = try_wait() {
-            // Drain any endpoint published before we observed the exit.
+        if let Ok(Some((status, job_empty))) = try_wait() {
+            let entering_grace = exit_zero_deadline.is_none();
+            if status.success() && !exit_zero_grace.is_zero() && !job_empty {
+                if entering_grace {
+                    // Drain any endpoint published before we observed the exit.
+                    if !stderr_closed {
+                        match ws_rx.try_recv() {
+                            Ok(url) => return Ok(url),
+                            Err(mpsc::TryRecvError::Disconnected) => stderr_closed = true,
+                            Err(mpsc::TryRecvError::Empty) => {}
+                        }
+                    }
+                    if let Some((port, ws_path)) = read_port() {
+                        return Ok(format!("ws://127.0.0.1:{}{}", port, ws_path));
+                    }
+                    exit_zero_deadline =
+                        Some(deadline.min(std::time::Instant::now() + exit_zero_grace));
+                }
+                continue;
+            }
+            // Drain any endpoint published before we observed the exit or job emptying.
             if !stderr_closed {
-                match ws_rx.try_recv() {
-                    Ok(url) => return Ok(url),
-                    Err(mpsc::TryRecvError::Disconnected) => stderr_closed = true,
-                    Err(mpsc::TryRecvError::Empty) => {}
+                if let Ok(url) = ws_rx.try_recv() {
+                    return Ok(url);
                 }
             }
             if let Some((port, ws_path)) = read_port() {
                 return Ok(format!("ws://127.0.0.1:{}{}", port, ws_path));
             }
             if status.success() {
-                exit_zero_deadline =
-                    Some(deadline.min(std::time::Instant::now() + exit_zero_grace));
-                continue;
+                return Err(
+                    "Chrome exited early (exit code: 0) without a DevTools endpoint".to_string(),
+                );
             }
             let code = status
                 .code()
@@ -3186,7 +3231,7 @@ exec sleep 60
             || Some((9223, "/devtools/browser/ready".to_string())),
             || {
                 try_wait_calls += 1;
-                Ok(Some(exit_status_for_test(0)))
+                Ok(Some((exit_status_for_test(0), false)))
             },
         );
         assert_eq!(
@@ -3209,7 +3254,7 @@ exec sleep 60
                 read_calls += 1;
                 (read_calls >= 2).then(|| (9223, "/devtools/browser/ready".to_string()))
             },
-            || Ok(Some(exit_status_for_test(0))),
+            || Ok(Some((exit_status_for_test(0), false))),
         );
         assert_eq!(
             result.unwrap(),
@@ -3234,14 +3279,14 @@ exec sleep 60
             },
             || {
                 try_wait_calls += 1;
-                Ok(Some(exit_status_for_test(0)))
+                Ok(Some((exit_status_for_test(0), false)))
             },
         );
         assert_eq!(
             result.unwrap(),
             "ws://127.0.0.1:9224/devtools/browser/relaunched".to_string()
         );
-        assert_eq!(try_wait_calls, 1);
+        assert!(try_wait_calls >= 1);
     }
 
     #[test]
@@ -3257,7 +3302,7 @@ exec sleep 60
             Duration::from_millis(10),
             Duration::from_millis(500),
             || None,
-            || Ok(Some(exit_status_for_test(0))),
+            || Ok(Some((exit_status_for_test(0), false))),
         );
         sender.join().unwrap();
         assert_eq!(
@@ -3276,7 +3321,7 @@ exec sleep 60
             Duration::from_millis(10),
             Duration::from_millis(100),
             || None,
-            || Ok(Some(exit_status_for_test(0))),
+            || Ok(Some((exit_status_for_test(0), false))),
         );
         let elapsed = started.elapsed();
         assert_eq!(
@@ -3297,7 +3342,7 @@ exec sleep 60
             Duration::from_millis(10),
             Duration::from_secs(10),
             || None,
-            || Ok(Some(exit_status_for_test(21))),
+            || Ok(Some((exit_status_for_test(21), false))),
         );
         assert_eq!(
             result.unwrap_err(),
@@ -3316,7 +3361,7 @@ exec sleep 60
             Duration::from_millis(10),
             Duration::from_secs(10),
             || None,
-            || Ok(Some(exit_status_for_test(0))),
+            || Ok(Some((exit_status_for_test(0), false))),
         );
         let elapsed = started.elapsed();
         assert_eq!(
@@ -3345,7 +3390,7 @@ exec sleep 60
             || {
                 // Drop sender when exit 0 occurs so post-exit try_recv sees Disconnected.
                 ws_tx.take();
-                Ok(Some(exit_status_for_test(0)))
+                Ok(Some((exit_status_for_test(0), false)))
             },
         );
         assert_eq!(
@@ -3353,6 +3398,195 @@ exec sleep 60
             "Chrome exited early (exit code: 0) without a DevTools endpoint"
         );
         assert!(read_calls < 20, "polled too aggressively: {read_calls}");
+    }
+
+    #[test]
+    fn test_wait_for_devtools_endpoint_exit_zero_zero_grace_fails_fast() {
+        let (_ws_tx, ws_rx) = mpsc::channel();
+        let started = std::time::Instant::now();
+        let result = wait_for_devtools_endpoint_with(
+            &ws_rx,
+            started + Duration::from_secs(10),
+            Duration::from_millis(10),
+            Duration::ZERO,
+            || None,
+            || Ok(Some((exit_status_for_test(0), false))),
+        );
+        assert_eq!(
+            result.unwrap_err(),
+            "Chrome exited early (exit code: 0) without a DevTools endpoint"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn test_wait_for_devtools_endpoint_exit_zero_stops_early_when_job_empty() {
+        let (_ws_tx, ws_rx) = mpsc::channel();
+        let started = std::time::Instant::now();
+        let result = wait_for_devtools_endpoint_with(
+            &ws_rx,
+            started + Duration::from_secs(10),
+            Duration::from_millis(10),
+            Duration::from_secs(10),
+            || None,
+            || Ok(Some((exit_status_for_test(0), true))),
+        );
+        assert_eq!(
+            result.unwrap_err(),
+            "Chrome exited early (exit code: 0) without a DevTools endpoint"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn test_wait_for_devtools_endpoint_exit_zero_stops_when_job_empties_during_grace() {
+        let (_ws_tx, ws_rx) = mpsc::channel();
+        let started = std::time::Instant::now();
+        let result = wait_for_devtools_endpoint_with(
+            &ws_rx,
+            started + Duration::from_secs(10),
+            Duration::from_millis(10),
+            Duration::from_secs(10),
+            || None,
+            || {
+                let job_empty = started.elapsed() >= Duration::from_millis(60);
+                Ok(Some((exit_status_for_test(0), job_empty)))
+            },
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(
+            result.unwrap_err(),
+            "Chrome exited early (exit code: 0) without a DevTools endpoint"
+        );
+        assert!(elapsed >= Duration::from_millis(50));
+        assert!(elapsed < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn test_wait_for_devtools_endpoint_exit_zero_drains_endpoint_when_job_empty() {
+        let (_ws_tx, ws_rx) = mpsc::channel();
+        let mut read_calls = 0usize;
+        let result = wait_for_devtools_endpoint_with(
+            &ws_rx,
+            std::time::Instant::now() + Duration::from_secs(2),
+            Duration::from_millis(10),
+            Duration::from_secs(10),
+            || {
+                read_calls += 1;
+                (read_calls >= 2).then(|| (9226, "/devtools/browser/drained".to_string()))
+            },
+            || Ok(Some((exit_status_for_test(0), true))),
+        );
+        assert_eq!(
+            result.unwrap(),
+            "ws://127.0.0.1:9226/devtools/browser/drained".to_string()
+        );
+        assert_eq!(read_calls, 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_wait_for_devtools_endpoint_windows_empty_job_fails_fast() {
+        let hostname =
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/hostname.exe");
+        let mut child = Child::spawn(&hostname, &[], false).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(child.active_job_processes().unwrap(), 0);
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_ws_tx, ws_rx) = mpsc::channel();
+        let started = std::time::Instant::now();
+        let result = wait_for_devtools_endpoint(
+            &mut child,
+            temp_dir.path(),
+            &ws_rx,
+            started + Duration::from_secs(10),
+        );
+        assert_eq!(
+            result.unwrap_err(),
+            "Chrome exited early (exit code: 0) without a DevTools endpoint"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_wait_for_devtools_endpoint_windows_job_query_error_uses_grace() {
+        let hostname =
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/hostname.exe");
+        let mut child = Child::spawn(&hostname, &[], false).unwrap();
+        assert!(child.wait().unwrap().success());
+        child.replace_job_with_non_job_handle_for_test();
+        assert!(child.active_job_processes().is_err());
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_ws_tx, ws_rx) = mpsc::channel();
+        let started = std::time::Instant::now();
+        let result = wait_for_devtools_endpoint(
+            &mut child,
+            temp_dir.path(),
+            &ws_rx,
+            started + Duration::from_millis(120),
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(
+            result.unwrap_err(),
+            "Chrome exited early (exit code: 0) without a DevTools endpoint"
+        );
+        assert!(elapsed >= Duration::from_millis(90));
+        assert!(elapsed < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn test_remove_dir_all_with_retries_succeeds_after_transient_errors() {
+        let path = Path::new("transient-temp-profile");
+        let mut calls = 0usize;
+        let started = std::time::Instant::now();
+        let result = remove_dir_all_with_retries(path, 3, Duration::from_millis(20), |_| {
+            calls += 1;
+            if calls < 3 {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "sharing violation",
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_ok());
+        assert_eq!(calls, 3);
+        assert!(started.elapsed() >= Duration::from_millis(30));
+    }
+
+    #[test]
+    fn test_remove_dir_all_with_retries_returns_error_after_exhausting_attempts() {
+        let path = Path::new("locked-temp-profile");
+        let mut calls = 0usize;
+        let result = remove_dir_all_with_retries(path, 3, Duration::from_millis(1), |_| {
+            calls += 1;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "still locked",
+            ))
+        });
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn test_remove_dir_all_with_retries_treats_not_found_as_success() {
+        let path = Path::new("missing-temp-profile");
+        let mut calls = 0usize;
+        let result = remove_dir_all_with_retries(path, 3, Duration::from_millis(20), |_| {
+            calls += 1;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "already gone",
+            ))
+        });
+        assert!(result.is_ok());
+        assert_eq!(calls, 1);
     }
 
     #[test]
