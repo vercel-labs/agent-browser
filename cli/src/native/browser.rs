@@ -207,6 +207,39 @@ pub(crate) fn should_track_target(target: &TargetInfo) -> bool {
         && (target.url.is_empty() || !is_internal_chrome_target(&target.url))
 }
 
+/// Create a blank target in the background so a pinned session does not steal
+/// focus from the user's active tab, stepping down to a plain `createTarget`
+/// if the CDP server rejects the `background` parameter.
+async fn create_background_target(client: &CdpClient) -> Result<CreateTargetResult, String> {
+    let background = CreateTargetParams {
+        url: "about:blank".to_string(),
+        background: Some(true),
+        hidden: None,
+    };
+    match client
+        .send_command_typed("Target.createTarget", &background, None)
+        .await
+    {
+        Err(error) if error.starts_with("CDP error (") => {
+            let plain = CreateTargetParams {
+                url: "about:blank".to_string(),
+                ..Default::default()
+            };
+            client
+                .send_command_typed("Target.createTarget", &plain, None)
+                .await
+        }
+        result => result,
+    }
+}
+
+fn is_target_not_found_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("no target with given id")
+        || lower.contains("target closed")
+        || is_session_detached_error(error)
+}
+
 fn update_page_target_info_in_pages(pages: &mut [PageInfo], target: &TargetInfo) -> bool {
     if let Some(page) = pages.iter_mut().find(|p| p.target_id == target.target_id) {
         page.url = target.url.clone();
@@ -879,6 +912,26 @@ impl std::fmt::Debug for PreparedCdp {
     }
 }
 
+/// How a CDP connection selects and attaches to its initial target.
+#[derive(Debug, Clone, Default)]
+pub enum CdpAttachMode {
+    /// Default unpinned discovery: attach to existing page targets and select
+    /// a live tab (or create one if the browser has none).
+    #[default]
+    DiscoverAll,
+    /// Strict pinned session: record existing foreign targets as observed-only
+    /// pages without attaching to, probing, or enabling CDP domains on them.
+    ///
+    /// When `bound` is `Some((target_id, last_url))`, attach only to
+    /// `target_id`, revive it if discarded, and enable domains on it. If
+    /// `target_id` is absent or closes before attach completes, enter
+    /// `tab_gone` without attaching to any other target.
+    ///
+    /// When `bound` is `None`, create a single background target, attach only
+    /// to it, enable domains on it, and bind it as active.
+    Pinned { bound: Option<(String, String)> },
+}
+
 pub struct BrowserManager {
     pub client: Arc<CdpClient>,
     browser_process: Option<BrowserProcess>,
@@ -1268,7 +1321,21 @@ impl BrowserManager {
         url: &str,
         trust: &crate::tls::TrustOptions,
     ) -> Result<Self, String> {
-        Self::connect_cdp_inner(url, false, None, trust).await
+        Self::connect_cdp_inner(url, false, None, trust, CdpAttachMode::DiscoverAll).await
+    }
+
+    pub async fn connect_cdp_with_mode(
+        url: &str,
+        attach_mode: CdpAttachMode,
+    ) -> Result<Self, String> {
+        Self::connect_cdp_inner(
+            url,
+            false,
+            None,
+            &crate::tls::TrustOptions::default(),
+            attach_mode,
+        )
+        .await
     }
 
     /// Resolves and probes a CDP target without creating or attaching pages.
@@ -1414,7 +1481,7 @@ impl BrowserManager {
         headers: Option<Vec<(String, String)>>,
         trust: &crate::tls::TrustOptions,
     ) -> Result<Self, String> {
-        Self::connect_cdp_inner(url, true, headers, trust).await
+        Self::connect_cdp_inner(url, true, headers, trust, CdpAttachMode::DiscoverAll).await
     }
 
     pub async fn connect_cdp_with_headers_and_tls(
@@ -1422,16 +1489,24 @@ impl BrowserManager {
         headers: Option<Vec<(String, String)>>,
         trust: &crate::tls::TrustOptions,
     ) -> Result<Self, String> {
-        Self::connect_cdp_inner(url, false, headers, trust).await
+        Self::connect_cdp_inner(url, false, headers, trust, CdpAttachMode::DiscoverAll).await
     }
 
     /// Connects with a transport that [`Self::resolve_cdp_target_with_tls`]
     /// already dialed and probed (#2777). The transport stays armed through the
     /// async initialization, so a cancelled or failed attach still closes it.
     pub async fn connect_cdp_prepared(prepared: PreparedCdp) -> Result<Self, String> {
+        Self::connect_cdp_prepared_with_mode(prepared, CdpAttachMode::DiscoverAll).await
+    }
+
+    /// Connects with a pre-probed CDP transport using the given attach mode.
+    pub async fn connect_cdp_prepared_with_mode(
+        prepared: PreparedCdp,
+        attach_mode: CdpAttachMode,
+    ) -> Result<Self, String> {
         let ws_url = prepared.ws_url().to_string();
         let client = prepared.clone_client();
-        let manager = Self::from_connected_client(client, ws_url, false).await?;
+        let manager = Self::from_connected_client(client, ws_url, false, attach_mode).await?;
         // The manager owns the socket now; only here is the guard disarmed.
         prepared.disarm();
         Ok(manager)
@@ -1442,6 +1517,7 @@ impl BrowserManager {
         direct_page: bool,
         headers: Option<Vec<(String, String)>>,
         trust: &crate::tls::TrustOptions,
+        attach_mode: CdpAttachMode,
     ) -> Result<Self, String> {
         let ws_url = resolve_cdp_url(
             url,
@@ -1454,14 +1530,16 @@ impl BrowserManager {
         let headers = headers_for_resolved_websocket(url, &ws_url, headers);
         let client =
             Arc::new(CdpClient::connect_with_headers_and_tls(&ws_url, headers, trust).await?);
-        Self::from_connected_client(client, ws_url, direct_page).await
+        Self::from_connected_client(client, ws_url, direct_page, attach_mode).await
     }
 
     async fn from_connected_client(
         client: Arc<CdpClient>,
         ws_url: String,
         direct_page: bool,
+        attach_mode: CdpAttachMode,
     ) -> Result<Self, String> {
+        let pin_tab = matches!(attach_mode, CdpAttachMode::Pinned { .. });
         let mut manager = Self {
             client,
             browser_process: None,
@@ -1475,7 +1553,7 @@ impl BrowserManager {
             visited_origins: HashSet::new(),
             next_tab_id: 1,
             direct_page,
-            pin_tab: false,
+            pin_tab,
             bound_target_id: None,
             bound_target_gone: None,
             wedge_suspect: None,
@@ -1497,7 +1575,10 @@ impl BrowserManager {
             manager.active_page_index = 0;
             manager.enable_domains_direct().await
         } else {
-            manager.discover_and_attach_targets().await
+            match attach_mode {
+                CdpAttachMode::DiscoverAll => manager.discover_and_attach_targets().await,
+                CdpAttachMode::Pinned { bound } => manager.discover_and_attach_pinned(bound).await,
+            }
         };
         if let Err(error) = initialization {
             let _ = manager
@@ -1509,8 +1590,150 @@ impl BrowserManager {
     }
 
     pub async fn connect_auto() -> Result<Self, String> {
+        Self::connect_auto_with_mode(CdpAttachMode::DiscoverAll).await
+    }
+
+    pub async fn connect_auto_with_mode(attach_mode: CdpAttachMode) -> Result<Self, String> {
         let ws_url = auto_connect_cdp().await?;
-        Self::connect_cdp(&ws_url).await
+        Self::connect_cdp_with_mode(&ws_url, attach_mode).await
+    }
+
+    /// Discover existing page targets for a pinned session without attaching
+    /// to, probing, or enabling CDP domains on foreign tabs (#3145).
+    async fn discover_and_attach_pinned(
+        &mut self,
+        bound: Option<(String, String)>,
+    ) -> Result<(), String> {
+        self.client
+            .send_command_typed::<_, Value>(
+                "Target.setDiscoverTargets",
+                &SetDiscoverTargetsParams { discover: true },
+                None,
+            )
+            .await?;
+
+        let result: GetTargetsResult = self
+            .client
+            .send_command_typed("Target.getTargets", &json!({}), None)
+            .await?;
+
+        let page_targets: Vec<TargetInfo> = result
+            .target_infos
+            .into_iter()
+            .filter(should_track_target)
+            .collect();
+
+        // Record all existing targets as observed-only so `tab list` and
+        // explicit `tab <ref>` switches remain aware of them without touching
+        // their renderers or CDP sessions.
+        let mut bound_index = None;
+        for target in page_targets {
+            let tab_id = self.assign_tab_id();
+            if bound
+                .as_ref()
+                .is_some_and(|(bound_id, _)| target.target_id == *bound_id)
+            {
+                bound_index = Some(self.pages.len());
+            }
+            self.pages.push(PageInfo {
+                tab_id,
+                label: None,
+                target_id: target.target_id,
+                session_id: String::new(),
+                url: target.url,
+                title: target.title,
+                target_type: target.target_type,
+            });
+        }
+
+        match bound {
+            Some((bound_target_id, last_url)) => {
+                if let Some(index) = bound_index {
+                    match self
+                        .client
+                        .send_command_typed::<_, AttachToTargetResult>(
+                            "Target.attachToTarget",
+                            &AttachToTargetParams {
+                                target_id: bound_target_id.clone(),
+                                flatten: true,
+                            },
+                            None,
+                        )
+                        .await
+                    {
+                        Ok(attach_result) => {
+                            self.pages[index].session_id = attach_result.session_id;
+                            self.active_page_index = index;
+                            self.bound_target_id = Some(bound_target_id);
+                            self.bound_target_gone = None;
+                            self.revive_and_enable_active().await?;
+                            return Ok(());
+                        }
+                        Err(err) if is_target_not_found_error(&err) => {
+                            // The bound target closed between `Target.getTargets`
+                            // and `Target.attachToTarget`. Drop the stale row
+                            // and enter `tab_gone` without touching other tabs.
+                            self.pages.remove(index);
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                self.active_page_index = 0;
+                self.bound_target_id = None;
+                self.bound_target_gone =
+                    Some((bound_target_id, tab_binding::sanitize_url(&last_url)));
+                Ok(())
+            }
+            None => {
+                let created = create_background_target(&self.client).await?;
+                let setup = async {
+                    let attach: AttachToTargetResult = self
+                        .client
+                        .send_command_typed(
+                            "Target.attachToTarget",
+                            &AttachToTargetParams {
+                                target_id: created.target_id.clone(),
+                                flatten: true,
+                            },
+                            None,
+                        )
+                        .await?;
+                    self.enable_domains(&attach.session_id).await?;
+                    Ok::<String, String>(attach.session_id)
+                }
+                .await;
+                let session_id = match setup {
+                    Ok(session_id) => session_id,
+                    Err(err) => {
+                        let _ = self
+                            .client
+                            .send_command_typed::<_, Value>(
+                                "Target.closeTarget",
+                                &CloseTargetParams {
+                                    target_id: created.target_id,
+                                },
+                                None,
+                            )
+                            .await;
+                        return Err(err);
+                    }
+                };
+                let tab_id = self.assign_tab_id();
+                let index = self.pages.len();
+                self.pages.push(PageInfo {
+                    tab_id,
+                    label: None,
+                    target_id: created.target_id,
+                    session_id,
+                    url: "about:blank".to_string(),
+                    title: String::new(),
+                    target_type: "page".to_string(),
+                });
+                self.active_page_index = index;
+                self.bind_active_target();
+                Ok(())
+            }
+        }
     }
 
     async fn discover_and_attach_targets(&mut self) -> Result<(), String> {
@@ -6494,14 +6717,26 @@ mod tests {
     ) {
         let (url, server) = initialization_server(fail_method, existing, 2, false).await;
         let trust = crate::tls::TrustOptions::default();
-        let error = BrowserManager::connect_cdp_inner(&url, direct, None, &trust)
-            .await
-            .err()
-            .expect("initialization should fail");
+        let error = BrowserManager::connect_cdp_inner(
+            &url,
+            direct,
+            None,
+            &trust,
+            CdpAttachMode::DiscoverAll,
+        )
+        .await
+        .err()
+        .expect("initialization should fail");
         assert!(error.contains("injected initialization failure"), "{error}");
         let mut manager = tokio::time::timeout(
             Duration::from_secs(4),
-            BrowserManager::connect_cdp_inner(&url, direct, None, &trust),
+            BrowserManager::connect_cdp_inner(
+                &url,
+                direct,
+                None,
+                &trust,
+                CdpAttachMode::DiscoverAll,
+            ),
         )
         .await
         .expect("retry should succeed after cleanup")
@@ -9429,6 +9664,93 @@ mod tests {
             vec!["Runtime.disable", "Runtime.enable"]
         );
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_pinned_connect_target_gone_during_attach_enters_tab_gone() {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::{Arc, Mutex};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let attached_targets: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let attached_task = attached_targets.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "ws://127.0.0.1:{}/devtools/browser/mock",
+            listener.local_addr().unwrap().port()
+        );
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let (mut tx, mut rx) = ws.split();
+            while let Some(Ok(Message::Text(text))) = rx.next().await {
+                let cmd: Value = serde_json::from_str(&text).unwrap();
+                let id = cmd["id"].as_u64().unwrap();
+                let method = cmd["method"].as_str().unwrap_or("");
+                let reply = match method {
+                    "Target.getTargets" => json!({
+                        "id": id,
+                        "result": {
+                            "targetInfos": [
+                                {
+                                    "targetId": "F1",
+                                    "type": "page",
+                                    "title": "Foreign",
+                                    "url": "https://foreign.test/",
+                                    "attached": false
+                                },
+                                {
+                                    "targetId": "RACING-BOUND",
+                                    "type": "page",
+                                    "title": "Bound",
+                                    "url": "https://bound.test/",
+                                    "attached": false
+                                }
+                            ]
+                        }
+                    }),
+                    "Target.attachToTarget" => {
+                        let target = cmd["params"]["targetId"].as_str().unwrap_or("").to_string();
+                        attached_task.lock().unwrap().push(target);
+                        json!({
+                            "id": id,
+                            "error": {
+                                "code": -32602,
+                                "message": "No target with given id found"
+                            }
+                        })
+                    }
+                    _ => json!({ "id": id, "result": {} }),
+                };
+                let _ = tx.send(Message::Text(reply.to_string())).await;
+            }
+        });
+
+        let mgr = BrowserManager::connect_cdp_with_mode(
+            &url,
+            CdpAttachMode::Pinned {
+                bound: Some((
+                    "RACING-BOUND".to_string(),
+                    "https://bound.test/".to_string(),
+                )),
+            },
+        )
+        .await
+        .expect("racing target disappearance should enter tab_gone cleanly");
+
+        assert!(mgr.pin_tab());
+        assert!(mgr.bound_target_is_gone());
+        assert_eq!(
+            *attached_targets.lock().unwrap(),
+            vec!["RACING-BOUND".to_string()],
+            "must only attempt attaching to the bound target"
+        );
+        let tabs = mgr.tab_list();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0]["targetId"], "F1");
+        assert_eq!(tabs[0]["active"], false);
         server.abort();
     }
 }

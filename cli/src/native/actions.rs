@@ -6481,6 +6481,38 @@ fn maybe_persist_tab_binding(state: &mut DaemonState) -> Option<String> {
     }
 }
 
+fn load_tab_binding_for_attach(session: &str) -> Result<Option<tab_binding::TabBinding>, String> {
+    // A corrupt or unreadable binding file is a recovery error, not a
+    // first-time session: it may have carried pinned=true, and silently
+    // starting fresh would drop the strict isolation boundary.
+    tab_binding::load(session).map_err(|e| {
+        format!(
+            "{} — delete the file to reset the session's tab binding \
+             (re-run with --pin-tab afterwards if the session was pinned)",
+            e
+        )
+    })
+}
+
+/// Resolve the CDP attach mode before connecting so a pinned session never
+/// attaches to, probes, or enables domains on foreign tabs (#3145).
+fn resolve_cdp_attach_mode(
+    state: &mut DaemonState,
+) -> Result<super::browser::CdpAttachMode, String> {
+    let binding = load_tab_binding_for_attach(&state.session_id)?;
+    if binding.as_ref().is_some_and(|b| b.pinned) {
+        state.pin_tab = true;
+        state.settings.set(Key::PinTab, Value::Bool(true));
+    }
+    if state.pin_tab {
+        Ok(super::browser::CdpAttachMode::Pinned {
+            bound: binding.map(|b| (b.target_id, b.url)),
+        })
+    } else {
+        Ok(super::browser::CdpAttachMode::DiscoverAll)
+    }
+}
+
 /// Re-apply this session's persisted tab binding after attaching to a
 /// browser over CDP, instead of keeping the default selection (the first
 /// target returned by `Target.getTargets`, i.e. the browser's most recently
@@ -6492,16 +6524,7 @@ fn maybe_persist_tab_binding(state: &mut DaemonState) -> Option<String> {
 /// Returns false when no binding existed and the legacy selection stands.
 async fn apply_tab_binding_on_attach(state: &mut DaemonState) -> Result<bool, String> {
     let session = state.session_id.clone();
-    // A corrupt or unreadable binding file is a recovery error, not a
-    // first-time session: it may have carried pinned=true, and silently
-    // starting fresh would drop the strict isolation boundary.
-    let binding = tab_binding::load(&session).map_err(|e| {
-        format!(
-            "{} — delete the file to reset the session's tab binding \
-             (re-run with --pin-tab afterwards if the session was pinned)",
-            e
-        )
-    })?;
+    let binding = load_tab_binding_for_attach(&session)?;
     if binding.as_ref().is_some_and(|b| b.pinned) {
         state.pin_tab = true;
         state.settings.set(Key::PinTab, Value::Bool(true));
@@ -6509,6 +6532,21 @@ async fn apply_tab_binding_on_attach(state: &mut DaemonState) -> Result<bool, St
     let pin = state.pin_tab;
     if state.browser.is_none() {
         return Ok(false);
+    }
+    if state.browser.as_ref().is_some_and(|mgr| mgr.pin_tab()) {
+        // `CdpAttachMode::Pinned` already attached only to the bound target
+        // (and revived/enabled it), entered `tab_gone`, or created and bound a
+        // fresh background tab. Only persistence remains here.
+        if let Some(err) = maybe_persist_tab_binding(state) {
+            if state.pin_tab {
+                return Err(format!(
+                    "cannot persist the pinned tab binding: {} — \
+                     --pin-tab requires a writable socket directory",
+                    err
+                ));
+            }
+        }
+        return Ok(true);
     }
     if let Some(ref mut mgr) = state.browser {
         mgr.set_pin_tab(pin);
@@ -8215,7 +8253,14 @@ async fn launch_browser_from_settings(
         let Some(prepared) = prepared_cdp else {
             return Err(format!("No CDP endpoint at {cdp}"));
         };
-        let mgr = BrowserManager::connect_cdp_prepared(prepared).await?;
+        let attach_mode = match resolve_cdp_attach_mode(state) {
+            Ok(mode) => mode,
+            Err(error) => {
+                prepared.close().await;
+                return Err(error);
+            }
+        };
+        let mgr = BrowserManager::connect_cdp_prepared_with_mode(prepared, attach_mode).await?;
         state.cdp_headers = headers.map(|headers| (cdp.clone(), headers));
         state.reset_input_state();
         state.browser = Some(mgr);
@@ -8244,8 +8289,9 @@ async fn launch_browser_from_settings(
             restore_key: restore_key.as_deref(),
             storage_state: requested_storage_state.as_deref(),
         })?;
+        let attach_mode = resolve_cdp_attach_mode(state)?;
         state.reset_input_state();
-        state.browser = Some(BrowserManager::connect_auto().await?);
+        state.browser = Some(BrowserManager::connect_auto_with_mode(attach_mode).await?);
         if !apply_tab_binding_on_attach_or_rollback(state).await? {
             if let Err(e) = open_fresh_tab_for_auto_connect(state).await {
                 let _ = rollback_failed_launch(state).await;
@@ -47379,5 +47425,453 @@ mod passive_flow_tests {
             "AGENT_BROWSER_FLOW_AUTO=1 retains opt-in recording"
         );
         assert!(files_under(flows.path()).is_empty());
+    }
+
+    type RecordedCdpCommand = (String, String, String, Value);
+
+    async fn start_pinned_attach_mock_cdp(
+        targets: Vec<(&'static str, bool)>,
+        revive_on_activate: bool,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<RecordedCdpCommand>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use std::collections::HashSet;
+        use std::sync::{Arc, Mutex};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let recorded: Arc<Mutex<Vec<RecordedCdpCommand>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_task = recorded.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "ws://127.0.0.1:{}/devtools/browser/mock",
+            listener.local_addr().unwrap().port()
+        );
+
+        let target_infos: Vec<Value> = targets
+            .iter()
+            .map(|(id, _)| {
+                json!({
+                    "targetId": id,
+                    "type": "page",
+                    "title": id,
+                    "url": format!("https://{}.test/", id),
+                    "attached": false,
+                })
+            })
+            .collect();
+        let mut alive_sessions: HashSet<String> = targets
+            .iter()
+            .filter(|(_, alive)| *alive)
+            .map(|(id, _)| format!("S-{id}"))
+            .collect();
+
+        let handle = tokio::spawn(async move {
+            let mut next_created = 1usize;
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                    continue;
+                };
+                let (mut tx, mut rx) = ws.split();
+                let mut revived: HashSet<String> = HashSet::new();
+
+                while let Some(Ok(msg)) = rx.next().await {
+                    let text = match msg {
+                        Message::Text(t) => t,
+                        Message::Ping(p) => {
+                            let _ = tx.send(Message::Pong(p)).await;
+                            continue;
+                        }
+                        _ => continue,
+                    };
+                    let Ok(cmd) = serde_json::from_str::<Value>(&text) else {
+                        continue;
+                    };
+                    let Some(id) = cmd["id"].as_u64() else {
+                        continue;
+                    };
+                    let method = cmd["method"].as_str().unwrap_or("").to_string();
+                    let session = cmd["sessionId"].as_str().unwrap_or("").to_string();
+                    let target = cmd["params"]["targetId"].as_str().unwrap_or("").to_string();
+                    recorded_task.lock().unwrap().push((
+                        method.clone(),
+                        session.clone(),
+                        target.clone(),
+                        cmd["params"].clone(),
+                    ));
+                    let respond = |result: Value| json!({ "id": id, "result": result }).to_string();
+
+                    let reply = match method.as_str() {
+                        "Browser.getVersion" => Some(respond(json!({
+                            "protocolVersion": "1.3",
+                            "product": "Chrome/130.0.0.0",
+                            "userAgent": "Mozilla/5.0"
+                        }))),
+                        "Target.getTargets" => {
+                            Some(respond(json!({ "targetInfos": target_infos })))
+                        }
+                        "Target.createTarget" => {
+                            let created_id = format!("NEW-{next_created}");
+                            next_created += 1;
+                            alive_sessions.insert(format!("S-{created_id}"));
+                            Some(respond(json!({ "targetId": created_id })))
+                        }
+                        "Target.attachToTarget" => {
+                            Some(respond(json!({ "sessionId": format!("S-{target}") })))
+                        }
+                        "Target.activateTarget" => {
+                            if revive_on_activate && !target.is_empty() {
+                                revived.insert(format!("S-{target}"));
+                            }
+                            Some(respond(json!({})))
+                        }
+                        _ if !session.is_empty()
+                            && !alive_sessions.contains(&session)
+                            && !revived.contains(&session) =>
+                        {
+                            None
+                        }
+                        "Runtime.evaluate" => Some(respond(
+                            json!({ "result": { "type": "string", "value": "1" } }),
+                        )),
+                        _ => Some(respond(json!({}))),
+                    };
+                    if let Some(r) = reply {
+                        let _ = tx.send(Message::Text(r)).await;
+                    }
+                }
+            }
+        });
+
+        (url, recorded, handle)
+    }
+
+    #[tokio::test]
+    async fn pinned_cdp_launch_with_persisted_binding_skips_foreign_tabs() {
+        let guard = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_SESSION",
+            "AGENT_BROWSER_PIN_TAB",
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        guard.remove("XDG_RUNTIME_DIR");
+        guard.remove("AGENT_BROWSER_PIN_TAB");
+        guard.set("AGENT_BROWSER_SESSION", "pinned-cdp-restore-3145");
+
+        crate::native::tab_binding::save(
+            "pinned-cdp-restore-3145",
+            &crate::native::tab_binding::TabBinding {
+                target_id: "BOUND".to_string(),
+                url: "https://bound.test/".to_string(),
+                pinned: true,
+            },
+        )
+        .unwrap();
+
+        let (url, recorded, server) = start_pinned_attach_mock_cdp(
+            vec![
+                ("F1", true),
+                ("F2", true),
+                ("F3", false),
+                ("BOUND", true),
+                ("F4", true),
+                ("F5", false),
+            ],
+            true,
+        )
+        .await;
+
+        let mut state = DaemonState::new();
+        let resp = execute_command(
+            &json!({ "id": "1", "action": "launch", "cdpUrl": url }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "launch failed: {resp}");
+
+        let cmds = recorded.lock().unwrap().clone();
+        let attached_targets: Vec<&str> = cmds
+            .iter()
+            .filter(|(m, _, _, _)| m == "Target.attachToTarget")
+            .map(|(_, _, t, _)| t.as_str())
+            .collect();
+        assert_eq!(
+            attached_targets,
+            vec!["BOUND"],
+            "pinned reconnect must attach only to its bound target: {cmds:?}"
+        );
+        assert!(
+            !cmds
+                .iter()
+                .any(|(_, sid, _, _)| !sid.is_empty() && sid != "S-BOUND"),
+            "foreign tabs must receive zero CDP session commands: {cmds:?}"
+        );
+
+        let mgr = state.browser.as_ref().unwrap();
+        assert!(mgr.pin_tab());
+        assert_eq!(mgr.bound_target_id(), Some("BOUND"));
+        assert!(!mgr.bound_target_is_gone());
+        let tabs = mgr.tab_list();
+        assert_eq!(tabs.len(), 6, "all tabs stay visible in tab list");
+        let active_targets: Vec<&str> = tabs
+            .iter()
+            .filter(|t| t["active"] == true)
+            .filter_map(|t| t["targetId"].as_str())
+            .collect();
+        assert_eq!(active_targets, vec!["BOUND"]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn pinned_cdp_launch_without_binding_creates_background_tab_and_skips_foreign_tabs() {
+        let guard = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_SESSION",
+            "AGENT_BROWSER_PIN_TAB",
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        guard.remove("XDG_RUNTIME_DIR");
+        guard.remove("AGENT_BROWSER_PIN_TAB");
+        guard.set("AGENT_BROWSER_SESSION", "pinned-cdp-fresh-3145");
+
+        let (url, recorded, server) = start_pinned_attach_mock_cdp(
+            vec![
+                ("F1", true),
+                ("F2", false),
+                ("F3", true),
+                ("F4", false),
+                ("F5", true),
+            ],
+            false,
+        )
+        .await;
+
+        let mut state = DaemonState::new();
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "cdpUrl": url,
+                "settings": { "pin-tab": true }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "launch failed: {resp}");
+
+        let cmds = recorded.lock().unwrap().clone();
+        let created: Vec<&Value> = cmds
+            .iter()
+            .filter(|(m, _, _, _)| m == "Target.createTarget")
+            .map(|(_, _, _, params)| params)
+            .collect();
+        assert_eq!(
+            created.len(),
+            1,
+            "fresh pinned session must create exactly one own tab: {cmds:?}"
+        );
+        assert_eq!(
+            created[0]["background"],
+            json!(true),
+            "fresh pinned target should be created in the background: {:?}",
+            created[0]
+        );
+        let attached_targets: Vec<&str> = cmds
+            .iter()
+            .filter(|(m, _, _, _)| m == "Target.attachToTarget")
+            .map(|(_, _, t, _)| t.as_str())
+            .collect();
+        assert_eq!(
+            attached_targets,
+            vec!["NEW-1"],
+            "fresh pinned session must attach only to its own new target: {cmds:?}"
+        );
+        assert!(
+            !cmds
+                .iter()
+                .any(|(_, sid, _, _)| !sid.is_empty() && sid != "S-NEW-1"),
+            "foreign tabs must receive zero CDP session commands: {cmds:?}"
+        );
+
+        let mgr = state.browser.as_ref().unwrap();
+        assert!(mgr.pin_tab());
+        assert_eq!(mgr.bound_target_id(), Some("NEW-1"));
+        assert_eq!(mgr.tab_list().len(), 6);
+        let saved = crate::native::tab_binding::load("pinned-cdp-fresh-3145")
+            .unwrap()
+            .expect("binding should be persisted");
+        assert_eq!(saved.target_id, "NEW-1");
+        assert!(saved.pinned);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn pinned_cdp_launch_with_missing_binding_enters_tab_gone_without_touching_foreign_tabs()
+    {
+        let guard = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_SESSION",
+            "AGENT_BROWSER_PIN_TAB",
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        guard.remove("XDG_RUNTIME_DIR");
+        guard.remove("AGENT_BROWSER_PIN_TAB");
+        guard.set("AGENT_BROWSER_SESSION", "pinned-cdp-gone-3145");
+
+        crate::native::tab_binding::save(
+            "pinned-cdp-gone-3145",
+            &crate::native::tab_binding::TabBinding {
+                target_id: "GONE-TAB".to_string(),
+                url: "https://gone.test/page".to_string(),
+                pinned: true,
+            },
+        )
+        .unwrap();
+
+        let (url, recorded, server) =
+            start_pinned_attach_mock_cdp(vec![("F1", true), ("F2", false), ("F3", true)], false)
+                .await;
+
+        let mut state = DaemonState::new();
+        let resp = execute_command(
+            &json!({ "id": "1", "action": "launch", "cdpUrl": url }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "launch failed: {resp}");
+
+        let cmds = recorded.lock().unwrap().clone();
+        assert!(
+            !cmds.iter().any(|(m, _, _, _)| m == "Target.attachToTarget"),
+            "missing bound target must not attach to any foreign tab: {cmds:?}"
+        );
+        assert!(
+            !cmds.iter().any(|(m, _, _, _)| m == "Target.createTarget"),
+            "missing bound target must enter tab_gone, not silently create a tab: {cmds:?}"
+        );
+        assert!(
+            !cmds.iter().any(|(_, sid, _, _)| !sid.is_empty()),
+            "foreign tabs must receive zero CDP session commands: {cmds:?}"
+        );
+
+        let mgr = state.browser.as_ref().unwrap();
+        assert!(mgr.pin_tab());
+        assert!(mgr.bound_target_is_gone());
+        assert_eq!(mgr.tab_list().len(), 3);
+        assert!(mgr.tab_list().iter().all(|t| t["active"] == false));
+
+        let url_resp = execute_command(&json!({ "id": "2", "action": "url" }), &mut state).await;
+        assert_eq!(url_resp["success"], false);
+        assert_eq!(url_resp["code"], "tab_gone");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn unpinned_cdp_launch_preserves_full_discovery() {
+        let guard = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_SESSION",
+            "AGENT_BROWSER_PIN_TAB",
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        guard.remove("XDG_RUNTIME_DIR");
+        guard.remove("AGENT_BROWSER_PIN_TAB");
+        guard.set("AGENT_BROWSER_SESSION", "unpinned-cdp-discovery-3145");
+
+        let (url, recorded, server) =
+            start_pinned_attach_mock_cdp(vec![("F1", true), ("F2", true), ("F3", true)], false)
+                .await;
+
+        let mut state = DaemonState::new();
+        let resp = execute_command(
+            &json!({ "id": "1", "action": "launch", "cdpUrl": url }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "launch failed: {resp}");
+
+        let cmds = recorded.lock().unwrap().clone();
+        let attached_targets: Vec<&str> = cmds
+            .iter()
+            .filter(|(m, _, _, _)| m == "Target.attachToTarget")
+            .map(|(_, _, t, _)| t.as_str())
+            .collect();
+        assert_eq!(attached_targets, vec!["F1", "F2", "F3"]);
+        let mgr = state.browser.as_ref().unwrap();
+        assert!(!mgr.pin_tab());
+        assert_eq!(mgr.raw_active_target_id(), Some("F1"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn pinned_cdp_launch_revives_discarded_bound_target_without_touching_foreign_tabs() {
+        let guard = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_SESSION",
+            "AGENT_BROWSER_PIN_TAB",
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        guard.remove("XDG_RUNTIME_DIR");
+        guard.remove("AGENT_BROWSER_PIN_TAB");
+        guard.set("AGENT_BROWSER_SESSION", "pinned-cdp-discarded-3145");
+
+        crate::native::tab_binding::save(
+            "pinned-cdp-discarded-3145",
+            &crate::native::tab_binding::TabBinding {
+                target_id: "BOUND".to_string(),
+                url: "https://bound.test/".to_string(),
+                pinned: true,
+            },
+        )
+        .unwrap();
+
+        let (url, recorded, server) =
+            start_pinned_attach_mock_cdp(vec![("F1", true), ("F2", false), ("BOUND", false)], true)
+                .await;
+
+        let mut state = DaemonState::new();
+        let resp = execute_command(
+            &json!({ "id": "1", "action": "launch", "cdpUrl": url }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "launch failed: {resp}");
+
+        let cmds = recorded.lock().unwrap().clone();
+        let attached_targets: Vec<&str> = cmds
+            .iter()
+            .filter(|(m, _, _, _)| m == "Target.attachToTarget")
+            .map(|(_, _, t, _)| t.as_str())
+            .collect();
+        assert_eq!(attached_targets, vec!["BOUND"]);
+        let activated_targets: Vec<&str> = cmds
+            .iter()
+            .filter(|(m, _, _, _)| m == "Target.activateTarget")
+            .map(|(_, _, t, _)| t.as_str())
+            .collect();
+        assert_eq!(
+            activated_targets,
+            vec!["BOUND"],
+            "only the discarded bound target should be reactivated: {cmds:?}"
+        );
+        assert!(
+            !cmds
+                .iter()
+                .any(|(_, sid, _, _)| !sid.is_empty() && sid != "S-BOUND"),
+            "foreign tabs must receive zero CDP session commands: {cmds:?}"
+        );
+        server.abort();
     }
 }
