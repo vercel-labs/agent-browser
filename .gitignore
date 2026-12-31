@@ -35,6 +35,7 @@ __pycache__/
 # Test artifacts
 *.png
 !docs/public/landing/home-og.png
+!.claude-plugin/icon.png
 *.jpeg
 *.jpg
 *.webm

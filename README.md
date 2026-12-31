@@ -81,6 +81,20 @@ Use `agent-browser` for browser automation. Before the first use, run
 
 For MCP clients, `agent-browser mcp` starts an MCP server over stdio. See [MCP server](https://agent-browser.dev/commands#mcp-server).
 
+### Agent skills marketplace
+
+This repo also ships an agent-agnostic skills marketplace at [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json), with Claude Code and Codex manifests under `.claude-plugin/` and `.codex-plugin/`. The bundled skills teach agents to run the CLI loop (and to load version-matched content with `agent-browser skills get core`) and to contribute changes that keep help text, docs, skill-data, and MCP parity aligned. Root [`.mcp.json`](.mcp.json) registers the `agent-browser mcp` stdio server for hosts that load plugin MCP configs.
+
+```bash
+# Codex
+codex plugin marketplace add vercel-labs/agent-browser
+codex plugin add agent-browser@agent-browser
+
+# Claude Code
+claude plugin marketplace add vercel-labs/agent-browser
+claude plugin install agent-browser@agent-browser
+```
+
 ## Commands
 
 Run `agent-browser --help` for the full list, or `agent-browser <command> --help` for one command.
