@@ -14,10 +14,12 @@
 pub mod scripts;
 
 mod renders;
+mod source_map;
 mod suspense;
 mod tree;
 
 pub use renders::{format_renders_report, RendersData};
+pub use source_map::symbolicate_frames;
 pub use suspense::{format_suspense_report, only_dynamic_json, Boundary};
 pub use tree::{format_tree, TreeNode};
 
