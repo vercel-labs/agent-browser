@@ -143,13 +143,19 @@ pub(super) fn check(checks: &mut Vec<Check>) {
         checks.push(check);
     }
 
-    let chat_key_present = env_var_present("AI_GATEWAY_API_KEY");
-    if chat_key_present {
+    let gateway_key_present = env_var_present("AI_GATEWAY_API_KEY");
+    let atlas_key_present = env_var_present("ATLASCLOUD_API_KEY");
+    if gateway_key_present || atlas_key_present {
+        let name = if gateway_key_present {
+            "AI_GATEWAY_API_KEY"
+        } else {
+            "ATLASCLOUD_API_KEY"
+        };
         checks.push(Check::new(
             "providers.chat",
             category,
             Status::Info,
-            "AI_GATEWAY_API_KEY present (chat enabled)",
+            format!("{} present (chat enabled)", name),
         ));
     } else {
         checks.push(
@@ -157,7 +163,7 @@ pub(super) fn check(checks: &mut Vec<Check>) {
                 "providers.chat",
                 category,
                 Status::Info,
-                "AI_GATEWAY_API_KEY not set",
+                "AI_GATEWAY_API_KEY or ATLASCLOUD_API_KEY not set",
             )
             .with_fix("export AI_GATEWAY_API_KEY=gw_..."),
         );
@@ -187,6 +193,7 @@ mod tests {
         "BROWSER_USE_API_KEY",
         "KERNEL_API_KEY",
         "AI_GATEWAY_API_KEY",
+        "ATLASCLOUD_API_KEY",
         "AWS_ACCESS_KEY_ID",
         "AWS_PROFILE",
         "AWS_SESSION_TOKEN",
@@ -294,16 +301,34 @@ mod tests {
             env.set("AGENT_BROWSER_PROVIDER", "agentcore");
             env.set("AWS_PROFILE", " ");
             env.set("AI_GATEWAY_API_KEY", "");
+            env.set("ATLASCLOUD_API_KEY", " ");
         });
         assert_eq!(find(&checks, "providers.agentcore").status, Status::Fail);
         let chat = find(&checks, "providers.chat");
         assert_eq!(chat.status, Status::Info);
         // The chat command reads the key itself, so doctor only reports that
         // no usable key is configured.
-        assert_eq!(chat.message, "AI_GATEWAY_API_KEY not set");
+        assert_eq!(
+            chat.message,
+            "AI_GATEWAY_API_KEY or ATLASCLOUD_API_KEY not set"
+        );
         assert_eq!(
             chat.fix.as_deref(),
             Some("export AI_GATEWAY_API_KEY=gw_...")
         );
+    }
+
+    #[test]
+    fn atlas_cloud_key_enables_chat_only_when_gateway_key_is_unset() {
+        let checks = run_check(|env| env.set("ATLASCLOUD_API_KEY", "atlas_test"));
+        let chat = find(&checks, "providers.chat");
+        assert_eq!(chat.message, "ATLASCLOUD_API_KEY present (chat enabled)");
+
+        let checks = run_check(|env| {
+            env.set("AI_GATEWAY_API_KEY", "gw_test");
+            env.set("ATLASCLOUD_API_KEY", "atlas_test");
+        });
+        let chat = find(&checks, "providers.chat");
+        assert_eq!(chat.message, "AI_GATEWAY_API_KEY present (chat enabled)");
     }
 }

@@ -232,6 +232,7 @@ fn doctor_skips_the_gateway_probe_for_a_blank_key() {
     let mut cmd = build_doctor_cmd(&tmp, &["doctor", "--quick", "--json"]);
     cmd.env("AI_GATEWAY_API_KEY", "   ")
         .env("AI_GATEWAY_URL", "http://127.0.0.1:9/gateway")
+        .env_remove("ATLASCLOUD_API_KEY")
         .env_remove("BROWSER_USE_API_KEY");
 
     let output = cmd.output().expect("failed to invoke agent-browser doctor");
@@ -256,7 +257,7 @@ fn doctor_skips_the_gateway_probe_for_a_blank_key() {
     let chat = doctor_check(&payload, "providers.chat");
     assert_eq!(
         chat["message"].as_str(),
-        Some("AI_GATEWAY_API_KEY not set"),
+        Some("AI_GATEWAY_API_KEY or ATLASCLOUD_API_KEY not set"),
         "unexpected message for providers.chat: {}",
         chat["message"]
     );
