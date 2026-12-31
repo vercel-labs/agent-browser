@@ -4,7 +4,9 @@
 //! environment of the command that starts it, not through the session. After a
 //! daemon restart (an upgrade, a killed process) the next command names none
 //! of them, so the session would launch a local browser and answer there
-//! instead of the browser the caller attached to (#2780).
+//! instead of the browser the caller attached to (#2780). A browser that
+//! refuses the attach leaves the same gap, because the failed launch rolls the
+//! connection setting back before the refusal is reported (#2976).
 //!
 //! Only how the session attached is persisted, never the endpoint or the
 //! headers, which can carry credentials. A launch that would replace the
@@ -66,9 +68,9 @@ pub fn record_path(session: &str) -> PathBuf {
 /// session before starting a local browser.
 pub fn attach_required_error(session: &str, via: &AttachVia) -> String {
     format!(
-        "{} session '{}' was attached with {} and its daemon has restarted, so this command would \
-         launch a local browser instead. Run it again with {} to attach, or \
-         `agent-browser --session {} close` to end the session",
+        "{} session '{}' was set up to attach with {}, so this command would launch a local browser \
+         instead. Run it again with {} to attach, or `agent-browser --session {} close` to end the \
+         session",
         ATTACH_REQUIRED_PREFIX,
         session,
         via.flag(),
@@ -225,8 +227,8 @@ pub fn ensure_launch_keeps_attachment(
     }
 }
 
-/// Records how a successful launch left the session connected: the attachment
-/// for a browser it does not launch, nothing for a local one.
+/// Records how the session is connected to `connection`, including a refused
+/// attach that must not fall back to a local browser.
 pub fn record_connection(session: &str, connection: &Connection) -> Result<(), String> {
     let via = match connection {
         Connection::Local => {
