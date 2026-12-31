@@ -1850,7 +1850,7 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_REACT_SUSPENSE,
             "React suspense",
-            "Inspect Suspense boundaries.",
+            "Inspect Suspense boundaries, rects, owners, and unshared suspenders with status, timing, value, and stacks. loadOrder is the DevTools timeline step (0 for initial paint, null if skipped).",
             json!({ "onlyDynamic": { "type": "boolean" }, "json": { "type": "boolean" } }),
             &[],
         ),
@@ -4739,12 +4739,16 @@ fn call_react_renders_stop(arguments: &Value) -> Result<Value, ProtocolError> {
 }
 
 fn call_react_suspense(arguments: &Value) -> Result<Value, ProtocolError> {
+    call_cli_tool(arguments, react_suspense_args(arguments)?, None)
+}
+
+fn react_suspense_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let mut args = vec!["react".to_string(), "suspense".to_string()];
     if optional_bool(arguments, "onlyDynamic")?.unwrap_or(false) {
         args.push("--only-dynamic".to_string());
     }
     append_react_raw_json_arg(arguments, &mut args)?;
-    call_cli_tool(arguments, args, None)
+    Ok(args)
 }
 
 fn append_react_raw_json_arg(
@@ -8749,6 +8753,21 @@ mod tests {
         let cli_args = cli_tool_args(&json!({}), args, None).unwrap();
 
         assert_eq!(cli_args, vec!["--json", "react", "tree", RAW_JSON_ARG]);
+    }
+
+    #[test]
+    fn react_suspense_uses_the_cli_report_and_structured_boundaries() {
+        for structured in [false, true] {
+            let arguments = json!({ "onlyDynamic": true, "json": structured });
+            let args = react_suspense_args(&arguments).unwrap();
+            let cli = cli_tool_args(&arguments, args, None).unwrap();
+            let flags = crate::flags::parse_flags(&cli);
+            let parsed =
+                crate::commands::parse_command(&crate::flags::clean_args(&cli), &flags).unwrap();
+            assert_eq!(parsed["action"], "react_suspense");
+            assert_eq!(parsed["onlyDynamic"], true);
+            assert_eq!(parsed["json"] == true, structured);
+        }
     }
 
     #[test]
