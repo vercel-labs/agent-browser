@@ -144,6 +144,8 @@ The profile directory stores:
 
 If you are already logged in to a site in Chrome, you can grab that auth state and reuse it in agent-browser. This is the fastest way to bypass login flows, OAuth, SSO, or 2FA.
 
+Google sign-in is the exception: Google sessions can be bound to the profile that created them, so imported Google cookies may come back signed out, and signing in inside the bundled Chrome for Testing can be rejected by Google. For Google, launch installed Chrome yourself with a dedicated `--user-data-dir` and `--remote-debugging-port`, sign in there once by hand, and attach with `agent-browser --cdp <port>` instead of importing state.
+
 **Step 1:** Start Chrome with remote debugging:
 
 ```bash
