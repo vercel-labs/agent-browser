@@ -125,6 +125,7 @@ const TOOL_CLIPBOARD_COPY: &str = "agent_browser_clipboard_copy";
 const TOOL_CLIPBOARD_PASTE: &str = "agent_browser_clipboard_paste";
 const TOOL_AUTH_SAVE: &str = "agent_browser_auth_save";
 const TOOL_AUTH_LOGIN: &str = "agent_browser_auth_login";
+const TOOL_AUTH_FILL: &str = "agent_browser_auth_fill";
 const TOOL_AUTH_LIST: &str = "agent_browser_auth_list";
 const TOOL_AUTH_SHOW: &str = "agent_browser_auth_show";
 const TOOL_AUTH_DELETE: &str = "agent_browser_auth_delete";
@@ -414,6 +415,7 @@ const STATE_PROFILE_TOOLS: &[&str] = &[
     TOOL_COOKIES_CLEAR,
     TOOL_AUTH_SAVE,
     TOOL_AUTH_LOGIN,
+    TOOL_AUTH_FILL,
     TOOL_AUTH_LIST,
     TOOL_AUTH_SHOW,
     TOOL_AUTH_DELETE,
@@ -1701,6 +1703,36 @@ fn parity_tools() -> Vec<Value> {
             &["name"],
         ),
         tool(
+            TOOL_AUTH_FILL,
+            "Auth fill",
+            "Fill a single credential field ('username' or 'password') from a saved auth profile or credential provider on the active top-level HTTP(S) page without navigating or submitting. Use for multi-step login flows.",
+            json!({
+                "name": { "type": "string" },
+                "field": {
+                    "type": "string",
+                    "enum": ["username", "password"],
+                    "description": "Which credential field to fill."
+                },
+                "selector": {
+                    "type": "string",
+                    "description": "Optional snapshot ref (for example @e1) or CSS selector. Omit to auto-locate the field."
+                },
+                "credentialProvider": {
+                    "type": "string",
+                    "description": "Resolve credentials from a configured credential provider plugin."
+                },
+                "credentialItem": {
+                    "type": "string",
+                    "description": "Provider-specific vault item reference."
+                },
+                "url": {
+                    "type": "string",
+                    "description": "Expected origin URL override."
+                }
+            }),
+            &["name", "field"],
+        ),
+        tool(
             TOOL_AUTH_LIST,
             "Auth list",
             "List auth profiles.",
@@ -2731,6 +2763,7 @@ fn call_tool(params: Option<&Value>, config: &McpConfig) -> Result<Value, Protoc
         TOOL_CLIPBOARD_PASTE => call_literal(arguments, &["clipboard", "paste"]),
         TOOL_AUTH_SAVE => call_auth_save(arguments),
         TOOL_AUTH_LOGIN => call_auth_login(arguments),
+        TOOL_AUTH_FILL => call_auth_fill(arguments),
         TOOL_AUTH_LIST => call_literal(arguments, &["auth", "list"]),
         TOOL_AUTH_SHOW => call_one_string(arguments, "auth show", "name"),
         TOOL_AUTH_DELETE => call_one_string(arguments, "auth delete", "name"),
@@ -4513,6 +4546,31 @@ fn auth_login_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
 
 fn call_auth_login(arguments: &Value) -> Result<Value, ProtocolError> {
     let (args, literal_start) = operands_after_subcommand(auth_login_args(arguments)?);
+    call_cli_tool_at(arguments, args, literal_start, None)
+}
+
+fn auth_fill_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
+    let name = required_string(arguments, "name")?;
+    let field = required_string(arguments, "field")?;
+    let mut args = vec!["auth".to_string(), "fill".to_string(), name, field];
+    if let Some(selector) = optional_string(arguments, "selector")? {
+        args.push(selector);
+    }
+    for (key, flag) in [
+        ("credentialProvider", "--credential-provider"),
+        ("credentialItem", "--item"),
+        ("url", "--url"),
+    ] {
+        if let Some(value) = optional_string(arguments, key)? {
+            args.push(flag.to_string());
+            args.push(value);
+        }
+    }
+    Ok(args)
+}
+
+fn call_auth_fill(arguments: &Value) -> Result<Value, ProtocolError> {
+    let (args, literal_start) = operands_after_subcommand(auth_fill_args(arguments)?);
     call_cli_tool_at(arguments, args, literal_start, None)
 }
 
@@ -7233,6 +7291,50 @@ mod tests {
         assert_eq!(
             auth_login_args(&json!({ "name": "work", "noNavigate": true })).unwrap(),
             vec!["auth", "login", "work", "--no-navigate"]
+        );
+    }
+
+    #[test]
+    fn auth_fill_tool_exposes_and_forwards_options() {
+        let tools = tools();
+        let auth_fill = tools
+            .iter()
+            .find(|tool| tool["name"].as_str() == Some(TOOL_AUTH_FILL))
+            .unwrap();
+        let props = &auth_fill["inputSchema"]["properties"];
+        assert_eq!(props["field"]["enum"], json!(["username", "password"]));
+        assert_eq!(props["selector"]["type"], "string");
+        assert_eq!(props["credentialProvider"]["type"], "string");
+        assert_eq!(props["credentialItem"]["type"], "string");
+        assert_eq!(props["url"]["type"], "string");
+
+        assert_eq!(
+            auth_fill_args(&json!({ "name": "work", "field": "username" })).unwrap(),
+            vec!["auth", "fill", "work", "username"]
+        );
+        assert_eq!(
+            auth_fill_args(&json!({
+                "name": "work",
+                "field": "password",
+                "selector": "@e4",
+                "credentialProvider": "vault",
+                "credentialItem": "Work",
+                "url": "https://identity.example.com/login"
+            }))
+            .unwrap(),
+            vec![
+                "auth",
+                "fill",
+                "work",
+                "password",
+                "@e4",
+                "--credential-provider",
+                "vault",
+                "--item",
+                "Work",
+                "--url",
+                "https://identity.example.com/login",
+            ]
         );
     }
 

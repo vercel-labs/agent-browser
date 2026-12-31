@@ -98,6 +98,7 @@ pub const SPECS: &[CommandSpec] = &[
     command!("addscript", true, Protocols::CDP_WEBDRIVER),
     command!("addstyle", true, Protocols::CDP_WEBDRIVER),
     command!("auth_delete", false, Protocols::ALL),
+    command!("auth_fill", false, Protocols::CDP),
     command!("auth_list", false, Protocols::ALL),
     command!("auth_login", true, Protocols::CDP),
     command!("auth_save", false, Protocols::ALL),

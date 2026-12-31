@@ -471,6 +471,8 @@ agent-browser auth login <name> --no-navigate
                                           # Reuse the active page after the same origin check
 agent-browser auth login <name> --credential-provider <plugin> [--item <ref>] [--url <url>]
 agent-browser auth login <name> --username-selector <s> --password-selector <s> [--submit-selector <s>]
+agent-browser auth fill <name> <username|password> [selector] [--credential-provider <plugin>] [--item <ref>] [--url <url>]
+                                          # Fill one credential field on the active page (for multi-step logins)
 agent-browser auth list                  # List saved auth profiles
 agent-browser auth show <name>           # Show profile metadata, no passwords
 agent-browser auth delete <name>         # Delete a saved profile
@@ -484,6 +486,8 @@ agent-browser plugin run <name> <type> --payload <json>
 `auth login` filters matching controls by their layout size, computed visibility and opacity, and disabled/readonly state, including custom CSS selectors. If a selected credential field is replaced or redirects focus before entry, the command fails without submitting.
 
 `auth login` normally navigates to the effective credential URL and checks that the loaded page origin matches it by scheme, host, and effective port before either credential is filled. `--no-navigate` requires an existing active top-level HTTP(S) page, applies the same origin check to it, then uses the normal selector waits, fills, and submit click without replacing the document. Both modes recheck the origin before each credential-bearing fill. Paths, queries, and fragments may differ, and submit-triggered navigation remains enabled. Command-level `--url` takes precedence over stored or provider metadata and becomes the expected-origin constraint.
+
+`auth fill <name> <username|password> [selector]` fills a single credential field on the active top-level HTTP(S) page without navigating or submitting, supporting multi-step login flows (such as email -> Next -> password -> Login). Pass a snapshot ref (e.g. `@e1`) or CSS selector, or omit it to locate the field automatically. It enforces the same top-level origin and isolated-world checks as `auth login` and verifies that `password` fills target an editable `input[type=password]` and `username` fills target an editable text-like input.
 
 Credential provider plugins run out-of-process over the `agent-browser.plugin.v1` stdio JSON protocol and must declare `credential.read`. Use `--confirm-actions plugin:<name>:credential.read` to require explicit approval before a plugin resolves secrets.
 

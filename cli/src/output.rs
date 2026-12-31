@@ -3120,6 +3120,24 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
             }
             return;
         }
+        if data
+            .get("filled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            if let (Some(field), Some(name)) = (
+                data.get("field").and_then(|v| v.as_str()),
+                data.get("name").and_then(|v| v.as_str()),
+            ) {
+                println!(
+                    "{} Filled {} for '{}'",
+                    color::success_indicator(),
+                    field,
+                    name
+                );
+                return;
+            }
+        }
 
         // Confirmation required (for orchestrator use)
         if let Some(pending) = confirmation_data(data) {
@@ -4648,6 +4666,7 @@ Usage: agent-browser auth <subcommand> [args]
 Subcommands:
   save <name>              Save credentials for a login profile
   login <name>             Login using saved credentials (waits for form fields)
+  fill <name> <field> [s]  Fill a single credential field ('username' or 'password') on the active page
   list                     List saved profiles (names and URLs only)
   show <name>              Show profile metadata (no passwords)
   delete <name>            Delete a saved profile
@@ -4670,11 +4689,21 @@ Login Options:
   --password-selector <s>   Password selector override for this login
   --submit-selector <s>     Submit selector override for this login
 
+Fill Options:
+  <field>                   'username' or 'password'
+  [selector]                Optional snapshot ref (e.g. @e1) or CSS selector (auto-detects if omitted)
+  --credential-provider <p> Resolve credentials from configured plugin <p>
+  --item <ref>              Provider-specific vault item reference
+  --url <url>               Expected origin URL override
+
 Login behavior:
   auth login navigates, then checks the page origin against the effective
   credential URL by scheme, host, and effective port before filling.
   --no-navigate preserves the active top-level page and applies the same origin
   check. Submit-triggered navigation is allowed.
+  auth fill never navigates; it checks the active top-level page origin and
+  verifies the target element type (editable text/email input for username,
+  editable input[type=password] for password) before filling in an isolated world.
   Matches are checked for size, computed visibility/opacity, and disabled/readonly
   state, including custom selectors.
   Replaced or focus-redirected credential fields fail without submitting.
@@ -4690,6 +4719,8 @@ Examples:
   agent-browser auth save github --url https://github.com/login --username user --password pass
   agent-browser auth login github
   agent-browser auth login github --no-navigate
+  agent-browser auth fill github username @e1
+  agent-browser auth fill github password @e2
   agent-browser auth login my-app --credential-provider vault --item "My App"
   agent-browser auth list
   agent-browser auth show github

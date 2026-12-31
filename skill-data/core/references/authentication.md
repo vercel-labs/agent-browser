@@ -167,6 +167,19 @@ The command-level `--url` override takes precedence over stored profile or crede
 agent-browser auth login work --no-navigate --url https://identity.example.com/login
 ```
 
+For multi-step login screens (for example email -> Next -> password -> Login), drive navigation normally and use `auth fill` to inject each credential field from the vault without exposing secrets:
+
+```bash
+agent-browser open https://app.example.com/login
+agent-browser snapshot -i
+agent-browser auth fill my-app username @e1
+agent-browser click @e2 --observe
+agent-browser auth fill my-app password @e5
+agent-browser click @e6 --observe
+```
+
+`auth fill` never navigates or submits. It requires an active top-level HTTP(S) page matching the credential origin, runs in a pinned isolated world, and rejects mismatched element types (e.g. filling `password` into a non-password input). The `[selector]` argument accepts a snapshot ref (`@e1`) or CSS selector, or can be omitted to auto-detect the field.
+
 ## Plugins
 
 Use credential provider plugins when credentials live in external vault software. Plugins are configured in `~/.agent-browser/config.json` or a file loaded with `--config` and run as external executables over the `agent-browser.plugin.v1` stdio JSON protocol. The auto-discovered `./agent-browser.json` ignores `plugins` with a warning. An explicitly loaded file replaces default config discovery.

@@ -512,6 +512,8 @@ agent-browser auth login <name> --credential-provider <plugin> [--item <ref>] [-
                                           # Resolve credentials from plugin
 agent-browser auth login <name> --username-selector <s> --password-selector <s> [--submit-selector <s>]
                                           # Override selectors for one login
+agent-browser auth fill <name> <username|password> [selector] [--credential-provider <plugin>] [--item <ref>] [--url <url>]
+                                          # Fill one credential field on the active page (for multi-step logins)
 agent-browser auth list                  # List saved profiles (names and URLs only)
 agent-browser auth show <name>           # Show profile metadata (no passwords)
 agent-browser auth delete <name>         # Delete a saved profile
@@ -545,6 +547,19 @@ agent-browser auth login work --no-navigate
 ```
 
 The flag suppresses only the initial auth-login navigation. It requires an existing active top-level HTTP(S) page and compares that page with the effective credential URL by scheme, host, and effective port. Paths, queries, and fragments may differ. Waiting, filling, clicking submit, and any submit-triggered navigation are unchanged. A command-level `--url` overrides profile or provider URL metadata and acts as the expected-origin constraint rather than a navigation destination.
+
+For multi-step login flows where username and password appear on separate screens, drive navigation normally and use `auth fill` to inject one credential field at a time from the vault without exposing secrets:
+
+```bash
+agent-browser open https://example.com/login
+agent-browser snapshot -i
+agent-browser auth fill work username @e1
+agent-browser click @e2 --observe
+agent-browser auth fill work password @e5
+agent-browser click @e6 --observe
+```
+
+`auth fill` never launches a browser, navigates, or submits. It validates the active top-level HTTP(S) page origin against the effective credential URL, runs in a pinned isolated world, and verifies that `password` fills target an editable `input[type=password]` and `username` fills target an editable text, email, tel, url, or search input. Pass a snapshot ref or CSS selector as `[selector]`, or omit it to locate the field automatically. An explicitly empty selector fails closed.
 
 Plugin login options:
 
