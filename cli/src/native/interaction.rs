@@ -929,6 +929,306 @@ pub fn is_meta_only_select_all(key: &str, chord_modifiers: i32, held_modifiers: 
     )
 }
 
+/// Whether a press is a plain Escape key with no chord or held modifiers.
+/// Only an unmodified Escape dismisses Chrome's native print preview modal;
+/// non-Escape keys and modified chords skip the print preview lookup entirely.
+pub fn is_plain_escape_press(key: &str, chord_modifiers: i32, held_modifiers: i32) -> bool {
+    if chord_modifiers != 0 || held_modifiers != 0 {
+        return false;
+    }
+    named_key_info(key).0 == "Escape"
+}
+
+/// Whether `target` is Chrome's internal print preview dialog page.
+pub(crate) fn is_print_preview_target(target: &TargetInfo) -> bool {
+    target.target_type == "page"
+        && (target.url == "chrome://print" || target.url.starts_with("chrome://print/"))
+}
+
+/// Selects the open Chrome print preview target belonging to `active_target_id`.
+///
+/// Prefers an explicit `openerId` match. Because Chrome typically leaves
+/// `openerId` unset on `chrome://print/` targets, falls back to matching the
+/// active page's `browserContextId` when exactly one print preview without a
+/// conflicting `openerId` exists in that browser context.
+pub(crate) fn find_print_preview_target<'a>(
+    targets: &'a [TargetInfo],
+    active_target_id: Option<&str>,
+) -> Option<&'a str> {
+    let candidates: Vec<&TargetInfo> = targets
+        .iter()
+        .filter(|target| is_print_preview_target(target))
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+
+    if let Some(active_id) = active_target_id {
+        if let Some(matched) = candidates
+            .iter()
+            .find(|target| target.opener_id.as_deref() == Some(active_id))
+        {
+            return Some(matched.target_id.as_str());
+        }
+    }
+
+    let active_target = active_target_id
+        .and_then(|active_id| targets.iter().find(|target| target.target_id == active_id));
+    if active_target_id.is_some() && active_target.is_none() {
+        return None;
+    }
+    let active_context = active_target.and_then(|target| target.browser_context_id.as_deref());
+
+    let mut fallback = candidates.into_iter().filter(|target| {
+        if target.opener_id.is_some() {
+            return false;
+        }
+        target.browser_context_id.as_deref() == active_context
+    });
+
+    let first = fallback.next()?;
+    if fallback.next().is_some() {
+        return None;
+    }
+    Some(first.target_id.as_str())
+}
+
+/// Platform-native virtual key code for Escape needed by Chrome's native print
+/// preview dialog accelerator, derived from the target browser's user agent.
+pub(crate) fn escape_native_virtual_key_code(user_agent: &str) -> Option<i32> {
+    if user_agent_is_macos(user_agent) {
+        Some(53)
+    } else if user_agent.contains("Windows") {
+        Some(27)
+    } else if user_agent.contains("Linux")
+        || user_agent.contains("X11")
+        || user_agent.contains("CrOS")
+    {
+        Some(9)
+    } else {
+        None
+    }
+}
+
+const PRINT_PREVIEW_PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_millis(300);
+const PRINT_PREVIEW_DISPATCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+const PRINT_PREVIEW_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+const PRINT_PREVIEW_CLOSE_POLL: std::time::Duration = std::time::Duration::from_millis(25);
+
+fn is_target_or_session_closed_error(error: &str) -> bool {
+    super::cdp::client::is_session_detached_error(error)
+        || error.contains("Target closed")
+        || error.contains("No target with given id")
+        || error.contains("Session with given id not found")
+}
+
+fn event_destroys_target(event: &CdpEvent, target_id: &str) -> bool {
+    event.method == "Target.targetDestroyed"
+        && event.params.get("targetId").and_then(Value::as_str) == Some(target_id)
+}
+
+async fn wait_for_print_preview_closed(
+    client: &CdpClient,
+    events: &mut broadcast::Receiver<CdpEvent>,
+    print_target_id: &str,
+) {
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    loop {
+        match events.try_recv() {
+            Ok(event) if event_destroys_target(&event, print_target_id) => return,
+            Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+            Err(TryRecvError::Empty) | Err(TryRecvError::Closed) => break,
+        }
+    }
+
+    let deadline = tokio::time::Instant::now() + PRINT_PREVIEW_CLOSE_WAIT;
+    loop {
+        if let Ok(Ok(targets)) = tokio::time::timeout(
+            PRINT_PREVIEW_PROBE_DEADLINE,
+            client.send_command_typed::<_, GetTargetsResult>(
+                "Target.getTargets",
+                &serde_json::json!({}),
+                None,
+            ),
+        )
+        .await
+        {
+            if !targets
+                .target_infos
+                .iter()
+                .any(|target| target.target_id == print_target_id)
+            {
+                return;
+            }
+        }
+
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let step = (deadline - now).min(PRINT_PREVIEW_CLOSE_POLL);
+        match tokio::time::timeout(step, events.recv()).await {
+            Ok(Ok(event)) if event_destroys_target(&event, print_target_id) => return,
+            _ => {}
+        }
+    }
+}
+
+/// Checks for an open Chrome print preview target belonging to `active_target_id`
+/// and dismisses it by sending Escape directly to that target.
+///
+/// Returns `Ok(true)` when a matching print preview target was found and
+/// dismissed, `Ok(false)` when no matching print preview exists or target
+/// discovery is unavailable, and `Err(...)` only on an unexpected CDP failure
+/// after attaching to the print preview target.
+pub async fn try_dismiss_print_preview(
+    client: &CdpClient,
+    active_target_id: Option<&str>,
+) -> Result<bool, String> {
+    let targets: GetTargetsResult = match tokio::time::timeout(
+        PRINT_PREVIEW_PROBE_DEADLINE,
+        client.send_command_typed("Target.getTargets", &serde_json::json!({}), None),
+    )
+    .await
+    {
+        Ok(Ok(result)) => result,
+        _ => return Ok(false),
+    };
+
+    let Some(print_target_id) =
+        find_print_preview_target(&targets.target_infos, active_target_id).map(str::to_string)
+    else {
+        return Ok(false);
+    };
+
+    let native_vk = tokio::time::timeout(
+        PRINT_PREVIEW_PROBE_DEADLINE,
+        client.send_command_no_params("Browser.getVersion", None),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .and_then(|version| {
+        version
+            .get("userAgent")
+            .and_then(Value::as_str)
+            .and_then(escape_native_virtual_key_code)
+    });
+
+    // Subscribe before attaching so an immediate Target.targetDestroyed is never missed.
+    let mut events = client.subscribe();
+
+    let attach: AttachToTargetResult = match client
+        .send_command_typed(
+            "Target.attachToTarget",
+            &AttachToTargetParams {
+                target_id: print_target_id.clone(),
+                flatten: true,
+            },
+            None,
+        )
+        .await
+    {
+        Ok(result) => result,
+        Err(err) if is_target_or_session_closed_error(&err) => return Ok(true),
+        Err(err) => return Err(err),
+    };
+
+    let print_session_id = attach.session_id;
+    let build_key_event = |event_type: &str| {
+        let mut params = serde_json::json!({
+            "type": event_type,
+            "key": "Escape",
+            "code": "Escape",
+            "windowsVirtualKeyCode": 27,
+        });
+        if let Some(code) = native_vk {
+            params["nativeVirtualKeyCode"] = serde_json::json!(code);
+        }
+        params
+    };
+
+    let mut session_closed = false;
+    match tokio::time::timeout(
+        PRINT_PREVIEW_DISPATCH_DEADLINE,
+        client.send_command(
+            "Input.dispatchKeyEvent",
+            Some(build_key_event("rawKeyDown")),
+            Some(&print_session_id),
+        ),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) if is_target_or_session_closed_error(&err) => {
+            session_closed = true;
+        }
+        Ok(Err(err)) => {
+            let _ = tokio::time::timeout(
+                PRINT_PREVIEW_PROBE_DEADLINE,
+                client.send_command(
+                    "Target.detachFromTarget",
+                    Some(serde_json::json!({ "sessionId": print_session_id })),
+                    None,
+                ),
+            )
+            .await;
+            return Err(err);
+        }
+        Err(_) => {
+            // If Chrome tore down the print preview target without replying or
+            // emitting detachedFromTarget, fall through to closure verification.
+        }
+    }
+
+    if !session_closed {
+        match tokio::time::timeout(
+            PRINT_PREVIEW_DISPATCH_DEADLINE,
+            client.send_command(
+                "Input.dispatchKeyEvent",
+                Some(build_key_event("keyUp")),
+                Some(&print_session_id),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) if is_target_or_session_closed_error(&err) => {
+                session_closed = true;
+            }
+            Ok(Err(err)) => {
+                let _ = tokio::time::timeout(
+                    PRINT_PREVIEW_PROBE_DEADLINE,
+                    client.send_command(
+                        "Target.detachFromTarget",
+                        Some(serde_json::json!({ "sessionId": print_session_id })),
+                        None,
+                    ),
+                )
+                .await;
+                return Err(err);
+            }
+            Err(_) => {}
+        }
+    }
+
+    if !session_closed {
+        let _ = tokio::time::timeout(
+            PRINT_PREVIEW_PROBE_DEADLINE,
+            client.send_command(
+                "Target.detachFromTarget",
+                Some(serde_json::json!({ "sessionId": print_session_id })),
+                None,
+            ),
+        )
+        .await;
+    }
+
+    wait_for_print_preview_closed(client, &mut events, &print_target_id).await;
+    Ok(true)
+}
+
 /// Whether a dialog event belongs to the input just dispatched to `session_id`
 /// and needs the agent.
 pub(crate) fn owned_dialog_needs_agent(
@@ -2590,5 +2890,407 @@ console.log(JSON.stringify(results));
         assert_eq!(results["rtlSmoothAsync"]["scrolled"], true);
         assert_eq!(results["rtlSmoothAsync"]["x"], -120.0);
         assert_eq!(results["rtlSmoothWindowX"], 0.0);
+    }
+
+    fn make_target(
+        target_id: &str,
+        target_type: &str,
+        url: &str,
+        browser_context_id: Option<&str>,
+        opener_id: Option<&str>,
+    ) -> TargetInfo {
+        TargetInfo {
+            target_id: target_id.to_string(),
+            target_type: target_type.to_string(),
+            title: String::new(),
+            url: url.to_string(),
+            attached: Some(false),
+            browser_context_id: browser_context_id.map(str::to_string),
+            opener_id: opener_id.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn plain_escape_press_matches_only_unmodified_escape() {
+        assert!(is_plain_escape_press("Escape", 0, 0));
+        assert!(is_plain_escape_press("escape", 0, 0));
+        assert!(is_plain_escape_press("Esc", 0, 0));
+        assert!(is_plain_escape_press("ESC", 0, 0));
+
+        for (key, chord, held) in [
+            ("Enter", 0, 0),
+            ("a", 0, 0),
+            ("Tab", 0, 0),
+            ("Escape", 2, 0),
+            ("Escape", 1, 0),
+            ("Escape", 4, 0),
+            ("Escape", 8, 0),
+            ("Escape", 0, 2),
+            ("Escape", 0, 8),
+        ] {
+            assert!(
+                !is_plain_escape_press(key, chord, held),
+                "expected false for ({key}, {chord}, {held})"
+            );
+        }
+    }
+
+    #[test]
+    fn escape_native_virtual_key_code_maps_target_os() {
+        assert_eq!(
+            escape_native_virtual_key_code(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/158.0.0.0"
+            ),
+            Some(53)
+        );
+        assert_eq!(
+            escape_native_virtual_key_code(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/159.0.0.0"
+            ),
+            Some(27)
+        );
+        assert_eq!(
+            escape_native_virtual_key_code("Mozilla/5.0 (X11; Linux x86_64) Chrome/159.0.0.0"),
+            Some(9)
+        );
+        assert_eq!(escape_native_virtual_key_code("CustomAgent/1.0"), None);
+    }
+
+    #[test]
+    fn find_print_preview_target_respects_opener_context_and_url() {
+        // Explicit openerId match wins even when another print preview exists.
+        let targets = vec![
+            make_target("tab-1", "page", "https://example.com/", Some("ctx-1"), None),
+            make_target("tab-2", "page", "https://example.org/", Some("ctx-1"), None),
+            make_target(
+                "print-2",
+                "page",
+                "chrome://print/",
+                Some("ctx-1"),
+                Some("tab-2"),
+            ),
+            make_target(
+                "print-1",
+                "page",
+                "chrome://print/",
+                Some("ctx-1"),
+                Some("tab-1"),
+            ),
+        ];
+        assert_eq!(
+            find_print_preview_target(&targets, Some("tab-1")),
+            Some("print-1")
+        );
+
+        // Fallback to matching browserContextId when Chrome omits openerId.
+        let targets = vec![
+            make_target("tab-1", "page", "about:blank", Some("ctx-1"), None),
+            make_target("print-1", "page", "chrome://print/", Some("ctx-1"), None),
+        ];
+        assert_eq!(
+            find_print_preview_target(&targets, Some("tab-1")),
+            Some("print-1")
+        );
+
+        // Reject print preview with mismatched openerId even in the same context.
+        let targets = vec![
+            make_target("tab-1", "page", "about:blank", Some("ctx-1"), None),
+            make_target(
+                "print-other",
+                "page",
+                "chrome://print/",
+                Some("ctx-1"),
+                Some("tab-2"),
+            ),
+        ];
+        assert_eq!(find_print_preview_target(&targets, Some("tab-1")), None);
+
+        // Reject print preview from a different browserContextId.
+        let targets = vec![
+            make_target("tab-1", "page", "about:blank", Some("ctx-1"), None),
+            make_target(
+                "print-other",
+                "page",
+                "chrome://print/",
+                Some("ctx-2"),
+                None,
+            ),
+        ];
+        assert_eq!(find_print_preview_target(&targets, Some("tab-1")), None);
+
+        // Reject non-print chrome:// targets and non-page targets.
+        let targets = vec![
+            make_target("tab-1", "page", "about:blank", Some("ctx-1"), None),
+            make_target(
+                "settings",
+                "page",
+                "chrome://settings/",
+                Some("ctx-1"),
+                None,
+            ),
+            make_target("newtab", "page", "chrome://newtab/", Some("ctx-1"), None),
+            make_target("printer", "page", "chrome://printer/", Some("ctx-1"), None),
+            make_target(
+                "sw",
+                "service_worker",
+                "chrome://print/",
+                Some("ctx-1"),
+                None,
+            ),
+        ];
+        assert_eq!(find_print_preview_target(&targets, Some("tab-1")), None);
+
+        // Reject ambiguous multiple print previews with no matching openerId.
+        let targets = vec![
+            make_target("tab-1", "page", "about:blank", Some("ctx-1"), None),
+            make_target("print-a", "page", "chrome://print/", Some("ctx-1"), None),
+            make_target("print-b", "page", "chrome://print/", Some("ctx-1"), None),
+        ];
+        assert_eq!(find_print_preview_target(&targets, Some("tab-1")), None);
+    }
+
+    async fn spawn_mock_print_preview_cdp(
+        close_on_keydown: bool,
+        user_agent: &'static str,
+        initial_targets: Vec<Value>,
+    ) -> (
+        CdpClient,
+        std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>, Value)>>>,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_task = Arc::clone(&recorded);
+
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let (mut tx, mut rx) = ws.split();
+            let mut print_open = true;
+
+            while let Some(Ok(msg)) = rx.next().await {
+                let Message::Text(text) = msg else {
+                    continue;
+                };
+                let cmd: Value = serde_json::from_str(&text).unwrap();
+                let id = cmd["id"].as_u64().unwrap();
+                let method = cmd["method"].as_str().unwrap_or("").to_string();
+                let session_id = cmd
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let params = cmd
+                    .get("params")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                recorded_task.lock().unwrap().push((
+                    method.clone(),
+                    session_id.clone(),
+                    params.clone(),
+                ));
+
+                let reply = match method.as_str() {
+                    "Target.getTargets" => {
+                        let filtered: Vec<Value> = initial_targets
+                            .iter()
+                            .filter(|t| {
+                                print_open
+                                    || !t["url"]
+                                        .as_str()
+                                        .unwrap_or("")
+                                        .starts_with("chrome://print")
+                            })
+                            .cloned()
+                            .collect();
+                        serde_json::json!({ "id": id, "result": { "targetInfos": filtered } })
+                    }
+                    "Browser.getVersion" => {
+                        serde_json::json!({ "id": id, "result": { "userAgent": user_agent } })
+                    }
+                    "Target.attachToTarget" => {
+                        let target_id = params["targetId"].as_str().unwrap_or("");
+                        serde_json::json!({
+                            "id": id,
+                            "result": { "sessionId": format!("S-{target_id}") }
+                        })
+                    }
+                    "Input.dispatchKeyEvent" => {
+                        let event_type = params["type"].as_str().unwrap_or("");
+                        if event_type == "rawKeyDown" && close_on_keydown {
+                            print_open = false;
+                            let _ = tx
+                                .send(Message::Text(
+                                    serde_json::json!({
+                                        "method": "Target.targetDestroyed",
+                                        "params": { "targetId": "print-1" }
+                                    })
+                                    .to_string(),
+                                ))
+                                .await;
+                            serde_json::json!({ "id": id, "result": {} })
+                        } else if event_type == "keyUp" && !print_open {
+                            serde_json::json!({
+                                "id": id,
+                                "error": {
+                                    "code": -32001,
+                                    "message": "Session with given id not found."
+                                }
+                            })
+                        } else {
+                            if event_type == "keyUp" {
+                                print_open = false;
+                            }
+                            serde_json::json!({ "id": id, "result": {} })
+                        }
+                    }
+                    "Target.detachFromTarget" => {
+                        if !print_open {
+                            serde_json::json!({
+                                "id": id,
+                                "error": {
+                                    "code": -32001,
+                                    "message": "Session with given id not found."
+                                }
+                            })
+                        } else {
+                            serde_json::json!({ "id": id, "result": {} })
+                        }
+                    }
+                    _ => serde_json::json!({ "id": id, "result": {} }),
+                };
+
+                let _ = tx.send(Message::Text(reply.to_string())).await;
+            }
+        });
+
+        let client = CdpClient::connect(&format!("ws://{addr}")).await.unwrap();
+        (client, recorded)
+    }
+
+    #[tokio::test]
+    async fn try_dismiss_print_preview_dispatches_escape_and_detaches() {
+        let targets = vec![
+            serde_json::json!({
+                "targetId": "tab-1",
+                "type": "page",
+                "title": "about:blank",
+                "url": "about:blank",
+                "attached": true,
+                "browserContextId": "ctx-1"
+            }),
+            serde_json::json!({
+                "targetId": "print-1",
+                "type": "page",
+                "title": "Print",
+                "url": "chrome://print/",
+                "attached": false,
+                "browserContextId": "ctx-1"
+            }),
+        ];
+        let (client, recorded) = spawn_mock_print_preview_cdp(
+            false,
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/158.0.0.0",
+            targets,
+        )
+        .await;
+
+        let dismissed = try_dismiss_print_preview(&client, Some("tab-1"))
+            .await
+            .unwrap();
+        assert!(dismissed);
+
+        let calls = recorded.lock().unwrap().clone();
+        let key_events: Vec<_> = calls
+            .iter()
+            .filter(|(m, _, _)| m == "Input.dispatchKeyEvent")
+            .collect();
+        assert_eq!(key_events.len(), 2);
+        assert_eq!(key_events[0].1.as_deref(), Some("S-print-1"));
+        assert_eq!(key_events[0].2["type"], "rawKeyDown");
+        assert_eq!(key_events[0].2["key"], "Escape");
+        assert_eq!(key_events[0].2["code"], "Escape");
+        assert_eq!(key_events[0].2["windowsVirtualKeyCode"], 27);
+        assert_eq!(key_events[0].2["nativeVirtualKeyCode"], 53);
+
+        assert_eq!(key_events[1].1.as_deref(), Some("S-print-1"));
+        assert_eq!(key_events[1].2["type"], "keyUp");
+        assert!(calls
+            .iter()
+            .any(|(m, _, p)| { m == "Target.detachFromTarget" && p["sessionId"] == "S-print-1" }));
+    }
+
+    #[tokio::test]
+    async fn try_dismiss_print_preview_treats_session_closed_on_keyup_as_success() {
+        let targets = vec![
+            serde_json::json!({
+                "targetId": "tab-1",
+                "type": "page",
+                "title": "about:blank",
+                "url": "about:blank",
+                "attached": true,
+                "browserContextId": "ctx-1"
+            }),
+            serde_json::json!({
+                "targetId": "print-1",
+                "type": "page",
+                "title": "Print",
+                "url": "chrome://print/",
+                "attached": false,
+                "browserContextId": "ctx-1"
+            }),
+        ];
+        let (client, recorded) = spawn_mock_print_preview_cdp(
+            true,
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/159.0.0.0",
+            targets,
+        )
+        .await;
+
+        let dismissed = try_dismiss_print_preview(&client, Some("tab-1"))
+            .await
+            .unwrap();
+        assert!(dismissed);
+
+        let calls = recorded.lock().unwrap().clone();
+        let key_events: Vec<_> = calls
+            .iter()
+            .filter(|(m, _, _)| m == "Input.dispatchKeyEvent")
+            .collect();
+        assert_eq!(key_events.len(), 2);
+        assert_eq!(key_events[0].2["type"], "rawKeyDown");
+        assert_eq!(key_events[0].2["nativeVirtualKeyCode"], 27);
+        assert_eq!(key_events[1].2["type"], "keyUp");
+    }
+
+    #[tokio::test]
+    async fn try_dismiss_print_preview_returns_false_when_none_open() {
+        let targets = vec![serde_json::json!({
+            "targetId": "tab-1",
+            "type": "page",
+            "title": "about:blank",
+            "url": "about:blank",
+            "attached": true,
+            "browserContextId": "ctx-1"
+        })];
+        let (client, recorded) = spawn_mock_print_preview_cdp(
+            false,
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/159.0.0.0",
+            targets,
+        )
+        .await;
+
+        let dismissed = try_dismiss_print_preview(&client, Some("tab-1"))
+            .await
+            .unwrap();
+        assert!(!dismissed);
+
+        let calls = recorded.lock().unwrap().clone();
+        assert!(!calls.iter().any(|(m, _, _)| m == "Target.attachToTarget"));
+        assert!(!calls.iter().any(|(m, _, _)| m == "Input.dispatchKeyEvent"));
     }
 }

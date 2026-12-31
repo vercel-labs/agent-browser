@@ -13018,6 +13018,19 @@ async fn handle_press(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
     // the settle barrier then ends the barrier at once instead of stalling it.
     let mut events = client.subscribe();
 
+    if interaction::is_plain_escape_press(&actual_key, modifiers.unwrap_or(0), held_modifiers)
+        && interaction::try_dismiss_print_preview(&client, target_id.as_deref()).await?
+    {
+        if !state.has_pending_dialog_for_session(&session_id)
+            && settle_after_input(&client, &session_id, auto_dialog, &mut events).await
+        {
+            state
+                .last_input_settled_frame
+                .store(true, Ordering::Relaxed);
+        }
+        return Ok(json!({ "pressed": key }));
+    }
+
     let outcome = interaction::press_key_with_chord_and_held(
         &client,
         &session_id,
@@ -47379,5 +47392,150 @@ mod passive_flow_tests {
             "AGENT_BROWSER_FLOW_AUTO=1 retains opt-in recording"
         );
         assert!(files_under(flows.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn handle_press_dismisses_print_preview_on_plain_escape_only() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        async fn run_case(
+            key: &str,
+            has_print_preview: bool,
+        ) -> (Value, Vec<(String, Option<String>, Value)>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let recorded_task = Arc::clone(&recorded);
+
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let (mut tx, mut rx) = ws.split();
+                let mut print_open = has_print_preview;
+
+                while let Some(Ok(msg)) = rx.next().await {
+                    let Message::Text(text) = msg else {
+                        continue;
+                    };
+                    let cmd: Value = serde_json::from_str(&text).unwrap();
+                    let id = cmd["id"].as_u64().unwrap();
+                    let method = cmd["method"].as_str().unwrap_or("").to_string();
+                    let session_id = cmd
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let params = cmd.get("params").cloned().unwrap_or_else(|| json!({}));
+                    recorded_task.lock().unwrap().push((
+                        method.clone(),
+                        session_id.clone(),
+                        params.clone(),
+                    ));
+
+                    let reply = match method.as_str() {
+                        "Target.getTargets" => {
+                            let mut targets = vec![json!({
+                                "targetId": "tab-1",
+                                "type": "page",
+                                "title": "about:blank",
+                                "url": "about:blank",
+                                "attached": true,
+                                "browserContextId": "ctx-1"
+                            })];
+                            if print_open {
+                                targets.push(json!({
+                                    "targetId": "print-1",
+                                    "type": "page",
+                                    "title": "Print",
+                                    "url": "chrome://print/",
+                                    "attached": false,
+                                    "browserContextId": "ctx-1"
+                                }));
+                            }
+                            json!({ "id": id, "result": { "targetInfos": targets } })
+                        }
+                        "Browser.getVersion" => json!({
+                            "id": id,
+                            "result": {
+                                "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/159.0.0.0"
+                            }
+                        }),
+                        "Target.attachToTarget" => json!({
+                            "id": id,
+                            "result": { "sessionId": "S-print-1" }
+                        }),
+                        "Input.dispatchKeyEvent" => {
+                            if session_id.as_deref() == Some("S-print-1") {
+                                print_open = false;
+                            }
+                            json!({ "id": id, "result": {} })
+                        }
+                        "Runtime.evaluate" => json!({
+                            "id": id,
+                            "result": { "result": { "type": "boolean", "value": true } }
+                        }),
+                        _ => json!({ "id": id, "result": {} }),
+                    };
+                    let _ = tx.send(Message::Text(reply.to_string())).await;
+                }
+            });
+
+            let url = format!("ws://{addr}");
+            let client = CdpClient::connect(&url).await.unwrap();
+            let mut browser = BrowserManager::for_test(client, url);
+            browser.add_page(super::super::browser::PageInfo {
+                tab_id: 1,
+                label: None,
+                target_id: "tab-1".to_string(),
+                session_id: "S-tab-1".to_string(),
+                url: "about:blank".to_string(),
+                title: String::new(),
+                target_type: "page".to_string(),
+            });
+            let mut state = DaemonState::new();
+            state.event_rx = Some(browser.client.subscribe());
+            state.browser = Some(browser);
+
+            let res = handle_press(&json!({ "key": key }), &mut state)
+                .await
+                .unwrap();
+            let calls = recorded.lock().unwrap().clone();
+            (res, calls)
+        }
+
+        // Plain Escape with an open print preview dispatches to S-print-1, not S-tab-1.
+        let (res, calls) = run_case("Escape", true).await;
+        assert_eq!(res, json!({ "pressed": "Escape" }));
+        let key_sessions: Vec<_> = calls
+            .iter()
+            .filter(|(m, _, _)| m == "Input.dispatchKeyEvent")
+            .map(|(_, s, _)| s.as_deref())
+            .collect();
+        assert_eq!(key_sessions, vec![Some("S-print-1"), Some("S-print-1")]);
+
+        // Plain Escape without a print preview dispatches to the active page unchanged.
+        let (res, calls) = run_case("Escape", false).await;
+        assert_eq!(res, json!({ "pressed": "Escape" }));
+        let key_sessions: Vec<_> = calls
+            .iter()
+            .filter(|(m, _, _)| m == "Input.dispatchKeyEvent")
+            .map(|(_, s, _)| s.as_deref())
+            .collect();
+        assert_eq!(key_sessions, vec![Some("S-tab-1"), Some("S-tab-1")]);
+
+        // Non-Escape and modified Escape never query Target.getTargets.
+        for key in ["Enter", "a", "Control+Escape"] {
+            let (res, calls) = run_case(key, true).await;
+            assert_eq!(res, json!({ "pressed": key }));
+            assert!(
+                !calls.iter().any(|(m, _, _)| m == "Target.getTargets"),
+                "unexpected Target.getTargets for key {key}"
+            );
+            assert!(calls
+                .iter()
+                .filter(|(m, _, _)| m == "Input.dispatchKeyEvent")
+                .all(|(_, s, _)| s.as_deref() == Some("S-tab-1")));
+        }
     }
 }
