@@ -3098,7 +3098,7 @@ pub fn is_write(method: &str, body: Option<&str>) -> bool {
 /// as writes, and so does an operation with a placeholder in its text, since
 /// a value could turn it into one.
 fn is_graphql_query(body: Option<&str>) -> bool {
-    let Some(parsed) = body.and_then(|b| serde_json::from_str::<Value>(b).ok()) else {
+    let Some(parsed) = body.and_then(template::parse_json) else {
         return false;
     };
     let ops: Vec<&Value> = match &parsed {
@@ -4105,6 +4105,64 @@ mod tests {
             "https://api.example.com.ar/seats?theater=402&key=k%202"
         );
         assert!(reqs[1].resolve(&HashMap::new()).is_err());
+    }
+
+    #[test]
+    fn a_number_picked_from_a_list_keeps_the_other_body_values_escaped() {
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://shop.example/orders" }),
+            None,
+            None,
+        );
+        r.tag_now("products");
+        r.tag_now("order");
+        let products = entry(
+            "products",
+            "https://shop.example/api/products",
+            "Fetch",
+            "application/json",
+            r#"{"products":[{"num":90210},{"num":90311}]}"#,
+        );
+        let mut order = entry(
+            "order",
+            "https://shop.example/api/orders",
+            "Fetch",
+            "application/json",
+            r#"{"ok":true}"#,
+        );
+        order.method = "POST".to_string();
+        order.post_data = Some(
+            r#"{"orderId":90311,"note":"two pieces","returnTo":"/orders?tab=open"}"#.to_string(),
+        );
+        let (flow, _) = build_flow_value(SaveInput {
+            name: "order",
+            recorder: &r,
+            commands: &r.commands,
+            description: None,
+            entries: &[products, order],
+            params: &[("note".to_string(), "two pieces".to_string())],
+            output: Some("s1r2"),
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap();
+        let sent = prepare(
+            &flow_of(flow),
+            &[
+                ("note".to_string(), "leave at \"door\"".to_string()),
+                ("num".to_string(), "90210".to_string()),
+            ],
+        )
+        .unwrap();
+        let body: Value = serde_json::from_str(sent[0].body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            body,
+            json!({ "orderId": 90210, "note": "leave at \"door\"", "returnTo": "/orders?tab=open" })
+        );
     }
 
     fn flow_of_entries(
@@ -9921,14 +9979,15 @@ mod tests {
     fn a_graphql_operation_with_a_placeholder_is_a_write() {
         for body in [
             r#"{"query":"{{op}} X { a }"}"#,
+            r#"{"query":{{op}}}"#,
             r#"[{"query":"query A { a }"},{"query":"query B { {{@s1r1.f}} }"}]"#,
         ] {
             assert!(is_write("POST", Some(body)), "{body}");
         }
-        assert!(!is_write(
-            "POST",
-            Some(r#"{"query":"query X { a }","variables":{"q":"{{q}}"}}"#)
-        ));
+        for variables in [r#"{"q":"{{q}}"}"#, r#"{"id":{{@s1r1.user.id}}}"#] {
+            let body = format!(r#"{{"query":"query X {{ a }}","variables":{variables}}}"#);
+            assert!(!is_write("POST", Some(&body)), "{body}");
+        }
     }
 
     #[test]
