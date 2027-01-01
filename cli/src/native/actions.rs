@@ -8740,17 +8740,17 @@ async fn validate_restore_if_pending(state: &mut DaemonState) {
     }
 }
 
-async fn validate_restored_state(state: &DaemonState) -> Result<(), String> {
+async fn validate_restored_state(state: &mut DaemonState) -> Result<(), String> {
     let timeout_ms = state.default_timeout_ms.min(2_000);
     if let Some(ref ff) = state.bidi {
-        return bidi::storage::validate_restore(
+        bidi::storage::validate_restore(
             ff,
             state.restore_check_url.as_deref(),
             state.restore_check_text.as_deref(),
-            state.restore_check_fn.as_deref(),
             timeout_ms,
         )
-        .await;
+        .await?;
+        return validate_restore_fn(state, timeout_ms).await;
     }
     let Some(ref mgr) = state.browser else {
         return Ok(());
@@ -8771,11 +8771,24 @@ async fn validate_restored_state(state: &DaemonState) -> Result<(), String> {
         wait_for_text(&mgr.client, &session_id, text, timeout_ms).await?;
     }
 
-    if let Some(ref expression) = state.restore_check_fn {
-        wait_for_function(&mgr.client, &session_id, expression, timeout_ms).await?;
-    }
+    validate_restore_fn(state, timeout_ms).await
+}
 
-    Ok(())
+async fn validate_restore_fn(state: &mut DaemonState, timeout_ms: u64) -> Result<(), String> {
+    let Some(expression) = state.restore_check_fn.clone() else {
+        return Ok(());
+    };
+    let timed_out = format!("Wait timed out after {timeout_ms}ms");
+    let selected_frame = state.active_frame_id.take();
+    let checked = super::page::Page::of(state)?
+        .poll(
+            super::page::Probe::Bool(&expression),
+            timeout_ms,
+            &timed_out,
+        )
+        .await;
+    state.active_frame_id = selected_frame;
+    checked.map(drop)
 }
 
 pub(crate) fn mark_explicit_storage_state_loaded(state: &mut DaemonState, path: &str) {
@@ -14070,16 +14083,6 @@ async fn wait_for_text(
         timeout_ms,
     )
     .await
-}
-
-async fn wait_for_function(
-    client: &super::cdp::client::CdpClient,
-    session_id: &str,
-    fn_str: &str,
-    timeout_ms: u64,
-) -> Result<(), String> {
-    let check_fn = format!("!!({})", fn_str);
-    poll_until_true(client, session_id, &check_fn, timeout_ms).await
 }
 
 async fn poll_until_true(
@@ -41796,6 +41799,61 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         let (ff, _tx, calls) = fake_session().await;
         state.bidi = Some(ff);
         (env, state, calls)
+    }
+
+    #[tokio::test]
+    async fn test_restore_check_fn_awaits_a_promise_on_firefox() {
+        use crate::native::bidi::session::tests::fake_session_with;
+
+        let (ff, _tx, _calls) = fake_session_with(|cmd: &Value| {
+            let script = cmd["params"]["expression"].as_str().unwrap_or_default();
+            let result = if script.contains("await") {
+                json!({ "type": "object", "value": [["matched", { "type": "boolean", "value": false }]] })
+            } else {
+                json!({ "type": "boolean", "value": true })
+            };
+            json!({ "type": "success", "result": result })
+        })
+        .await;
+        let (_env, mut state) = isolated_state();
+        state.bidi = Some(ff);
+        state.default_timeout_ms = 50;
+        state.restore_check_fn = Some("Promise.resolve(false)".to_string());
+
+        let checked = validate_restored_state(&mut state).await;
+
+        assert_eq!(checked.unwrap_err(), "Wait timed out after 50ms");
+    }
+
+    #[tokio::test]
+    async fn test_restore_check_fn_reads_the_top_page_while_a_frame_is_selected() {
+        let (client, calls) = mock_cdp(|_| {
+            Ok(json!({ "result": { "type": "object", "value": { "matched": true } } }))
+        })
+        .await;
+        let mut browser = BrowserManager::for_test(client, "ws://test".to_string());
+        browser.add_page(super::super::browser::PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "page".to_string(),
+            session_id: "session".to_string(),
+            url: "https://example.com/".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        let (_env, mut state) = isolated_state();
+        state.browser = Some(browser);
+        state.active_frame_id = Some("frame".to_string());
+        state.restore_check_fn = Some("window === top".to_string());
+
+        validate_restored_state(&mut state).await.unwrap();
+
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0]["method"], "Runtime.evaluate");
+        assert_eq!(calls[0]["sessionId"], "session");
+        assert!(calls[0]["params"].get("contextId").is_none());
+        assert_eq!(state.active_frame_id.as_deref(), Some("frame"));
     }
 
     #[tokio::test]
