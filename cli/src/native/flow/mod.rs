@@ -1398,8 +1398,9 @@ struct Links {
     references: Vec<Value>,
 }
 
-/// Values a request sends: query values, path segments and JSON body scalars.
-fn sent_values(req: &Request) -> Vec<String> {
+/// Values a request sends: query values, path segments, form fields and JSON
+/// body scalars.
+fn sent_values(req: &Request, headers: &[(String, String)]) -> Vec<String> {
     let mut out = Vec::new();
     if let Ok(url) = url::Url::parse(&req.url) {
         out.extend(url.query_pairs().map(|(_, v)| v.into_owned()));
@@ -1411,12 +1412,13 @@ fn sent_values(req: &Request) -> Vec<String> {
             }));
         }
     }
-    if let Some(body) = req
-        .body
-        .as_deref()
-        .and_then(|b| serde_json::from_str::<Value>(b).ok())
-    {
-        collect_scalars(&body, &mut out);
+    if let Some(text) = req.body.as_deref() {
+        if let Ok(body) = serde_json::from_str::<Value>(text) {
+            collect_scalars(&body, &mut out);
+        } else if template::text_slot(text, headers).0 == Slot::Form {
+            let fields = url::form_urlencoded::parse(text.as_bytes());
+            out.extend(fields.map(|(_, v)| v.into_owned()));
+        }
     }
     // Short values (ids like "1", flags like "es") match unrelated fields by chance.
     out.retain(|v| v.chars().count() >= 3 && !v.contains("{{"));
@@ -1530,13 +1532,14 @@ fn link_requests(
     for step in steps.iter_mut() {
         for req in step.requests.iter_mut() {
             let id = req.id.clone();
+            let headers: Vec<(String, String)> = req.headers.clone().into_iter().collect();
             let own = rank.get(&id).copied().unwrap_or(0);
             let earlier: Vec<(String, Value)> = bodies
                 .iter()
                 .filter(|(from, _)| rank.get(from).is_some_and(|r| *r < own))
                 .cloned()
                 .collect();
-            for value in sent_values(req) {
+            for value in sent_values(req, &headers) {
                 // The page's own path (owner, repo, section) is the site's
                 // structure, not a choice the run makes.
                 if given_values.contains(&value.as_str()) || page_segments.contains(&value) {
@@ -1629,11 +1632,14 @@ fn link_requests(
                         .push(json!({ "request": id, "from": from, "path": path }));
                     format!("{{{{@{}.{}}}}}", from, path)
                 };
-                req.url = replace_value(&req.url, &value, &placeholder);
-                req.body = req
-                    .body
-                    .as_deref()
-                    .map(|b| replace_value(b, &value, &placeholder));
+                let name = placeholder.trim_matches(['{', '}']).to_string();
+                let filled = [(name, value.clone())];
+                let url = template::templatize(&req.url, &filled, Slot::Url);
+                req.url = replace_value(&url, &value, &placeholder);
+                req.body = req.body.as_deref().map(|b| {
+                    let body = template::templatize_body(b, &filled, &headers);
+                    replace_value(&body, &value, &placeholder)
+                });
             }
         }
     }
@@ -4124,6 +4130,72 @@ mod tests {
             login_wall: false,
             local_names: &[],
         })
+    }
+
+    #[test]
+    fn a_response_value_is_filled_in_every_encoding_a_request_sends_it_in() {
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://shop.example/" }),
+            None,
+            None,
+        );
+        let answer = |id: &str, body: &str| {
+            let url = format!("https://shop.example/api/{id}");
+            entry(id, &url, "Fetch", "application/json", body)
+        };
+        let post = |id: &str, body: &str| HarEntry {
+            method: "POST".to_string(),
+            post_data: Some(body.to_string()),
+            ..answer(id, r#"{"ok":true}"#)
+        };
+        let mut plus = answer("plus", r#"{"ok":true}"#);
+        plus.url = format!("{}?item=27%22+monitor+%28new%29", plus.url);
+        let mut component = answer("component", r#"{"ok":true}"#);
+        component.url = format!("{}?item=27%22%20monitor%20(new)", component.url);
+        let entries = vec![
+            answer(
+                "products",
+                r#"{"products":[{"title":"Kettle"},{"title":"27\" monitor (new)"}]}"#,
+            ),
+            answer("session", r#"{"session":{"key":"k+81f2=="}}"#),
+            plus,
+            component,
+            post(
+                "form",
+                "item=27%22+monitor+%28new%29&key=k%2B81f2%3D%3D&qty=1",
+            ),
+            post("json", r#"{"item":"27\" monitor (new)","key":"k+81f2=="}"#),
+        ];
+        for e in &entries {
+            r.tag_now(&e.request_id);
+        }
+        let (flow, report) = flow_of_entries(&r, &entries, None).unwrap();
+        assert_eq!(report["params"], json!(["title"]));
+
+        let bodies =
+            HashMap::from([("s1r2".to_string(), json!({ "session": { "key": "n w&1" } }))]);
+        let sent: Vec<PreparedRequest> = prepare_all(
+            &flow_of(flow),
+            &[("title".to_string(), "24\" screen".to_string())],
+        )
+        .unwrap()
+        .iter()
+        .map(|req| req.resolve(&bodies).unwrap())
+        .collect();
+        for req in &sent[2..4] {
+            assert!(req.url.ends_with("?item=24%22%20screen"), "{}", req.url);
+        }
+        assert_eq!(
+            sent[4].body.as_deref(),
+            Some("item=24%22%20screen&key=n%20w%261&qty=1")
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(sent[5].body.as_deref().unwrap()).unwrap(),
+            json!({ "item": "24\" screen", "key": "n w&1" })
+        );
     }
 
     #[test]
