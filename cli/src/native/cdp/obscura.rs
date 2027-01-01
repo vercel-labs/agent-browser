@@ -88,33 +88,8 @@ fn build_obscura_serve_args(port: u16, proxy: Option<&str>, stealth: bool) -> Ve
 }
 
 pub fn find_obscura() -> Option<PathBuf> {
-    #[cfg(unix)]
-    {
-        if let Ok(output) = Command::new("which").arg("obscura").output() {
-            if output.status.success() {
-                let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !path.is_empty() {
-                    return Some(PathBuf::from(path));
-                }
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    {
-        if let Ok(output) = Command::new("where").arg("obscura").output() {
-            if output.status.success() {
-                let path = String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                if !path.is_empty() {
-                    return Some(PathBuf::from(path));
-                }
-            }
-        }
+    if let Some(path) = crate::install::which_path("obscura") {
+        return Some(path);
     }
 
     if let Some(home) = std::env::home_dir() {

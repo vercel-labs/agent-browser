@@ -1,4 +1,4 @@
-//! Integration tests for `agent-browser doctor`.
+//! Integration tests for `agent-browser doctor` and `install --with-deps`.
 //!
 //! These tests spawn the real CLI binary via `env!("CARGO_BIN_EXE_*")` and
 //! verify the doctor command produces sane output. They override
@@ -260,4 +260,72 @@ fn doctor_skips_the_gateway_probe_for_a_blank_key() {
         "unexpected message for providers.chat: {}",
         chat["message"]
     );
+}
+
+#[cfg(target_os = "linux")]
+fn path_dir_without_which(tmp: &TempDir, programs: &[(&str, &str)]) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tmp.path().join("bin");
+    std::fs::create_dir(&dir).unwrap();
+    for (name, script) in programs {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    dir
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_finds_programs_on_path_without_which() {
+    let tmp = TempDir::new().unwrap();
+    let dir = path_dir_without_which(
+        &tmp,
+        &[
+            ("chromium", "echo Chromium 150.0.1.2"),
+            ("ffmpeg", "echo ffmpeg version 7.1"),
+        ],
+    );
+
+    let output = build_doctor_cmd(&tmp, &["doctor", "--offline", "--quick", "--json"])
+        .env("PATH", &dir)
+        .output()
+        .expect("failed to invoke agent-browser doctor");
+    let payload: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+
+    for (id, program) in [
+        ("chrome.installed", "chromium"),
+        ("recording.ffmpeg", "ffmpeg"),
+    ] {
+        let check = doctor_check(&payload, id);
+        assert_eq!(check["status"], "pass", "{check}");
+        let path = dir.join(program).display().to_string();
+        assert!(
+            check["message"].as_str().unwrap().ends_with(&path),
+            "{check}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn install_finds_the_package_manager_without_which() {
+    let tmp = TempDir::new().unwrap();
+    let dir = path_dir_without_which(
+        &tmp,
+        &[
+            ("sudo", "exec \"$@\""),
+            ("dnf", "echo \"called: $*\"; exit 1"),
+        ],
+    );
+
+    let output = build_doctor_cmd(&tmp, &["install", "--with-deps"])
+        .env("PATH", &dir)
+        .output()
+        .expect("failed to invoke agent-browser install");
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("called: install -y nss "), "{output:?}");
 }
