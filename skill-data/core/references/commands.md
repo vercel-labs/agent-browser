@@ -73,6 +73,7 @@ agent-browser snapshot -c         # Compact output
 agent-browser snapshot -d 3       # Limit depth to 3
 agent-browser snapshot -s "#main" # Scope to every match of a CSS selector
 agent-browser snapshot -s @e4     # Scope to the subtree of a ref from an earlier snapshot
+agent-browser snapshot --boxes --attr data-testid --json # Add the box and an attribute of each ref
 agent-browser snapshot --delta     # Full state once, then bounded structural deltas
 agent-browser snapshot --delta --full # Force full state and refresh baseline
 ```

@@ -32,6 +32,8 @@ agent-browser snapshot -i -c -d 5         # Combine options
     <tr><td><code>-c, --compact</code></td><td>Remove empty structural elements</td></tr>
     <tr><td><code>-d, --depth</code></td><td>Limit tree depth</td></tr>
     <tr><td><code>-s, --selector</code></td><td>Scope to CSS selector (every match) or to the subtree of a ref</td></tr>
+    <tr><td><code>--boxes</code></td><td>Add the box of each ref to JSON output (Chrome only)</td></tr>
+    <tr><td><code>--attr &lt;name&gt;</code></td><td>Add an attribute of each ref to JSON output, repeat for more (Chrome only)</td></tr>
   </tbody>
 </table>
 
@@ -49,6 +51,29 @@ agent-browser snapshot -i
 # @e3 [input type="email"] placeholder="Email"
 # @e4 [link] "Learn more"
 ```
+
+## Boxes and attributes
+
+A program that needs the position or a test ID of many elements can read them with the snapshot instead of running `get box` and `get attr` for each ref:
+
+```bash
+agent-browser snapshot --boxes --attr data-testid --json
+```
+
+```json
+{
+  "refs": {
+    "e1": {
+      "role": "button",
+      "name": "Pay",
+      "box": { "x": 8, "y": 21.4, "width": 47, "height": 21 },
+      "attrs": { "data-testid": "pay" }
+    }
+  }
+}
+```
+
+`box` has the same numbers as `get box`, so an element inside an iframe is measured in that iframe. `attrs` lists only the attributes the element has. A ref has neither field when its element was removed while the snapshot was taken. Text output does not change. Both options need Chrome and cannot be combined with `--delta`. An action policy that denies or confirms `get` applies to them too.
 
 ## Control hints
 

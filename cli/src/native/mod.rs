@@ -54,6 +54,7 @@ pub mod providers;
 pub mod react;
 #[allow(dead_code)]
 pub mod recording;
+pub(crate) mod ref_details;
 #[allow(dead_code)]
 pub mod screenshot;
 pub(crate) mod scroll_settle;

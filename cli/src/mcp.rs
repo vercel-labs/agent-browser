@@ -986,6 +986,8 @@ fn tools() -> Vec<Value> {
                 "depth": { "type": "integer", "minimum": 0, "description": "Limit tree depth." },
                 "selector": { "type": "string", "description": "Scope the snapshot to every element matching a CSS selector, or to the subtree of a ref such as @e4 from an earlier snapshot, including inside iframes and closed shadow roots. A ref whose element is gone fails with code stale_ref. BiDi also accepts text= and xpath= scope selectors." },
                 "includeUrls": { "type": "boolean", "default": false, "description": "Include href URLs on links." },
+                "boxes": { "type": "boolean", "default": false, "description": "Add each ref's box (x, y, width, height) to refs, with the same numbers as the get_box tool. Chrome CDP only. Cannot be combined with delta." },
+                "attrs": { "type": "array", "items": { "type": "string" }, "description": "Add these attributes, such as data-testid, to each ref in refs. Chrome CDP only. Cannot be combined with delta." },
                 "delta": { "type": "boolean", "default": false, "description": "Return full state once, then unchanged or bounded structural deltas. Apply changes to refs and treeChange (zero-based startLine, deleteCount, lines) to the previous tree." },
                 "full": { "type": "boolean", "default": false, "description": "Force full state while updating the delta baseline." }
             }),
@@ -3666,6 +3668,13 @@ fn snapshot_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError
     }
     if optional_bool(arguments, "includeUrls")?.unwrap_or(false) {
         args.push("-u".to_string());
+    }
+    if optional_bool(arguments, "boxes")?.unwrap_or(false) {
+        args.push("--boxes".to_string());
+    }
+    for name in optional_string_array(arguments, "attrs")?.unwrap_or_default() {
+        args.push("--attr".to_string());
+        args.push(name);
     }
     if let Some(depth) = optional_u64(arguments, "depth")? {
         args.push("-d".to_string());
@@ -6808,12 +6817,15 @@ mod tests {
             json!({}),
             json!({"interactive": false, "selector": "#content"}),
             json!({"compact": true, "interactive": false}),
+            json!({"boxes": true, "attrs": ["data-testid", "name"]}),
         ] {
             let args = snapshot_command_args(&arguments).unwrap();
             let flags = crate::flags::parse_flags(&args);
             let command = crate::commands::parse_command(&args, &flags).unwrap();
             assert_eq!(command["action"], "snapshot");
             assert_eq!(command.get("selector"), arguments.get("selector"));
+            assert_eq!(command.get("boxes"), arguments.get("boxes"));
+            assert_eq!(command.get("attrs"), arguments.get("attrs"));
             assert_eq!(
                 command["interactive"].as_bool().unwrap_or(false),
                 arguments["interactive"].as_bool().unwrap_or(true)

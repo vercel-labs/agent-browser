@@ -44,6 +44,8 @@ While a visible modal dialog (`aria-modal="true"` on a `dialog` or `alertdialog`
 
 Add `--observe` to a command that changes the page to get the change report without a second call: the reply carries `data.observation` (`result.observation` in a `batch` row), which is the same full, unchanged, or delta snapshot `snapshot --delta` returns. A later explicit `snapshot` in a `batch` suppresses it. On Chrome/CDP the observation first waits a short, bounded time for the XHR, fetch, script, and document requests the command started, then adds `data.observation.network` with `waitedMs`, `settled`, `requests`, `pending` (first five open requests, `pendingMore` for the rest), `failed` (first five 4xx/5xx or transport failures, `failedMore` for the rest), and `pageErrors` (up to three one-line uncaught exceptions). Text output renders one line per signal inside the content boundary: `network: waited ...`, `network: still loading ...`, `network: failed ...`, `network: settle incomplete` when `settled` is false with nothing pending (dropped events, a closed stream, or a request cap), and `page error: ...`. A policy that denies `network` drops the object or keeps only `pageErrors`.
 
+To read the position or an attribute of many refs, use `snapshot --boxes --attr data-testid --json` instead of one `get box` or `get attr` per ref. Each entry in `refs` then has `box` (the same numbers as `get box`) and `attrs`. Repeat `--attr` for more attributes. Both need Chrome and JSON output, and cannot be combined with `--delta`. An action policy for `get` applies to them too.
+
 ### Snapshot Output Format
 
 ```

@@ -18,6 +18,7 @@ use crate::native::element::{
     build_find_element_js, parse_ref, split_text_selector, text_matcher_js, text_selector_needle,
     unrendered_ref, RefMap,
 };
+use crate::native::ref_details::RefDetailsRequest;
 use crate::native::snapshot::{
     snapshot_from_ax_nodes_scoped, SnapshotOptions, SnapshotOutput, SnapshotRefContext,
     CONTENT_ROLES, HINT_FUNCTION, INTERACTIVE_ROLES, MAX_IFRAME_SNAPSHOT_DEPTH, TABLE_CELL_ROLES,
@@ -642,6 +643,7 @@ pub(crate) async fn stage_snapshot(
 
 /// Handles the `snapshot` action.
 pub async fn snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    RefDetailsRequest::reject_unsupported(cmd, "BiDi")?;
     let options = chrome::snapshot_options(cmd);
     let ff = state.bidi.as_mut().ok_or("Browser not launched")?;
     let previous_refs = state.ref_map.ref_ids();
