@@ -10,6 +10,7 @@ Proxy configuration for geo-testing, rate limiting avoidance, and corporate envi
 - [Authenticated Proxy](#authenticated-proxy)
 - [SOCKS Proxy](#socks-proxy)
 - [Proxy Bypass](#proxy-bypass)
+- [Remote CDP Endpoints](#remote-cdp-endpoints)
 - [Common Use Cases](#common-use-cases)
 - [Verifying Proxy Connection](#verifying-proxy-connection)
 - [Troubleshooting](#troubleshooting)
@@ -37,6 +38,8 @@ export HTTPS_PROXY="http://proxy.example.com:8080"
 agent-browser open https://example.com
 ```
 
+When launching Chrome, agent-browser accepts a proxy URL with a trailing slash. The MCP server uses the same environment and config settings; set the proxy there because MCP tools do not accept a proxy argument.
+
 ## Authenticated Proxy
 
 For proxies requiring authentication:
@@ -46,6 +49,8 @@ For proxies requiring authentication:
 export HTTP_PROXY="http://username:password@proxy.example.com:8080"
 agent-browser open https://example.com
 ```
+
+Credentials embedded in the URL are percent-decoded once before Chrome answers the proxy's authentication challenge. Encode reserved characters in the username or password, so `p@ss` is written `p%40ss` and a literal percent is written `%25`. A `+` stays a literal `+`. If the decoded bytes are not valid UTF-8, the entire credential is kept as written.
 
 ## SOCKS Proxy
 
@@ -61,7 +66,9 @@ agent-browser open https://example.com
 
 ## Proxy Bypass
 
-Skip proxy for specific domains using `--proxy-bypass` or `NO_PROXY`:
+Skip proxy for specific domains using `--proxy-bypass` or `NO_PROXY`. The experimental Obscura engine rejects proxy bypass settings, including `proxyBypass` config, `AGENT_BROWSER_PROXY_BYPASS`, `NO_PROXY`, and `no_proxy`, even without a proxy. Use Chrome when bypass rules are required. The Firefox engine supports proxy settings and bypass rules through the same flags and environment variables. Explicit `--engine obscura` launches use the current invocation's resolved bypass settings, even with an existing daemon. Removing bypass settings takes effect on the next explicit Obscura launch without restarting the daemon.
+
+Chrome example:
 
 ```bash
 # Via CLI flag
@@ -72,6 +79,22 @@ export NO_PROXY="localhost,127.0.0.1,.internal.company.com"
 agent-browser open https://internal.company.com  # Direct connection
 agent-browser open https://external.com          # Via proxy
 ```
+
+## Remote CDP Endpoints
+
+A remote `--cdp` endpoint, or a provider that returns a `wss://` URL, follows the same standard proxy variables. agent-browser reaches it through an HTTP CONNECT tunnel: `HTTPS_PROXY` covers `wss://`, `HTTP_PROXY` covers `ws://`, and `ALL_PROXY` covers either scheme when the scheme has no variable of its own.
+
+```bash
+export HTTPS_PROXY="http://proxy.example.com:8080"
+agent-browser --cdp "wss://browser.example.com/devtools/browser" open https://example.com
+```
+
+- `NO_PROXY` and `no_proxy` skip the proxy for matching hosts: an exact host, a domain suffix such as `.internal.com`, `host:port`, an address, a CIDR block, or `*`. An IPv6 address in `NO_PROXY` takes brackets, as in `[::1]` or `[fd00::1]:9443`.
+- Loopback endpoints (`localhost`, `localhost.`, `127.0.0.1`, `::1`, `::ffff:127.0.0.1`) never use the proxy, so a locally launched browser keeps working when a sandbox exports a proxy.
+- The same decision covers the HTTP discovery request for an `http://` or `https://` `--cdp` URL, so discovery and the WebSocket attach always route the same way.
+- Only `http://` proxies can tunnel a CDP connection, including one written with an IPv6 literal such as `http://[::1]:8080`. A SOCKS or `https://` proxy setting fails with an error naming the variable, rather than connecting around the proxy.
+- Credentials in the proxy URL are sent as `Proxy-Authorization: Basic` and never appear in output or error messages. A refused tunnel reports only the proxy's numeric HTTP status code, not its reason phrase.
+- `AGENT_BROWSER_PROXY` sets the browser's own proxy and does not change how agent-browser reaches the CDP endpoint.
 
 ## Common Use Cases
 
@@ -180,11 +203,17 @@ agent-browser --ca-cert /etc/ssl/certs/proxy-ca.crt open https://example.com
 # Via environment variable
 export AGENT_BROWSER_CA_CERT=/etc/ssl/certs/proxy-ca.crt
 agent-browser open https://example.com
+
+# CLI requests (read, install, upgrade, doctor) on any platform
+agent-browser --ca-cert /etc/ssl/certs/proxy-ca.crt read https://example.com
+agent-browser --use-system-ca install
 ```
+
+`read`, `install`, `upgrade`, and `doctor` make their own HTTPS requests and trust the built-in Mozilla roots by default. On every platform, `--ca-cert` adds the CA to those requests, and `--use-system-ca` switches them to the operating system trust store, which already holds a CA deployed by MDM or an enterprise image. `SSL_CERT_FILE` is used as a fallback CA file and is ignored with a warning when unusable. Neither option disables certificate or hostname verification. For `read`, a selection given on the command line stays in effect for the session until `close`, including across daemon restarts; `--no-ca-cert` or `--use-system-ca false` turns it off. `read` never launches or relaunches a browser because of these options. They do not yet change how agent-browser connects to a remote browser over `--cdp`, `--auto-connect`, or a provider.
 
 On Linux, `--ca-cert` imports the certificate or PEM bundle into an isolated NSS database used only by that locally launched Chromium process. Certificate hostname, validity period, and unrelated authority verification stay enabled. Later commands retain the CA when they omit the flag. Use `--no-ca-cert` to clear it. Different certificate content or an explicit clear relaunches Chromium without restarting the daemon, while the same content from any path reuses the browser. `agent-browser install --with-deps` installs the required `certutil`; otherwise install `libnss3-tools` on Debian/Ubuntu or `nss-tools` on RPM Linux.
 
-The initial implementation does not support `--profile`, `--cdp`, `--auto-connect`, providers, Lightpanda, macOS, or Windows. Use `--ignore-https-errors` only when a broad bypass is the intended contract.
+Browser trust does not support `--profile`, `--cdp`, `--auto-connect`, providers, Lightpanda, macOS, or Windows. Use `--ignore-https-errors` only when a broad bypass is the intended contract.
 
 Without the CA certificate on hand, fall back to ignoring every certificate error:
 

@@ -30,6 +30,18 @@ pub struct Boundary {
     pub jsx_source: Option<(String, i64, i64)>,
 }
 
+impl Boundary {
+    /// Whether the report counts this boundary as a dynamic hole: a non-root
+    /// boundary that is suspended now or has a recorded or unknown suspender.
+    /// `react suspense --only-dynamic` keeps exactly these boundaries.
+    pub fn is_dynamic_hole(&self) -> bool {
+        self.parent_id != 0
+            && (self.is_suspended
+                || !self.suspended_by.is_empty()
+                || self.unknown_suspenders.is_some())
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Owner {
     pub name: String,
@@ -199,8 +211,7 @@ fn analyze_boundaries(boundaries: &[Boundary]) -> AnalysisReport {
         if b.parent_id == 0 {
             continue;
         }
-        let has_blocker = !b.suspended_by.is_empty() || b.unknown_suspenders.is_some();
-        if b.is_suspended || has_blocker {
+        if b.is_dynamic_hole() {
             holes.push(b);
         } else {
             statics_raw.push(b);
@@ -450,7 +461,7 @@ fn build_blocker_key(name: &str, kind: BlockerKind, source_frame: Option<&StackF
 }
 
 fn build_root_causes(holes: &[BoundaryInsight]) -> Vec<RootCauseGroup> {
-    let mut groups: HashMap<String, RootCauseGroup> = HashMap::new();
+    let mut groups: HashMap<&String, RootCauseGroup> = HashMap::new();
     for hole in holes {
         let Some(blocker) = &hole.primary_blocker else {
             continue;
@@ -460,7 +471,7 @@ fn build_root_causes(holes: &[BoundaryInsight]) -> Vec<RootCauseGroup> {
             .clone()
             .unwrap_or_else(|| format!("boundary-{}", hole.id));
         groups
-            .entry(blocker.key.clone())
+            .entry(&blocker.key)
             .and_modify(|existing| {
                 existing.boundary_names.push(display_name.clone());
                 existing.count += 1;
@@ -482,7 +493,12 @@ fn build_root_causes(holes: &[BoundaryInsight]) -> Vec<RootCauseGroup> {
     out.sort_by(|a, b| {
         let score_a = (a.count as i32) * a.actionability;
         let score_b = (b.count as i32) * b.actionability;
-        score_b.cmp(&score_a).then_with(|| a.name.cmp(&b.name))
+        // The groups come out of a HashMap, so break every tie to keep the
+        // report order stable between runs.
+        score_b
+            .cmp(&score_a)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.source_frame.cmp(&b.source_frame))
     });
     out
 }
@@ -630,4 +646,321 @@ fn format_report(report: &AnalysisReport, only_dynamic: bool) -> String {
     }
 
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::path::PathBuf;
+
+    /// Collector output captured from a Next.js 16.5 dev server (Turbopack,
+    /// cacheComponents) for a page with a 400 ms server panel, an 1800 ms
+    /// server panel inside a nested boundary, and a client `use()` panel.
+    /// The app root is rewritten to `/app`.
+    const STREAMING_FIXTURE: &str = include_str!("../test_fixtures/react_suspense_streaming.json");
+
+    fn streaming_boundaries() -> Vec<Boundary> {
+        serde_json::from_str(STREAMING_FIXTURE).expect("fixture should deserialize")
+    }
+
+    fn frame(function: &str, file: &str, line: i64, column: i64) -> StackFrame {
+        (function.to_string(), file.to_string(), line, column)
+    }
+
+    fn suspender(name: &str) -> Suspender {
+        Suspender {
+            name: name.to_string(),
+            description: String::new(),
+            duration: 0,
+            env: None,
+            owner_name: None,
+            owner_stack: None,
+            awaiter_name: None,
+            awaiter_stack: None,
+        }
+    }
+
+    fn boundary(id: i64, parent_id: i64, name: &str) -> Boundary {
+        Boundary {
+            id,
+            parent_id,
+            name: Some(name.to_string()),
+            is_suspended: false,
+            environments: Vec::new(),
+            suspended_by: Vec::new(),
+            unknown_suspenders: None,
+            owners: Vec::new(),
+            jsx_source: None,
+        }
+    }
+
+    /// Compares `actual` with a golden file next to the fixtures. Run the
+    /// tests with `AGENT_BROWSER_UPDATE_FIXTURES=1` to rewrite the file after
+    /// an intended report change.
+    fn assert_matches_golden(file_name: &str, actual: &str) {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src/native/test_fixtures")
+            .join(file_name);
+        let actual = format!("{}\n", actual);
+        if std::env::var_os("AGENT_BROWSER_UPDATE_FIXTURES").is_some() {
+            std::fs::write(&path, &actual).expect("golden file should be writable");
+            return;
+        }
+        let expected = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read golden file {}: {}", path.display(), e));
+        assert_eq!(
+            actual,
+            expected,
+            "report differs from {}; rerun with AGENT_BROWSER_UPDATE_FIXTURES=1 if the change is intended",
+            path.display()
+        );
+    }
+
+    #[test]
+    fn fixture_deserializes_every_boundary() {
+        let boundaries = streaming_boundaries();
+        let names: Vec<&str> = boundaries
+            .iter()
+            .map(|b| b.name.as_deref().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Next.Metadata",
+                "StreamingPage",
+                "StreamingPage",
+                "StreamingPage",
+                "Next.MetadataOutlet",
+                "ResettableSample"
+            ]
+        );
+
+        let fast = &boundaries[1];
+        assert_eq!(fast.environments, ["Server"]);
+        assert!(!fast.is_suspended);
+        let suspenders: Vec<(&str, i64)> = fast
+            .suspended_by
+            .iter()
+            .map(|s| (s.name.as_str(), s.duration))
+            .collect();
+        assert_eq!(suspenders, [("io", 15), ("wait", 402), ("rsc stream", 0)]);
+    }
+
+    /// `react suspense --only-dynamic --json` serializes the parsed structs,
+    /// while plain `--json` passes the collector output through. The two must
+    /// agree, so a round trip has to reproduce the collector output exactly.
+    #[test]
+    fn fixture_round_trips_through_the_structs_unchanged() {
+        let original: Value = serde_json::from_str(STREAMING_FIXTURE).unwrap();
+        let round_tripped = serde_json::to_value(streaming_boundaries()).unwrap();
+        assert_eq!(round_tripped, original);
+    }
+
+    #[test]
+    fn stack_frames_and_sources_serialize_as_arrays() {
+        let mut s = suspender("fetch");
+        s.owner_stack = Some(vec![frame("load", "/app/data.ts", 12, 3)]);
+        let mut b = boundary(2, 1, "Panel");
+        b.jsx_source = Some(("/app/page.tsx".to_string(), 7, 5));
+        b.owners.push(Owner {
+            name: "Page".to_string(),
+            env: Some("Server".to_string()),
+            source: Some(("/app/page.tsx".to_string(), 3, 1)),
+        });
+        b.suspended_by.push(s);
+
+        let value = serde_json::to_value(&b).unwrap();
+        assert_eq!(
+            value["suspendedBy"][0]["ownerStack"],
+            json!([["load", "/app/data.ts", 12, 3]])
+        );
+        assert_eq!(value["suspendedBy"][0]["awaiterStack"], Value::Null);
+        assert_eq!(value["jsxSource"], json!(["/app/page.tsx", 7, 5]));
+        assert_eq!(value["owners"][0]["source"], json!(["/app/page.tsx", 3, 1]));
+        assert_eq!(value["parentID"], 1);
+        assert_eq!(value["isSuspended"], false);
+    }
+
+    #[test]
+    fn dynamic_hole_needs_a_parent_and_a_reason() {
+        let plain = boundary(2, 1, "Static");
+        assert!(!plain.is_dynamic_hole());
+
+        let mut suspended = boundary(2, 1, "Suspended");
+        suspended.is_suspended = true;
+        assert!(suspended.is_dynamic_hole());
+
+        let mut with_suspender = boundary(2, 1, "Resolved");
+        with_suspender.suspended_by.push(suspender("fetch"));
+        assert!(with_suspender.is_dynamic_hole());
+
+        let mut unknown = boundary(2, 1, "Unknown");
+        unknown.unknown_suspenders = Some("thrown Promise".to_string());
+        assert!(unknown.is_dynamic_hole());
+
+        let mut root = boundary(1, 0, "Root");
+        root.is_suspended = true;
+        assert!(!root.is_dynamic_hole());
+    }
+
+    #[test]
+    fn analysis_splits_fixture_into_holes_and_statics() {
+        let report = analyze_boundaries(&streaming_boundaries());
+        assert_eq!(report.total_boundaries, 6);
+        assert_eq!(report.dynamic_hole_count, 3);
+        assert_eq!(report.static_count, 3);
+
+        let static_names: Vec<&str> = report
+            .statics
+            .iter()
+            .map(|b| b.name.as_deref().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            static_names,
+            ["Next.Metadata", "StreamingPage", "Next.MetadataOutlet"]
+        );
+        for hole in &report.holes {
+            assert_eq!(hole.boundary_kind, BoundaryKind::Component);
+            assert!(hole.primary_blocker.is_some());
+        }
+    }
+
+    #[test]
+    fn classify_blocker_by_name_description_and_frame() {
+        let kind = |s: &Suspender| classify_blocker(s, None);
+        assert_eq!(kind(&suspender("usePathname")), BlockerKind::ClientHook);
+        assert_eq!(kind(&suspender("useCustom")), BlockerKind::ClientHook);
+        assert_eq!(kind(&suspender("cookies")), BlockerKind::RequestApi);
+        assert_eq!(kind(&suspender("searchParams")), BlockerKind::RequestApi);
+        assert_eq!(kind(&suspender("rsc stream")), BlockerKind::Stream);
+        assert_eq!(kind(&suspender("fetch")), BlockerKind::ServerFetch);
+        assert_eq!(kind(&suspender("unstable_cache")), BlockerKind::Cache);
+        assert_eq!(kind(&suspender("wait")), BlockerKind::Unknown);
+
+        let mut described = suspender("lookup");
+        described.description = "Cache read".to_string();
+        assert_eq!(kind(&described), BlockerKind::Cache);
+
+        let framework = frame("render", "/app/node_modules/next/dist/server.js", 1, 1);
+        assert_eq!(
+            classify_blocker(&suspender("wait"), Some(&framework)),
+            BlockerKind::Framework
+        );
+        let user = frame("load", "/app/data.ts", 1, 1);
+        assert_eq!(
+            classify_blocker(&suspender("wait"), Some(&user)),
+            BlockerKind::Unknown
+        );
+    }
+
+    #[test]
+    fn preferred_frame_skips_node_modules_when_it_can() {
+        let framework = frame("render", "/app/node_modules/react/index.js", 1, 1);
+        let user = frame("load", "/app/data.ts", 12, 3);
+
+        assert_eq!(pick_preferred_frame(None), None);
+        assert_eq!(pick_preferred_frame(Some(&[])), None);
+        assert_eq!(
+            pick_preferred_frame(Some(&[framework.clone(), user.clone()])),
+            Some(user)
+        );
+        assert_eq!(
+            pick_preferred_frame(Some(std::slice::from_ref(&framework))),
+            Some(framework)
+        );
+    }
+
+    #[test]
+    fn boundary_kind_comes_from_name_and_owners() {
+        assert_eq!(
+            infer_boundary_kind(&boundary(2, 1, "dashboard/")),
+            BoundaryKind::RouteSegment
+        );
+        assert_eq!(
+            infer_boundary_kind(&boundary(2, 1, "Suspense")),
+            BoundaryKind::ExplicitSuspense
+        );
+        assert_eq!(
+            infer_boundary_kind(&boundary(2, 1, "Panel")),
+            BoundaryKind::Component
+        );
+
+        let mut loading = boundary(2, 1, "Panel");
+        loading.owners.push(Owner {
+            name: "LoadingBoundary".to_string(),
+            env: None,
+            source: None,
+        });
+        assert_eq!(infer_boundary_kind(&loading), BoundaryKind::RouteSegment);
+    }
+
+    #[test]
+    fn blockers_rank_by_actionability_and_share_root_causes() {
+        let user = frame("load", "/app/data.ts", 12, 3);
+        let mut hook = suspender("usePathname");
+        hook.owner_name = Some("Nav".to_string());
+        let mut fetch = suspender("fetch");
+        fetch.owner_stack = Some(vec![user.clone()]);
+        fetch.owner_name = Some("Feed".to_string());
+
+        let mut first = boundary(2, 1, "First");
+        first.suspended_by = vec![suspender("rsc stream"), fetch.clone(), hook];
+        let mut second = boundary(3, 1, "Second");
+        second.suspended_by = vec![fetch];
+
+        let report = analyze_boundaries(&[first, second]);
+        let primary: Vec<(&str, &str)> = report
+            .holes
+            .iter()
+            .map(|h| {
+                (
+                    h.name.as_deref().unwrap(),
+                    h.primary_blocker.as_ref().unwrap().name.as_str(),
+                )
+            })
+            .collect();
+        // A user-owned fetch frame (82 + 8 + 4) and a named client hook
+        // (90 + 4) tie; the hook's higher kind weight puts it first.
+        assert_eq!(primary, [("First", "usePathname"), ("Second", "fetch")]);
+
+        let fetch_cause = report
+            .root_causes
+            .iter()
+            .find(|c| c.name == "fetch")
+            .expect("fetch should be a root cause");
+        assert_eq!(fetch_cause.boundary_names, ["Second"]);
+        assert_eq!(fetch_cause.source_frame, Some(user));
+        assert_eq!(report.files_to_read, ["/app/data.ts"]);
+    }
+
+    #[test]
+    fn report_is_stable_between_runs() {
+        let boundaries = streaming_boundaries();
+        let first = format_suspense_report(&boundaries, false);
+        for _ in 0..20 {
+            assert_eq!(format_suspense_report(&boundaries, false), first);
+        }
+    }
+
+    #[test]
+    fn report_matches_golden_file() {
+        let boundaries = streaming_boundaries();
+        assert_matches_golden(
+            "react_suspense_streaming.report.md",
+            &format_suspense_report(&boundaries, false),
+        );
+        assert_matches_golden(
+            "react_suspense_streaming.only_dynamic.report.md",
+            &format_suspense_report(&boundaries, true),
+        );
+    }
+
+    #[test]
+    fn report_for_no_boundaries_is_only_a_header() {
+        assert_eq!(
+            format_suspense_report(&[], false),
+            "# Suspense Boundary Analysis\n# 0 boundaries: 0 dynamic holes, 0 static\n"
+        );
+    }
 }
