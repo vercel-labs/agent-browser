@@ -18784,6 +18784,7 @@ async fn handle_multiselect(cmd: &Value, state: &DaemonState) -> Result<Value, S
             for (const opt of select.options) {{
                 opt.selected = vals.includes(keyOf(opt));
             }}
+            select.dispatchEvent(new Event('input', {{ bubbles: true, composed: true }}));
             select.dispatchEvent(new Event('change', {{ bubbles: true }}));
             return {{ selected: Array.from(select.selectedOptions).map(o => o.value) }};
         }})()"#,
