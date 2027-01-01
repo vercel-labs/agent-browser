@@ -5148,35 +5148,34 @@ fn parse_storage(rest: &[&str], id: &str) -> Result<Value, ParseError> {
 }
 
 /// Split a string into arguments respecting shell quoting (double/single quotes, backslash escapes).
-pub fn shell_words_split(s: &str) -> Vec<String> {
+pub fn shell_words_split(s: &str) -> Result<Vec<String>, String> {
     let mut args = Vec::new();
-    let mut current = String::new();
-    let mut in_double = false;
-    let mut in_single = false;
+    let mut current: Option<String> = None;
+    let mut quote = None;
     let mut chars = s.chars().peekable();
 
     while let Some(c) = chars.next() {
         match c {
-            '\\' if !in_single => {
-                if let Some(&next) = chars.peek() {
-                    chars.next();
-                    current.push(next);
-                }
+            '\\' if quote != Some('\'') => {
+                let escaped = chars.next_if(|next| " \"'\\$`;&".contains(*next));
+                current.get_or_insert_default().push(escaped.unwrap_or(c));
             }
-            '"' if !in_single => in_double = !in_double,
-            '\'' if !in_double => in_single = !in_single,
-            ' ' if !in_double && !in_single => {
-                if !current.is_empty() {
-                    args.push(std::mem::take(&mut current));
-                }
+            _ if quote == Some(c) => quote = None,
+            '"' | '\'' if quote.is_none() => {
+                quote = Some(c);
+                current.get_or_insert_default();
             }
-            _ => current.push(c),
+            ' ' if quote.is_none() => args.extend(current.take()),
+            _ => current.get_or_insert_default().push(c),
         }
     }
-    if !current.is_empty() {
-        args.push(current);
+    if let Some(quote) = quote {
+        return Err(format!(
+            "Unterminated {quote} quote. Put text that contains an apostrophe in double quotes."
+        ));
     }
-    args
+    args.extend(current);
+    Ok(args)
 }
 
 #[cfg(test)]
@@ -9779,6 +9778,61 @@ mod tests {
     fn test_batch_no_args_no_commands_field() {
         let cmd = parse_command(&args("batch"), &default_flags()).unwrap();
         assert!(cmd.get("commands").is_none());
+    }
+
+    #[test]
+    fn shell_words_split_keeps_quoted_text_intact() {
+        for (command, expected) in [
+            (r#"fill #t "Ada Lovelace""#, "Ada Lovelace"),
+            (r#"fill #t "It's here""#, "It's here"),
+            (r#"fill #t 'say "hi"'"#, r#"say "hi""#),
+            (r#"fill #t "say \"hi\" now""#, r#"say "hi" now"#),
+            (r"fill #t It\'s", "It's"),
+            (r"fill #t a\ b", "a b"),
+            (r"fill #t a\;b\&c", "a;b&c"),
+            (r#"fill #t "\$5 \`x\`""#, "$5 `x`"),
+            (r#"fill #t """#, ""),
+            (r"fill #t ''", ""),
+            (r#"fill #t a"b c"d"#, "ab cd"),
+            ("fill #t 'one\ntwo'", "one\ntwo"),
+        ] {
+            assert_eq!(
+                shell_words_split(command).unwrap(),
+                ["fill", "#t", expected],
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_words_split_keeps_backslashes_that_escape_nothing() {
+        for (command, expected) in [
+            (r"fill #t C:\Users\ada", r"C:\Users\ada"),
+            (r#"fill #t "C:\Users\ada""#, r"C:\Users\ada"),
+            (r"fill #t 'C:\Users\ada'", r"C:\Users\ada"),
+            (r"fill #t /^\d+$/", r"/^\d+$/"),
+            (r"fill #t .sm\:flex", r".sm\:flex"),
+            (r"fill #t C:\", r"C:\"),
+            (r"fill #t a\\b", r"a\b"),
+        ] {
+            assert_eq!(
+                shell_words_split(command).unwrap(),
+                ["fill", "#t", expected],
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_words_split_rejects_unterminated_quotes() {
+        for (command, start) in [
+            ("fill #t It's here", "Unterminated ' quote."),
+            (r#"fill #t "unclosed"#, "Unterminated \" quote."),
+            (r#"fill #t "C:\""#, "Unterminated \" quote."),
+        ] {
+            let error = shell_words_split(command).unwrap_err();
+            assert!(error.starts_with(start), "{error}");
+        }
     }
 
     #[test]

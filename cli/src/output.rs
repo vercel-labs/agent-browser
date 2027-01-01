@@ -5524,6 +5524,12 @@ Argument Mode:
   Each quoted argument is a full command string:
   agent-browser batch "open https://example.com" "snapshot -i" "screenshot"
 
+  Single or double quotes inside a command keep text with spaces together, and
+  "" passes an empty argument. A backslash escapes a space, a quote, $, `, ;,
+  & or another backslash, except inside single quotes. An unterminated quote
+  is an error, so put text with an apostrophe in double quotes:
+  agent-browser batch "fill #note \"It's here\""
+
 Stdin Mode (JSON):
   A JSON array of string arrays. Each inner array is one command:
   [

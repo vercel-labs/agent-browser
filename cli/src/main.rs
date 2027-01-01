@@ -180,8 +180,9 @@ fn command_is_cdp_url_metadata(cmd: &serde_json::Value) -> bool {
                 !commands.is_empty()
                     && commands.iter().all(|command| {
                         command.as_str().is_some_and(|command| {
-                            commands::shell_words_split(command)
-                                .starts_with(&["get".into(), "cdp-url".into()])
+                            commands::shell_words_split(command).is_ok_and(|words| {
+                                words.starts_with(&["get".into(), "cdp-url".into()])
+                            })
                         })
                     })
             } else if let Some(argv) = cmd.get("argv").and_then(|value| value.as_array()) {
@@ -458,7 +459,8 @@ fn command_is_browserless(cmd: &serde_json::Value) -> bool {
                         .iter()
                         .map(|c| {
                             c.as_str()
-                                .and_then(|c| commands::shell_words_split(c).into_iter().next())
+                                .and_then(|c| commands::shell_words_split(c).ok())
+                                .and_then(|words| words.into_iter().next())
                         })
                         .collect()
                 } else {
@@ -2563,16 +2565,31 @@ fn main() {
             .get("omitCommand")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let arg_commands = cmd
+        let split_commands = cmd
             .get("commands")
             .and_then(|v| v.as_array())
             .map(|arr| {
                 arr.iter()
                     .filter_map(|v| v.as_str())
-                    .map(commands::shell_words_split)
-                    .collect::<Vec<Vec<String>>>()
+                    .enumerate()
+                    .map(|(i, command)| {
+                        commands::shell_words_split(command)
+                            .map_err(|e| format!("Command {}: {}", i + 1, e))
+                    })
+                    .collect::<Result<Vec<Vec<String>>, String>>()
             })
-            .or_else(|| serde_json::from_value(cmd.get("argv")?.clone()).ok());
+            .transpose();
+        let arg_commands = match split_commands {
+            Ok(split) => split.or_else(|| serde_json::from_value(cmd.get("argv")?.clone()).ok()),
+            Err(e) => {
+                if flags.json {
+                    print_json_error(e);
+                } else {
+                    eprintln!("{} {}", color::error_indicator(), e);
+                }
+                exit(1);
+            }
+        };
         run_batch(&flags, &daemon_opts, bail, omit_command, arg_commands);
         return;
     }
@@ -4539,7 +4556,7 @@ mod tests {
                 if item.is_empty() {
                     return Vec::new();
                 }
-                commands::shell_words_split(item)
+                commands::shell_words_split(item).unwrap()
             })
             .collect()
     }

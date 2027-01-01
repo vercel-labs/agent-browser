@@ -502,7 +502,7 @@ fn check_batch_items(words: &[String]) -> Result<(), String> {
         return Err("Blocked: batch needs its commands as arguments in chat.".to_string());
     }
     for item in items {
-        let parts = crate::commands::shell_words_split(item);
+        let parts = crate::commands::shell_words_split(item)?;
         let command = parts.first().map(|s| s.as_str()).unwrap_or("");
         if !is_allowed_chat_command(command) {
             return Err(format!(
@@ -522,7 +522,7 @@ fn check_batch_items(words: &[String]) -> Result<(), String> {
 fn chat_command_args(session: &str, command: &str) -> Result<Vec<String>, String> {
     let single = first_chat_command(command);
     let stripped = single.strip_prefix("agent-browser ").unwrap_or(single);
-    let words = crate::commands::shell_words_split(stripped);
+    let words = crate::commands::shell_words_split(stripped)?;
 
     let rest: Vec<String> = words
         .iter()
