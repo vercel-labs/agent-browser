@@ -5569,6 +5569,58 @@ async fn e2e_fill_range_compares_with_the_value_the_browser_stored() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_select_fires_input_before_change() {
+    let mut state = DaemonState::new();
+
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let html = concat!(
+        "data:text/html,<form><select id='size'><option value='s'>Small<option value='m'>Medium</select>",
+        "<select id='colors' multiple><option>red<option>green<option>blue</select></form>",
+        "<script>window.log = []; for (const type of ['input', 'change']) ",
+        "document.forms[0].addEventListener(type, e => log.push(`${e.type}:${[...e.target.selectedOptions].map(o => o.value)}`));</script>"
+    );
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": html }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    for cmd in [
+        json!({ "id": "3", "action": "select", "selector": "#size", "values": ["m"] }),
+        json!({ "id": "4", "action": "select", "selector": "#colors", "values": ["red", "blue"] }),
+        json!({ "id": "5", "action": "multiselect", "selector": "#colors", "values": ["green"] }),
+    ] {
+        let resp = execute_command(&cmd, &mut state).await;
+        assert_success(&resp);
+    }
+    assert_evaluate(
+        &mut state,
+        "6",
+        "log",
+        json!([
+            "input:m",
+            "change:m",
+            "input:red,blue",
+            "change:red,blue",
+            "input:green",
+            "change:green"
+        ]),
+    )
+    .await;
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_select_option_label_override_names() {
     let mut state = DaemonState::new();
     let resp = execute_command(
