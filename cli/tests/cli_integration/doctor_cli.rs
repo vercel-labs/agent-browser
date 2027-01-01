@@ -261,3 +261,38 @@ fn doctor_skips_the_gateway_probe_for_a_blank_key() {
         chat["message"]
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_fix_closes_only_version_mismatched_daemons() {
+    let tmp = TempDir::new().unwrap();
+    let chrome = tmp
+        .path()
+        .join("home/.agent-browser/browsers/chrome-1.0.0.0");
+    std::fs::create_dir_all(&chrome).unwrap();
+    std::fs::write(chrome.join("chrome"), "").unwrap();
+    let run = |args: &[&str]| -> serde_json::Value {
+        let output = build_doctor_cmd(&tmp, args)
+            .env("AGENT_BROWSER_IDLE_TIMEOUT_MS", "60000")
+            .output()
+            .expect("failed to invoke agent-browser");
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|e| panic!("{e}: {output:?}"))
+    };
+
+    for session in ["live", "old"] {
+        let started = run(&["--session", session, "--json", "stream", "status"]);
+        assert_eq!(started["success"], true, "{started}");
+    }
+    std::fs::write(tmp.path().join("sockets/old.version"), "0.0.1").unwrap();
+
+    let payload = run(&["doctor", "--offline", "--quick", "--fix", "--json"]);
+    let listed = run(&["session", "list", "--json"]);
+    run(&["--session", "live", "--json", "close"]);
+
+    let fixed = payload["fixed"].as_array().unwrap();
+    assert!(
+        fixed.contains(&"Closed 1 version-mismatched daemon(s)".into()),
+        "{payload}"
+    );
+    assert_eq!(listed["data"]["sessions"], serde_json::json!(["live"]));
+}

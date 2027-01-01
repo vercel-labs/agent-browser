@@ -14,14 +14,11 @@ use serde_json::json;
 
 use super::helpers::new_id;
 use super::{Check, Status};
-use crate::connection::{cleanup_stale_files, send_command, walk_daemons};
+use crate::connection::{cleanup_stale_files, send_command};
 use crate::native::state::{get_sessions_dir, get_state_dir};
 
 pub(super) fn run(checks: &mut [Check], fixed: &mut Vec<String>) {
-    // `close_all_sessions` is expensive and closes every session at once, so
-    // only fire it on the first daemon.session.* Warn we encounter. Subsequent
-    // daemon.session.* Warn checks piggy-back on the same result.
-    let mut daemons_closed: Option<usize> = None;
+    let mut daemons_closed = 0;
 
     for c in checks.iter_mut() {
         match c.id.as_str() {
@@ -35,14 +32,8 @@ pub(super) fn run(checks: &mut [Check], fixed: &mut Vec<String>) {
                 }
             }
             id if id.starts_with("daemon.session.") && c.status == Status::Warn => {
-                let killed = *daemons_closed.get_or_insert_with(|| {
-                    let n = close_all_sessions();
-                    if n > 0 {
-                        fixed.push(format!("Closed {} version-mismatched daemon(s)", n));
-                    }
-                    n
-                });
-                if killed > 0 {
+                if close_session(&id["daemon.session.".len()..]) {
+                    daemons_closed += 1;
                     c.status = Status::Pass;
                     c.message = format!("{} (fixed by --fix)", c.message);
                     c.fix = None;
@@ -69,6 +60,13 @@ pub(super) fn run(checks: &mut [Check], fixed: &mut Vec<String>) {
             _ => {}
         }
     }
+
+    if daemons_closed > 0 {
+        fixed.push(format!(
+            "Closed {} version-mismatched daemon(s)",
+            daemons_closed
+        ));
+    }
 }
 
 fn attempt_chrome_install() -> bool {
@@ -85,16 +83,11 @@ fn attempt_chrome_install() -> bool {
         .unwrap_or(false)
 }
 
-fn close_all_sessions() -> usize {
-    let mut killed = 0;
-    for session in &walk_daemons().sessions {
-        let cmd = json!({ "id": new_id(), "action": "close" });
-        if send_command(cmd, &session.name).is_ok() {
-            killed += 1;
-        }
-        cleanup_stale_files(&session.name);
-    }
-    killed
+fn close_session(session: &str) -> bool {
+    let cmd = json!({ "id": new_id(), "action": "close" });
+    let closed = send_command(cmd, session).is_ok();
+    cleanup_stale_files(session);
+    closed
 }
 
 fn purge_old_state() -> usize {
