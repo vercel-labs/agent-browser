@@ -4059,7 +4059,7 @@ nothing, leaves the previous refs in place while the document is unchanged.
 Options:
   -i, --interactive    Only include interactive elements
   -u, --urls           Include href URLs for link elements
-  -c, --compact        Remove empty structural elements
+  -c, --compact        Remove empty elements and fold single-child generic wrappers
   -d, --depth <n>      Limit tree depth
   -s, --selector <sel> Scope snapshot to a CSS selector or @ref (BiDi also accepts text= and xpath=)
       --delta          Return full state once, then unchanged or structural deltas
@@ -6114,7 +6114,7 @@ Setup:
 
 Snapshot Options:
   -i, --interactive          Only interactive elements
-  -c, --compact              Remove empty structural elements
+  -c, --compact              Remove empty elements and fold single-child generic wrappers
   -d, --depth <n>            Limit tree depth
   -s, --selector <sel>       Scope to CSS selector
 

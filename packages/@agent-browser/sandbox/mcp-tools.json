@@ -3935,7 +3935,7 @@
         "properties": {
           "compact": {
             "default": false,
-            "description": "Remove empty structural elements, retaining only matching content and its direct ancestors. With interactive:false, retain visible text.",
+            "description": "Remove empty structural elements. Fold plain generic wrappers with one remaining child. With interactive:false, retain visible text.",
             "type": "boolean"
           },
           "delta": {
