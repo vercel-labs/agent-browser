@@ -226,13 +226,13 @@ pub fn parse_curl_cookies(raw: &str) -> Result<Vec<Value>, String> {
         return Ok(out);
     }
 
-    // Heuristic: cURL commands start with `curl` followed by space/quote.
+    // Heuristic: cURL commands start with `curl` or `curl.exe` followed by space/quote.
     let looks_like_curl = {
-        let head: String = trimmed.chars().take(5).collect::<String>().to_lowercase();
-        head.starts_with("curl") && head.len() > 4 && {
-            let c = head.chars().nth(4).unwrap();
-            c.is_whitespace() || c == '\'' || c == '"'
-        }
+        let head: String = trimmed.chars().take(9).collect::<String>().to_lowercase();
+        head.strip_prefix("curl")
+            .map(|rest| rest.strip_prefix(".exe").unwrap_or(rest))
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(|c| c.is_whitespace() || c == '\'' || c == '"')
     };
 
     let header = if looks_like_curl {
@@ -248,11 +248,15 @@ pub fn parse_curl_cookies(raw: &str) -> Result<Vec<Value>, String> {
 
 fn extract_cookie_header_from_curl(curl: &str) -> Option<String> {
     // Strip bash (`\`) and cmd (`^`) line continuations so -H is on one line.
-    let joined = curl
+    let mut joined = curl
         .replace("\\\r\n", " ")
         .replace("\\\n", " ")
         .replace("^\r\n", " ")
         .replace("^\n", " ");
+    let first_quote = joined.find(['\'', '"']);
+    if first_quote.is_some_and(|at| joined[..at].ends_with('^')) {
+        joined = strip_cmd_carets(&joined);
+    }
     if let Some(v) = match_quoted_arg(&joined, "-H", Some("cookie")) {
         return Some(v);
     }
@@ -294,20 +298,10 @@ fn match_quoted_arg(haystack: &str, flag: &str, expect_header: Option<&str>) -> 
         if j >= bytes.len() {
             return None;
         }
-        let quote = bytes[j];
-        if quote != b'\'' && quote != b'"' {
+        let Some((value, len)) = read_quoted_arg(&bytes[j..]) else {
             i = j;
             continue;
-        }
-        let start = j + 1;
-        let mut k = start;
-        while k < bytes.len() && bytes[k] != quote {
-            k += 1;
-        }
-        if k >= bytes.len() {
-            return None;
-        }
-        let value = String::from_utf8_lossy(&bytes[start..k]).into_owned();
+        };
         if let Some(header) = expect_header {
             let lower = value.to_lowercase();
             let prefix = format!("{}:", header.to_lowercase());
@@ -315,12 +309,78 @@ fn match_quoted_arg(haystack: &str, flag: &str, expect_header: Option<&str>) -> 
                 let _ = stripped;
                 return Some(value[prefix.len()..].trim().to_string());
             }
-            i = k + 1;
+            i = j + len;
             continue;
         }
         return Some(value);
     }
     None
+}
+
+fn strip_cmd_carets(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        out.extend(if c == '^' { chars.next() } else { Some(c) });
+    }
+    out
+}
+
+fn read_quoted_arg(text: &[u8]) -> Option<(String, usize)> {
+    let ansi_c = text.starts_with(b"$'");
+    let mut i = if ansi_c { 2 } else { 1 };
+    let quote = *text.get(i - 1).filter(|b| matches!(b, b'\'' | b'"'))?;
+    let mut value = Vec::new();
+    while i < text.len() {
+        let next = text.get(i + 1);
+        match text[i] {
+            b'\\' if ansi_c => {
+                i += 1 + read_ansi_c_escape(&text[i + 1..], &mut value)?;
+                continue;
+            }
+            b'\\' if quote == b'"' && matches!(next, Some(b'"' | b'\\')) => i += 1,
+            b'"' if quote == b'"' && next == Some(&b'"') => i += 1,
+            b if b == quote => {
+                return Some((String::from_utf8_lossy(&value).into_owned(), i + 1));
+            }
+            _ => {}
+        }
+        value.push(text[i]);
+        i += 1;
+    }
+    None
+}
+
+fn read_ansi_c_escape(text: &[u8], value: &mut Vec<u8>) -> Option<usize> {
+    let c = *text.first()?;
+    let (radix, start, max) = match c {
+        b'x' => (16, 1, 2),
+        b'u' => (16, 1, 4),
+        b'0'..=b'7' => (8, 0, 3),
+        _ => {
+            value.push(match c {
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b't' => b'\t',
+                _ => c,
+            });
+            return Some(1);
+        }
+    };
+    let digits: String = text[start..]
+        .iter()
+        .map(|b| *b as char)
+        .take(max)
+        .take_while(|c| c.is_digit(radix))
+        .collect();
+    let code = u32::from_str_radix(&digits, radix).ok()?;
+    if c == b'u' {
+        let c = char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER);
+        value.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+    } else {
+        value.push(code as u8);
+    }
+    Some(start + digits.len())
 }
 
 fn parse_cookie_header(header: &str) -> Result<Vec<Value>, String> {
@@ -5409,6 +5469,41 @@ mod tests {
         let out = parse_curl_cookies(input).unwrap();
         assert_eq!(out.len(), 2);
         assert_eq!(out[0]["name"], "sid");
+    }
+
+    #[test]
+    fn test_parse_curl_cookies_reads_every_devtools_quoting_style() {
+        let expected = json!([
+            { "name": "sid", "value": "a!b" },
+            { "name": "user", "value": "it's" },
+            { "name": "prefs", "value": "%7B%22a%22%3A1%7D" },
+            { "name": "quoted", "value": "\"v\"" },
+            { "name": "path", "value": "c:\\x" },
+        ]);
+        let chrome_bash = r#"curl --url 'https://example.com/api' \
+  -H 'accept: */*' \
+  -b $'sid=a\u0021b; user=it\'s; prefs=%7B%22a%22%3A1%7D; quoted="v"; path=c:\\x' \
+  -H 'user-agent: test'"#;
+        let firefox_bash = r#"curl 'https://example.com/api' \
+  -H 'Accept: */*' \
+  -H $'Cookie: sid=a\041b; user=it\'s; prefs=%7B%22a%22%3A1%7D; quoted="v"; path=c:\\x'"#;
+        let chrome_cmd = r#"curl --url ^"https://example.com/api^" ^
+  -H ^"accept: */*^" ^
+  -b ^"sid=a^!b; user=it's; prefs=^%^7B^%^22a^%^22^%^3A1^%^7D; quoted=^"^"v^"^"; path=c:^\^\x^" ^
+  -H ^"user-agent: test^""#;
+        let firefox_cmd = r#"curl.exe ^"https://example.com/api^" ^
+  -H ^"Accept: */*^" ^
+  -H ^"Cookie: sid=a^!b; user=it's; prefs=^%^7B^%^22a^%^22^%^3A1^%^7D; quoted=^\^"v^\^"; path=c:^\^\x^""#;
+        for input in [chrome_bash, firefox_bash, chrome_cmd, firefox_cmd] {
+            for input in [input.to_string(), input.replace('\n', "\r\n")] {
+                let out = parse_curl_cookies(&input);
+                assert_eq!(out.map(Value::from), Ok(expected.clone()), "{input}");
+            }
+        }
+
+        let firefox_non_ascii = r"curl 'https://example.com/' -H $'Cookie: city=K\xc3\xb6ln'";
+        let out = parse_curl_cookies(firefox_non_ascii).unwrap();
+        assert_eq!(out, [json!({ "name": "city", "value": "Köln" })]);
     }
 
     #[test]
