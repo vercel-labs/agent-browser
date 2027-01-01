@@ -7,6 +7,7 @@ import { Streamdown } from "streamdown";
 import { CHAT_STORAGE_PREFIX, chatModelAtom, availableModelsAtom, getChat, setChatModel, stripImagesForStorage } from "@/store/chat";
 import { activeSessionNameAtom } from "@/store/sessions";
 import { ModelSelector } from "@/components/model-selector";
+import { chatErrorText } from "@/lib/chat-error";
 import { shikiTheme } from "@/lib/shiki-theme";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { cn } from "@/lib/utils";
@@ -657,14 +658,7 @@ export function ChatPanel() {
 
           {visibleError && (
             <div className="text-[10px] text-destructive/80 bg-destructive/10 rounded-md px-2 py-1.5">
-              {(() => {
-                try {
-                  const parsed = JSON.parse(visibleError.message);
-                  return parsed.message || parsed.error || visibleError.message;
-                } catch {
-                  return visibleError.message || "Something went wrong.";
-                }
-              })()}
+              {chatErrorText(visibleError.message)}
             </div>
           )}
 
