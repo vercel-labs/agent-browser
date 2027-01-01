@@ -24,7 +24,9 @@ use super::bidi;
 use super::bidi::session::{BidiLink, BidiSession, OpenFallbackError};
 use super::browser::{should_track_target, BrowserManager, TabKeep, WaitUntil, WedgeReport};
 use super::browser_process;
-use super::cdp::chrome::{prepare_nss_home, LaunchOptions};
+use super::cdp::chrome::{
+    prepare_nss_home, webgpu_angle_override, webgpu_angle_override_warning, LaunchOptions,
+};
 use super::cdp::client::{is_session_detached_error, is_target_crashed_error, CdpClient};
 use super::cdp::types::{
     session_matches, AttachToTargetParams, AttachToTargetResult, CdpEvent,
@@ -8396,6 +8398,7 @@ async fn launch_browser_from_settings(
     })?;
 
     apply_launch_mutator_plugins(state, &mut options, plugins).await?;
+    push_webgpu_angle_warning(state, &options);
     validate_ca_cert_launch_mode(&options, engine.as_deref(), false)?;
     ensure_allowed_domains_supported_for_launch(AllowedDomainsLaunchSupport {
         contained,
@@ -8588,6 +8591,15 @@ async fn apply_launch_init_scripts(
         {
             script.launch_owned = true;
         }
+    }
+}
+
+/// Warn when a user `--use-angle` replaces the `--webgpu` preset's Linux ANGLE
+/// backend. The user's value still wins (documented `--args` override); the
+/// warning rides on the command response so the replacement is not silent.
+fn push_webgpu_angle_warning(state: &mut DaemonState, options: &LaunchOptions) {
+    if let Some(value) = webgpu_angle_override(options) {
+        state.push_action_warning(&webgpu_angle_override_warning(&value));
     }
 }
 
@@ -24625,6 +24637,35 @@ pub(crate) mod tests {
             super::execute_command(&json!({ "id": "1", "action": "cdp_url" }), &mut state).await;
         assert!(resp.get("warning").is_none(), "{resp}");
         assert!(state.pending_action_warning.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn webgpu_angle_override_warns_on_the_launch_response() {
+        let mut state = DaemonState::new();
+        let options = LaunchOptions {
+            webgpu: true,
+            args: vec!["--use-angle=gl".to_string()],
+            ..Default::default()
+        };
+        super::push_webgpu_angle_warning(&mut state, &options);
+        let warning = state
+            .pending_action_warning()
+            .expect("a replaced WebGPU ANGLE backend must warn");
+        assert!(warning.contains("--use-angle=gl"), "{warning}");
+        assert!(warning.contains("--use-angle=vulkan"), "{warning}");
+
+        let mut state = DaemonState::new();
+        let matching = LaunchOptions {
+            webgpu: true,
+            args: vec!["--use-angle=vulkan".to_string()],
+            ..Default::default()
+        };
+        super::push_webgpu_angle_warning(&mut state, &matching);
+        assert!(
+            state.pending_action_warning().is_none(),
+            "keeping the preset's own backend must not warn"
+        );
     }
 
     #[test]

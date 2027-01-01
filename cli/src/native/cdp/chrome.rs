@@ -582,6 +582,35 @@ struct ChromeArgs {
     temp_user_data_dir: Option<PathBuf>,
 }
 
+/// The user `--use-angle` value that replaces the Linux WebGPU preset's
+/// `--use-angle=vulkan`, if one does. The preset is emitted before the user
+/// args, so Chrome keeps the last `--use-angle`; a user value other than
+/// `vulkan` silently drops the preset's backend. Returns the effective (last)
+/// user value when `--webgpu` is on for Linux and it differs from the preset.
+pub(crate) fn webgpu_angle_override(options: &LaunchOptions) -> Option<String> {
+    if !options.webgpu || !cfg!(target_os = "linux") {
+        return None;
+    }
+    let value = options
+        .args
+        .iter()
+        .rev()
+        .find_map(|arg| arg.strip_prefix("--use-angle="))?
+        .trim();
+    if value.is_empty() || value.eq_ignore_ascii_case("vulkan") {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+/// Warning for a user `--use-angle` that replaced the WebGPU preset's Linux
+/// ANGLE backend.
+pub(crate) fn webgpu_angle_override_warning(value: &str) -> String {
+    format!(
+        "--use-angle={value} replaces the --webgpu preset's --use-angle=vulkan on Linux, so WebGPU will not use the preset's SwiftShader Vulkan backend. Remove --use-angle (or pass --use-angle=vulkan) to keep the preset."
+    )
+}
+
 fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
     build_chrome_args_in(options, is_inside_macos_sandbox())
 }
@@ -607,17 +636,27 @@ fn build_chrome_args_in(
         enable_features.push("Vulkan".to_string());
     }
 
-    // User-supplied --enable-features values are merged into that single
-    // flag too: appending them as a second switch would silently clobber
-    // the preset's features (e.g. drop the WebGPU preset's Vulkan). To turn
-    // a preset feature off, pass --disable-features=<name>, which Chrome
-    // resolves as disabled.
+    // Chrome honors only the last --disable-features switch too, so the
+    // built-in Translate opt-out and every user-supplied value share one flag.
+    let mut disable_features: Vec<String> = vec!["Translate".to_string()];
+
+    // User-supplied --enable-features and --disable-features values are merged
+    // into those single flags: appending them as second switches would
+    // silently clobber the preset's features (e.g. drop the WebGPU preset's
+    // Vulkan or the built-in Translate opt-out). To turn a preset feature off,
+    // pass --disable-features=<name>, which Chrome resolves as disabled.
     let mut user_args: Vec<String> = Vec::new();
     for arg in &options.args {
         if let Some(values) = arg.strip_prefix("--enable-features=") {
             for feature in values.split(',').map(str::trim).filter(|f| !f.is_empty()) {
                 if !enable_features.iter().any(|f| f == feature) {
                     enable_features.push(feature.to_string());
+                }
+            }
+        } else if let Some(values) = arg.strip_prefix("--disable-features=") {
+            for feature in values.split(',').map(str::trim).filter(|f| !f.is_empty()) {
+                if !disable_features.iter().any(|f| f == feature) {
+                    disable_features.push(feature.to_string());
                 }
             }
         } else {
@@ -638,7 +677,7 @@ fn build_chrome_args_in(
         "--disable-popup-blocking".to_string(),
         "--disable-prompt-on-repost".to_string(),
         "--disable-sync".to_string(),
-        "--disable-features=Translate".to_string(),
+        format!("--disable-features={}", disable_features.join(",")),
         format!("--enable-features={}", enable_features.join(",")),
         "--metrics-recording-only".to_string(),
     ];
@@ -3806,6 +3845,104 @@ exec sleep 60
         if let Some(ref dir) = result.temp_user_data_dir {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn test_build_args_merges_user_disable_features() {
+        let opts = LaunchOptions {
+            webgpu: true,
+            args: vec![
+                "--disable-features=Foo,Bar".to_string(),
+                "--some-other-flag".to_string(),
+                // Duplicate of the built-in opt-out must not repeat.
+                "--disable-features=Translate".to_string(),
+                "--disable-features=BloomFilter".to_string(),
+            ],
+            ..Default::default()
+        };
+        let result = build_chrome_args(&opts).unwrap();
+        let flags: Vec<&String> = result
+            .args
+            .iter()
+            .filter(|a| a.starts_with("--disable-features="))
+            .collect();
+        assert_eq!(
+            flags.len(),
+            1,
+            "user disabled features must merge, not clobber"
+        );
+        let features: Vec<&str> = flags[0]
+            .strip_prefix("--disable-features=")
+            .unwrap()
+            .split(',')
+            .collect();
+        assert!(
+            features.contains(&"Translate"),
+            "the built-in Translate opt-out must survive: {features:?}"
+        );
+        assert!(features.contains(&"Foo"));
+        assert!(features.contains(&"Bar"));
+        assert!(features.contains(&"BloomFilter"));
+        assert_eq!(features.iter().filter(|f| **f == "Translate").count(), 1);
+        assert!(result.args.iter().any(|a| a == "--some-other-flag"));
+        if let Some(ref dir) = result.temp_user_data_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn test_build_args_single_disable_features_flag() {
+        let result = build_chrome_args(&LaunchOptions::default()).unwrap();
+        let flags: Vec<&String> = result
+            .args
+            .iter()
+            .filter(|a| a.starts_with("--disable-features="))
+            .collect();
+        assert_eq!(flags.len(), 1);
+        assert_eq!(flags[0].as_str(), "--disable-features=Translate");
+        if let Some(ref dir) = result.temp_user_data_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_webgpu_angle_override_detects_replaced_preset_backend() {
+        let with_args = |webgpu: bool, args: &[&str]| LaunchOptions {
+            webgpu,
+            args: args.iter().map(|a| a.to_string()).collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            webgpu_angle_override(&with_args(true, &["--use-angle=gl"])),
+            Some("gl".to_string())
+        );
+        assert_eq!(
+            webgpu_angle_override(&with_args(true, &["--use-angle=vulkan"])),
+            None
+        );
+        assert_eq!(
+            webgpu_angle_override(&with_args(
+                true,
+                &["--use-angle=gl", "--use-angle=swiftshader"]
+            )),
+            Some("swiftshader".to_string()),
+            "the last user --use-angle wins"
+        );
+        assert_eq!(
+            webgpu_angle_override(&with_args(false, &["--use-angle=gl"])),
+            None,
+            "--use-angle without --webgpu does not replace a preset"
+        );
+        assert_eq!(webgpu_angle_override(&with_args(true, &[])), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_webgpu_angle_override_warning_names_the_preset_backend() {
+        let warning = webgpu_angle_override_warning("gl");
+        assert!(warning.contains("--use-angle=gl"), "{warning}");
+        assert!(warning.contains("--use-angle=vulkan"), "{warning}");
     }
 
     #[cfg(target_os = "linux")]
