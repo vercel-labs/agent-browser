@@ -20,13 +20,16 @@ use std::os::windows::process::ExitStatusExt;
 use std::path::Path;
 use std::process::ExitStatus;
 use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::JobObjects::{
-    CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
-    TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    CreateJobObjectW, JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::StationsAndDesktops::{
     CloseDesktop, CreateDesktopW, DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS,
@@ -179,6 +182,52 @@ impl Child {
     pub fn kill(&mut self) -> io::Result<()> {
         // SAFETY: This job contains only the Chrome tree we launched.
         check(unsafe { TerminateJobObject(raw(&self.job), 1) })
+    }
+
+    /// Returns the number of active processes in this job object, including
+    /// descendants that outlived an exited launcher stub.
+    pub fn active_job_processes(&self) -> io::Result<u32> {
+        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: info matches JobObjectBasicAccountingInformation and self.job
+        // remains owned and valid for the duration of the call.
+        check(unsafe {
+            QueryInformationJobObject(
+                raw(&self.job),
+                JobObjectBasicAccountingInformation,
+                &mut info as *mut _ as *mut c_void,
+                size_of_val(&info) as u32,
+                null_mut(),
+            )
+        })?;
+        Ok(info.ActiveProcesses)
+    }
+
+    #[cfg(test)]
+    pub fn replace_job_with_non_job_handle_for_test(&mut self) {
+        use std::os::windows::io::IntoRawHandle;
+
+        let file = OpenOptions::new().read(true).open("NUL").unwrap();
+        let handle = file.into_raw_handle();
+        // SAFETY: The NUL file handle is valid and owned. Dropping the
+        // replaced job handle closes the original job for this test.
+        self.job = unsafe { OwnedHandle::from_raw_handle(handle) };
+    }
+
+    /// Waits until the job object contains no active processes or `timeout` elapses.
+    pub fn wait_for_job_empty(&self, timeout: Duration) -> io::Result<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.active_job_processes()? == 0 {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for Chrome job object processes to exit",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
@@ -501,8 +550,32 @@ mod tests {
         let leaf = process(leaf_pid);
         assert!(child.wait().unwrap().success());
         assert_eq!(unsafe { WaitForSingleObject(raw(&leaf), 0) }, WAIT_TIMEOUT);
+        assert!(child.active_job_processes().unwrap() > 0);
         drop(child);
         assert_exited(&leaf);
+    }
+
+    #[test]
+    fn active_job_processes_tracks_descendant_after_parent_exits_until_killed() {
+        let guard = EnvGuard::new(&[TEST_DIR]);
+        let dir = tempfile::tempdir().unwrap();
+        guard.set(TEST_DIR, dir.path().to_str().unwrap());
+        std::fs::write(dir.path().join("exit-parent"), "1").unwrap();
+        let mut child = Child::spawn(
+            &std::env::current_exe().unwrap(),
+            &helper_args("tree_helper"),
+            false,
+        )
+        .unwrap();
+        let leaf_pid: u32 = wait_for_file(&dir.path().join("leaf.pid")).parse().unwrap();
+        let leaf = process(leaf_pid);
+        assert!(child.wait().unwrap().success());
+        assert!(child.try_wait().unwrap().is_some());
+        assert!(child.active_job_processes().unwrap() > 0);
+        child.kill().unwrap();
+        assert_exited(&leaf);
+        child.wait_for_job_empty(Duration::from_secs(5)).unwrap();
+        assert_eq!(child.active_job_processes().unwrap(), 0);
     }
 
     #[test]
