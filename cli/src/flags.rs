@@ -1020,9 +1020,15 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
     let configured_proxy = env::var("AGENT_BROWSER_PROXY").ok().or(config.proxy);
     let mut explicit_proxy = None;
     let mut flags = Flags {
-        json: env_var_is_truthy("AGENT_BROWSER_JSON") || config.json.unwrap_or(false),
-        headed: env_var_is_truthy("AGENT_BROWSER_HEADED") || config.headed.unwrap_or(false),
-        debug: env_var_is_truthy("AGENT_BROWSER_DEBUG") || config.debug.unwrap_or(false),
+        json: env_var_bool("AGENT_BROWSER_JSON")
+            .or(config.json)
+            .unwrap_or(false),
+        headed: env_var_bool("AGENT_BROWSER_HEADED")
+            .or(config.headed)
+            .unwrap_or(false),
+        debug: env_var_bool("AGENT_BROWSER_DEBUG")
+            .or(config.debug)
+            .unwrap_or(false),
         session: session_env
             .or(config.session)
             .unwrap_or_else(|| "default".to_string()),
@@ -1071,43 +1077,56 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
             .ok()
             .or(config.user_agent),
         provider: env::var("AGENT_BROWSER_PROVIDER").ok().or(config.provider),
-        ignore_https_errors: env_var_is_truthy("AGENT_BROWSER_IGNORE_HTTPS_ERRORS")
-            || config.ignore_https_errors.unwrap_or(false),
+        ignore_https_errors: env_var_bool("AGENT_BROWSER_IGNORE_HTTPS_ERRORS")
+            .or(config.ignore_https_errors)
+            .unwrap_or(false),
         ca_cert,
         clear_ca_cert,
         use_system_ca: env_var_bool("AGENT_BROWSER_USE_SYSTEM_CA")
             .or(config.use_system_ca)
             .unwrap_or(false),
-        allow_file_access: env_var_is_truthy("AGENT_BROWSER_ALLOW_FILE_ACCESS")
-            || config.allow_file_access.unwrap_or(false),
+        allow_file_access: env_var_bool("AGENT_BROWSER_ALLOW_FILE_ACCESS")
+            .or(config.allow_file_access)
+            .unwrap_or(false),
         hide_scrollbars: env_var_bool("AGENT_BROWSER_HIDE_SCROLLBARS")
             .or(config.hide_scrollbars)
             .unwrap_or(true),
-        webgpu: env_var_is_truthy("AGENT_BROWSER_WEBGPU") || config.webgpu.unwrap_or(false),
+        webgpu: env_var_bool("AGENT_BROWSER_WEBGPU")
+            .or(config.webgpu)
+            .unwrap_or(false),
         smooth_scrolling: env_var_bool("AGENT_BROWSER_SMOOTH_SCROLLING")
             .or(config.smooth_scrolling)
             .unwrap_or(false),
-        no_webmcp: env_var_is_truthy("AGENT_BROWSER_NO_WEBMCP")
-            || config.no_webmcp.unwrap_or(false),
+        no_webmcp: env_var_bool("AGENT_BROWSER_NO_WEBMCP")
+            .or(config.no_webmcp)
+            .unwrap_or(false),
         no_xvfb: env_var_is_truthy("AGENT_BROWSER_NO_XVFB"),
         no_xvfb_set: env::var_os("AGENT_BROWSER_NO_XVFB").is_some(),
         device: env::var("AGENT_BROWSER_IOS_DEVICE").ok().or(config.device),
-        auto_connect: env_var_is_truthy("AGENT_BROWSER_AUTO_CONNECT")
-            || config.auto_connect.unwrap_or(false),
-        pin_tab: env_var_is_truthy("AGENT_BROWSER_PIN_TAB") || config.pin_tab.unwrap_or(false),
+        auto_connect: env_var_bool("AGENT_BROWSER_AUTO_CONNECT")
+            .or(config.auto_connect)
+            .unwrap_or(false),
+        pin_tab: env_var_bool("AGENT_BROWSER_PIN_TAB")
+            .or(config.pin_tab)
+            .unwrap_or(false),
         session_name: env::var("AGENT_BROWSER_SESSION_NAME")
             .ok()
             .or(config.session_name),
-        annotate: env_var_is_truthy("AGENT_BROWSER_ANNOTATE") || config.annotate.unwrap_or(false),
+        annotate: env_var_bool("AGENT_BROWSER_ANNOTATE")
+            .or(config.annotate)
+            .unwrap_or(false),
         color_scheme: env::var("AGENT_BROWSER_COLOR_SCHEME")
             .ok()
             .or(config.color_scheme),
         download_path: env::var("AGENT_BROWSER_DOWNLOAD_PATH")
             .ok()
             .or(config.download_path),
-        content_boundaries: env_var_is_truthy("AGENT_BROWSER_CONTENT_BOUNDARIES")
-            || config.content_boundaries.unwrap_or(false),
-        observe: env_var_is_truthy("AGENT_BROWSER_OBSERVE") || config.observe.unwrap_or(false),
+        content_boundaries: env_var_bool("AGENT_BROWSER_CONTENT_BOUNDARIES")
+            .or(config.content_boundaries)
+            .unwrap_or(false),
+        observe: env_var_bool("AGENT_BROWSER_OBSERVE")
+            .or(config.observe)
+            .unwrap_or(false),
         max_output: env::var("AGENT_BROWSER_MAX_OUTPUT")
             .ok()
             .and_then(|value| parse_max_output_value(&value, "AGENT_BROWSER_MAX_OUTPUT"))
@@ -1136,8 +1155,9 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         confirm_actions: env::var("AGENT_BROWSER_CONFIRM_ACTIONS")
             .ok()
             .or(config.confirm_actions),
-        confirm_interactive: env_var_is_truthy("AGENT_BROWSER_CONFIRM_INTERACTIVE")
-            || config.confirm_interactive.unwrap_or(false),
+        confirm_interactive: env_var_bool("AGENT_BROWSER_CONFIRM_INTERACTIVE")
+            .or(config.confirm_interactive)
+            .unwrap_or(false),
         engine: env::var("AGENT_BROWSER_ENGINE").ok().or(config.engine),
         screenshot_dir: env::var("AGENT_BROWSER_SCREENSHOT_DIR")
             .ok()
@@ -1158,8 +1178,9 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         default_timeout: env::var("AGENT_BROWSER_DEFAULT_TIMEOUT")
             .ok()
             .and_then(|s| s.parse::<u64>().ok()),
-        no_auto_dialog: env_var_is_truthy("AGENT_BROWSER_NO_AUTO_DIALOG")
-            || config.no_auto_dialog.unwrap_or(false),
+        no_auto_dialog: env_var_bool("AGENT_BROWSER_NO_AUTO_DIALOG")
+            .or(config.no_auto_dialog)
+            .unwrap_or(false),
         relaunch: false,
         model: env::var("AI_GATEWAY_MODEL").ok().or(config.model),
         plugins,
@@ -2557,6 +2578,71 @@ mod tests {
             parse_flags(&args("--max-sessions 0 open example.com")).max_sessions,
             Some(0)
         );
+    }
+
+    #[test]
+    fn test_boolean_env_vars_override_config_both_ways() {
+        type Read = fn(&Flags) -> bool;
+        let cases: [(&str, &str, Read); 14] = [
+            ("AGENT_BROWSER_JSON", "json", |f| f.json),
+            ("AGENT_BROWSER_HEADED", "headed", |f| f.headed),
+            ("AGENT_BROWSER_DEBUG", "debug", |f| f.debug),
+            (
+                "AGENT_BROWSER_IGNORE_HTTPS_ERRORS",
+                "ignoreHttpsErrors",
+                |f| f.ignore_https_errors,
+            ),
+            ("AGENT_BROWSER_ALLOW_FILE_ACCESS", "allowFileAccess", |f| {
+                f.allow_file_access
+            }),
+            ("AGENT_BROWSER_WEBGPU", "webgpu", |f| f.webgpu),
+            ("AGENT_BROWSER_NO_WEBMCP", "noWebmcp", |f| f.no_webmcp),
+            ("AGENT_BROWSER_AUTO_CONNECT", "autoConnect", |f| {
+                f.auto_connect
+            }),
+            ("AGENT_BROWSER_PIN_TAB", "pinTab", |f| f.pin_tab),
+            ("AGENT_BROWSER_ANNOTATE", "annotate", |f| f.annotate),
+            (
+                "AGENT_BROWSER_CONTENT_BOUNDARIES",
+                "contentBoundaries",
+                |f| f.content_boundaries,
+            ),
+            ("AGENT_BROWSER_OBSERVE", "observe", |f| f.observe),
+            (
+                "AGENT_BROWSER_CONFIRM_INTERACTIVE",
+                "confirmInteractive",
+                |f| f.confirm_interactive,
+            ),
+            ("AGENT_BROWSER_NO_AUTO_DIALOG", "noAutoDialog", |f| {
+                f.no_auto_dialog
+            }),
+        ];
+        let guard = EnvGuard::new(&cases.map(|(name, _, _)| name));
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        let input = [
+            "--config".to_string(),
+            config.to_string_lossy().into_owned(),
+            "open".to_string(),
+        ];
+
+        for (name, key, read) in cases {
+            fs::write(&config, format!(r#"{{"{key}": true}}"#)).unwrap();
+            guard.remove(name);
+            assert!(read(&parse_flags(&input)), "{key} from config");
+            for value in ["0", "false", "no"] {
+                guard.set(name, value);
+                assert!(
+                    !read(&parse_flags(&input)),
+                    "{name}={value} over {key}: true"
+                );
+            }
+
+            fs::write(&config, format!(r#"{{"{key}": false}}"#)).unwrap();
+            guard.set(name, "1");
+            assert!(read(&parse_flags(&input)), "{name}=1 over {key}: false");
+            guard.remove(name);
+        }
     }
 
     #[test]
