@@ -13,6 +13,7 @@ export interface MouseEventLike extends ModifierState {
   button: number;
   /** Bitmask of the buttons still held, as `MouseEvent.buttons`. */
   buttons: number;
+  detail: number;
 }
 
 export function cdpModifiers(e: ModifierState): number {
@@ -64,7 +65,7 @@ export function buildMouseInputMessage(
     y,
     button: mouseButtonForEvent(e, eventType),
     buttons: e.buttons,
-    clickCount: eventType === "mousePressed" ? 1 : 0,
+    clickCount: eventType === "mousePressed" ? e.detail || 1 : 0,
     modifiers: cdpModifiers(e),
   };
 }
