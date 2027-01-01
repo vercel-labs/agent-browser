@@ -2943,12 +2943,18 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
                         color::success_indicator(),
                         color::green(path)
                     );
-                    if let Some(skipped) = data.get("skippedOrigins").and_then(|v| v.as_array()) {
+                    // Classic WebDriver only returns skippedOrigins. CDP and BiDi
+                    // already report detailed failures in the response warning.
+                    if let Some(skipped) = data
+                        .get("skippedOrigins")
+                        .filter(|_| data.get("storageFailures").is_none())
+                        .and_then(|v| v.as_array())
+                    {
                         for origin in skipped.iter().filter_map(|v| v.as_str()) {
                             println!(
-                                "{} Skipped storage for {} (page did not stay on that origin)",
+                                "{} Skipped storage for {}",
                                 color::warning_indicator(),
-                                origin
+                                origin.escape_debug()
                             );
                         }
                     }
@@ -5004,8 +5010,8 @@ put flags before `--`; values after `--` are positional.
 
 Operations:
   save <path>                        Save current state, overwriting the file
-  load <path>                        Load state from file (origins that redirect
-                                     elsewhere are skipped and listed)
+  load <path>                        Load state from file and report any origins
+                                     whose storage could not be restored
   list                               List saved state files
   show <filename>                    Show state summary
   rename <old-name> <new-name>       Rename state file
@@ -5017,6 +5023,8 @@ Automatic State Persistence:
   Use --restore to auto-save/restore state across restarts:
   agent-browser --session myapp --restore open https://example.com
   Or set AGENT_BROWSER_RESTORE environment variable.
+  If any origin's storage is skipped, the default auto policy keeps the saved file.
+  Run session info --json to see the skipped origins and reasons.
   Firefox saves visited local storage and preserves previously saved session storage
   for origins no longer open. It cannot recover unsaved session storage after navigation.
 

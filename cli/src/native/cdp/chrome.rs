@@ -2980,6 +2980,12 @@ exec sleep 60
         ));
     }
 
+    impl ChromeProcess {
+        pub(crate) fn noop_for_test() -> Self {
+            Self::for_test(spawn_noop_child())
+        }
+    }
+
     #[cfg(unix)]
     fn spawn_noop_child() -> Child {
         Command::new("/bin/sh")
