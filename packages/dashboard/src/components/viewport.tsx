@@ -53,6 +53,7 @@ import {
 } from "@/store/stream";
 import { activeSessionNameAtom, activePortAtom } from "@/store/sessions";
 import { buildMouseInputMessage, cdpModifiers } from "@/lib/input";
+import { normalizeUrl } from "@/lib/navigation-url";
 import {
   buildKeyboardInputMessage,
   createInputQueue,
@@ -96,12 +97,6 @@ function computePresetSize(
     w = Math.round(h * rw / rh);
   }
   return { w: Math.max(w, 1), h: Math.max(h, 1) };
-}
-
-function normalizeUrl(input: string): string {
-  const trimmed = input.trim();
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  return `https://${trimmed}`;
 }
 
 export function Viewport() {
