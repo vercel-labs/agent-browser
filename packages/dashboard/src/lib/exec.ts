@@ -27,6 +27,14 @@ export function sessionArgs(session: string, ...args: string[]): string[] {
   return ["--session", session, ...args];
 }
 
+export function evalOutput(res: ExecResult): { result?: string; error?: string } {
+  const reply = res.stdout ? JSON.parse(res.stdout) : {};
+  const error = [reply.error, reply.warning, res.stderr.trim()].filter(Boolean).join("\n");
+  if (!res.success) return { error: error || "command failed" };
+  const { result, unserializable } = reply.data;
+  return { result: unserializable ?? JSON.stringify(result, null, 2), error };
+}
+
 export async function killSession(session: string): Promise<{ success: boolean; killed_pid?: number }> {
   try {
     const resp = await fetch("/api/kill", {

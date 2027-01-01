@@ -5,7 +5,7 @@ import { useAtomValue, useSetAtom } from "jotai/react";
 import type { ConsoleEntry, PageErrorMessage } from "@/types";
 import { consoleLogsAtom, clearConsoleLogsAtom } from "@/store/stream";
 import { activeSessionNameAtom } from "@/store/sessions";
-import { execCommand, sessionArgs } from "@/lib/exec";
+import { evalOutput, execCommand, sessionArgs } from "@/lib/exec";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
@@ -117,13 +117,9 @@ export function ConsolePanel() {
     }
 
     try {
-      const res = await execCommand(sessionArgs(sessionName, "eval", expr));
+      const output = evalOutput(await execCommand(sessionArgs(sessionName, "eval", expr)));
       setEvalEntries((prev) =>
-        prev.map((e) =>
-          e.id === id
-            ? { ...e, pending: false, result: res.stdout.trim(), error: res.stderr.trim() || undefined }
-            : e,
-        ),
+        prev.map((e) => (e.id === id ? { ...e, pending: false, ...output } : e)),
       );
     } catch {
       setEvalEntries((prev) =>
