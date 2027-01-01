@@ -947,13 +947,10 @@ pub(crate) fn which_exists(name: &str) -> bool {
 pub(crate) fn which_path(name: &str) -> Option<PathBuf> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use crate::doctor::helpers::has_access;
         std::env::split_paths(&std::env::var_os("PATH")?)
             .map(|dir| dir.join(name))
-            .find(|path| {
-                path.metadata()
-                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-            })
+            .find(|path| path.is_file() && has_access(path, libc::X_OK))
     }
     #[cfg(windows)]
     {

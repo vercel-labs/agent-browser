@@ -310,6 +310,40 @@ fn doctor_finds_programs_on_path_without_which() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn doctor_skips_programs_on_path_that_the_user_cannot_run() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipping: root may run a file that is executable for anyone");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let blocked = path_dir_without_which(&tmp, &[("chromium", "echo Chromium 1")]);
+    std::fs::set_permissions(
+        blocked.join("chromium"),
+        std::fs::Permissions::from_mode(0o655),
+    )
+    .unwrap();
+    let other = TempDir::new().unwrap();
+    let dir = path_dir_without_which(&other, &[("chromium", "echo Chromium 150.0.1.2")]);
+
+    let output = build_doctor_cmd(&tmp, &["doctor", "--offline", "--quick", "--json"])
+        .env("PATH", std::env::join_paths([&blocked, &dir]).unwrap())
+        .output()
+        .expect("failed to invoke agent-browser doctor");
+    let payload: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+
+    let check = doctor_check(&payload, "chrome.installed");
+    assert_eq!(check["status"], "pass", "{check}");
+    let path = dir.join("chromium").display().to_string();
+    assert!(
+        check["message"].as_str().unwrap().ends_with(&path),
+        "{check}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn install_finds_the_package_manager_without_which() {
     let tmp = TempDir::new().unwrap();
     let dir = path_dir_without_which(

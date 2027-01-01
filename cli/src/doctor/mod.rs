@@ -14,7 +14,7 @@ mod daemon;
 mod environment;
 pub(crate) mod ffmpeg;
 mod fix;
-mod helpers;
+pub(crate) mod helpers;
 mod launch;
 mod network;
 mod providers;

@@ -32,7 +32,7 @@ pub(super) fn is_writable_dir(path: &Path) -> bool {
 
     #[cfg(unix)]
     {
-        dir_access(path)
+        has_access(path, libc::W_OK | libc::X_OK)
     }
 
     #[cfg(windows)]
@@ -46,9 +46,9 @@ pub(super) fn is_writable_dir(path: &Path) -> bool {
     }
 }
 
-/// Ask the kernel whether this process may write and search `path`.
+/// Ask the kernel whether this process may access `path` with `mode`.
 #[cfg(unix)]
-fn dir_access(path: &Path) -> bool {
+pub(crate) fn has_access(path: &Path, mode: libc::c_int) -> bool {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -69,7 +69,7 @@ fn dir_access(path: &Path) -> bool {
         target_os = "rtems",
         target_os = "vita"
     ))]
-    return unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) == 0 };
+    return unsafe { libc::access(c_path.as_ptr(), mode) == 0 };
 
     #[cfg(not(any(
         target_os = "none",
@@ -79,12 +79,7 @@ fn dir_access(path: &Path) -> bool {
         target_os = "vita"
     )))]
     unsafe {
-        libc::faccessat(
-            libc::AT_FDCWD,
-            c_path.as_ptr(),
-            libc::W_OK | libc::X_OK,
-            libc::AT_EACCESS,
-        ) == 0
+        libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), mode, libc::AT_EACCESS) == 0
     }
 }
 
