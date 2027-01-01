@@ -939,26 +939,35 @@ fn privileged_command_with(is_root: bool, has_sudo: bool, pkg_mgr: &str) -> io::
     ))
 }
 
-fn which_exists(cmd: &str) -> bool {
+pub(crate) fn which_exists(name: &str) -> bool {
+    which_path(name).is_some()
+}
+
+/// Resolve `name` on PATH, returning the first match.
+pub(crate) fn which_path(name: &str) -> Option<PathBuf> {
     #[cfg(unix)]
     {
-        Command::new("which")
-            .arg(cmd)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        use crate::doctor::helpers::has_access;
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|dir| dir.join(name))
+            .find(|path| path.is_file() && has_access(path, libc::X_OK))
     }
     #[cfg(windows)]
     {
-        Command::new("where")
-            .arg(cmd)
-            .stdout(Stdio::null())
+        let output = Command::new("where")
+            .arg(name)
+            .stdin(Stdio::null())
             .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(PathBuf::from)
     }
 }
 

@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
+use crate::install::which_path;
 use crate::native::browser_process::{self, ChildOutput, LaunchFailure};
 use crate::native::connect::Endpoint;
 use crate::native::webdriver::client::WebDriverClient;
@@ -109,11 +110,6 @@ impl LocalDriver {
             return Some(path);
         }
 
-        let which_path = |bin: &str| -> Option<PathBuf> {
-            let output = Command::new("which").arg(bin).output().ok()?;
-            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            (output.status.success() && !path.is_empty()).then(|| PathBuf::from(path))
-        };
         match self {
             Self::Safari => which_path("safaridriver"),
             Self::Ladybird => which_path("ladybird-driver").or_else(|| {

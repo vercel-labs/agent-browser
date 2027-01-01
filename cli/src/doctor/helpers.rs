@@ -7,6 +7,8 @@ use std::time::SystemTime;
 
 use serde_json::Value;
 
+pub(super) use crate::install::{which_exists, which_path};
+
 /// An env var only counts as set when it holds a non-blank value, so an
 /// exported but empty variable is not treated as configuration. Shared by the
 /// provider report and the network probe so both agree on what is configured.
@@ -30,7 +32,7 @@ pub(super) fn is_writable_dir(path: &Path) -> bool {
 
     #[cfg(unix)]
     {
-        dir_access(path)
+        has_access(path, libc::W_OK | libc::X_OK)
     }
 
     #[cfg(windows)]
@@ -44,9 +46,9 @@ pub(super) fn is_writable_dir(path: &Path) -> bool {
     }
 }
 
-/// Ask the kernel whether this process may write and search `path`.
+/// Ask the kernel whether this process may access `path` with `mode`.
 #[cfg(unix)]
-fn dir_access(path: &Path) -> bool {
+pub(crate) fn has_access(path: &Path, mode: libc::c_int) -> bool {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -67,7 +69,7 @@ fn dir_access(path: &Path) -> bool {
         target_os = "rtems",
         target_os = "vita"
     ))]
-    return unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) == 0 };
+    return unsafe { libc::access(c_path.as_ptr(), mode) == 0 };
 
     #[cfg(not(any(
         target_os = "none",
@@ -77,12 +79,7 @@ fn dir_access(path: &Path) -> bool {
         target_os = "vita"
     )))]
     unsafe {
-        libc::faccessat(
-            libc::AT_FDCWD,
-            c_path.as_ptr(),
-            libc::W_OK | libc::X_OK,
-            libc::AT_EACCESS,
-        ) == 0
+        libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), mode, libc::AT_EACCESS) == 0
     }
 }
 
@@ -152,34 +149,6 @@ pub(super) fn disk_free_bytes(_path: &Path) -> Option<u64> {
 #[cfg(not(any(unix, windows)))]
 pub(super) fn disk_free_bytes(_path: &Path) -> Option<u64> {
     None
-}
-
-pub(super) fn which_exists(name: &str) -> bool {
-    which_path(name).is_some()
-}
-
-/// Resolve `name` on PATH via `which` / `where`, returning the first match.
-pub(super) fn which_path(name: &str) -> Option<std::path::PathBuf> {
-    let probe = if cfg!(target_os = "windows") {
-        "where"
-    } else {
-        "which"
-    };
-    let output = std::process::Command::new(probe)
-        .arg(name)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    stdout
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(std::path::PathBuf::from)
 }
 
 pub(super) fn parse_json_file(path: &Path) -> Result<(), String> {

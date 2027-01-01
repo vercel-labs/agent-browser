@@ -1616,17 +1616,7 @@ const LINUX_BROWSER_CANDIDATES: [&str; 6] = [
 /// Returns the first of `names` found on PATH.
 #[cfg(target_os = "linux")]
 fn find_linux_browser<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<PathBuf> {
-    for name in names {
-        if let Ok(output) = Command::new("which").arg(name).output() {
-            if output.status.success() {
-                let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !path.is_empty() {
-                    return Some(PathBuf::from(path));
-                }
-            }
-        }
-    }
-    None
+    names.into_iter().find_map(crate::install::which_path)
 }
 
 /// Finds Chrome from the install cache, macOS Applications directories, or system paths.
