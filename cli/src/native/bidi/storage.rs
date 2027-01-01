@@ -497,7 +497,6 @@ pub async fn validate_restore(
     ff: &BidiSession,
     url_pattern: Option<&str>,
     text: Option<&str>,
-    expression: Option<&str>,
     timeout_ms: u64,
 ) -> Result<(), String> {
     let _ = ff.storage_tab()?;
@@ -516,9 +515,6 @@ pub async fn validate_restore(
             serde_json::to_string(text).unwrap_or_default()
         );
         super::page::poll_until_true(ff, &check, timeout_ms).await?;
-    }
-    if let Some(expression) = expression {
-        super::page::poll_until_true(ff, &format!("!!({expression})"), timeout_ms).await?;
     }
     Ok(())
 }

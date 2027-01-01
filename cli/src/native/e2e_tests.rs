@@ -22761,6 +22761,75 @@ async fn e2e_restore_validation_failure_does_not_overwrite_state() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_restore_check_fn_awaits_a_promise() {
+    let restore_key = format!(
+        "e2e-restore-check-promise-{}",
+        &uuid::Uuid::new_v4().to_string()[..8]
+    );
+    let (base_url, _server) = start_cookie_login_server().await;
+
+    let mut state = DaemonState::new();
+    let resp = execute_command(
+        &json!({
+            "id": "1",
+            "action": "navigate",
+            "url": format!("{base_url}/login"),
+            "settings": { "restore-key": restore_key }
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let resp = execute_command(&json!({ "id": "2", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+    assert_eq!(get_data(&resp)["saveStatus"], "saved");
+    let path = super::state::find_auto_state_file(&restore_key)
+        .expect("first close should create restore state");
+
+    for (text, restored, saved) in [
+        ("Welcome back", "loaded", "saved"),
+        (
+            "Please sign in",
+            "loaded_but_invalid",
+            "skipped_restore_failed",
+        ),
+    ] {
+        let before = std::fs::read_to_string(&path).expect("state file should be readable");
+        let mut state = DaemonState::new();
+        let resp = execute_command(
+            &json!({
+                "id": "3",
+                "action": "navigate",
+                "url": base_url,
+                "settings": {
+                    "restore-key": restore_key,
+                    "restore-check-fn": format!("fetch('/').then(r => r.text()).then(t => t.includes('{text}'))")
+                }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+        assert_eq!(
+            get_data(&resp)["lifecycle"]["restoreStatus"],
+            restored,
+            "{text}"
+        );
+
+        let resp = execute_command(&json!({ "id": "4", "action": "close" }), &mut state).await;
+        assert_success(&resp);
+        assert_eq!(get_data(&resp)["saveStatus"], saved, "{text}");
+        if saved != "saved" {
+            let after = std::fs::read_to_string(&path).expect("state file should be readable");
+            assert_eq!(before, after, "a failed check must keep the saved state");
+        }
+    }
+
+    cleanup_restore_state_files(&restore_key);
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_restore_key_switch_reloads_instead_of_reusing_live_browser() {
     let restore_key_a = format!(
         "e2e-restore-switch-a-{}",
