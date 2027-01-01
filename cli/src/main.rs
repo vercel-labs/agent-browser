@@ -2571,7 +2571,11 @@ fn main() {
             .map(|arr| {
                 arr.iter()
                     .filter_map(|v| v.as_str())
-                    .map(commands::shell_words_split)
+                    .enumerate()
+                    .map(|(i, command)| {
+                        commands::shell_words_split(command)
+                            .map_err(|e| format!("Command {}: {}", i + 1, e))
+                    })
                     .collect::<Result<Vec<Vec<String>>, String>>()
             })
             .transpose();

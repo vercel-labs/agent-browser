@@ -5171,7 +5171,7 @@ pub fn shell_words_split(s: &str) -> Result<Vec<String>, String> {
     }
     if let Some(quote) = quote {
         return Err(format!(
-            "Unterminated {quote} quote in command: {s}\nPut text that contains an apostrophe in double quotes."
+            "Unterminated {quote} quote. Put text that contains an apostrophe in double quotes."
         ));
     }
     args.extend(current);
@@ -9825,14 +9825,13 @@ mod tests {
 
     #[test]
     fn shell_words_split_rejects_unterminated_quotes() {
-        for command in [
-            "fill #t It's here",
-            r#"fill #t "unclosed"#,
-            r#"fill #t "C:\""#,
+        for (command, start) in [
+            ("fill #t It's here", "Unterminated ' quote."),
+            (r#"fill #t "unclosed"#, "Unterminated \" quote."),
+            (r#"fill #t "C:\""#, "Unterminated \" quote."),
         ] {
             let error = shell_words_split(command).unwrap_err();
-            assert!(error.starts_with("Unterminated"), "{error}");
-            assert!(error.contains(command), "{error}");
+            assert!(error.starts_with(start), "{error}");
         }
     }
 

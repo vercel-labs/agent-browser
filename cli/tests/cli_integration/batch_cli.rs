@@ -455,6 +455,29 @@ fn mcp_batch_typed_option_matches_cli_and_rejects_non_booleans() {
 }
 
 #[test]
+fn batch_rejects_an_unterminated_quote_without_printing_the_command() {
+    let fixture = Fixture::new();
+    let args = [
+        "batch",
+        "stream status",
+        r#"set headers "{\"Authorization\":\"Bearer secret-token\"}"#,
+    ];
+    let expected = r#"Command 2: Unterminated " quote. Put text that contains an apostrophe in double quotes."#;
+
+    let output = fixture.run_raw(&args, "", 1);
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.trim_end().ends_with(expected), "{stderr}");
+    assert!(!stderr.contains("secret-token"), "{stderr}");
+
+    let mut json_args = args.to_vec();
+    json_args.insert(0, "--json");
+    let result = fixture.run(&json_args, "", 1);
+    assert_eq!(result["success"], false);
+    assert_eq!(result["error"], expected);
+}
+
+#[test]
 fn batch_send_error_preserves_identity_without_a_daemon_response() {
     let fixture = Fixture::new();
     let bootstrap = fixture.run(&["stream", "status", "--json"], "", 0);
