@@ -218,6 +218,10 @@ pub async fn take_screenshot(
     options: &ScreenshotOptions,
     iframe_sessions: &HashMap<String, String>,
 ) -> Result<ScreenshotResult, String> {
+    if let (Some(selector), false) = (options.selector.as_deref(), options.full_page) {
+        reveal_target(client, session_id, ref_map, selector, iframe_sessions).await?;
+    }
+
     let target_rect = if options.annotate {
         match options.selector.as_deref() {
             Some(selector) => {
@@ -292,6 +296,60 @@ pub async fn take_screenshot(
         base64,
         annotations,
     })
+}
+
+const REVEAL_TARGET_JS: &str = r#"async function() {
+    let page = this.ownerDocument.defaultView;
+    let position = null;
+    try {
+        while (page.parent !== page) page = page.parent;
+        position = { left: page.scrollX, top: page.scrollY, behavior: 'instant' };
+    } catch (e) {}
+    const reveal = (block, inline) => {
+        this.scrollIntoView({ block, inline, behavior: 'instant' });
+        if (position) page.scrollTo(position);
+        return this.getBoundingClientRect();
+    };
+    const before = this.getBoundingClientRect();
+    const after = reveal('nearest', 'nearest');
+    reveal(
+        Math.abs(after.y - before.y) < after.height ? 'nearest' : 'center',
+        Math.abs(after.x - before.x) < after.width ? 'nearest' : 'center',
+    );
+    if (position) return;
+    await new Promise((resolve) => {
+        requestAnimationFrame(() => requestAnimationFrame(resolve));
+        setTimeout(resolve, 100);
+    });
+}"#;
+
+async fn reveal_target(
+    client: &CdpClient,
+    session_id: &str,
+    ref_map: &RefMap,
+    selector: &str,
+    iframe_sessions: &HashMap<String, String>,
+) -> Result<(), String> {
+    let (object_id, effective_session_id) = super::element::resolve_element_object_id(
+        client,
+        session_id,
+        ref_map,
+        selector,
+        iframe_sessions,
+    )
+    .await?;
+    client
+        .send_command(
+            "Runtime.callFunctionOn",
+            Some(serde_json::json!({
+                "objectId": object_id,
+                "functionDeclaration": REVEAL_TARGET_JS,
+                "awaitPromise": true,
+            })),
+            Some(&effective_session_id),
+        )
+        .await?;
+    Ok(())
 }
 
 async fn capture_screenshot_base64(

@@ -13048,6 +13048,106 @@ async fn e2e_screenshot_selector_beyond_viewport() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_screenshot_selector_scrolled_out_of_a_scroll_container() {
+    let mut state = DaemonState::new();
+
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "viewport", "width": 800, "height": 600 }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let html = r#"<!doctype html><style>
+        body { margin: 0; height: 3000px; background: white; scroll-behavior: smooth }
+        .pane { position: absolute; left: 0; width: 300px; height: 200px; overflow: auto; scroll-behavior: smooth }
+        .long { position: relative; width: 900px; height: 1500px }
+        .bar { position: sticky; top: 0; height: 50px; background: blue }
+        .red { position: absolute; width: 100px; height: 60px; background: #c00 }
+    </style>
+    <div class="pane" style="top:0"><div class="long"><div class="red" id="below" style="top:900px;left:0"></div></div></div>
+    <div class="pane" style="top:220px" id="scrolled"><div class="long"><div class="bar"></div><div class="red" id="above" style="top:300px;left:0"></div></div></div>
+    <div class="pane" style="top:2000px"><div class="long"><div class="red" id="sideways" style="top:0;left:700px"></div></div></div>
+    <div class="pane" style="top:2300px" id="small"><div class="long"><div class="red" id="tall" style="top:50px;left:0;height:400px"></div></div></div>
+    <iframe style="position:absolute;left:400px;top:0;width:300px;height:200px;border:0" srcdoc="<body style='margin:0;height:1500px'><div id='framed' role='button' aria-label='framed' style='position:absolute;top:900px;width:100px;height:60px;background:#c00'></div>"></iframe>
+    <script>document.getElementById('scrolled').scrollTo({ top: 1300, behavior: 'instant' })</script>"#;
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let resp = execute_command(
+        &json!({ "id": "3", "action": "navigate", "url": url }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let snapshot = execute_command(&json!({ "id": "4", "action": "snapshot" }), &mut state).await;
+    assert_success(&snapshot);
+    let framed_ref = get_data(&snapshot)["refs"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(_, node)| node["name"] == "framed")
+        .map(|(ref_id, _)| format!("@{ref_id}"))
+        .expect("ref for the element inside the iframe");
+
+    for (name, selector) in [
+        ("below", "#below"),
+        ("above", "#above"),
+        ("sideways", "#sideways"),
+        ("framed", framed_ref.as_str()),
+    ] {
+        let out = std::env::temp_dir()
+            .join(format!("agent-browser-e2e-scroll-container-{name}.png"))
+            .to_string_lossy()
+            .to_string();
+        let resp = execute_command(
+            &json!({ "id": format!("shot-{name}"), "action": "screenshot", "selector": selector, "path": out }),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+        let (w, h, red) = red_fraction(&out);
+        let _ = std::fs::remove_file(&out);
+        assert_eq!((w, h), (100, 60), "{name}: size");
+        assert!(
+            red > 0.99,
+            "{name}: only {:.0}% of the clip is the element",
+            red * 100.0
+        );
+        assert_evaluate(&mut state, "5", "scrollY", json!(0)).await;
+    }
+
+    let out = std::env::temp_dir()
+        .join("agent-browser-e2e-scroll-container-tall.png")
+        .to_string_lossy()
+        .to_string();
+    let resp = execute_command(
+        &json!({ "id": "6", "action": "screenshot", "selector": "#tall", "path": out }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let _ = std::fs::remove_file(&out);
+    assert_evaluate(
+        &mut state,
+        "7",
+        "document.getElementById('small').scrollTop",
+        json!(50),
+    )
+    .await;
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_screenshot_annotate_iframe_coordinates() {
     let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port_a = listener_a.local_addr().unwrap().port();
