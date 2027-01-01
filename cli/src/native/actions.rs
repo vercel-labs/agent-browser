@@ -49,6 +49,7 @@ use super::policy::{ActionPolicy, ConfirmActions, PolicyResult};
 use super::providers;
 use super::react;
 use super::recording::{self, RecordingState};
+use super::ref_details::{attach_ref_details, read_ref_details, RefDetailsRequest};
 use super::screenshot::{self, screenshot_options, ScreenshotOptions};
 use super::snapshot::{self, SnapshotOptions, SnapshotOutput};
 use super::state;
@@ -12349,6 +12350,7 @@ pub(crate) async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Res
     let session_id = mgr.active_session_id()?.to_string();
 
     let options = snapshot_options(cmd);
+    let details_request = RefDetailsRequest::from_command(cmd)?;
 
     let previous_refs = state.ref_map.ref_ids();
     let (output, refs) = snapshot::stage_snapshot(
@@ -12361,8 +12363,25 @@ pub(crate) async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Res
     )
     .await?;
     state.ref_map.commit_snapshot(refs, &session_id);
+    let details = match &details_request {
+        Some(request) => {
+            read_ref_details(
+                &mgr.client,
+                &session_id,
+                &state.iframe_sessions,
+                &state.ref_map,
+                &output.refs.iter().cloned().collect(),
+                request,
+            )
+            .await?
+        }
+        None => HashMap::new(),
+    };
     let url = mgr.get_url().await.unwrap_or_default();
-    snapshot_response(cmd, state, session_id, &options, previous_refs, output, url)
+    let mut response =
+        snapshot_response(cmd, state, session_id, &options, previous_refs, output, url)?;
+    attach_ref_details(&mut response, details);
+    Ok(response)
 }
 
 /// Builds the `snapshot` reply (refs, removed refs and the optional delta) from a rendered tree.

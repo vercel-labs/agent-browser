@@ -4062,6 +4062,8 @@ Options:
   -c, --compact        Remove empty structural elements
   -d, --depth <n>      Limit tree depth
   -s, --selector <sel> Scope snapshot to a CSS selector or @ref (BiDi also accepts text= and xpath=)
+      --boxes          Add each ref's box to refs in JSON output (Chrome CDP only)
+      --attr <name>    Add an attribute to each ref in JSON output; repeat for more (Chrome CDP only)
       --delta          Return full state once, then unchanged or structural deltas
                        Deltas include ref changes and an exact treeChange line splice
       --full           Force full state and update the delta baseline
@@ -4093,6 +4095,7 @@ Examples:
   agent-browser snapshot --compact --depth 5
   agent-browser snapshot -s "#main-content"
   agent-browser snapshot -s @e4 -i
+  agent-browser snapshot --boxes --attr data-testid --json
   agent-browser snapshot --delta
   agent-browser snapshot --delta --full
 "##

@@ -3933,6 +3933,18 @@
       "description": "Return an accessibility-tree snapshot with reusable element refs. A BFCache restore keeps a document's refs valid on Chrome CDP only (BiDi and WebDriver Classic return refsValid: false), while replaced elements in the restored document fail as stale. Presentational iframes use the Iframe role for snapshots and stale-ref recovery. If an action reports that a stale ref cannot be recovered, or that a ref is from a document that is no longer loaded, take a new snapshot and use a fresh ref; those failures set response.code to stale_ref. A snapshot that reports the document changed while it was being captured should be taken again. Controls with an empty or duplicated accessible name carry a hint=\"...\" read from the DOM after the ref. A capture that fails, such as a selector that matches nothing, leaves the previous refs in place while the document is unchanged.",
       "inputSchema": {
         "properties": {
+          "attrs": {
+            "description": "Add these attributes, such as data-testid, to each ref in refs. Chrome CDP only. Cannot be combined with delta.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "boxes": {
+            "default": false,
+            "description": "Add each ref's box (x, y, width, height) to refs, with the same numbers as the get_box tool. Chrome CDP only. Cannot be combined with delta.",
+            "type": "boolean"
+          },
           "compact": {
             "default": false,
             "description": "Remove empty structural elements, retaining only matching content and its direct ancestors. With interactive:false, retain visible text.",

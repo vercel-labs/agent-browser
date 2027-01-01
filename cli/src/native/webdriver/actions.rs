@@ -26,6 +26,7 @@ use crate::native::interaction;
 use crate::native::page::Page;
 use crate::native::page_commands;
 use crate::native::pointer::{ClickPlan, MouseButton};
+use crate::native::ref_details::RefDetailsRequest;
 use crate::native::screenshot::{self, screenshot_options};
 use crate::native::state as saved_state;
 
@@ -244,6 +245,7 @@ async fn snapshot_tab_key(wb: &WebDriverSession) -> Result<String, String> {
 }
 
 async fn snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    RefDetailsRequest::reject_unsupported(cmd, "WebDriver Classic")?;
     let options = chrome::snapshot_options(cmd);
     let previous_refs = state.ref_map.ref_ids();
     let mut staged = state.ref_map.for_snapshot();

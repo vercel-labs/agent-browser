@@ -12811,6 +12811,68 @@ async fn e2e_snapshot_cursor_interactive() {
 /// Interactive snapshots hint ambiguously named or empty controls after the ref brackets.
 #[tokio::test]
 #[ignore]
+async fn e2e_snapshot_ref_details_match_single_reads() {
+    let mut state = DaemonState::new();
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let html = r##"<!doctype html><title>Details</title>
+<button data-testid="pay">Pay</button>
+<button style="transform: rotate(20deg); margin: 40px">Rotated</button>
+<form data-testid="form"><input name="getBoundingClientRect" aria-label="Clobber"></form>
+<div id="host"></div>
+<iframe title="Frame" style="border: 5px solid" srcdoc="<button data-testid='inner'>Inner</button>"></iframe>
+<script>host.attachShadow({ mode: 'closed' }).innerHTML = '<button data-testid="shadow">Shadow</button>'</script>"##;
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": url }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = execute_command(
+        &json!({ "id": "3", "action": "snapshot", "boxes": true, "attrs": ["data-testid"] }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let refs = get_data(&resp)["refs"].as_object().unwrap().clone();
+
+    let mut test_ids = Vec::new();
+    for (ref_id, entry) in &refs {
+        let resp = execute_command(
+            &json!({ "id": "4", "action": "boundingbox", "selector": format!("@{ref_id}") }),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+        for side in ["x", "y", "width", "height"] {
+            assert_eq!(entry["box"][side], get_data(&resp)[side], "{ref_id} {side}");
+        }
+        if let Some(test_id) = entry["attrs"]["data-testid"].as_str() {
+            test_ids.push(test_id.to_string());
+        }
+    }
+    test_ids.sort();
+    assert_eq!(test_ids, ["inner", "pay", "shadow"]);
+
+    let resp = execute_command(&json!({ "id": "5", "action": "snapshot" }), &mut state).await;
+    assert_success(&resp);
+    for entry in get_data(&resp)["refs"].as_object().unwrap().values() {
+        assert!(entry.get("box").is_none() && entry.get("attrs").is_none());
+    }
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_snapshot_hints_ambiguous_controls() {
     let mut state = DaemonState::new();
 

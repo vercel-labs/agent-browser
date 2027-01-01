@@ -1614,6 +1614,16 @@ fn parse_command_inner(
                     takes_value: true,
                 },
                 FlagSpec {
+                    name: "--boxes",
+                    aliases: &[],
+                    takes_value: false,
+                },
+                FlagSpec {
+                    name: "--attr",
+                    aliases: &[],
+                    takes_value: true,
+                },
+                FlagSpec {
                     name: "--delta",
                     aliases: &[],
                     takes_value: false,
@@ -1647,6 +1657,18 @@ fn parse_command_inner(
                     }
                     ScannedArg::BoolFlag("--urls") => {
                         obj.insert("urls".to_string(), json!(true));
+                    }
+                    ScannedArg::BoolFlag("--boxes") => {
+                        obj.insert("boxes".to_string(), json!(true));
+                    }
+                    ScannedArg::ValueFlag {
+                        name: "--attr",
+                        value,
+                    } => {
+                        let attrs = obj.entry("attrs").or_insert_with(|| json!([]));
+                        if let Some(attrs) = attrs.as_array_mut() {
+                            attrs.push(json!(value));
+                        }
                     }
                     ScannedArg::BoolFlag("--delta") => {
                         obj.insert("delta".to_string(), json!(true));
@@ -7487,6 +7509,21 @@ mod tests {
         assert_eq!(cmd["action"], "snapshot");
         assert_eq!(cmd["interactive"], true);
         assert_eq!(cmd["cursor"], true);
+    }
+
+    #[test]
+    fn test_snapshot_boxes_and_repeated_attrs() {
+        let cmd = parse_command(
+            &args("snapshot --boxes --attr data-testid --attr name"),
+            &default_flags(),
+        )
+        .unwrap();
+        assert_eq!(cmd["boxes"], true);
+        assert_eq!(cmd["attrs"], json!(["data-testid", "name"]));
+
+        let plain = parse_command(&args("snapshot"), &default_flags()).unwrap();
+        assert!(plain.get("boxes").is_none());
+        assert!(plain.get("attrs").is_none());
     }
 
     #[test]
