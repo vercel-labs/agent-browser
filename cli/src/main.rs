@@ -2576,9 +2576,7 @@ fn main() {
             })
             .transpose();
         let arg_commands = match split_commands {
-            Ok(split) => {
-                split.or_else(|| serde_json::from_value(cmd.get("argv")?.clone()).ok())
-            }
+            Ok(split) => split.or_else(|| serde_json::from_value(cmd.get("argv")?.clone()).ok()),
             Err(e) => {
                 if flags.json {
                     print_json_error(e);

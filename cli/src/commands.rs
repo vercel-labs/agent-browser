@@ -5147,78 +5147,34 @@ fn parse_storage(rest: &[&str], id: &str) -> Result<Value, ParseError> {
     }
 }
 
-fn unterminated_quote_error(quote: &str, s: &str) -> String {
-    format!(
-        "Unterminated {} quote in command: {}\nWrap text containing an apostrophe in double quotes \
-         (\"It's here\"), or pass commands as JSON on stdin: agent-browser batch --json",
-        quote, s
-    )
-}
-
-/// Split a string into arguments using POSIX-style quoting.
-///
-/// Rules:
-/// - Whitespace separates arguments.
-/// - Single quotes preserve their contents literally, backslashes included.
-/// - Double quotes preserve their contents except `\"` and `\\`, which escape
-///   the quote and the backslash; any other backslash stays literal.
-/// - Outside quotes a backslash is an ordinary character, so Windows paths
-///   such as `C:\Users\dwin` survive unchanged.
-/// - A quoted section yields an argument even when empty, so `""` is passed
-///   through instead of silently shifting later positional arguments.
-/// - An unterminated quote is an error instead of being stripped, so text is
-///   never silently corrupted.
+/// Split a string into arguments respecting shell quoting (double/single quotes, backslash escapes).
 pub fn shell_words_split(s: &str) -> Result<Vec<String>, String> {
     let mut args = Vec::new();
-    let mut current = String::new();
-    let mut has_token = false;
-    let mut chars = s.chars();
+    let mut current: Option<String> = None;
+    let mut quote = None;
+    let mut chars = s.chars().peekable();
 
     while let Some(c) = chars.next() {
         match c {
-            '\'' => {
-                has_token = true;
-                loop {
-                    match chars.next() {
-                        Some('\'') => break,
-                        Some(ch) => current.push(ch),
-                        None => return Err(unterminated_quote_error("single", s)),
-                    }
-                }
+            '\\' if quote != Some('\'') => {
+                let escaped = chars.next_if(|next| " \"'\\$`;&".contains(*next));
+                current.get_or_insert_default().push(escaped.unwrap_or(c));
             }
-            '"' => {
-                has_token = true;
-                loop {
-                    match chars.next() {
-                        Some('"') => break,
-                        Some('\\') => match chars.next() {
-                            Some(ch) if ch == '"' || ch == '\\' => current.push(ch),
-                            Some(ch) => {
-                                current.push('\\');
-                                current.push(ch);
-                            }
-                            None => return Err(unterminated_quote_error("double", s)),
-                        },
-                        Some(ch) => current.push(ch),
-                        None => return Err(unterminated_quote_error("double", s)),
-                    }
-                }
+            _ if quote == Some(c) => quote = None,
+            '"' | '\'' if quote.is_none() => {
+                quote = Some(c);
+                current.get_or_insert_default();
             }
-            c if c.is_whitespace() => {
-                if has_token {
-                    args.push(std::mem::take(&mut current));
-                    has_token = false;
-                }
-            }
-            c => {
-                has_token = true;
-                current.push(c);
-            }
+            ' ' if quote.is_none() => args.extend(current.take()),
+            _ => current.get_or_insert_default().push(c),
         }
     }
-    if has_token {
-        args.push(current);
+    if let Some(quote) = quote {
+        return Err(format!(
+            "Unterminated {quote} quote in command: {s}\nPut text that contains an apostrophe in double quotes."
+        ));
     }
+    args.extend(current);
     Ok(args)
 }
 
@@ -9824,55 +9780,60 @@ mod tests {
         assert!(cmd.get("commands").is_none());
     }
 
-    // === Batch argument splitting (shell_words_split) ===
-
     #[test]
-    fn test_shell_words_split_multi_word_quoted_value() {
-        let parts = shell_words_split("fill #name \"Ada Lovelace\"").unwrap();
-        assert_eq!(parts, vec!["fill", "#name", "Ada Lovelace"]);
+    fn shell_words_split_keeps_quoted_text_intact() {
+        for (command, expected) in [
+            (r#"fill #t "Ada Lovelace""#, "Ada Lovelace"),
+            (r#"fill #t "It's here""#, "It's here"),
+            (r#"fill #t 'say "hi"'"#, r#"say "hi""#),
+            (r#"fill #t "say \"hi\" now""#, r#"say "hi" now"#),
+            (r"fill #t It\'s", "It's"),
+            (r"fill #t a\ b", "a b"),
+            (r"fill #t a\;b\&c", "a;b&c"),
+            (r#"fill #t "\$5 \`x\`""#, "$5 `x`"),
+            (r#"fill #t """#, ""),
+            (r"fill #t ''", ""),
+            (r#"fill #t a"b c"d"#, "ab cd"),
+            ("fill #t 'one\ntwo'", "one\ntwo"),
+        ] {
+            assert_eq!(
+                shell_words_split(command).unwrap(),
+                ["fill", "#t", expected],
+                "{command}"
+            );
+        }
     }
 
     #[test]
-    fn test_shell_words_split_apostrophe_survives_in_double_quotes() {
-        let parts = shell_words_split("fill #t \"It's here\"").unwrap();
-        assert_eq!(parts, vec!["fill", "#t", "It's here"]);
+    fn shell_words_split_keeps_backslashes_that_escape_nothing() {
+        for (command, expected) in [
+            (r"fill #t C:\Users\ada", r"C:\Users\ada"),
+            (r#"fill #t "C:\Users\ada""#, r"C:\Users\ada"),
+            (r"fill #t 'C:\Users\ada'", r"C:\Users\ada"),
+            (r"fill #t /^\d+$/", r"/^\d+$/"),
+            (r"fill #t .sm\:flex", r".sm\:flex"),
+            (r"fill #t C:\", r"C:\"),
+            (r"fill #t a\\b", r"a\b"),
+        ] {
+            assert_eq!(
+                shell_words_split(command).unwrap(),
+                ["fill", "#t", expected],
+                "{command}"
+            );
+        }
     }
 
     #[test]
-    fn test_shell_words_split_bare_apostrophe_is_an_error() {
-        // Previously this silently produced "Its here"; it must now fail loudly.
-        let err = shell_words_split("fill #t It's here").unwrap_err();
-        assert!(err.contains("Unterminated single quote"), "got: {}", err);
-    }
-
-    #[test]
-    fn test_shell_words_split_preserves_backslashes() {
-        let parts = shell_words_split("fill #path C:\\Users\\dwin").unwrap();
-        assert_eq!(parts, vec!["fill", "#path", "C:\\Users\\dwin"]);
-    }
-
-    #[test]
-    fn test_shell_words_split_embedded_double_quotes() {
-        let parts = shell_words_split("fill #t \"say \\\"hi\\\" now\"").unwrap();
-        assert_eq!(parts, vec!["fill", "#t", "say \"hi\" now"]);
-    }
-
-    #[test]
-    fn test_shell_words_split_single_quotes_are_literal() {
-        let parts = shell_words_split("fill #t 'C:\\Users\\dwin'").unwrap();
-        assert_eq!(parts, vec!["fill", "#t", "C:\\Users\\dwin"]);
-    }
-
-    #[test]
-    fn test_shell_words_split_keeps_empty_quoted_argument() {
-        let parts = shell_words_split("fill #t \"\"").unwrap();
-        assert_eq!(parts, vec!["fill", "#t", ""]);
-    }
-
-    #[test]
-    fn test_shell_words_split_unterminated_double_quote_is_an_error() {
-        let err = shell_words_split("fill #t \"unclosed").unwrap_err();
-        assert!(err.contains("Unterminated double quote"), "got: {}", err);
+    fn shell_words_split_rejects_unterminated_quotes() {
+        for command in [
+            "fill #t It's here",
+            r#"fill #t "unclosed"#,
+            r#"fill #t "C:\""#,
+        ] {
+            let error = shell_words_split(command).unwrap_err();
+            assert!(error.starts_with("Unterminated"), "{error}");
+            assert!(error.contains(command), "{error}");
+        }
     }
 
     #[test]
