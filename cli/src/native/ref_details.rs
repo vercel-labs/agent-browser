@@ -60,6 +60,16 @@ impl RefDetailsRequest {
         Ok(Some(Self { boxes, attrs }))
     }
 
+    /// The single reads these details stand for, so a policy that gates `get` gates them too.
+    pub(crate) fn policy_actions(cmd: &Value) -> Vec<&'static str> {
+        let Ok(Some(request)) = Self::from_command(cmd) else {
+            return Vec::new();
+        };
+        let boxes = request.boxes.then_some("boundingbox");
+        let attrs = (!request.attrs.is_empty()).then_some("getattribute");
+        boxes.into_iter().chain(attrs).collect()
+    }
+
     /// Fails on protocols that cannot read details in bulk, instead of leaving them out silently.
     pub(crate) fn reject_unsupported(cmd: &Value, protocol: &str) -> Result<(), String> {
         match Self::from_command(cmd)? {
@@ -97,18 +107,33 @@ pub(crate) async fn read_ref_details(
     } else {
         HashMap::new()
     };
-    let reads = by_frame.iter().filter_map(|(frame_id, nodes)| {
-        let session = match frame_id {
-            Some(id) => frame_sessions.get(id)?.as_str(),
-            None => session_id,
-        };
-        Some(read_frame(client, session, nodes, request))
-    });
-    Ok(futures_util::future::join_all(reads)
-        .await
-        .into_iter()
-        .flatten()
-        .collect())
+    let frames: Vec<(&str, &Vec<(String, i64)>)> = by_frame
+        .iter()
+        .filter_map(|(frame_id, nodes)| {
+            let session = match frame_id {
+                Some(id) => frame_sessions.get(id)?.as_str(),
+                None => session_id,
+            };
+            Some((session, nodes))
+        })
+        .collect();
+    let details = futures_util::future::join_all(
+        frames
+            .iter()
+            .map(|(session, nodes)| read_frame(client, session, nodes, request)),
+    )
+    .await;
+    // Same-process frames share a session and its object group, so release only after every read.
+    let sessions: HashSet<&str> = frames.iter().map(|(session, _)| *session).collect();
+    futures_util::future::join_all(sessions.into_iter().map(|session| {
+        client.send_command(
+            "Runtime.releaseObjectGroup",
+            Some(json!({ "objectGroup": OBJECT_GROUP })),
+            Some(session),
+        )
+    }))
+    .await;
+    Ok(details.into_iter().flatten().collect())
 }
 
 async fn read_frame(
@@ -158,13 +183,6 @@ async fn read_frame(
             Some(session_id),
         )
         .await;
-    let _ = client
-        .send_command(
-            "Runtime.releaseObjectGroup",
-            Some(json!({ "objectGroup": OBJECT_GROUP })),
-            Some(session_id),
-        )
-        .await;
     let Ok(mut result) = result else {
         return Vec::new();
     };
@@ -195,6 +213,10 @@ pub(crate) fn attach_ref_details(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use futures_util::{SinkExt, StreamExt};
+
     use super::*;
 
     #[test]
@@ -214,5 +236,88 @@ mod tests {
         let error =
             RefDetailsRequest::reject_unsupported(&json!({ "boxes": true }), "BiDi").unwrap_err();
         assert!(error.starts_with("action_unsupported:"));
+    }
+
+    /// Same-process frames share a CDP session, so a frame that finishes first must not release
+    /// the handles a slower frame still needs.
+    #[tokio::test]
+    async fn handles_stay_valid_until_every_frame_of_the_session_is_read() {
+        const SLOW_NODE: i64 = 2;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (sink, mut messages) = tokio_tungstenite::accept_async(stream)
+                .await
+                .unwrap()
+                .split();
+            let sink = Arc::new(tokio::sync::Mutex::new(sink));
+            let mut released = false;
+            while let Some(Ok(message)) = messages.next().await {
+                let Ok(request) =
+                    serde_json::from_str::<Value>(message.to_text().unwrap_or_default())
+                else {
+                    continue;
+                };
+                let node = request["params"]["backendNodeId"].as_i64();
+                let mut reply = json!({ "id": request["id"], "result": {} });
+                match request["method"].as_str().unwrap() {
+                    "Page.getFrameTree" => {
+                        reply["result"] = json!({ "frameTree": {
+                            "frame": { "id": "main", "loaderId": "a", "url": "" },
+                            "childFrames": [{ "frame": { "id": "child", "parentId": "main", "loaderId": "b", "url": "" } }],
+                        }})
+                    }
+                    "DOM.resolveNode" => {
+                        reply["result"] =
+                            json!({ "object": { "objectId": node.unwrap().to_string() } })
+                    }
+                    "Runtime.callFunctionOn" if released => {
+                        reply = json!({ "id": request["id"], "error": {
+                            "code": -32000, "message": "Could not find object with given id"
+                        }})
+                    }
+                    "Runtime.callFunctionOn" => {
+                        reply["result"] = json!({ "result": { "value": [{ "box": {} }] } })
+                    }
+                    "Runtime.releaseObjectGroup" => released = true,
+                    _ => {}
+                }
+                let sink = sink.clone();
+                tokio::spawn(async move {
+                    if node == Some(SLOW_NODE) {
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    }
+                    let text = tokio_tungstenite::tungstenite::Message::Text(reply.to_string());
+                    let _ = sink.lock().await.send(text).await;
+                });
+            }
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut ref_map = RefMap::new();
+        ref_map.add("e1".to_string(), Some(1), "button", "Main", None);
+        let child = Some("child");
+        ref_map.add_with_frame("e2".into(), Some(SLOW_NODE), "button", "Child", None, child);
+        let details = read_ref_details(
+            &client,
+            "page",
+            &HashMap::new(),
+            &ref_map,
+            &ref_map.ref_ids(),
+            &RefDetailsRequest {
+                boxes: true,
+                attrs: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        server.abort();
+
+        assert!(details.contains_key("e1"));
+        assert!(
+            details.contains_key("e2"),
+            "the slow frame lost its handles"
+        );
     }
 }

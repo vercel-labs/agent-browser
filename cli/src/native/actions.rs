@@ -5073,6 +5073,11 @@ fn policy_actions_for_command(
     if cmd.get("locator").is_some_and(|v| !v.is_null()) {
         actions.push("getbyrole".to_string());
     }
+    // `snapshot --boxes` and `snapshot --attr` return what `get box` and `get attr` return.
+    if action == "snapshot" {
+        let details = RefDetailsRequest::policy_actions(cmd);
+        actions.extend(details.into_iter().map(str::to_string));
+    }
     // `keyboard type` and `keyboard inserttext` type text, which the fill
     // category covers; every other keyboard command dispatches a raw key event,
     // which interacts with the page rather than typing into it. The two
@@ -32905,6 +32910,34 @@ pub(crate) mod tests {
         );
 
         assert_eq!(actions, vec!["navigate".to_string()]);
+    }
+
+    #[test]
+    fn snapshot_details_answer_to_the_get_policy() {
+        let get_denied: ActionPolicy =
+            serde_json::from_value(json!({ "default": "deny", "allow": ["snapshot"] })).unwrap();
+        for (cmd, expected, allowed) in [
+            (json!({}), vec!["snapshot"], true),
+            (
+                json!({ "boxes": true }),
+                vec!["snapshot", "boundingbox"],
+                false,
+            ),
+            (
+                json!({ "attrs": ["data-testid"] }),
+                vec!["snapshot", "getattribute"],
+                false,
+            ),
+        ] {
+            let running = Running::from_env();
+            let actions =
+                policy_actions_for_command(&cmd, "snapshot", false, None, None, &running, None);
+            assert_eq!(actions, expected);
+            let all_allowed = actions
+                .iter()
+                .all(|action| matches!(get_denied.check(action), PolicyResult::Allow));
+            assert_eq!(all_allowed, allowed, "{cmd}");
+        }
     }
 
     #[test]

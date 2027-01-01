@@ -73,7 +73,7 @@ agent-browser snapshot --boxes --attr data-testid --json
 }
 ```
 
-`box` has the same numbers as `get box`, so an element inside an iframe is measured in that iframe. `attrs` lists only the attributes the element has. A ref has neither field when its element was removed while the snapshot was taken. Text output does not change. Both options need Chrome and cannot be combined with `--delta`.
+`box` has the same numbers as `get box`, so an element inside an iframe is measured in that iframe. `attrs` lists only the attributes the element has. A ref has neither field when its element was removed while the snapshot was taken. Text output does not change. Both options need Chrome and cannot be combined with `--delta`. An action policy that denies or confirms `get` applies to them too.
 
 ## Control hints
 
