@@ -2778,6 +2778,7 @@ fn run_batch(
             }
         };
         attach_input_mode(&mut parsed, flags);
+        absolutize_state_paths(&mut parsed);
         if parsed.get("action").and_then(|v| v.as_str()) == Some("close") {
             tls::clear_session(&flags.session);
         } else {
