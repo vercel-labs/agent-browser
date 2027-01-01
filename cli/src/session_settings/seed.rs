@@ -64,6 +64,7 @@ impl Running {
             (Key::RestoreCheckFn, "AGENT_BROWSER_RESTORE_CHECK_FN"),
             (Key::ConfirmActions, "AGENT_BROWSER_CONFIRM_ACTIONS"),
             (Key::Device, "AGENT_BROWSER_IOS_DEVICE"),
+            (Key::FlowAuto, "AGENT_BROWSER_FLOW_AUTO"),
         ];
         for (key, name) in strings {
             if let Some(v) = lookup(name) {

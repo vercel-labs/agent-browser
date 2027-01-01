@@ -2,7 +2,7 @@ use serde_json::{json, Value};
 
 use super::client::SANDBOX;
 use super::session::BidiSession;
-use crate::native::element::BLOCKER_AT_JS;
+use crate::native::element::blocker_at_js;
 
 /// One frame's mapping from its document's viewport to its parent's viewport: where the child's
 /// viewport starts in the parent, and how many parent CSS pixels one child CSS pixel covers.
@@ -202,6 +202,7 @@ pub(super) const VIEWPORT_JS: &str =
 /// waiting for the page to settle first. It runs in the parent's sandbox with `this` bound to the
 /// browser's frame handle.
 pub(super) fn hop_js(point: (f64, f64), viewport: (f64, f64)) -> String {
+    let blocker = blocker_at_js();
     format!(
         r#"async function() {{
     {TRANSFORM_JS}
@@ -241,7 +242,7 @@ pub(super) fn hop_js(point: (f64, f64), viewport: (f64, f64)) -> String {
         y: mapped.y,
         scrolled: scrolled,
         viewport: mapped.viewport,
-        blocker: ({BLOCKER_AT_JS})(document, this, mapped.x, mapped.y),
+        blocker: ({blocker})(document, this, mapped.x, mapped.y),
     }};
 }}"#,
         point_x = point.0,

@@ -1,31 +1,28 @@
-use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
-use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::discovery::discover_cdp_url_with_timeout;
+use super::discovery::wait_for_cdp;
+use crate::native::browser_process::{self, ChildOutput, LaunchFailure};
 
 const OBSCURA_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const OBSCURA_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const OBSCURA_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(500);
-const MAX_LOG_LINES: usize = 40;
 
 pub struct ObscuraProcess {
     child: Child,
     pub ws_url: String,
-    _log_drainers: Vec<std::thread::JoinHandle<()>>,
+    output: ChildOutput,
 }
 
 impl ObscuraProcess {
     #[cfg(test)]
-    pub(crate) fn for_test(child: Child, ws_url: String) -> Self {
+    pub(crate) fn for_test(mut child: Child, ws_url: String) -> Self {
+        let output = ChildOutput::capture(&mut child);
         Self {
             child,
             ws_url,
-            _log_drainers: Vec::new(),
+            output,
         }
     }
 
@@ -34,8 +31,7 @@ impl ObscuraProcess {
     }
 
     pub fn kill(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        browser_process::kill_process_tree(&mut self.child);
     }
 }
 
@@ -91,48 +87,6 @@ fn build_obscura_serve_args(port: u16, proxy: Option<&str>, stealth: bool) -> Ve
     args
 }
 
-#[derive(Clone, Default)]
-struct LaunchLogBuffer {
-    stdout: Arc<Mutex<VecDeque<String>>>,
-    stderr: Arc<Mutex<VecDeque<String>>>,
-}
-
-impl LaunchLogBuffer {
-    fn push_stdout(&self, line: String) {
-        push_bounded(&self.stdout, line);
-    }
-
-    fn push_stderr(&self, line: String) {
-        push_bounded(&self.stderr, line);
-    }
-
-    fn snapshot_stdout(&self) -> Vec<String> {
-        self.stdout
-            .lock()
-            .expect("stdout log buffer poisoned")
-            .iter()
-            .cloned()
-            .collect()
-    }
-
-    fn snapshot_stderr(&self) -> Vec<String> {
-        self.stderr
-            .lock()
-            .expect("stderr log buffer poisoned")
-            .iter()
-            .cloned()
-            .collect()
-    }
-}
-
-fn push_bounded(buffer: &Mutex<VecDeque<String>>, line: String) {
-    let mut guard = buffer.lock().expect("log buffer poisoned");
-    if guard.len() >= MAX_LOG_LINES {
-        guard.pop_front();
-    }
-    guard.push_back(line);
-}
-
 pub fn find_obscura() -> Option<PathBuf> {
     #[cfg(unix)]
     {
@@ -183,176 +137,54 @@ pub async fn launch_obscura(options: &ObscuraLaunchOptions) -> Result<ObscuraPro
     let binary_path = match &options.executable_path {
         Some(p) => PathBuf::from(p),
         None => find_obscura().ok_or(
-            "Obscura not found. Install it from https://github.com/h4ckf0r0day/obscura or use --executable-path.",
+            "engine_not_installed: Obscura not found. Install it from https://github.com/h4ckf0r0day/obscura or use --executable-path.",
         )?,
     };
 
-    let port = match options.port {
-        Some(p) => p,
-        None => TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .map(|a| a.port())
-            .map_err(|e| format!("Failed to find an available port for Obscura: {}", e))?,
-    };
-    let args = build_obscura_serve_args(port, options.proxy.as_deref(), options.stealth);
-
-    let mut child = Command::new(&binary_path)
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Failed to launch Obscura at {:?}: {}", binary_path, e))?;
-
-    let (log_buffer, log_drainers) = start_log_drainers(&mut child)?;
-
-    let mut process = ObscuraProcess {
-        child,
-        ws_url: String::new(),
-        _log_drainers: log_drainers,
-    };
-    process.ws_url = wait_for_obscura_ready(
-        &mut process.child,
-        port,
-        &log_buffer,
-        OBSCURA_STARTUP_TIMEOUT,
-    )
+    let (process, _) = browser_process::launch_with_fresh_port(options.port, |port| {
+        launch_on_port(&binary_path, port, options)
+    })
     .await?;
-
     Ok(process)
 }
 
-fn start_log_drainers(
-    child: &mut Child,
-) -> Result<(LaunchLogBuffer, Vec<std::thread::JoinHandle<()>>), String> {
-    let stdout = child.stdout.take().ok_or_else(|| {
-        let _ = child.kill();
-        let _ = child.wait();
-        "Failed to capture Obscura stdout".to_string()
-    })?;
-    let stderr = child.stderr.take().ok_or_else(|| {
-        let _ = child.kill();
-        let _ = child.wait();
-        "Failed to capture Obscura stderr".to_string()
-    })?;
-
-    let logs = LaunchLogBuffer::default();
-    let stdout_logs = logs.clone();
-    let stderr_logs = logs.clone();
-
-    let stdout_handle =
-        std::thread::spawn(move || drain_reader(stdout, move |line| stdout_logs.push_stdout(line)));
-    let stderr_handle =
-        std::thread::spawn(move || drain_reader(stderr, move |line| stderr_logs.push_stderr(line)));
-
-    Ok((logs, vec![stdout_handle, stderr_handle]))
-}
-
-fn drain_reader<R, F>(reader: R, mut push: F)
-where
-    R: std::io::Read,
-    F: FnMut(String),
-{
-    for line in BufReader::new(reader).lines() {
-        match line {
-            Ok(line) => push(line),
-            Err(_) => break,
-        }
-    }
-}
-
-async fn wait_for_obscura_ready(
-    child: &mut Child,
+async fn launch_on_port(
+    binary_path: &Path,
     port: u16,
-    logs: &LaunchLogBuffer,
-    startup_timeout: Duration,
-) -> Result<String, String> {
-    let deadline = std::time::Instant::now() + startup_timeout;
-    let mut last_probe_error = None;
+    options: &ObscuraLaunchOptions,
+) -> Result<ObscuraProcess, LaunchFailure> {
+    let mut command = Command::new(binary_path);
+    command
+        .args(build_obscura_serve_args(
+            port,
+            options.proxy.as_deref(),
+            options.stealth,
+        ))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    browser_process::own_process_group(&mut command);
+    let mut child = command
+        .spawn()
+        .map_err(|error| browser_process::spawn_failure("Obscura", binary_path, error))?;
 
-    loop {
-        if let Ok(Some(status)) = child.try_wait() {
-            // Give the drainer threads a brief window to flush the last log lines
-            // before we snapshot them.  This is best-effort: lines written just
-            // before exit may still be missing, but the most useful output (early
-            // startup errors) will already be in the buffer.
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            return Err(obscura_launch_error(
-                &format!(
-                    "Obscura exited before CDP became ready (status: {})",
-                    status
-                ),
-                logs,
-                last_probe_error.as_deref(),
-            ));
-        }
-
-        if std::time::Instant::now() >= deadline {
-            return Err(obscura_launch_error(
-                &format!(
-                    "Timed out after {}ms waiting for Obscura CDP endpoint on port {}",
-                    startup_timeout.as_millis(),
-                    port
-                ),
-                logs,
-                last_probe_error.as_deref(),
-            ));
-        }
-
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        match tokio::time::timeout(
-            remaining,
-            discover_cdp_url_with_timeout("127.0.0.1", port, None, OBSCURA_DISCOVERY_TIMEOUT),
-        )
-        .await
-        {
-            Ok(Ok(ws_url)) => return Ok(ws_url),
-            Ok(Err(err)) => last_probe_error = Some(err),
-            Err(_) => last_probe_error = Some("CDP discovery exceeded the startup deadline".into()),
-        }
-
-        tokio::time::sleep(
-            OBSCURA_POLL_INTERVAL
-                .min(deadline.saturating_duration_since(std::time::Instant::now())),
-        )
-        .await;
-    }
-}
-
-fn obscura_launch_error(
-    message: &str,
-    logs: &LaunchLogBuffer,
-    last_probe_error: Option<&str>,
-) -> String {
-    let stdout_lines = logs.snapshot_stdout();
-    let stderr_lines = logs.snapshot_stderr();
-    let mut details = Vec::new();
-
-    if let Some(err) = last_probe_error {
-        details.push(format!("Last probe error: {}", err));
-    }
-
-    if !stderr_lines.is_empty() {
-        details.push(format!(
-            "Obscura stderr (last {} lines):\n  {}",
-            stderr_lines.len(),
-            stderr_lines.join("\n  ")
-        ));
-    }
-
-    if !stdout_lines.is_empty() {
-        details.push(format!(
-            "Obscura stdout (last {} lines):\n  {}",
-            stdout_lines.len(),
-            stdout_lines.join("\n  ")
-        ));
-    }
-
-    if details.is_empty() {
-        format!("{} (no stdout/stderr output from Obscura)", message)
-    } else {
-        format!("{}\n{}", message, details.join("\n"))
-    }
+    let output = ChildOutput::capture(&mut child);
+    let mut process = ObscuraProcess {
+        child,
+        ws_url: String::new(),
+        output,
+    };
+    process.ws_url = wait_for_cdp(
+        "Obscura",
+        &mut process.child,
+        port,
+        &process.output,
+        OBSCURA_STARTUP_TIMEOUT,
+        OBSCURA_POLL_INTERVAL,
+        OBSCURA_DISCOVERY_TIMEOUT,
+    )
+    .await?;
+    Ok(process)
 }
 
 #[cfg(test)]
@@ -369,143 +201,86 @@ mod tests {
             .port()
     }
 
-    async fn serve_json_version_once_after_delay(port: u16, delay_ms: u64, body: &'static str) {
-        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-        let listener = TokioTcpListener::bind(("127.0.0.1", port)).await.unwrap();
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut buf = [0u8; 1024];
-        let _ = socket.read(&mut buf).await;
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        socket.write_all(response.as_bytes()).await.unwrap();
-    }
-
     #[cfg(unix)]
-    #[tokio::test]
-    async fn waits_for_ready_without_logs() {
-        let port = unused_port();
-        tokio::spawn(serve_json_version_once_after_delay(
-            port,
-            150,
-            r#"{"webSocketDebuggerUrl":"ws://127.0.0.1:9222/"}"#,
-        ));
-
-        let mut child = Command::new("/bin/sh")
-            .args(["-c", "exec sleep 5"])
+    fn stub_child(script: &str) -> Child {
+        Command::new("/bin/sh")
+            .args(["-c", script])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .unwrap();
-
-        let (logs, _drainers) = start_log_drainers(&mut child).unwrap();
-        let ws_url = wait_for_obscura_ready(&mut child, port, &logs, OBSCURA_STARTUP_TIMEOUT)
-            .await
-            .unwrap();
-
-        assert_eq!(ws_url, format!("ws://127.0.0.1:{}/", port));
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn child_exit_surfaces_logs() {
-        let port = unused_port();
-        let mut child = Command::new("/bin/sh")
-            .args(["-c", "echo boom >&2; sleep 0.1; exit 23"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-
-        let (logs, _drainers) = start_log_drainers(&mut child).unwrap();
-        let err = wait_for_obscura_ready(&mut child, port, &logs, OBSCURA_STARTUP_TIMEOUT)
-            .await
-            .unwrap_err();
-
-        assert!(err.contains("Obscura exited before CDP became ready"));
-        assert!(err.contains("boom"));
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn timeout_reports_last_probe_error() {
-        let port = unused_port();
-        let mut child = Command::new("/bin/sh")
-            .args(["-c", "exec sleep 30"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-
-        let timeout = Duration::from_millis(300);
-        let (logs, _drainers) = start_log_drainers(&mut child).unwrap();
-        let err = tokio::time::timeout(
-            Duration::from_secs(2),
-            wait_for_obscura_ready(&mut child, port, &logs, timeout),
-        )
-        .await
-        .expect("ready wait should return before outer timeout")
-        .unwrap_err();
-
-        assert!(err.contains("Timed out after 300ms waiting for Obscura CDP endpoint"));
-        assert!(
-            err.contains("Failed to connect to CDP") || err.contains("Timeout connecting to CDP")
-        );
-
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn stalled_discovery_obeys_startup_deadline() {
-        let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            stream.read_to_end(&mut request).await.unwrap();
-            assert!(!request.is_empty());
-        });
-        let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
-        let mut process = ObscuraProcess::for_test(child, String::new());
-        let logs = LaunchLogBuffer::default();
-        let error = tokio::time::timeout(
-            Duration::from_secs(1),
-            wait_for_obscura_ready(&mut process.child, port, &logs, Duration::from_millis(100)),
-        )
-        .await
-        .expect("discovery must not outlive its startup deadline")
-        .unwrap_err();
-        assert!(error.contains("Timed out after 100ms"), "{error}");
-        assert!(
-            error.contains("CDP discovery exceeded the startup deadline"),
-            "{error}"
-        );
-        tokio::time::timeout(Duration::from_secs(1), server)
-            .await
             .unwrap()
-            .unwrap();
     }
 
     #[cfg(unix)]
-    #[test]
-    fn test_obscura_process_reports_exit() {
-        let child = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
-        let mut process = ObscuraProcess {
-            child,
-            ws_url: String::new(),
-            _log_drainers: Vec::new(),
-        };
-        process.child.wait().unwrap();
-        assert!(process.has_exited());
+    #[tokio::test]
+    async fn a_competing_cdp_server_never_hides_a_dead_child() {
+        let port = unused_port();
+        let listener = TokioTcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let body = r#"{"webSocketDebuggerUrl":"ws://127.0.0.1:9222/"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let mut child = stub_child("echo 'bind: address already in use' >&2; exit 1");
+        while child.try_wait().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let output = ChildOutput::capture(&mut child);
+
+        let failure = wait_for_cdp(
+            "Obscura",
+            &mut child,
+            port,
+            &output,
+            OBSCURA_STARTUP_TIMEOUT,
+            OBSCURA_POLL_INTERVAL,
+            OBSCURA_DISCOVERY_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(failure.is_bind_conflict(), "{}", failure.into_message());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timeout_names_the_last_probe_error() {
+        let port = unused_port();
+        let mut child = stub_child("sleep 30");
+        let output = ChildOutput::capture(&mut child);
+
+        let failure = tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_for_cdp(
+                "Obscura",
+                &mut child,
+                port,
+                &output,
+                Duration::from_millis(300),
+                OBSCURA_POLL_INTERVAL,
+                OBSCURA_DISCOVERY_TIMEOUT,
+            ),
+        )
+        .await
+        .expect("the wait must return before the outer timeout")
+        .unwrap_err();
+
+        let message = failure.into_message();
+        assert!(message.contains("Timed out after 300ms"), "{message}");
+        assert!(
+            message.contains("Failed to connect to CDP")
+                || message.contains("Timeout connecting to CDP")
+                || message.contains("CDP discovery exceeded the startup deadline"),
+            "{message}"
+        );
     }
 
     #[tokio::test]
@@ -523,22 +298,8 @@ mod tests {
         .await
         .err()
         .expect("missing explicit executable must fail");
-        assert!(error.contains("Failed to launch Obscura"), "{error}");
+        assert!(error.contains("engine_not_installed"), "{error}");
         assert!(error.contains("missing-obscura"), "{error}");
-    }
-
-    #[test]
-    fn launch_logs_keep_only_the_last_lines() {
-        let logs = LaunchLogBuffer::default();
-        for index in 0..MAX_LOG_LINES + 5 {
-            logs.push_stdout(index.to_string());
-            logs.push_stderr(index.to_string());
-        }
-        let expected: Vec<_> = (5..MAX_LOG_LINES + 5)
-            .map(|index| index.to_string())
-            .collect();
-        assert_eq!(logs.snapshot_stdout(), expected);
-        assert_eq!(logs.snapshot_stderr(), expected);
     }
 
     #[cfg(unix)]
@@ -585,24 +346,6 @@ mod tests {
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::ECHILD)
         );
-    }
-
-    #[test]
-    fn test_obscura_launch_error_no_logs() {
-        let logs = LaunchLogBuffer::default();
-        let msg = obscura_launch_error("Obscura exited", &logs, None);
-        assert!(msg.contains("no stdout/stderr output"));
-    }
-
-    #[test]
-    fn test_obscura_launch_error_with_lines() {
-        let logs = LaunchLogBuffer::default();
-        logs.push_stdout("stdout line".to_string());
-        logs.push_stderr("stderr line".to_string());
-        let msg = obscura_launch_error("Obscura exited", &logs, Some("connect failed"));
-        assert!(msg.contains("stdout line"));
-        assert!(msg.contains("stderr line"));
-        assert!(msg.contains("Last probe error: connect failed"));
     }
 
     #[test]

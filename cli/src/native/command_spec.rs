@@ -128,9 +128,9 @@ pub const SPECS: &[CommandSpec] = &[
     command!("device", true, Protocols::CDP_BIDI),
     command!("device_list", false, Protocols::ALL),
     command!("dialog", true, Protocols::ALL),
-    command!("diff_screenshot", true, Protocols::CDP_WEBDRIVER),
+    command!("diff_screenshot", true, Protocols::ALL),
     command!("diff_snapshot", true, Protocols::ALL),
-    command!("diff_url", true, Protocols::CDP_WEBDRIVER),
+    command!("diff_url", true, Protocols::ALL),
     command!("dispatch", true, Protocols::ALL, Dispatch),
     command!("download", true, Protocols::CDP_BIDI),
     command!("drag", true, Protocols::ALL),
@@ -308,13 +308,17 @@ pub fn unsupported_error(action: &str, protocol: Protocol) -> Option<String> {
     Some(match protocol {
         Protocol::Bidi => {
             if spec(action).is_some_and(|entry| entry.on == Protocols::CDP) {
-                format!("`{action}` requires Chrome (CDP) and is not supported on BiDi")
+                format!(
+                    "action_unsupported: `{action}` requires Chrome (CDP) and is not supported on BiDi"
+                )
             } else {
-                format!("`{action}` is not supported on BiDi")
+                format!("action_unsupported: `{action}` is not supported on BiDi")
             }
         }
         Protocol::WebDriver => {
-            format!("Action '{action}' is not supported on the WebDriver backend")
+            format!(
+                "action_unsupported: Action '{action}' is not supported on the WebDriver backend"
+            )
         }
         Protocol::Cdp => unreachable!(),
     })

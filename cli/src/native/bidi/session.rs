@@ -13,8 +13,8 @@ use super::emulation::{self, Emulation, Settings as EmulationSettings};
 use super::firefox::{check_firefox_capabilities, find_firefox, FirefoxProcess};
 use super::interact::closed_prompt_owns_hold;
 use super::network::{
-    Dispatcher, InterceptPhase, Intercepts, NetContext, DOWNLOAD_EVENTS, LOG_EVENTS,
-    PASSIVE_NETWORK_EVENTS,
+    Dispatcher, InterceptPhase, Intercepts, NetContext, DOWNLOAD_EVENTS, FETCH_ERROR_EVENT,
+    LOG_EVENTS, PASSIVE_NETWORK_EVENTS, REQUEST_EVENT, RESPONSE_COMPLETED_EVENT,
 };
 use super::permissions;
 use super::types::UserPromptOpened;
@@ -27,6 +27,8 @@ use crate::session_settings::Key;
 
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(15);
+/// The error reported when a browser attach step exceeds its budget.
+const ATTACH_TIMEOUT_ERROR: &str = "Browser attach timed out after 15 seconds";
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const ATTACHED_RESET_TIMEOUT: Duration = Duration::from_secs(1);
 /// The total budget for removing intercepts and releasing the requests they hold on close.
@@ -44,6 +46,32 @@ pub const CORE_CONTEXT_EVENTS: &[&str] = &[
     "browsingContext.userPromptClosed",
 ];
 const FRAGMENT_EVENTS: &[&str] = &["browsingContext.fragmentNavigated"];
+
+/// An optional BiDi event group a command depends on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventGroup {
+    Log,
+    Requests,
+    ResponseBody,
+    NetworkIdle,
+    Downloads,
+}
+
+impl EventGroup {
+    /// The BiDi events a command in this group cannot work without.
+    fn required(self) -> &'static [&'static str] {
+        const REQUESTS: &[&str] = &[REQUEST_EVENT, RESPONSE_COMPLETED_EVENT];
+        const NETWORK_IDLE: &[&str] = &[REQUEST_EVENT, RESPONSE_COMPLETED_EVENT, FETCH_ERROR_EVENT];
+        const RESPONSE_BODY: &[&str] = &[RESPONSE_COMPLETED_EVENT];
+        match self {
+            Self::Log => LOG_EVENTS,
+            Self::Requests => REQUESTS,
+            Self::ResponseBody => RESPONSE_BODY,
+            Self::NetworkIdle => NETWORK_IDLE,
+            Self::Downloads => DOWNLOAD_EVENTS,
+        }
+    }
+}
 
 /// Outcome of draining buffered BiDi lifecycle events.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -221,6 +249,8 @@ pub struct BidiSession {
     pub net: NetContext,
     /// Intercept subscriptions the browser accepted and the intercepts installed from them.
     pub(super) intercepts: Intercepts,
+    /// Optional event groups the browser accepted, so commands can refuse what it cannot report.
+    pub(super) accepted_events: HashSet<&'static str>,
     /// Unfinished requests mapped to their reported browsing contexts.
     pub inflight: HashMap<String, Option<String>>,
     /// Origins of pages this session navigated to, kept so state saves still cover them after the tab moves on.
@@ -294,23 +324,23 @@ async fn within_attach_deadline<T>(
     match deadline {
         Some(deadline) => tokio::time::timeout_at(deadline, future)
             .await
-            .map_err(|_| "Browser attach timed out after 15 seconds".to_string())?,
+            .map_err(|_| ATTACH_TIMEOUT_ERROR.to_string())?,
         None => future.await,
     }
 }
 
-/// True when the browser refused an event group because it does not implement it.
-fn subscription_unsupported(error: &str) -> bool {
-    let error = error.to_ascii_lowercase();
-    [
-        "invalid argument",
-        "unsupported operation",
-        "unknown command",
-        "unknown method",
-        "method not found",
-    ]
-    .iter()
-    .any(|marker| error.contains(marker))
+/// True when a browser refused an event group because it does not implement it.
+fn subscription_unsupported(error: &BidiError) -> bool {
+    matches!(
+        error.code.as_deref(),
+        Some(
+            "invalid argument"
+                | "unsupported operation"
+                | "unknown command"
+                | "unknown method"
+                | "method not found"
+        )
+    )
 }
 
 /// Maps a failed `session.new` reply without echoing the server's own message.
@@ -479,6 +509,7 @@ impl BidiSession {
             network_events,
             net,
             intercepts: Intercepts::default(),
+            accepted_events: HashSet::new(),
             inflight: HashMap::new(),
             visited_origins: HashSet::new(),
             dispatcher: None,
@@ -594,22 +625,27 @@ impl BidiSession {
                 .send("session.subscribe", json!({"events": required})),
         )
         .await?;
-        for group in [
+        let mut accepted = HashSet::new();
+        for events in [
             FRAGMENT_EVENTS,
             LOG_EVENTS,
             PASSIVE_NETWORK_EVENTS,
             DOWNLOAD_EVENTS,
         ] {
-            self.subscribe_if_supported(group, deadline).await?;
+            accepted.extend(self.subscribe_events(events, deadline).await?);
         }
         for phase in InterceptPhase::ALL {
-            if self
-                .subscribe_if_supported(&[phase.event()], deadline)
+            let event = phase.event();
+            if !self
+                .subscribe_events(std::slice::from_ref(&event), deadline)
                 .await?
+                .is_empty()
             {
+                accepted.insert(event);
                 self.intercepts.record_subscription(phase);
             }
         }
+        self.accepted_events = accepted;
         self.dispatcher = Some(super::network::spawn_dispatcher(
             self.bidi.clone(),
             self.net.clone(),
@@ -666,23 +702,50 @@ impl BidiSession {
         Ok(())
     }
 
-    /// Subscribes to one event group a partial BiDi implementation may not know, returning whether
-    /// the browser accepted it. A refused group keeps the session; any other failure aborts it.
-    async fn subscribe_if_supported(
+    /// Subscribes to `events`, retrying each event alone when the browser refuses the batch, and
+    /// returns the events it accepted. A refused event keeps the session; any other failure aborts it.
+    async fn subscribe_events(
         &self,
-        events: &[&str],
+        events: &[&'static str],
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Vec<&'static str>, String> {
+        if self.subscribe_batch(events, deadline).await? {
+            return Ok(events.to_vec());
+        }
+        if events.len() == 1 {
+            return Ok(Vec::new());
+        }
+        let mut accepted = Vec::new();
+        for event in events {
+            if self
+                .subscribe_batch(std::slice::from_ref(event), deadline)
+                .await?
+            {
+                accepted.push(*event);
+            }
+        }
+        Ok(accepted)
+    }
+
+    /// Sends one `session.subscribe` call, returning whether the browser accepted it.
+    async fn subscribe_batch(
+        &self,
+        events: &[&'static str],
         deadline: Option<tokio::time::Instant>,
     ) -> Result<bool, String> {
-        let subscribed = within_attach_deadline(
-            deadline,
-            self.bidi
-                .send("session.subscribe", json!({"events": events})),
-        )
-        .await;
+        let command = self
+            .bidi
+            .send_raw("session.subscribe", json!({"events": events}));
+        let subscribed = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, command)
+                .await
+                .map_err(|_| ATTACH_TIMEOUT_ERROR.to_string())?,
+            None => command.await,
+        };
         match subscribed {
             Ok(_) => Ok(true),
             Err(error) if subscription_unsupported(&error) => Ok(false),
-            Err(error) => Err(error),
+            Err(error) => Err(error.to_string()),
         }
     }
 
@@ -783,6 +846,14 @@ impl BidiSession {
             || self.bidi.is_closed()
     }
 
+    /// Whether this session drives a Gecko browser, which reports engine diagnostics as
+    /// `javascript` log entries.
+    pub fn is_gecko(&self) -> bool {
+        self.browser_name.eq_ignore_ascii_case("firefox")
+            || self.browser_name.eq_ignore_ascii_case("zen")
+            || self.browser_name.eq_ignore_ascii_case("zen browser")
+    }
+
     /// Returns whether this session attached to a browser someone else runs.
     pub(crate) fn is_attached(&self) -> bool {
         #[cfg(test)]
@@ -796,6 +867,23 @@ impl BidiSession {
     #[cfg(test)]
     pub(crate) fn mark_owned(&mut self) {
         self.owned_for_test = true;
+    }
+
+    /// Fails with a precondition code when the browser did not accept the events `group` needs.
+    pub fn require_event_group(&self, group: EventGroup, feature: &str) -> Result<(), String> {
+        let missing: Vec<&str> = group
+            .required()
+            .iter()
+            .copied()
+            .filter(|event| !self.accepted_events.contains(event))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "unsupported_event_group: the browser did not accept a subscription to {}; {feature}",
+            missing.join(", ")
+        ))
     }
 
     /// Whether the default idle timeout must leave this browser running: the daemon
@@ -1697,6 +1785,20 @@ pub(crate) mod tests {
         test_session_with(bidi, events, network_events, SessionEnd::SessionEnd)
     }
 
+    /// Every event the daemon subscribes to, as a browser that accepts them all reports it.
+    pub(crate) fn all_events() -> HashSet<&'static str> {
+        [
+            FRAGMENT_EVENTS,
+            LOG_EVENTS,
+            PASSIVE_NETWORK_EVENTS,
+            DOWNLOAD_EVENTS,
+            &[REQUEST_EVENT],
+        ]
+        .iter()
+        .flat_map(|events| events.iter().copied())
+        .collect()
+    }
+
     fn test_session_with(
         bidi: Arc<BidiClient>,
         events: Events,
@@ -1726,6 +1828,7 @@ pub(crate) mod tests {
             network_events,
             net: NetContext::default(),
             intercepts: Intercepts::subscribed_to_all(),
+            accepted_events: all_events(),
             inflight: HashMap::new(),
             dispatcher: None,
             browser_name: "firefox".into(),
@@ -2541,6 +2644,7 @@ pub(crate) mod tests {
         .await
         .unwrap();
 
+        assert!(!session.accepted_events.contains(REQUEST_EVENT));
         session.close().await;
 
         let subscribes = calls
@@ -2550,8 +2654,8 @@ pub(crate) mod tests {
             .filter(|method| *method == "session.subscribe")
             .count();
         assert_eq!(
-            subscribes, 7,
-            "core, fragment, log, passive network, download, and one per intercept phase"
+            subscribes, 10,
+            "core, fragment, log, download, one per intercept phase, and a refused passive network batch retried per event"
         );
     }
 
@@ -2975,5 +3079,88 @@ pub(crate) mod tests {
         assert!(error.contains("network.authRequired"), "{error}");
         let calls = calls.lock().unwrap();
         assert!(calls.is_empty(), "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_event_batch_is_retried_one_event_at_a_time() {
+        let (mut session, _, calls) = fake_session_with_replies(|request| {
+            let events = request["params"]["events"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if events.iter().any(|event| event == FETCH_ERROR_EVENT) {
+                FakeReply::Error {
+                    error: "invalid argument",
+                    message: "unknown event",
+                }
+            } else {
+                FakeReply::Result(json!({ "subscription": "sub" }))
+            }
+        })
+        .await;
+
+        let accepted = session
+            .subscribe_events(PASSIVE_NETWORK_EVENTS, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            accepted,
+            [
+                crate::native::bidi::network::RESPONSE_STARTED_EVENT,
+                RESPONSE_COMPLETED_EVENT
+            ]
+        );
+        let subscriptions = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call.as_str() == "session.subscribe")
+            .count();
+        assert_eq!(subscriptions, 4);
+
+        session.accepted_events = accepted.into_iter().collect();
+        let mut state = crate::native::actions::DaemonState::new();
+        state.bidi = Some(session);
+
+        for action in ["requests", "request_detail", "har_start"] {
+            let error = crate::native::bidi::actions::execute(action, &json!({}), &mut state)
+                .await
+                .unwrap_err();
+            assert!(error.contains(REQUEST_EVENT), "{action}: {error}");
+            assert_eq!(
+                crate::native::browser::precondition_code(&error),
+                Some("unsupported_event_group"),
+                "{action}: {error}"
+            );
+        }
+
+        let console = crate::native::bidi::actions::execute("console", &json!({}), &mut state)
+            .await
+            .unwrap_err();
+        assert!(console.contains(LOG_EVENTS[0]), "{console}");
+
+        let download = crate::native::bidi::actions::execute("download", &json!({}), &mut state)
+            .await
+            .unwrap_err();
+        assert!(download.contains(DOWNLOAD_EVENTS[0]), "{download}");
+        assert_eq!(
+            crate::native::browser::precondition_code(&download),
+            Some("unsupported_event_group")
+        );
+
+        state
+            .bidi
+            .as_mut()
+            .unwrap()
+            .accepted_events
+            .remove(RESPONSE_COMPLETED_EVENT);
+        let responsebody =
+            crate::native::bidi::actions::execute("responsebody", &json!({"url": "x"}), &mut state)
+                .await
+                .unwrap_err();
+        assert!(
+            responsebody.contains(RESPONSE_COMPLETED_EVENT),
+            "{responsebody}"
+        );
     }
 }

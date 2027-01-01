@@ -236,6 +236,31 @@ jobs:
           RUST_MIN_STACK: 8388608
         run: cargo test --profile ci-test --manifest-path cli/Cargo.toml --target ${{ matrix.target }}
 
+  rust-macos-check:
+    name: Rust Check (macOS)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli
+          shared-key: rust-macos-check
+          cache-on-failure: true
+
+      # The macOS-only code paths compile on pushes only, so a wrong signature or
+      # a symbol that does not exist would surface after merge. This builds and
+      # links them on every pull request as well.
+      - name: Build Rust CLI and tests
+        run: cargo build --profile ci-test --manifest-path cli/Cargo.toml --target aarch64-apple-darwin --all-targets
+
   native-e2e:
     name: Native E2E Tests
     runs-on: ubuntu-latest

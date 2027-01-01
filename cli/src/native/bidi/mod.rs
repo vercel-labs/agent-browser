@@ -5,6 +5,7 @@ pub mod capture;
 pub mod client;
 pub mod contexts;
 pub mod daemon;
+pub mod diff;
 pub mod emulation;
 pub mod firefox;
 pub mod forms;

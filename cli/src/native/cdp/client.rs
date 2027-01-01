@@ -269,24 +269,36 @@ const PRIVATE_SESSION_BUFFER: usize = 16;
 
 enum MethodTapSender {
     Unbounded(mpsc::UnboundedSender<CdpEvent>),
-    Bounded(mpsc::Sender<CdpEvent>),
+    /// A bounded tap, and the flag a consumer checks to learn that it missed an
+    /// event. A caller that must not conclude the stream was complete asks for
+    /// the flag through `subscribe_methods_bounded_with_loss`.
+    Bounded(mpsc::Sender<CdpEvent>, Option<Arc<AtomicBool>>),
 }
 
 impl MethodTapSender {
     fn is_closed(&self) -> bool {
         match self {
             Self::Unbounded(tx) => tx.is_closed(),
-            Self::Bounded(tx) => tx.is_closed(),
+            Self::Bounded(tx, _) => tx.is_closed(),
         }
     }
 
     fn deliver(&self, event: CdpEvent) -> bool {
         match self {
             Self::Unbounded(tx) => tx.send(event).is_ok(),
-            Self::Bounded(tx) => !matches!(
-                tx.try_send(event),
-                Err(mpsc::error::TrySendError::Closed(_))
-            ),
+            Self::Bounded(tx, dropped) => match tx.try_send(event) {
+                Ok(()) => true,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    // The tap lost an event, so its consumer can never claim the
+                    // stream was complete. Keep the tap registered: later events
+                    // are still useful.
+                    if let Some(dropped) = dropped {
+                        dropped.store(true, Ordering::Release);
+                    }
+                    true
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => false,
+            },
         }
     }
 }
@@ -533,6 +545,8 @@ pub struct CdpClient {
     ws_tx: WsTx,
     socket: socket2::Socket,
     closed: Arc<AtomicBool>,
+    connected_at: std::time::Instant,
+    last_rx_ms: Arc<AtomicU64>,
     close_complete: AtomicBool,
     close_lock: Mutex<()>,
     cancel_tx: watch::Sender<bool>,
@@ -775,6 +789,8 @@ impl CdpClient {
         let (raw_tx, _) = broadcast::channel(4096);
         let (pong_tx, _) = broadcast::channel(16);
         let closed = Arc::new(AtomicBool::new(false));
+        let connected_at = std::time::Instant::now();
+        let last_rx_ms = Arc::new(AtomicU64::new(u64::MAX));
 
         let private_sessions: PrivateSessions = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let method_taps: MethodTaps = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -792,6 +808,7 @@ impl CdpClient {
         let raw_tx_clone = raw_tx.clone();
         let pong_tx_clone = pong_tx.clone();
         let closed_reader = closed.clone();
+        let last_rx_reader = last_rx_ms.clone();
         let private_clone = private_sessions.clone();
         let taps_clone = method_taps.clone();
         let detached_clone = detached_sessions.clone();
@@ -807,11 +824,19 @@ impl CdpClient {
                 // Accept both Text and Binary frames — remote CDP proxies
                 // (e.g. Browserless) may send responses as Binary frames.
                 let msg = match msg {
-                    Ok(Message::Text(text)) => text,
-                    Ok(Message::Binary(data)) => match String::from_utf8(data) {
-                        Ok(text) => text,
-                        Err(_) => continue,
-                    },
+                    Ok(Message::Text(text)) => {
+                        last_rx_reader
+                            .store(connected_at.elapsed().as_millis() as u64, Ordering::Relaxed);
+                        text
+                    }
+                    Ok(Message::Binary(data)) => {
+                        last_rx_reader
+                            .store(connected_at.elapsed().as_millis() as u64, Ordering::Relaxed);
+                        match String::from_utf8(data) {
+                            Ok(text) => text,
+                            Err(_) => continue,
+                        }
+                    }
                     Ok(Message::Close(frame)) => {
                         if std::env::var("AGENT_BROWSER_DEBUG").is_ok() {
                             let reason = frame
@@ -824,6 +849,8 @@ impl CdpClient {
                         break;
                     }
                     Ok(Message::Pong(payload)) => {
+                        last_rx_reader
+                            .store(connected_at.elapsed().as_millis() as u64, Ordering::Relaxed);
                         let _ = pong_tx_clone.send(payload);
                         continue;
                     }
@@ -1035,6 +1062,9 @@ impl CdpClient {
             // command senders so callers get an immediate channel-closed error
             // instead of waiting for the 30-second timeout.
             closed_reader.store(true, Ordering::SeqCst);
+            // Every tap ends with the reader, so a consumer waiting on one sees
+            // the end now instead of waiting out its own deadline.
+            taps_clone.lock().unwrap_or_else(|e| e.into_inner()).clear();
             pending_clone.lock().await.clear();
             raw_pending_clone.lock().await.clear();
 
@@ -1071,6 +1101,8 @@ impl CdpClient {
             ws_tx,
             socket,
             closed,
+            connected_at,
+            last_rx_ms,
             close_complete: AtomicBool::new(false),
             close_lock: Mutex::new(()),
             cancel_tx,
@@ -1186,6 +1218,15 @@ impl CdpClient {
         !self.closed.load(Ordering::SeqCst)
     }
 
+    pub fn last_rx_elapsed(&self) -> Option<Duration> {
+        let last_ms = self.last_rx_ms.load(Ordering::Relaxed);
+        if last_ms == u64::MAX {
+            return None;
+        }
+        let now_ms = self.connected_at.elapsed().as_millis() as u64;
+        Some(Duration::from_millis(now_ms.saturating_sub(last_ms)))
+    }
+
     /// Proves the socket still round-trips by sending a WebSocket Ping with a
     /// unique payload and waiting for the matching Pong.
     ///
@@ -1258,6 +1299,12 @@ impl CdpClient {
 
         let _ = self.socket.shutdown(Shutdown::Both);
         Self::abort_task(&self.reader_handle).await;
+        // An aborted reader cannot run its own cleanup, so closing ends every tap
+        // here too: a consumer waiting on one sees the end, not a full deadline.
+        self.method_taps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.pending.lock().await.clear();
         self.raw_pending.lock().await.clear();
         self.close_complete.store(true, Ordering::SeqCst);
@@ -1413,8 +1460,34 @@ impl CdpClient {
         let (tx, rx) = mpsc::channel(capacity.max(1));
         let mut taps = self.method_taps.lock().unwrap_or_else(|e| e.into_inner());
         taps.retain(|(_, existing)| !existing.is_closed());
-        taps.push((methods, MethodTapSender::Bounded(tx)));
+        taps.push((methods, MethodTapSender::Bounded(tx, None)));
         rx
+    }
+
+    /// [`subscribe_methods_bounded`](Self::subscribe_methods_bounded) plus the
+    /// flag that turns `true` when a matching event is dropped because the queue
+    /// was full. A consumer that must never claim the stream was complete reads
+    /// it; the receiver also ends when the CDP reader exits.
+    pub fn subscribe_methods_bounded_with_loss(
+        &self,
+        methods: &'static [&'static str],
+        capacity: usize,
+    ) -> (mpsc::Receiver<CdpEvent>, Arc<AtomicBool>) {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel(capacity.max(1));
+        let mut taps = self.method_taps.lock().unwrap_or_else(|e| e.into_inner());
+        // Check `closed` under the tap mutex so shutdown (`closed.store(true)`
+        // followed by `method_taps.lock().clear()`) cannot interleave and leave
+        // a sender registered after the reader has exited.
+        if self.closed.load(Ordering::SeqCst) {
+            return (rx, dropped);
+        }
+        taps.retain(|(_, existing)| !existing.is_closed());
+        taps.push((
+            methods,
+            MethodTapSender::Bounded(tx, Some(Arc::clone(&dropped))),
+        ));
+        (rx, dropped)
     }
 
     /// Deliver every event carrying `session_id` to the returned receiver
@@ -1682,6 +1755,7 @@ fn enable_tcp_keepalive(stream: &tokio_tungstenite::MaybeTlsStream<tokio::net::T
     #[cfg(not(any(target_os = "openbsd", target_os = "haiku")))]
     let keepalive = keepalive.with_interval(std::time::Duration::from_secs(10));
 
+    let _ = tcp_stream.set_nodelay(true);
     let _ = sock.set_tcp_keepalive(&keepalive);
 }
 
@@ -4199,6 +4273,153 @@ mod tests {
         assert!(!client.is_screenshot_gate_active());
 
         drop(client);
+        server.abort();
+    }
+
+    fn tap_test_event(method: &str) -> CdpEvent {
+        CdpEvent {
+            method: method.to_string(),
+            params: json!({}),
+            session_id: None,
+        }
+    }
+
+    fn settle_sessions(names: &[&str]) -> std::collections::HashSet<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    /// A bounded tap keeps the first event, drops the second, and reports the
+    /// loss; the settle step must then never call the stream complete.
+    #[tokio::test]
+    async fn a_full_bounded_tap_flags_the_loss_and_settle_reports_unsettled() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel(1);
+        let tap = MethodTapSender::Bounded(tx, Some(dropped.clone()));
+        assert!(tap.deliver(tap_test_event("A")));
+        assert!(!dropped.load(Ordering::Acquire));
+        assert!(
+            tap.deliver(tap_test_event("B")),
+            "a full tap stays registered for later events"
+        );
+        assert!(dropped.load(Ordering::Acquire));
+
+        let settled = crate::native::observe::settle_tap_for_test(
+            crate::native::observe::ObserveNetworkTap { rx, dropped },
+            settle_sessions(&[""]),
+        )
+        .await;
+        assert!(
+            !settled,
+            "a tap that lost an event must never read as settled"
+        );
+    }
+
+    /// Subscribing to a client whose reader is already gone hands back a tap that
+    /// has ended, so its consumer waits for nothing.
+    #[tokio::test]
+    async fn a_closed_client_hands_back_an_ended_tap() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        client.close().await;
+        let (mut rx, dropped) =
+            client.subscribe_methods_bounded_with_loss(&["Network.requestWillBeSent"], 8);
+        assert!(!dropped.load(Ordering::Acquire));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+
+        server.abort();
+    }
+
+    /// The reader exiting drops every tap registered while the socket is still
+    /// live, and subscribing after shutdown immediately returns a closed tap.
+    #[tokio::test]
+    async fn a_reader_exit_ends_a_live_tap() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            // Hold the WebSocket open until the client has subscribed live.
+            let _ = close_rx.await;
+            drop(ws);
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let (mut rx, dropped) =
+            client.subscribe_methods_bounded_with_loss(&["Network.requestWillBeSent"], 8);
+        assert!(
+            !rx.is_closed(),
+            "tap must be registered while the reader is still live"
+        );
+        let _ = close_tx.send(());
+
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if rx.recv().await.is_none() {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "the reader exit must close every tap");
+        assert!(!dropped.load(Ordering::Acquire));
+
+        // A tap registered after shutdown observes closure immediately and never
+        // reports `settled: true`.
+        let (late_rx, late_dropped) =
+            client.subscribe_methods_bounded_with_loss(&["Network.requestWillBeSent"], 8);
+        assert!(late_rx.is_closed());
+        assert!(
+            !crate::native::observe::settle_tap_for_test(
+                crate::native::observe::ObserveNetworkTap {
+                    rx: late_rx,
+                    dropped: late_dropped,
+                },
+                settle_sessions(&[""]),
+            )
+            .await
+        );
+        server.await.unwrap();
+    }
+
+    /// Closing the transport also ends a live tap, and the settle step returns
+    /// at once instead of waiting for its cap.
+    #[tokio::test]
+    async fn closing_the_transport_ends_a_live_tap_without_waiting_the_cap() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let (rx, dropped) =
+            client.subscribe_methods_bounded_with_loss(&["Network.requestWillBeSent"], 8);
+        client.close().await;
+
+        let started = std::time::Instant::now();
+        let settled = crate::native::observe::settle_tap_for_test(
+            crate::native::observe::ObserveNetworkTap { rx, dropped },
+            settle_sessions(&[""]),
+        )
+        .await;
+        assert!(!settled);
+        assert!(
+            started.elapsed() < Duration::from_millis(1_000),
+            "a closed tap must not wait out the cap: {:?}",
+            started.elapsed()
+        );
+
         server.abort();
     }
 }

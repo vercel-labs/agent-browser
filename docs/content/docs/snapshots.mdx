@@ -31,9 +31,11 @@ agent-browser snapshot -i -c -d 5         # Combine options
     <tr><td><code>-u, --urls</code></td><td>Include href URLs for link elements</td></tr>
     <tr><td><code>-c, --compact</code></td><td>Remove empty structural elements</td></tr>
     <tr><td><code>-d, --depth</code></td><td>Limit tree depth</td></tr>
-    <tr><td><code>-s, --selector</code></td><td>Scope to CSS selector (every match)</td></tr>
+    <tr><td><code>-s, --selector</code></td><td>Scope to CSS selector (every match) or to the subtree of a ref</td></tr>
   </tbody>
 </table>
+
+A ref from an earlier snapshot scopes to that element's subtree, so `snapshot -s @e4 -i` prints one card's heading, links, and buttons instead of the whole page. The scope reaches into iframes and closed shadow roots, keeps the refs you already hold, and leaves refs outside it valid. A ref whose element is gone or hidden fails with <code>"code": "stale_ref"</code>; take a new snapshot.
 
 ## Output format
 
@@ -101,6 +103,8 @@ agent-browser click @e8      # Use a ref from the new snapshot
 ```
 
 A ref keeps pointing at its DOM node while that node exists. If the node was replaced, agent-browser falls back to the one element with the same role and name, but only when the ref was unique in its snapshot. When duplicates make the match ambiguous, the action fails without acting. Run `snapshot` again and use a fresh ref.
+
+A ref whose element is gone and cannot be recovered fails with `"code": "stale_ref"` in JSON output on every engine. A ref that a navigation or a newer snapshot already discarded can fail with `Unknown ref` and no code instead. Take a new snapshot in both cases.
 
 If a snapshot fails because its scope matches nothing, you can still use refs from the last successful snapshot as long as the document has not changed.
 
@@ -177,7 +181,7 @@ Note: JSON uses more tokens than text output. The default text format is preferr
 
 ## Post-action observations
 
-Pass `--observe` to a command that changes the page and its reply carries `data.observation` with the same full, unchanged, or delta body, so one call both acts and reports the change. In `batch`, each row keeps it under `result.observation`.
+Pass `--observe` to a command that changes the page and its reply carries `data.observation` with the same full, unchanged, or delta body, so one call both acts and reports the change. In `batch`, each row keeps it under `result.observation`. On Chrome/CDP the observation waits a short, bounded time for the requests the command started and reports them under `data.observation.network`, so the same reply says whether the settle finished, what is still loading, what failed, and which page errors the action raised. Text output renders those signals as `network: waited ...`, `network: still loading ...`, `network: failed ...`, `network: settle incomplete` when `settled` is false with nothing pending (dropped events, a closed stream, or a request cap), and `page error: ...` lines.
 
 ```bash
 agent-browser --observe click @e3

@@ -2,7 +2,8 @@ use serde_json::Value;
 
 use super::session::dialog_blocks_tab;
 use super::{
-    capture, emulation, forms, interact, network, page, permissions, query, snapshot, storage, tabs,
+    capture, diff, emulation, forms, interact, network, page, permissions, query, snapshot,
+    storage, tabs,
 };
 use crate::native::actions::{self as chrome, DaemonState};
 use crate::native::command_spec;
@@ -58,7 +59,7 @@ macro_rules! firefox_actions {
         /// The reason Firefox cannot run the action, when it cannot. Also asked before a launch.
         pub fn unsupported_error(action: &str) -> Option<String> {
             command_spec::unsupported_error(action, command_spec::Protocol::Bidi)
-                .or_else(|| (!handles(action)).then(|| format!("`{action}` is not supported on BiDi")))
+                .or_else(|| (!handles(action)).then(|| format!("action_unsupported: `{action}` is not supported on BiDi")))
         }
 
         /// Runs a Firefox command after capability, pin, and dialog checks.
@@ -106,6 +107,8 @@ firefox_actions! { action, cmd, state;
     "pdf" => capture::pdf(cmd, state).await,
     "snapshot" => Box::pin(snapshot::snapshot(cmd, state)).await,
     "diff_snapshot" => Box::pin(snapshot::diff_snapshot(cmd, state)).await,
+    "diff_url" => Box::pin(diff::diff_url(cmd, state)).await,
+    "diff_screenshot" => diff::diff_screenshot(cmd, state).await,
     "click" => interact::click(cmd, state).await,
     "dblclick" => interact::dblclick(cmd, state).await,
     "hover" => interact::hover(cmd, state).await,
@@ -149,13 +152,13 @@ firefox_actions! { action, cmd, state;
     "unroute" => network::unroute(cmd, state).await,
     "headers" => network::headers(cmd, state).await,
     "credentials" => network::credentials(cmd, state).await,
-    "requests" => chrome::handle_requests(cmd, state).await,
+    "requests" => network::requests(cmd, state).await,
     "request_detail" => network::request_detail(cmd, state).await,
     "responsebody" => network::responsebody(cmd, state).await,
     "har_start" => network::har_start(cmd, state).await,
     "har_stop" => chrome::handle_har_stop(cmd, state).await,
-    "console" => chrome::handle_console(cmd, state).await,
-    "errors" => chrome::handle_errors(cmd, state).await,
+    "console" => network::console(cmd, state).await,
+    "errors" => network::errors(cmd, state).await,
     "download" => network::download(cmd, state).await,
     "waitfordownload" => network::waitfordownload(cmd, state).await,
     "viewport" => emulation::set_viewport(cmd, state).await,
@@ -209,7 +212,7 @@ mod tests {
         let e = execute("vitals", &json!({}), &mut state).await.unwrap_err();
         assert_eq!(
             e,
-            "`vitals` requires Chrome (CDP) and is not supported on BiDi"
+            "action_unsupported: `vitals` requires Chrome (CDP) and is not supported on BiDi"
         );
         assert!(state.bidi.is_none());
     }
@@ -471,7 +474,7 @@ mod tests {
                     .await
                     .unwrap_err(),
                 format!(
-                    "`{}` requires Chrome (CDP) and is not supported on BiDi",
+                    "action_unsupported: `{}` requires Chrome (CDP) and is not supported on BiDi",
                     spec.action
                 )
             );
@@ -480,7 +483,7 @@ mod tests {
             execute("unknown_action", &json!({}), &mut state)
                 .await
                 .unwrap_err(),
-            "`unknown_action` is not supported on BiDi"
+            "action_unsupported: `unknown_action` is not supported on BiDi"
         );
         assert!(calls.lock().unwrap().is_empty());
         assert!(dialog_guard("tab_list", &state).is_ok());

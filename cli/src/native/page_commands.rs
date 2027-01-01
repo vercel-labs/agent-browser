@@ -30,7 +30,7 @@ pub(crate) async fn run(
     let page = &mut page;
     match command {
         PageCommand::GetText => {
-            let text = read_text(page, cmd, element::ELEMENT_TEXT_JS).await?;
+            let text = read_text(page, cmd, &element::element_text_js()).await?;
             Ok(json!({ "text": text, "origin": origin(page).await }))
         }
         PageCommand::InnerText => {

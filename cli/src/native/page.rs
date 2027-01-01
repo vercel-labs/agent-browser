@@ -289,9 +289,13 @@ impl<'a> Page<'a> {
             }
             (_, WaitUntil::None) => return Ok(()),
             (Self::Bidi(daemon), WaitUntil::NetworkIdle) => {
+                session(daemon)?.require_event_group(
+                    super::bidi::session::EventGroup::NetworkIdle,
+                    "networkidle waits cannot observe requests",
+                )?;
                 return network::wait_idle(daemon, timeout_ms)
                     .await
-                    .map_err(|()| timed_out)
+                    .map_err(|()| timed_out);
             }
             (Self::Classic { .. }, WaitUntil::NetworkIdle) => {
                 return Err(
@@ -506,7 +510,7 @@ impl<'a> Page<'a> {
 
 /// Whether a BiDi error means the target element left the page.
 pub(crate) fn is_bidi_ref_gone(error: &str) -> bool {
-    error.starts_with("Stale ref for")
+    super::error_code::declared_code(error) == Some("stale_ref")
         || error.contains("Could not locate element")
         || error.contains("Element not found")
         || error.contains("no such node")

@@ -902,6 +902,8 @@ pub struct TrackedRequest {
     pub response_headers: Option<Value>,
     #[serde(rename = "mimeType", skip_serializing_if = "Option::is_none")]
     pub mime_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 fn header_value_bytes(value: &Value) -> usize {
@@ -927,6 +929,7 @@ fn tracked_request_weight(entry: &TrackedRequest) -> usize {
         + entry.request_id.len()
         + entry.post_data.as_ref().map_or(0, String::len)
         + entry.mime_type.as_ref().map_or(0, String::len)
+        + entry.error.as_ref().map_or(0, String::len)
         + header_value_bytes(&entry.headers)
         + entry
             .response_headers
@@ -940,6 +943,7 @@ fn tracked_request_weight(entry: &TrackedRequest) -> usize {
 pub struct RequestTracker {
     entries: Vec<TrackedRequest>,
     weights: Vec<usize>,
+    finished: Vec<bool>,
     total: usize,
 }
 
@@ -954,6 +958,7 @@ impl RequestTracker {
         Self {
             entries: Vec::new(),
             weights: Vec::new(),
+            finished: Vec::new(),
             total: 0,
         }
     }
@@ -982,6 +987,7 @@ impl RequestTracker {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.weights.clear();
+        self.finished.clear();
         self.total = 0;
     }
 
@@ -997,25 +1003,39 @@ impl RequestTracker {
         resource_type: &str,
         post_data: Option<&str>,
     ) {
+        let id = clip_raw(request_id, MAX_REQUEST_LABEL_BYTES);
+        if let Some(prev) = self.entries.iter().rposition(|e| e.request_id == id) {
+            self.finished[prev] = true;
+        }
         let entry = TrackedRequest {
             url: clip(url, MAX_REQUEST_URL_BYTES),
             method: clip_raw(method, MAX_REQUEST_LABEL_BYTES),
             headers: clip_cdp_header_object(Some(&headers)),
             timestamp,
             resource_type: clip_raw(resource_type, MAX_REQUEST_LABEL_BYTES),
-            request_id: clip_raw(request_id, MAX_REQUEST_LABEL_BYTES),
+            request_id: id,
             post_data: post_data
                 .filter(|body| !body.is_empty())
                 .map(|body| clip(body, MAX_REQUEST_BODY_BYTES)),
             status: None,
             response_headers: None,
             mime_type: None,
+            error: None,
         };
         let weight = tracked_request_weight(&entry);
         self.entries.push(entry);
         self.weights.push(weight);
+        self.finished.push(false);
         self.total += weight;
         self.evict(Some(self.entries.len() - 1));
+    }
+
+    /// Marks the latest entry for `request_id` finished so later failures cannot mutate it.
+    pub fn mark_finished(&mut self, request_id: &str) {
+        let id = clip_raw(request_id, MAX_REQUEST_LABEL_BYTES);
+        if let Some(idx) = self.entries.iter().rposition(|e| e.request_id == id) {
+            self.finished[idx] = true;
+        }
     }
 
     /// Attaches response metadata and bounded response headers to the latest entry for `request_id`.
@@ -1034,6 +1054,22 @@ impl RequestTracker {
         entry.status = status;
         entry.mime_type = mime_type.map(|m| clip_raw(m, MAX_REQUEST_LABEL_BYTES));
         entry.response_headers = response_headers.map(|h| clip_cdp_header_object(Some(&h)));
+        self.reweigh(idx);
+    }
+
+    /// Attaches a bounded failure message to the latest unfinished entry for `request_id`.
+    pub fn attach_failure(&mut self, request_id: &str, error: &str) {
+        let id = clip_raw(request_id, MAX_REQUEST_LABEL_BYTES);
+        let Some(idx) = self
+            .entries
+            .iter()
+            .enumerate()
+            .rposition(|(idx, e)| e.request_id == id && !self.finished[idx])
+        else {
+            return;
+        };
+        self.entries[idx].error = Some(clip_raw(error, MAX_REQUEST_LABEL_BYTES));
+        self.finished[idx] = true;
         self.reweigh(idx);
     }
 
@@ -1076,6 +1112,7 @@ impl RequestTracker {
                 break;
             }
             self.entries.remove(0);
+            self.finished.remove(0);
             self.total = self.total.saturating_sub(self.weights.remove(0));
             keep_idx = keep_idx.map(|i| i.saturating_sub(1));
         }
@@ -1601,6 +1638,53 @@ mod tests {
     fn test_format_arg_string() {
         let arg = json!({"type": "string", "value": "hello"});
         assert_eq!(format_console_arg(&arg), Some("hello".to_string()));
+    }
+
+    #[test]
+    fn a_failed_request_records_a_bounded_error_without_a_status() {
+        let mut tracker = RequestTracker::new();
+        tracker.record_request(
+            "r1",
+            "https://example.test/api",
+            "GET",
+            json!({}),
+            1,
+            "Fetch",
+            None,
+        );
+        let before = tracker.retained_bytes();
+        tracker.attach_failure("r1", "net::ERR_BLOCKED_BY_CLIENT");
+        let with_error = tracker.retained_bytes();
+        assert!(with_error > before);
+
+        let entry = &tracker.entries()[0];
+        assert_eq!(entry.error.as_deref(), Some("net::ERR_BLOCKED_BY_CLIENT"));
+        assert_eq!(entry.status, None);
+        let serialized = serde_json::to_value(entry).unwrap();
+        assert_eq!(serialized["error"], "net::ERR_BLOCKED_BY_CLIENT");
+
+        tracker.attach_failure("r1", "late duplicate failure");
+        assert_eq!(
+            tracker.entries()[0].error.as_deref(),
+            Some("net::ERR_BLOCKED_BY_CLIENT")
+        );
+
+        tracker.record_request(
+            "r2",
+            "https://example.test/long-error",
+            "GET",
+            json!({}),
+            2,
+            "Fetch",
+            None,
+        );
+        let before_r2 = tracker.retained_bytes();
+        tracker.attach_failure("r2", &"e".repeat(MAX_REQUEST_LABEL_BYTES * 2));
+        assert_eq!(
+            tracker.entries()[1].error.as_ref().unwrap().len(),
+            MAX_REQUEST_LABEL_BYTES
+        );
+        assert!(tracker.retained_bytes() > before_r2);
     }
 
     #[test]

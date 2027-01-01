@@ -7,7 +7,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use super::client::{BidiClient, BidiError};
 use super::daemon::session;
-use super::session::{BidiSession, DataCollectorMode, DataCollectorState};
+use super::session::{BidiSession, DataCollectorMode, DataCollectorState, EventGroup};
 use super::target::resolve_target;
 use crate::native::actions::{self as chrome, DaemonState, HarContentMode, HarEntry, RouteEntry};
 use crate::native::downloads::{DownloadLedger, DownloadState};
@@ -117,11 +117,20 @@ pub(crate) fn decide_request(
     }
 }
 
+/// The event reporting a request before it is sent.
+pub const REQUEST_EVENT: &str = "network.beforeRequestSent";
+/// The event reporting a response's headers.
+pub const RESPONSE_STARTED_EVENT: &str = "network.responseStarted";
+/// The event reporting a request completed with a response.
+pub const RESPONSE_COMPLETED_EVENT: &str = "network.responseCompleted";
+/// The event reporting a request that ended in a network error.
+pub const FETCH_ERROR_EVENT: &str = "network.fetchError";
+
 /// Tracking-only network events a browser may refuse without affecting interception.
 pub const PASSIVE_NETWORK_EVENTS: &[&str] = &[
-    "network.responseStarted",
-    "network.responseCompleted",
-    "network.fetchError",
+    RESPONSE_STARTED_EVENT,
+    RESPONSE_COMPLETED_EVENT,
+    FETCH_ERROR_EVENT,
 ];
 
 /// The intercept phase a request is paused in, which decides the command that releases it.
@@ -138,7 +147,7 @@ impl InterceptPhase {
     /// The event that reports a request paused in this phase.
     pub(super) fn event(self) -> &'static str {
         match self {
-            Self::BeforeRequestSent => "network.beforeRequestSent",
+            Self::BeforeRequestSent => super::network::REQUEST_EVENT,
             Self::AuthRequired => "network.authRequired",
         }
     }
@@ -936,6 +945,7 @@ async fn apply_events(state: &mut DaemonState, events: Vec<Value>) {
                 request_body(state, request_id(p)).await;
                 har_body(state, request_id(p)).await;
             }
+            Some("network.fetchError") => request_failed(state, p),
             Some("log.entryAdded") => log_entry(state, p),
             _ => {}
         }
@@ -962,6 +972,11 @@ fn request_started(state: &mut DaemonState, p: &Value) {
     let millis = timestamp.map(|t| t as u64).unwrap_or_default();
     let resource_type = resource_type(request);
     if let Some(timestamp) = timestamp.filter(|_| state.har_recording) {
+        if let Some(prev) = last_har_entry(&mut state.har_entries, id) {
+            if prev.loading_finished_timestamp.is_none() {
+                prev.loading_finished_timestamp = Some(timestamp / 1000.0);
+            }
+        }
         state.record_har_entry(HarEntry {
             request_id: clip(id, MAX_REQUEST_LABEL_BYTES),
             wall_time: timestamp / 1000.0,
@@ -1020,6 +1035,7 @@ fn response_seen(state: &mut DaemonState, p: &Value, started: bool) {
                 entry.response_started_timestamp = timestamp;
             } else {
                 entry.response_completed_timestamp = timestamp;
+                entry.loading_finished_timestamp = timestamp.or(Some(0.0));
             }
         }
     }
@@ -1030,7 +1046,37 @@ fn response_seen(state: &mut DaemonState, p: &Value, started: bool) {
             Some(mime),
             Some(clip_bidi_header_object(&response["headers"])),
         );
+        if !started {
+            state.tracked_requests.mark_finished(id);
+        }
     }
+}
+
+fn request_failed(state: &mut DaemonState, p: &Value) {
+    let id = request_id(p);
+    let error = p["errorText"].as_str().unwrap_or("Failed");
+    let finished = p["timestamp"].as_f64().map(|timestamp| timestamp / 1000.0);
+    let mut entry = if state.har_recording {
+        state
+            .har_entries
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.request_id == id && entry.loading_finished_timestamp.is_none())
+    } else {
+        None
+    };
+    if let (Some(entry), Some(finished)) = (entry.as_deref_mut(), finished) {
+        if entry.response_started_timestamp.is_none() {
+            entry.response_started_timestamp = Some(entry.wall_time);
+        }
+        entry.response_completed_timestamp = Some(finished);
+    }
+    let tracked = if state.request_tracking {
+        Some(&mut state.tracked_requests)
+    } else {
+        None
+    };
+    chrome::note_request_failure(entry, tracked, id, error, finished);
 }
 
 async fn data(bidi: &BidiClient, id: &str, data_type: &str) -> Result<(String, bool), String> {
@@ -1094,27 +1140,76 @@ async fn har_body(state: &mut DaemonState, id: &str) {
     state.attach_har_response_body(id, body, base64);
 }
 
+/// Console severity for a BiDi level or method, in Chrome's naming.
+fn console_level(level: &str) -> &str {
+    match level {
+        "warn" => "warning",
+        other => other,
+    }
+}
+
+/// Whether a Gecko log message is an engine diagnostic. Gecko reports cookie, CSP, CORS,
+/// font, CSS, and network errors through `javascript` entries without a stack.
+fn is_gecko_diagnostic(text: &str) -> bool {
+    const PREFIXES: [&str; 10] = [
+        "Cookie ",
+        "Cross-Origin Request Blocked:",
+        "Content-Security-Policy:",
+        "downloadable font:",
+        "Mixed Content:",
+        "Blocked ",
+        "Failed to load ",
+        "Expected ",
+        "Layout: ",
+        "CSS ",
+    ];
+    PREFIXES.iter().any(|prefix| text.starts_with(prefix))
+}
+
+/// Whether a `javascript` log entry reports a page exception rather than a browser diagnostic.
+fn is_page_exception(gecko: bool, level: &str, text: &str, frames: &[Value]) -> bool {
+    if level != "error" {
+        return false;
+    }
+    if !frames.is_empty() {
+        return true;
+    }
+    !(gecko && is_gecko_diagnostic(text))
+}
+
 fn log_entry(state: &mut DaemonState, p: &Value) {
     let text = p["text"].as_str().unwrap_or("");
+    let level = p["level"].as_str().unwrap_or("error");
     match p["type"].as_str() {
         Some("console") => {
-            let level = match p["method"].as_str().unwrap_or("log") {
-                "warn" => "warning",
-                other => other,
-            };
+            let method = p["method"].as_str().unwrap_or("log");
             let args = p["args"].as_array().map_or(&[][..], Vec::as_slice);
-            state.event_tracker.add_console(level, text, args);
+            state
+                .event_tracker
+                .add_console(console_level(method), text, args);
         }
         Some("javascript") => {
-            let frame = &p["stackTrace"]["callFrames"][0];
+            let frames = p["stackTrace"]["callFrames"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice);
+            let gecko = state.bidi.as_ref().is_some_and(BidiSession::is_gecko);
+            if !is_page_exception(gecko, level, text, frames) {
+                state
+                    .event_tracker
+                    .add_console(console_level(level), text, &[]);
+                return;
+            }
+            let frame = frames.first();
             state.event_tracker.add_error(
                 text,
-                frame["url"].as_str(),
-                frame["lineNumber"].as_i64(),
-                frame["columnNumber"].as_i64(),
+                frame.and_then(|frame| frame["url"].as_str()),
+                frame.and_then(|frame| frame["lineNumber"].as_i64()),
+                frame.and_then(|frame| frame["columnNumber"].as_i64()),
             );
         }
-        _ => {}
+        _ => state
+            .event_tracker
+            .add_console(console_level(level), text, &[]),
     }
 }
 
@@ -1233,6 +1328,11 @@ pub async fn credentials(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
 
 /// `request_detail`: the tracked request plus its response body when one was collected.
 pub async fn request_detail(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    require_event_group(
+        state,
+        EventGroup::Requests,
+        "request detail cannot be shown",
+    )?;
     let mut result = chrome::handle_request_detail(cmd, state).await?;
     if let (Some(ff), Some(id)) = (
         state.bidi.as_ref(),
@@ -1251,6 +1351,11 @@ pub async fn request_detail(cmd: &Value, state: &mut DaemonState) -> Result<Valu
 
 /// `responsebody`: waits for the next response whose URL contains the pattern and returns its body.
 pub async fn responsebody(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    require_event_group(
+        state,
+        EventGroup::ResponseBody,
+        "response bodies cannot be captured",
+    )?;
     let pattern = cmd
         .get("url")
         .and_then(Value::as_str)
@@ -1289,8 +1394,62 @@ pub async fn responsebody(cmd: &Value, state: &mut DaemonState) -> Result<Value,
     }
 }
 
+/// Whether the command only clears a recorded log instead of reading it.
+fn clear_requested(cmd: &Value) -> bool {
+    cmd.get("clear").and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// Fails when the browser did not accept the events `group` needs for `feature`.
+fn require_event_group(
+    state: &DaemonState,
+    group: EventGroup,
+    feature: &str,
+) -> Result<(), String> {
+    state
+        .bidi
+        .as_ref()
+        .map_or(Ok(()), |ff| ff.require_event_group(group, feature))
+}
+
+/// `console`: recorded console messages, refused when the browser cannot report them.
+pub async fn console(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    if !clear_requested(cmd) {
+        require_event_group(
+            state,
+            EventGroup::Log,
+            "console messages cannot be captured",
+        )?;
+    }
+    chrome::handle_console(cmd, state).await
+}
+
+/// `errors`: recorded page errors, refused when the browser cannot report them.
+pub async fn errors(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    if !clear_requested(cmd) {
+        require_event_group(state, EventGroup::Log, "page errors cannot be captured")?;
+    }
+    chrome::handle_errors(cmd, state).await
+}
+
+/// `requests`: tracked network requests, refused when the browser cannot report completions.
+pub async fn requests(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    if !clear_requested(cmd) {
+        require_event_group(
+            state,
+            EventGroup::Requests,
+            "network requests cannot be listed",
+        )?;
+    }
+    chrome::handle_requests(cmd, state).await
+}
+
 /// `har_start`: starts recording requests, with bodies per the `content` mode.
 pub async fn har_start(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    require_event_group(
+        state,
+        EventGroup::Requests,
+        "HAR recording cannot capture requests",
+    )?;
     let mode = match cmd.get("content").and_then(Value::as_str) {
         Some(s) => HarContentMode::parse(s)?,
         None => HarContentMode::default(),
@@ -1354,6 +1513,7 @@ impl Drop for DownloadStage {
 /// `download`: clicks the ref or selector and saves the resulting file at `path`.
 /// Only an owned browser may name files on the daemon's filesystem.
 pub async fn download(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    require_event_group(state, EventGroup::Downloads, "downloads cannot be captured")?;
     if session(state)?.is_attached() {
         return Err(
             "Saving downloads from an attached Firefox is not supported; launch Firefox with --engine firefox instead"
@@ -1456,6 +1616,7 @@ async fn download_to_path(cmd: &Value, state: &mut DaemonState) -> Result<Value,
 /// `waitfordownload`: waits for the next finished download.
 /// Attached browsers report remote paths; never check or move those files locally.
 pub async fn waitfordownload(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    require_event_group(state, EventGroup::Downloads, "downloads cannot be captured")?;
     let timeout_ms = cmd
         .get("timeout")
         .and_then(Value::as_u64)
@@ -2470,6 +2631,172 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fetch_errors_mark_tracked_requests_and_har_entries_finished() {
+        let mut state = DaemonState::new();
+        state.request_tracking = true;
+        state.har_recording = true;
+
+        apply_events(
+            &mut state,
+            vec![
+                json!({
+                    "method": "network.beforeRequestSent",
+                    "params": {
+                        "timestamp": 1_800_000_000_000.0,
+                        "request": {
+                            "request": "r1",
+                            "url": "https://example.test/dead",
+                            "method": "GET",
+                            "headers": [],
+                            "bodySize": 0,
+                            "initiatorType": "fetch",
+                        },
+                    },
+                }),
+                json!({
+                    "method": "network.fetchError",
+                    "params": {
+                        "timestamp": 1_800_000_000_500.0,
+                        "request": {"request": "r1"},
+                        "errorText": "NS_ERROR_CONNECTION_REFUSED",
+                    },
+                }),
+            ],
+        )
+        .await;
+
+        let tracked = &state.tracked_requests.entries()[0];
+        assert_eq!(
+            tracked.error.as_deref(),
+            Some("NS_ERROR_CONNECTION_REFUSED")
+        );
+        assert_eq!(tracked.status, None);
+
+        let entry = &state.har_entries[0];
+        assert_eq!(entry.status, Some(0));
+        assert_eq!(entry.status_text, "NS_ERROR_CONNECTION_REFUSED");
+        assert_eq!(entry.error.as_deref(), Some("NS_ERROR_CONNECTION_REFUSED"));
+        assert_eq!(entry.loading_finished_timestamp, Some(1_800_000_000.5));
+        assert_eq!(entry.response_started_timestamp, Some(1_800_000_000.0));
+        assert_eq!(entry.response_completed_timestamp, Some(1_800_000_000.5));
+    }
+
+    #[tokio::test]
+    async fn a_fetch_error_does_not_overwrite_a_finished_redirect_hop() {
+        let mut state = DaemonState::new();
+        state.request_tracking = true;
+        state.har_recording = true;
+        let request = json!({
+            "request": "r1",
+            "url": "https://example.test/old",
+            "method": "GET",
+            "headers": [],
+            "bodySize": 0,
+            "initiatorType": "fetch",
+        });
+
+        apply_events(
+            &mut state,
+            vec![
+                json!({
+                    "method": "network.beforeRequestSent",
+                    "params": {"timestamp": 1_800_000_000_000.0, "request": request},
+                }),
+                json!({
+                    "method": "network.responseCompleted",
+                    "params": {
+                        "timestamp": 1_800_000_000_100.0,
+                        "request": {"request": "r1"},
+                        "response": {
+                            "status": 302,
+                            "statusText": "Found",
+                            "mimeType": "text/html",
+                            "headers": [{"name": "Location", "value": {"type": "string", "value": "https://example.test/new"}}],
+                            "bodySize": 0,
+                        },
+                    },
+                }),
+            ],
+        )
+        .await;
+        apply_events(
+            &mut state,
+            vec![json!({
+                "method": "network.fetchError",
+                "params": {
+                    "timestamp": 1_800_000_000_200.0,
+                    "request": {"request": "r1"},
+                    "errorText": "NS_ERROR_CONNECTION_REFUSED",
+                },
+            })],
+        )
+        .await;
+
+        let entry = &state.har_entries[0];
+        assert_eq!(entry.status, Some(302));
+        assert_eq!(entry.status_text, "Found");
+        assert!(entry.error.is_none());
+        assert!(state.tracked_requests.entries()[0].error.is_none());
+
+        apply_events(
+            &mut state,
+            vec![
+                json!({
+                    "method": "network.beforeRequestSent",
+                    "params": {
+                        "timestamp": 1_800_000_000_300.0,
+                        "request": {
+                            "request": "r2",
+                            "url": "https://example.test/stream",
+                            "method": "GET",
+                            "headers": [],
+                            "bodySize": 0,
+                            "initiatorType": "fetch",
+                        },
+                    },
+                }),
+                json!({
+                    "method": "network.responseStarted",
+                    "params": {
+                        "timestamp": 1_800_000_000_400.0,
+                        "request": {"request": "r2"},
+                        "response": {
+                            "status": 200,
+                            "statusText": "OK",
+                            "mimeType": "text/plain",
+                            "headers": [],
+                            "bodySize": 0,
+                        },
+                    },
+                }),
+                json!({
+                    "method": "network.fetchError",
+                    "params": {
+                        "timestamp": 1_800_000_000_500.0,
+                        "request": {"request": "r2"},
+                        "errorText": "NS_ERROR_NET_PARTIAL_TRANSFER",
+                    },
+                }),
+            ],
+        )
+        .await;
+
+        let stream_har = &state.har_entries[1];
+        assert_eq!(stream_har.status, Some(200));
+        assert_eq!(
+            stream_har.error.as_deref(),
+            Some("NS_ERROR_NET_PARTIAL_TRANSFER")
+        );
+        assert_eq!(stream_har.loading_finished_timestamp, Some(1_800_000_000.5));
+        let stream_tracked = &state.tracked_requests.entries()[1];
+        assert_eq!(stream_tracked.status, Some(200));
+        assert_eq!(
+            stream_tracked.error.as_deref(),
+            Some("NS_ERROR_NET_PARTIAL_TRANSFER")
+        );
+    }
+
+    #[tokio::test]
     async fn log_entries_exclude_background_tabs() {
         let (mut ff, _, _) =
             crate::native::bidi::session::tests::fake_session_with(|_| json!({})).await;
@@ -2683,6 +3010,101 @@ mod tests {
         let errors = state.event_tracker.get_errors_json();
         assert_eq!(errors["errors"][0]["text"], "Error: boom");
         assert_eq!(errors["errors"][0]["line"], 3);
+    }
+
+    #[tokio::test]
+    async fn gecko_diagnostics_are_console_messages_not_page_errors() {
+        let (ff, _, _) = crate::native::bidi::session::tests::fake_session().await;
+        let mut state = DaemonState::new();
+        state.bidi = Some(ff);
+        for (level, text) in [
+            (
+                "error",
+                "Cross-Origin Request Blocked: The Same Origin Policy disallows reading the remote resource at http://x/.",
+            ),
+            ("error", "Cookie “probe” has been rejected for invalid domain."),
+            ("error", "Content-Security-Policy: The page’s settings blocked an inline script"),
+            ("error", "downloadable font: rejected by sanitizer (font-family: \"Probe\")"),
+            ("warn", "Cookie “probe2” will be rejected soon."),
+        ] {
+            log_entry(
+                &mut state,
+                &json!({"type": "javascript", "level": level, "text": text}),
+            );
+        }
+
+        assert!(state.event_tracker.get_errors_json()["errors"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        let console = state.event_tracker.get_console_json();
+        let levels: Vec<&str> = console["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(levels, ["error", "error", "error", "error", "warning"]);
+    }
+
+    #[tokio::test]
+    async fn gecko_exceptions_without_a_stack_stay_page_errors() {
+        let (ff, _, _) = crate::native::bidi::session::tests::fake_session().await;
+        let mut state = DaemonState::new();
+        state.bidi = Some(ff);
+        for text in [
+            "Error: rejection",
+            "uncaught exception: thrown string",
+            "SyntaxError: expected expression, got ';'",
+            "Abort: boom",
+        ] {
+            log_entry(
+                &mut state,
+                &json!({"type": "javascript", "level": "error", "text": text}),
+            );
+        }
+
+        let errors = state.event_tracker.get_errors_json();
+        let texts: Vec<&str> = errors["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|error| error["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "Error: rejection",
+                "uncaught exception: thrown string",
+                "SyntaxError: expected expression, got ';'",
+                "Abort: boom"
+            ]
+        );
+        assert!(state.event_tracker.get_console_json()["messages"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stackless_exception_from_another_bidi_browser_stays_a_page_error() {
+        let (mut ff, _, _) = crate::native::bidi::session::tests::fake_session().await;
+        ff.browser_name = "chrome".to_string();
+        let mut state = DaemonState::new();
+        state.bidi = Some(ff);
+        log_entry(
+            &mut state,
+            &json!({"type": "javascript", "level": "error", "text": "Abort: boom"}),
+        );
+
+        assert_eq!(
+            state.event_tracker.get_errors_json()["errors"][0]["text"],
+            "Abort: boom"
+        );
+        assert!(state.event_tracker.get_console_json()["messages"]
+            .as_array()
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]

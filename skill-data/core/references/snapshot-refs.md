@@ -36,11 +36,13 @@ agent-browser snapshot
 agent-browser snapshot -i
 ```
 
+`-s` scopes a snapshot to every match of a CSS selector, or to the subtree of a ref from an earlier snapshot: `snapshot -s @e4 -i` prints a card's heading, links, and buttons without the rest of the page. A ref scope reaches into iframes and closed shadow roots, keeps the refs you already hold, and leaves refs outside it valid. A ref whose element is gone or hidden fails with `stale_ref`; take a new snapshot.
+
 Compact snapshots (`-c`) keep visible text, status text, and their direct ancestors. Empty sibling branches are removed. Interactive snapshots (`-i`) filter out noninteractive content. MCP snapshots default to interactive; set `interactive: false` to retain visible text and status text.
 
 While a visible modal dialog (`aria-modal="true"` on a `dialog` or `alertdialog`) is open, a snapshot without a selector shows only the content inside the topmost one, the way a screen reader ignores the page behind it. The topmost dialog is the one the browser paints last, so nesting depth, DOM order, and `z-index` do not decide it on their own. A dialog that is closed, hidden, transparent, off-canvas, clipped, or has no size does not hide the page, and `-s "<selector>"` keeps an explicit scope.
 
-Add `--observe` to a command that changes the page to get the change report without a second call: the reply carries `data.observation` (`result.observation` in a `batch` row), which is the same full, unchanged, or delta snapshot `snapshot --delta` returns. A later explicit `snapshot` in a `batch` suppresses it.
+Add `--observe` to a command that changes the page to get the change report without a second call: the reply carries `data.observation` (`result.observation` in a `batch` row), which is the same full, unchanged, or delta snapshot `snapshot --delta` returns. A later explicit `snapshot` in a `batch` suppresses it. On Chrome/CDP the observation first waits a short, bounded time for the XHR, fetch, script, and document requests the command started, then adds `data.observation.network` with `waitedMs`, `settled`, `requests`, `pending` (first five open requests, `pendingMore` for the rest), `failed` (first five 4xx/5xx or transport failures, `failedMore` for the rest), and `pageErrors` (up to three one-line uncaught exceptions). Text output renders one line per signal inside the content boundary: `network: waited ...`, `network: still loading ...`, `network: failed ...`, `network: settle incomplete` when `settled` is false with nothing pending (dropped events, a closed stream, or a request cap), and `page error: ...`. A policy that denies `network` drops the object or keeps only `pageErrors`.
 
 ### Snapshot Output Format
 
@@ -109,6 +111,8 @@ Refs belong to the tab they were snapshotted on. When the active tab changes, by
 
 A ref keeps pointing at its DOM node while that node exists. If the node was replaced, agent-browser falls back to the one element with the same role and name, but only when the ref was unique in its snapshot. When duplicates make the match ambiguous, the action fails without acting. Run `snapshot` again and use a fresh ref.
 
+A ref whose element is gone and cannot be recovered reports the JSON `code` `stale_ref` on Chrome, Firefox, and WebDriver Classic. `Unknown ref: eN` has no code: the ref was never issued on this tab, or a navigation or a newer snapshot discarded it. Take a new snapshot in both cases.
+
 If a snapshot fails because its scope matches nothing, you can still use refs from the last successful snapshot as long as the document has not changed.
 
 ```bash
@@ -166,7 +170,7 @@ For complex pages, snapshot specific areas:
 
 ```bash
 # Snapshot just the form
-agent-browser snapshot @e9
+agent-browser snapshot -s @e9
 ```
 
 ## Ref Notation Details
@@ -258,7 +262,7 @@ In Chrome and Firefox, input commands such as `click`, `scroll`, `press`, and `m
 
 ```bash
 # Snapshot specific container
-agent-browser snapshot @e5
+agent-browser snapshot -s @e5
 
 # Or use get text for content-only extraction
 agent-browser get text @e5

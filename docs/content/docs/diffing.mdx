@@ -104,6 +104,8 @@ Reports the diff image path, number of different pixels, and mismatch percentage
 
 If the baseline and current images have different dimensions, the command reports a dimension mismatch instead of attempting pixel comparison.
 
+A baseline decodes from PNG or JPEG. A capture in another format, such as WebP, TIFF, or ICO, fails with an error that names the formats the build reads, so save the baseline again as PNG.
+
 ## URL diff
 
 Compares two pages by navigating to each in sequence and diffing the results.
