@@ -2683,6 +2683,8 @@ fn compact_lines(lines: Vec<RenderedLine>, interactive: bool) -> Vec<RenderedLin
     }
 
     let mut keep = vec![false; lines.len()];
+    // Only the distinction between zero, one and multiple children matters.
+    let mut kept_children = vec![0u8; lines.len()];
     // Index and indent of the open ancestors, outermost first. Keeping them in
     // a stack lets a kept line mark its ancestors once instead of walking back
     // over every earlier line, which made compact mode quadratic on big tables.
@@ -2702,7 +2704,13 @@ fn compact_lines(lines: Vec<RenderedLine>, interactive: bool) -> Vec<RenderedLin
             || (!interactive && line.text.contains(" \""))
         {
             keep[i] = true;
-            for &(ancestor, _) in &ancestors {
+            // Each newly kept branch adds one direct child up to the first
+            // ancestor already counted in its own parent.
+            for &(ancestor, _) in ancestors.iter().rev() {
+                kept_children[ancestor] = kept_children[ancestor].saturating_add(1);
+                if keep[ancestor] {
+                    break;
+                }
                 keep[ancestor] = true;
             }
         }
@@ -2710,11 +2718,24 @@ fn compact_lines(lines: Vec<RenderedLine>, interactive: bool) -> Vec<RenderedLin
         ancestors.push((i, indent));
     }
 
+    // render_tree skips single-child generic wrappers. Pruning can turn a
+    // branching wrapper into one, so lift its subtree by one level too.
+    let mut folded = Vec::new();
     lines
         .into_iter()
         .enumerate()
         .filter(|(i, _)| keep[*i])
-        .map(|(_, line)| line)
+        .filter_map(|(i, mut line)| {
+            while folded.last().is_some_and(|&indent| indent >= line.indent) {
+                folded.pop();
+            }
+            if line.text == "- generic" && kept_children[i] == 1 {
+                folded.push(line.indent);
+                return None;
+            }
+            line.indent -= folded.len();
+            Some(line)
+        })
         .collect()
 }
 
@@ -3060,6 +3081,72 @@ mod tests {
                 format!("- main\n  - section\n    - paragraph\n      - {content}")
             );
         }
+    }
+
+    #[test]
+    fn compact_collapses_generic_chains_after_pruning() {
+        let tree = concat!(
+            "- main\n",
+            "  - generic\n",
+            "    - empty\n",
+            "    - generic\n",
+            "      - button \"Save\" [ref=e1]\n",
+            "      - empty\n",
+            "  - link \"Back\" [ref=e2]\n",
+            "- status\n",
+            "  - StaticText \"Saved\"\n",
+        );
+        assert_eq!(
+            compact_tree(tree, false),
+            "- main\n  - button \"Save\" [ref=e1]\n  - link \"Back\" [ref=e2]\n- status\n  - StaticText \"Saved\""
+        );
+    }
+
+    #[test]
+    fn compact_preserves_branching_named_and_referenced_wrappers() {
+        let tree = concat!(
+            "- generic\n",
+            "  - generic \"Group\"\n",
+            "    - link \"Home\" [ref=e1]\n",
+            "  - generic [ref=e2]\n",
+            "    - button \"Save\" [ref=e3]",
+        );
+        assert_eq!(compact_tree(tree, false), tree);
+    }
+
+    #[test]
+    fn compact_lifts_a_branch_without_changing_refs_or_full_output() {
+        let mut wrapper = make_node("generic", "", None);
+        wrapper.children = vec![1, 2];
+        let mut nav = make_node("navigation", "", None);
+        nav.children = vec![3, 4];
+        let nodes = [
+            wrapper,
+            make_node("image", "", None),
+            nav,
+            campaign_ref_node("link", "Home", "e1"),
+            campaign_ref_node("link", "About", "e2"),
+        ];
+        let render = |compact| {
+            let options = SnapshotOptions {
+                compact,
+                ..Default::default()
+            };
+            let mut lines = Vec::new();
+            render_roots(&nodes, &[0], &mut lines, &options);
+            finish_snapshot(lines, &options)
+        };
+        let full = render(false);
+        let compact = render(true);
+        assert!(full
+            .tree
+            .starts_with("- generic\n  - image\n  - navigation\n"));
+        assert_eq!(
+            compact.tree,
+            "- navigation\n  - link \"Home\" [ref=e1]\n  - link \"About\" [ref=e2]"
+        );
+        assert_eq!(compact.refs, ["e1", "e2"]);
+        assert_eq!(compact.refs, full.refs);
     }
 
     #[test]

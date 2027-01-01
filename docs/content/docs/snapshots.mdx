@@ -29,7 +29,7 @@ agent-browser snapshot -i -c -d 5         # Combine options
   <tbody>
     <tr><td><code>-i, --interactive</code></td><td>Only interactive elements (buttons, links, inputs)</td></tr>
     <tr><td><code>-u, --urls</code></td><td>Include href URLs for link elements</td></tr>
-    <tr><td><code>-c, --compact</code></td><td>Remove empty structural elements</td></tr>
+    <tr><td><code>-c, --compact</code></td><td>Remove empty structural elements. If a plain <code>generic</code> wrapper has one remaining child, the child takes its place. This folding preserves named groups and refs.</td></tr>
     <tr><td><code>-d, --depth</code></td><td>Limit tree depth</td></tr>
     <tr><td><code>-s, --selector</code></td><td>Scope to CSS selector (every match) or to the subtree of a ref</td></tr>
   </tbody>
