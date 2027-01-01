@@ -2109,6 +2109,18 @@ fn format_tab_output(action: Option<&str>, data: &serde_json::Value) -> Option<S
         .or_else(|| format_tab_open_text(action, data))
 }
 
+pub fn format_tab_page_text(data: &serde_json::Value) -> Option<String> {
+    data.get("url")?;
+    let action = if data.get("total").is_some() {
+        "tab_new"
+    } else {
+        "tab_switch"
+    };
+    let text = format_tab_output(Some(action), data)?;
+    let plain = text.strip_prefix(color::success_indicator())?;
+    Some(plain.trim_start().to_string())
+}
+
 /// The generic navigation line: a title above its URL, or just the URL.
 fn format_navigation_text(action: Option<&str>, data: &serde_json::Value) -> Option<String> {
     let url = data.get("url").and_then(|v| v.as_str())?;

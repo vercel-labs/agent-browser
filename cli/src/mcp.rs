@@ -6037,6 +6037,9 @@ fn response_text(value: &Value) -> Option<String> {
                     return Some(text);
                 }
             }
+            if let Some(text) = crate::output::format_tab_page_text(data) {
+                return Some(text);
+            }
             if data.get("verified").is_some() && data.get("steps").is_some() {
                 return crate::output::format_flow_text(Some("flow_run"), data);
             }
@@ -6308,6 +6311,38 @@ mod tests {
             text.find("Example Domain") < text.find("observation r1 full"),
             "the primary reply comes first: {text}"
         );
+    }
+
+    #[test]
+    fn tool_text_names_the_tab_that_was_opened_or_selected() {
+        let url = "https://example.com/docs";
+        for (data, expected) in [
+            (
+                json!({ "tabId": "t2", "label": "docs", "url": url, "total": 2 }),
+                "Tab opened [t2] docs (https://example.com/docs) (2 total)",
+            ),
+            (
+                json!({ "tabId": "t3", "label": null, "url": url, "title": "Docs", "total": 3 }),
+                "Tab opened [t3] (https://example.com/docs) (3 total)",
+            ),
+            (
+                json!({ "tabId": "t1", "label": null, "url": url, "title": "Docs" }),
+                "Switched to tab [t1] (https://example.com/docs)",
+            ),
+            (
+                json!({ "tabId": "t1", "url": url, "title": "", "dialogBlocked": true }),
+                "Switched to tab [t1] (https://example.com/docs) (dialog open, resolve it with `dialog accept`/`dialog dismiss`)",
+            ),
+        ] {
+            let result = tool_result_from_run(page_content_run(data.clone()));
+            assert_eq!(result["content"][0]["text"], expected);
+
+            let batch = json!([{ "command": ["tab"], "success": true, "result": data }]);
+            assert_eq!(
+                tool_text(Some(&batch), "", "", &Default::default()),
+                format!("Command 1: [\"tab\"]\n{expected}")
+            );
+        }
     }
 
     #[test]
