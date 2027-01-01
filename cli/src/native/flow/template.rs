@@ -178,10 +178,55 @@ pub fn show(parts: &[Part]) -> String {
         .collect()
 }
 
-/// A JSON body whose strings are templates.
+const BARE_PREFIX: &str = "\u{0}{{";
+
+pub fn parse_json(text: &str) -> Option<Value> {
+    serde_json::from_str(text).ok().or_else(|| {
+        serde_json::from_str::<Value>(&quote_bare_placeholders(text))
+            .ok()
+            .filter(|value| value.is_object() || value.is_array())
+    })
+}
+
+fn quote_bare_placeholders(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut in_string = false;
+    let mut at = 0;
+    while at < text.len() {
+        let rest = &text[at..];
+        let bare = rest.strip_prefix("{{").filter(|_| !in_string);
+        if let Some(end) = bare.and_then(|inner| inner.find("}}")) {
+            let len = end + 4;
+            out.push_str(&json!(format!("\u{0}{}", &rest[..len])).to_string());
+            at += len;
+            continue;
+        }
+        let mut chars = rest.chars();
+        let c = chars.next().unwrap_or_default();
+        let mut len = c.len_utf8();
+        if in_string && c == '\\' {
+            len += chars.next().map_or(0, char::len_utf8);
+        } else if c == '"' {
+            in_string = !in_string;
+        }
+        out.push_str(&rest[..len]);
+        at += len;
+    }
+    out
+}
+
+fn bare_value(text: String) -> Value {
+    match serde_json::from_str(&text) {
+        Ok(value @ (Value::Number(_) | Value::Bool(_) | Value::Null)) => value,
+        _ => Value::String(text),
+    }
+}
+
+/// A JSON body whose strings, and placeholders outside quotes, are templates.
 #[derive(Clone, Debug)]
 pub enum JsonTpl {
     Str(Vec<Part>),
+    Bare(Vec<Part>),
     Arr(Vec<JsonTpl>),
     Obj(Vec<(String, JsonTpl)>),
     Other(Value),
@@ -190,6 +235,7 @@ pub enum JsonTpl {
 impl JsonTpl {
     fn of(value: &Value) -> JsonTpl {
         match value {
+            Value::String(s) if s.starts_with(BARE_PREFIX) => JsonTpl::Bare(parse(&s[1..])),
             Value::String(s) => JsonTpl::Str(parse(s)),
             Value::Array(items) => JsonTpl::Arr(items.iter().map(JsonTpl::of).collect()),
             Value::Object(map) => JsonTpl::Obj(
@@ -204,6 +250,10 @@ impl JsonTpl {
     fn map(&self, f: &dyn Fn(&[Part]) -> Result<Value, String>) -> Result<Value, String> {
         Ok(match self {
             JsonTpl::Str(parts) => f(parts)?,
+            JsonTpl::Bare(parts) => match f(parts)? {
+                Value::String(text) => bare_value(text),
+                value => value,
+            },
             JsonTpl::Arr(items) => {
                 Value::Array(items.iter().map(|i| i.map(f)).collect::<Result<_, _>>()?)
             }
@@ -220,6 +270,7 @@ impl JsonTpl {
     fn bind(&self, params: &HashMap<String, String>) -> Result<JsonTpl, String> {
         Ok(match self {
             JsonTpl::Str(parts) => JsonTpl::Str(bind_params(parts, Slot::Json, None, params)?),
+            JsonTpl::Bare(parts) => JsonTpl::Bare(bind_params(parts, Slot::Json, None, params)?),
             JsonTpl::Arr(items) => JsonTpl::Arr(
                 items
                     .iter()
@@ -286,9 +337,9 @@ fn looks_like_form(text: &str) -> bool {
 
 impl Body {
     pub fn parse(text: &str, headers: &[(String, String)]) -> Body {
-        match serde_json::from_str::<Value>(text) {
-            Ok(value) => Body::Json(JsonTpl::of(&value)),
-            Err(_) => {
+        match parse_json(text) {
+            Some(value) => Body::Json(JsonTpl::of(&value)),
+            None => {
                 let (slot, boundary) = text_slot(text, headers);
                 Body::Text(parse(text), slot, boundary)
             }
@@ -919,6 +970,61 @@ mod tests {
             templatize_url("https://a.test/s/hello%20world", &spaced),
             "https://a.test/s/{{q}}"
         );
+    }
+
+    fn send(body: &Body, params: &[(&str, &str)], answer: Value) -> String {
+        let values = params
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        body.bind_params(&values)
+            .unwrap()
+            .bind_refs(&HashMap::from([("s1r1".to_string(), answer)]))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_placeholder_outside_quotes_keeps_the_body_json() {
+        let body = Body::parse(
+            r#"{"ids":[{{id}}],"note":"{{note}}","user":{{@s1r1.user.id}},"back":"/orders?size=12\"&id={{id}}"}"#,
+            &[],
+        );
+        for note in ["leave at door", "say \"hi\" & go\nback\\slash"] {
+            let text = send(
+                &body,
+                &[("note", note), ("id", "90412")],
+                json!({ "user": { "id": 4829103 } }),
+            );
+            assert_eq!(
+                serde_json::from_str::<Value>(&text).unwrap(),
+                json!({
+                    "ids": [90412],
+                    "note": note,
+                    "user": 4829103,
+                    "back": "/orders?size=12\"&id=90412",
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_that_is_not_a_number_is_a_string_outside_quotes() {
+        let body = Body::parse(r#"{"id":{{id}},"user":{{@s1r1.id}}}"#, &[]);
+        let text = send(
+            &body,
+            &[("id", r#"1,"admin":true"#)],
+            json!({ "id": "a\"b" }),
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            json!({ "id": "1,\"admin\":true", "user": "a\"b" })
+        );
+    }
+
+    #[test]
+    fn a_body_that_is_one_placeholder_is_plain_text() {
+        let body = Body::parse("{{msg}}", &[]);
+        assert_eq!(send(&body, &[("msg", "hello")], json!({})), "hello");
     }
 
     #[test]
