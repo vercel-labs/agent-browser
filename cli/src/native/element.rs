@@ -1889,8 +1889,17 @@ pub(crate) fn blocker_at_js() -> String {
 }
 
 const CLICK_POINT_BODY: &str = r#"
+    const pressBox = () => {
+        const box = call(el, 'getBoundingClientRect');
+        const parts = [...(call(el, 'getClientRects') || [])];
+        const cx = box.x + box.width / 2;
+        const cy = box.y + box.height / 2;
+        const holdsCenter = (p) => cx >= p.left && cx < p.right && cy >= p.top && cy < p.bottom;
+        if (parts.length < 2 || parts.some(holdsCenter)) return box;
+        return parts.reduce((a, b) => (b.width * b.height > a.width * a.height ? b : a));
+    };
     const measure = () => {
-        const r = call(el, 'getBoundingClientRect');
+        const r = pressBox();
         const lx = r.x + r.width / 2;
         const ly = r.y + r.height / 2;
         let x = lx;

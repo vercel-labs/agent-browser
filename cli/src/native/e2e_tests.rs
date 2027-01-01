@@ -11635,6 +11635,71 @@ async fn e2e_click_reports_covering_overlay() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_selector_click_lands_on_inline_link_that_wraps() {
+    let mut state = DaemonState::new();
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let html = r##"
+        <body style="margin:0;font:16px/40px monospace">
+            <p style="width:200px">
+                <span style="display:inline-block;width:150px"></span><a id="two-lines" href="#">open this report</a>
+            </p>
+            <p style="width:60px"><a id="four-lines" href="#">aaaa bbbb cccc dddd</a></p>
+            <script>
+                window.hits = [];
+                addEventListener('click', (event) => hits.push(event.target.id));
+                window.centerHit = (id) => {
+                    const box = document.getElementById(id).getBoundingClientRect();
+                    return document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2).tagName;
+                };
+            </script>
+        </body>
+    "##;
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": url }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    for id in ["two-lines", "four-lines"] {
+        assert_evaluate(&mut state, "3", &format!("centerHit('{id}')"), json!("P")).await;
+
+        let resp = execute_command(
+            &json!({ "id": "4", "action": "hover", "selector": format!("#{id}") }),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+        assert_evaluate(
+            &mut state,
+            "5",
+            &format!("document.getElementById('{id}').matches(':hover')"),
+            json!(true),
+        )
+        .await;
+
+        let resp = execute_command(
+            &json!({ "id": "6", "action": "click", "selector": format!("#{id}") }),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+        assert_evaluate(&mut state, "7", "hits.at(-1)", json!(id)).await;
+    }
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_click_rejects_unreachable_elements() {
     let mut state = DaemonState::new();
     let resp = execute_command(
