@@ -3,6 +3,7 @@
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
+use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -37,6 +38,10 @@ impl Fixture {
     }
 
     fn spawn(&self, args: &[&str]) -> Child {
+        self.spawn_in(self.0.path(), args)
+    }
+
+    fn spawn_in(&self, dir: &Path, args: &[&str]) -> Child {
         let root = self.0.path();
         Command::new(env!("CARGO_BIN_EXE_agent-browser"))
             .env_clear()
@@ -50,7 +55,7 @@ impl Fixture {
             .env("AGENT_BROWSER_SOCKET_DIR", root.join("s"))
             .env("AGENT_BROWSER_NO_VERSION_CHECK", "1")
             .env("NO_COLOR", "1")
-            .current_dir(root)
+            .current_dir(dir)
             .args(["--session", "batch-test"])
             .args(args)
             .stdin(Stdio::piped())
@@ -172,6 +177,23 @@ fn batch_preserves_results_and_parse_errors_with_optional_command_omission() {
             rows[1]["error"],
             "Unknown command: PUBLIC_SENTINEL with spaces"
         );
+    }
+}
+
+#[test]
+fn batch_state_paths_resolve_against_the_callers_directory() {
+    let fixture = Fixture::new();
+    fixture.run(&["batch", "--json"], r#"[["stream","status"]]"#, 0);
+    let caller = fixture.0.path().join("caller");
+    std::fs::create_dir(&caller).unwrap();
+    std::fs::write(caller.join("auth.json"), r#"{"cookies":[],"origins":[]}"#).unwrap();
+
+    for args in [
+        ["--json", "state", "show", "auth.json"].as_slice(),
+        ["--json", "batch", "state show auth.json"].as_slice(),
+    ] {
+        let output = fixture.spawn_in(&caller, args).wait_with_output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
     }
 }
 
