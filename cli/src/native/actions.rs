@@ -18482,8 +18482,6 @@ async fn handle_getbytestid(cmd: &Value, state: &mut DaemonState) -> Result<Valu
 }
 
 async fn handle_nth(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
     let selector = cmd
         .get("selector")
         .and_then(|v| v.as_str())
@@ -18493,57 +18491,23 @@ async fn handle_nth(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
         .and_then(|v| v.as_i64())
         .ok_or("Missing 'index' parameter")?;
 
-    let js = format!(
-        r#"(() => {{
-            const els = document.querySelectorAll({sel});
-            const idx = {idx} < 0 ? els.length + {idx} : {idx};
-            if (idx < 0 || idx >= els.length) return false;
-            els[idx].setAttribute('data-agent-browser-located', 'true');
-            return true;
-        }})()"#,
+    let locate_body = format!(
+        r#"(root) => {{
+            {DOM_ACCESS_JS}
+            let els = [];
+            try {{ els = call(root, 'querySelectorAll', {sel}); }} catch (e) {{}}
+            return els[{index} < 0 ? els.length + {index} : {index}] || null;
+        }}"#,
         sel = serde_json::to_string(selector).unwrap_or_default(),
-        idx = index,
     );
 
-    let result: super::cdp::types::EvaluateResult = mgr
-        .client
-        .send_command_typed(
-            "Runtime.evaluate",
-            &super::cdp::types::EvaluateParams {
-                expression: js,
-                return_by_value: Some(true),
-                await_promise: Some(false),
-            },
-            Some(&session_id),
-        )
-        .await?;
-
-    if !result
-        .result
-        .value
-        .as_ref()
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
-        return Err(format!(
-            "No element at index {} for selector '{}'",
-            index, selector
-        ));
-    }
-
-    let located = "[data-agent-browser-located='true']";
-    let action_result = execute_subaction(cmd, state, located).await;
-
-    if let Some(ref browser) = state.browser {
-        let _ = browser
-            .evaluate(
-                "document.querySelector('[data-agent-browser-located]')?.removeAttribute('data-agent-browser-located')",
-                None,
-            )
-            .await;
-    }
-
-    action_result
+    run_semantic_locator_subaction(
+        cmd,
+        state,
+        &locate_body,
+        format!("No element at index {} for selector '{}'", index, selector),
+    )
+    .await
 }
 
 async fn handle_find(cmd: &Value, state: &DaemonState) -> Result<Value, String> {

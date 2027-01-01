@@ -3330,6 +3330,145 @@ async fn e2e_semantic_find_honors_selected_frame() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_find_first_last_and_nth_honor_selected_frame() {
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({"id": "1", "action": "launch", "headless": true}),
+            &mut state,
+        )
+        .await,
+    );
+    let html = concat!(
+        "data:text/html,<button class='item'>Outer</button>",
+        "<iframe id='f' srcdoc=\"",
+        "<button class='item' onclick=&quot;this.textContent='First done'&quot;>First</button>",
+        "<button class='item' onclick=&quot;this.textContent='Second done'&quot;>Second</button>",
+        "<input class='field'><input class='field' id='last'>",
+        "\"></iframe>"
+    );
+    assert_success(
+        &execute_command(
+            &json!({"id": "2", "action": "navigate", "url": html}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({"id": "3", "action": "frame", "selector": "#f"}),
+            &mut state,
+        )
+        .await,
+    );
+
+    for (index, expected) in [(0, "First"), (1, "Second"), (-1, "Second")] {
+        let resp = execute_command(
+            &json!({"id": "4", "action": "nth", "selector": ".item", "index": index, "subaction": "text"}),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+        assert_eq!(get_data(&resp)["text"], expected);
+    }
+    assert_success(
+        &execute_command(
+            &json!({"id": "5", "action": "nth", "selector": ".item", "index": 1, "subaction": "click"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({"id": "6", "action": "nth", "selector": ".field", "index": -1, "subaction": "fill", "value": "typed"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "7",
+        "[...document.querySelectorAll('.item')].map(el => el.textContent).concat(document.getElementById('last').value)",
+        json!(["First", "Second done", "typed"]),
+    )
+    .await;
+    let missing = execute_command(
+        &json!({"id": "8", "action": "nth", "selector": ".item", "index": 2, "subaction": "text"}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(missing["success"], false, "{missing}");
+    assert!(
+        missing["error"]
+            .as_str()
+            .unwrap()
+            .contains("No element at index 2 for selector '.item'"),
+        "{missing}"
+    );
+
+    assert_success(&execute_command(&json!({"id": "9", "action": "mainframe"}), &mut state).await);
+    let outer = execute_command(
+        &json!({"id": "10", "action": "nth", "selector": ".item", "index": -1, "subaction": "text"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&outer);
+    assert_eq!(get_data(&outer)["text"], "Outer");
+
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_find_nth_click_returns_while_its_dialog_is_open() {
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({"id": "1", "action": "launch", "headless": true}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "2",
+                "action": "navigate",
+                "url": "data:text/html,<button>Keep</button><button onclick=\"document.title = confirm('Delete?')\">Delete</button>"
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let started = std::time::Instant::now();
+    let click = execute_command(
+        &json!({"id": "3", "action": "nth", "selector": "button", "index": 1, "subaction": "click"}),
+        &mut state,
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_success(&click);
+    assert_eq!(get_data(&click)["dialogOpened"], true, "{click}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "the click must return while the dialog is open, took {elapsed:?}"
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "4", "action": "dialog", "response": "accept"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(&mut state, "5", "document.title", json!("true")).await;
+
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_wait_selector_in_same_site_and_oopif_frames() {
     let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let p1 = l1.local_addr().unwrap().port();
