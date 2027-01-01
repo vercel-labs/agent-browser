@@ -1271,9 +1271,18 @@ fn html_to_markdownish(html: &str) -> String {
     let mut out = String::new();
     let mut chars = stripped.chars().peekable();
     let mut in_pre = false;
+    let mut new_line = false;
+    let mut text_end = 0;
 
     while let Some(ch) = chars.next() {
         if ch != '<' {
+            if !ch.is_whitespace() {
+                if new_line && !out[text_end..].contains('\n') {
+                    out.push('\n');
+                }
+                new_line = false;
+                text_end = out.len() + ch.len_utf8();
+            }
             out.push(ch);
             continue;
         }
@@ -1285,7 +1294,7 @@ fn html_to_markdownish(html: &str) -> String {
             }
             tag.push(next);
         }
-        handle_html_tag(&tag, &mut out, &mut in_pre);
+        handle_html_tag(&tag, &mut out, &mut in_pre, &mut new_line);
     }
 
     let decoded = decode_html_entities(&out);
@@ -1345,7 +1354,7 @@ fn find_open_tag(lower: &str, tag: &str, cursor: usize) -> Option<usize> {
     None
 }
 
-fn handle_html_tag(raw: &str, out: &mut String, in_pre: &mut bool) {
+fn handle_html_tag(raw: &str, out: &mut String, in_pre: &mut bool, new_line: &mut bool) {
     let tag = raw.trim();
     if tag.is_empty() || tag.starts_with('!') || tag.starts_with('?') {
         return;
@@ -1358,6 +1367,33 @@ fn handle_html_tag(raw: &str, out: &mut String, in_pre: &mut bool) {
         .unwrap_or("")
         .trim_end_matches('/')
         .to_ascii_lowercase();
+
+    if matches!(
+        name.as_str(),
+        "address"
+            | "aside"
+            | "caption"
+            | "center"
+            | "dd"
+            | "details"
+            | "dialog"
+            | "dl"
+            | "dt"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "form"
+            | "hr"
+            | "legend"
+            | "option"
+            | "select"
+            | "summary"
+            | "td"
+            | "th"
+    ) {
+        *new_line = true;
+        return;
+    }
 
     if closing {
         match name.as_str() {
@@ -1679,6 +1715,55 @@ mod tests {
         assert!(text.contains("Home"));
         assert!(text.contains("# agent-browser"));
         assert!(text.contains("Browser automation CLI."));
+    }
+
+    #[test]
+    fn html_to_markdownish_breaks_lines_without_source_line_breaks() {
+        let table = r#"
+          <table>
+            <tr>
+              <th>Name</th>
+              <th>Type</th>
+            </tr>
+            <tr>
+              <td>limit</td>
+              <td>integer</td>
+            </tr>
+          </table>
+        "#;
+        let one_line = table.lines().map(str::trim).collect::<String>();
+        for html in [table, &one_line] {
+            assert_eq!(
+                html_to_markdownish(html),
+                "Name\nType\n\nlimit\ninteger",
+                "{html}"
+            );
+        }
+
+        for (html, text) in [
+            (
+                "<dl><dt>Status</dt><dd>200</dd></dl>End",
+                "Status\n200\nEnd",
+            ),
+            (
+                "<form>Size<select><option>S</option><option>L</option></select>Note</form>End",
+                "Size\nS\nL\nNote\nEnd",
+            ),
+            (
+                "<figure>Art<figcaption>Figure 1</figcaption></figure><aside>Tip</aside>End",
+                "Art\nFigure 1\nTip\nEnd",
+            ),
+            (
+                "<ul><li><details><summary>Guide</summary>Body</details></li></ul>",
+                "- Guide\nBody",
+            ),
+            (
+                "<p>a <b>bold</b><i>italic</i> word</p>",
+                "a bolditalic word",
+            ),
+        ] {
+            assert_eq!(html_to_markdownish(html), text, "{html}");
+        }
     }
 
     #[test]
