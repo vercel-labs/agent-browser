@@ -65,6 +65,13 @@ test("press and release name the button that changed and report the held mask", 
   assert.equal(release.clickCount, 0);
 });
 
+test("a double and a triple click keep their click count so the page selects a word or a line", () => {
+  for (const detail of [1, 2, 3]) {
+    const press = buildMouseInputMessage(mouse({ buttons: 1, detail }), "mousePressed", 1, 2);
+    assert.equal(press.clickCount, detail);
+  }
+});
+
 test("mouse modifiers are forwarded as CDP modifier bits", () => {
   const message = buildMouseInputMessage(mouse({ altKey: true, shiftKey: true }), "mouseMoved", 0, 0);
   assert.equal(message.modifiers, 9);
