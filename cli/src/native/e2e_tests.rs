@@ -6954,6 +6954,68 @@ async fn e2e_wait() {
     assert_success(&resp);
 }
 
+#[tokio::test]
+#[ignore]
+async fn e2e_wait_hidden_ends_when_an_ancestor_is_hidden() {
+    let mut state = DaemonState::new();
+
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let html = concat!(
+        "data:text/html,<body><div id='panel'><button id='spinner'>Loading</button></div>",
+        "<div id='wrapper' style='display:contents'>Text</div><div id='empty'></div></body>"
+    );
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": html }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let snapshot = execute_command(&json!({ "id": "3", "action": "snapshot" }), &mut state).await;
+    assert_success(&snapshot);
+    let reference = get_data(&snapshot)["refs"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(_, node)| node["name"] == "Loading")
+        .map(|(ref_id, _)| format!("@{ref_id}"))
+        .expect("ref for the spinner");
+
+    for selector in ["#spinner", reference.as_str()] {
+        let resp = execute_command(
+            &json!({ "id": "4", "action": "evaluate", "script": "panel.style.display = ''; setTimeout(() => { panel.style.display = 'none' }, 300); 0" }),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+        let resp = execute_command(
+            &json!({ "id": "5", "action": "wait", "selector": selector, "state": "hidden", "timeout": 5000 }),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+        assert_evaluate(&mut state, "6", "panel.style.display", json!("none")).await;
+    }
+
+    for selector in ["#wrapper", "#empty"] {
+        let resp = execute_command(
+            &json!({ "id": "7", "action": "wait", "selector": selector, "state": "hidden", "timeout": 300 }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], false, "{selector}: {resp}");
+    }
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
 // wait --text and wait --fn read the frame selected with `frame`, and wait
 // resolves snapshot refs, XPath and invalid selectors (#2842, #2405).
 #[tokio::test]

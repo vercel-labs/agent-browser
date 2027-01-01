@@ -13684,7 +13684,8 @@ fn element_state_expression(el: &str, state: &str) -> String {
                 const el = {el};
                 if (!el) return true;
                 const s = (el.ownerDocument.defaultView || window).getComputedStyle(el);
-                return s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) === 0;
+                return s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) === 0
+                    || (s.display !== 'contents' && el.getClientRects().length === 0);
             }})()"#
         ),
         _ => format!(
