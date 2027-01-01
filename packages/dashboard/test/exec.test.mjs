@@ -42,3 +42,15 @@ test("the console shows a failed expression as an error", () => {
     { error: offline },
   );
 });
+
+test("the console shows how to confirm an expression that needs approval", () => {
+  const data = { confirmation_required: true, confirmation_id: "r177077", action: "evaluate" };
+  assert.deepEqual(evalOutput(exec({ success: true, data, error: null }), "work"), {
+    error: [
+      "Confirmation required:",
+      "  evaluate",
+      "  Run: agent-browser --session work confirm r177077",
+      "  Or:  agent-browser --session work deny r177077",
+    ].join("\n"),
+  });
+});

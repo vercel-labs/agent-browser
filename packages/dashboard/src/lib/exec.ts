@@ -27,11 +27,16 @@ export function sessionArgs(session: string, ...args: string[]): string[] {
   return ["--session", session, ...args];
 }
 
-export function evalOutput(res: ExecResult): { result?: string; error?: string } {
+export function evalOutput(res: ExecResult, session: string): { result?: string; error?: string } {
   const reply = res.stdout ? JSON.parse(res.stdout) : {};
   const error = [reply.error, reply.warning, res.stderr.trim()].filter(Boolean).join("\n");
   if (!res.success) return { error: error || "command failed" };
-  const { result, unserializable } = reply.data;
+  const { result, unserializable, confirmation_id: id, action } = reply.data;
+  if (id) {
+    const cli = `agent-browser --session ${session}`;
+    const steps = `Confirmation required:\n  ${action}\n  Run: ${cli} confirm ${id}\n  Or:  ${cli} deny ${id}`;
+    return { error: [steps, error].filter(Boolean).join("\n") };
+  }
   return { result: unserializable ?? JSON.stringify(result, null, 2), error };
 }
 

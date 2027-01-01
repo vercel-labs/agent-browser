@@ -117,7 +117,8 @@ export function ConsolePanel() {
     }
 
     try {
-      const output = evalOutput(await execCommand(sessionArgs(sessionName, "eval", expr)));
+      const res = await execCommand(sessionArgs(sessionName, "eval", expr));
+      const output = evalOutput(res, sessionName);
       setEvalEntries((prev) =>
         prev.map((e) => (e.id === id ? { ...e, pending: false, ...output } : e)),
       );
