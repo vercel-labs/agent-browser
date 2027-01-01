@@ -172,13 +172,18 @@ const ZERO_WIDTH_CHARS: &[char] = &[
 ];
 
 fn normalize_snapshot_name(name: &str) -> String {
-    name.chars()
-        .filter_map(|ch| match ch {
-            '\u{00A0}' => Some(' '),
-            ch if ZERO_WIDTH_CHARS.contains(&ch) => None,
-            ch => Some(ch),
-        })
-        .collect()
+    let mut normalized = String::with_capacity(name.len());
+    for ch in name.chars() {
+        match ch {
+            '\u{00A0}' => normalized.push(' '),
+            '\u{200C}' | '\u{200D}' if normalized.ends_with(|last: char| !last.is_whitespace()) => {
+                normalized.push(ch)
+            }
+            ch if ZERO_WIDTH_CHARS.contains(&ch) => {}
+            ch => normalized.push(ch),
+        }
+    }
+    normalized
 }
 
 /// Longest displayed length of one hint component, in Unicode scalars.
@@ -2971,6 +2976,22 @@ mod tests {
             "Capital Federal"
         );
         assert_eq!(normalize_snapshot_name("zero\u{200B}width"), "zerowidth");
+    }
+
+    #[test]
+    fn test_normalize_snapshot_name_keeps_joiners_that_spell_words_and_emoji() {
+        for name in [
+            "می\u{200C}خواهم",
+            "അവന്\u{200D} വന്നു",
+            "\u{1F469}\u{200D}\u{1F4BB} Dev",
+        ] {
+            assert_eq!(normalize_snapshot_name(name), name);
+        }
+        assert_eq!(
+            normalize_snapshot_name("Sale\u{00A0}\u{200C}\u{00A0}\u{200C}ends"),
+            "Sale  ends"
+        );
+        assert_eq!(normalize_snapshot_name("\u{200C}\u{200D}"), "");
     }
 
     fn tree_node(role: &str, backend_node_id: i64) -> TreeNode {
