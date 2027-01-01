@@ -700,15 +700,14 @@ fn with_page_query_params(
         if value.chars().count() < 3 || out.iter().any(|(k, v)| *k == key || *v == value) {
             continue;
         }
-        let encoded = urlencoding::encode(&value).into_owned();
+        let holds = |text: &str| decoded_forms(text).iter().any(|form| form.contains(&value));
         let sent = entries.iter().any(|e| {
             (is_api_entry(e, policy)
                 || (is_document_entry(e, policy)
                     && e.response_body
                         .as_deref()
                         .is_some_and(|b| !embedded_json(b).is_empty())))
-                && (e.url.contains(&encoded)
-                    || e.post_data.as_deref().is_some_and(|b| b.contains(&value)))
+                && (holds(&e.url) || e.post_data.as_deref().is_some_and(holds))
         });
         if sent {
             out.push((key, value));
@@ -4893,6 +4892,45 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("{{keyword}}"));
+    }
+
+    #[test]
+    fn a_start_url_query_value_is_a_param_in_every_encoding_the_api_sent_it_in() {
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://www.shop.example/l/?q=green+tea+(loose)" }),
+            None,
+            None,
+        );
+        r.tag_now("api");
+        for (query, body, want) in [
+            ("?q=green+tea+%28loose%29", None, "?q={{q}}"),
+            ("?q=green%20tea%20(loose)", None, "?q={{q}}"),
+            ("?q=green%20tea%20%28loose%29", None, "?q={{q}}"),
+            ("", Some("q=green+tea+%28loose%29&n=1"), "q={{q}}&n=1"),
+        ] {
+            let mut api = entry(
+                "api",
+                &format!("https://www.shop.example/api/v2{query}"),
+                "Fetch",
+                "application/json",
+                r#"{"items":[]}"#,
+            );
+            if let Some(body) = body {
+                api.method = "POST".to_string();
+                api.post_data = Some(body.to_string());
+            }
+            let (flow, report) = flow_of_entries(&r, &[api], None).unwrap();
+            assert_eq!(report["params"], json!(["q"]), "{query}{body:?}");
+            let saved = &flow["steps"][0]["requests"][0];
+            let sent = match body {
+                Some(_) => &saved["body"],
+                None => &saved["url"],
+            };
+            assert!(sent.as_str().unwrap().ends_with(want), "{sent}");
+        }
     }
 
     #[test]
