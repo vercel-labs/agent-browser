@@ -1405,4 +1405,35 @@ mod tests {
         fs::write(&flat_bin, b"").unwrap();
         assert_eq!(linux_chrome_binary_in_dir(&flat), Some(flat_bin));
     }
+
+    #[test]
+    fn extract_zip_strips_platform_prefix_and_skips_traversal_entries() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::CompressionMethod;
+
+        let mut buf = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(io::Cursor::new(&mut buf));
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            writer.add_directory("chrome-win64/sub/", opts).unwrap();
+            writer
+                .start_file("chrome-win64/sub/chrome.exe", opts)
+                .unwrap();
+            writer.write_all(b"chrome-binary").unwrap();
+            writer.start_file("../escape.txt", opts).unwrap();
+            writer.write_all(b"bad").unwrap();
+            writer.finish().unwrap();
+        }
+
+        let parent = tempfile::tempdir().unwrap();
+        let dest = parent.path().join("out");
+        extract_zip(buf, &dest).unwrap();
+
+        assert_eq!(
+            fs::read(dest.join("sub").join("chrome.exe")).unwrap(),
+            b"chrome-binary"
+        );
+        assert!(!parent.path().join("escape.txt").exists());
+    }
 }

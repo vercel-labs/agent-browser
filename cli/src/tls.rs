@@ -243,7 +243,12 @@ fn add_ca_bundle(store: &mut RootCertStore, path: &str) -> Result<usize, String>
 
 /// Build a rustls client config for the given options.
 pub fn build_client_config(opts: &TrustOptions) -> Result<ClientConfig, String> {
-    Ok(ClientConfig::builder()
+    // rustls 0.23.49 deprecated ClientConfig::builder() in favor of
+    // builder_with_provider(), and 0.23.48 deprecated ring::default_provider().
+    // Keep the implicit ring provider until migrating to a post-quantum provider.
+    #[allow(deprecated)]
+    let builder = ClientConfig::builder();
+    Ok(builder
         .with_root_certificates(build_root_store(opts)?)
         .with_no_client_auth())
 }
@@ -420,8 +425,11 @@ pub(crate) mod test_support {
                 .decode(key_b64)
                 .unwrap(),
         ));
+        // rustls 0.23.49 deprecated ServerConfig::builder().
+        #[allow(deprecated)]
+        let builder = rustls::ServerConfig::builder();
         Arc::new(
-            rustls::ServerConfig::builder()
+            builder
                 .with_no_client_auth()
                 .with_single_cert(vec![cert], key)
                 .unwrap(),

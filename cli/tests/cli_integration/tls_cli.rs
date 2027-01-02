@@ -35,8 +35,11 @@ impl TlsServer {
         let key = rustls_pemfile::private_key(&mut key.as_bytes())
             .unwrap()
             .unwrap();
+        // rustls 0.23.49 deprecated ServerConfig::builder().
+        #[allow(deprecated)]
+        let builder = ServerConfig::builder();
         let config = Arc::new(
-            ServerConfig::builder()
+            builder
                 .with_no_client_auth()
                 .with_single_cert(certs, key)
                 .unwrap(),
