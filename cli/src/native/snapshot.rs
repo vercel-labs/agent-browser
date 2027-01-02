@@ -721,12 +721,30 @@ pub async fn take_snapshot(
             ids: ref_backend_ids(client, session_id, issued, selector, iframe_sessions).await?,
         }),
         (Some(selector), None) => {
-            let resolved = resolve_selector_backend_ids(client, session_id, selector).await;
+            // CSS selectors resolve in the selected frame, as they do for other commands.
+            let (host_session, context_id) = match frame_id {
+                Some(fid) => {
+                    let host = super::element::find_frame_host_session(
+                        client,
+                        session_id,
+                        fid,
+                        iframe_sessions,
+                    )
+                    .await
+                    .unwrap_or_else(|_| session_id.to_string());
+                    let context =
+                        super::element::create_frame_isolated_world(client, &host, fid).await?;
+                    (host, Some(context))
+                }
+                None => (session_id.to_string(), None),
+            };
+            let resolved =
+                resolve_selector_backend_ids(client, &host_session, selector, context_id).await;
             let _ = client
                 .send_command(
                     "Runtime.releaseObjectGroup",
                     Some(serde_json::json!({ "objectGroup": SELECTOR_SCOPE_GROUP })),
-                    Some(session_id),
+                    Some(&host_session),
                 )
                 .await;
             Some(SelectorScope {
@@ -1842,19 +1860,19 @@ async fn resolve_selector_backend_ids(
     client: &CdpClient,
     session_id: &str,
     selector: &str,
+    context_id: Option<i64>,
 ) -> Result<HashMap<i64, usize>, String> {
-    let js = outermost_matches_expression(selector);
+    let mut params = serde_json::json!({
+        "expression": outermost_matches_expression(selector),
+        "returnByValue": false,
+        "awaitPromise": false,
+        "objectGroup": SELECTOR_SCOPE_GROUP,
+    });
+    if let Some(context_id) = context_id {
+        params["contextId"] = serde_json::json!(context_id);
+    }
     let evaluated: Value = client
-        .send_command(
-            "Runtime.evaluate",
-            Some(serde_json::json!({
-                "expression": js,
-                "returnByValue": false,
-                "awaitPromise": false,
-                "objectGroup": SELECTOR_SCOPE_GROUP,
-            })),
-            Some(session_id),
-        )
+        .send_command("Runtime.evaluate", Some(params), Some(session_id))
         .await?;
 
     // A throwing evaluation (e.g. an invalid CSS selector like a snapshot ref

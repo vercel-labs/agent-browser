@@ -3195,6 +3195,51 @@ async fn e2e_check_refuses_interactive_cover_and_allows_plain_label() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_scoped_snapshot_resolves_selector_in_selected_frame() {
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({"id": "1", "action": "launch", "headless": true}),
+            &mut state,
+        )
+        .await,
+    );
+    let html = concat!(
+        "data:text/html,<div class='scope'><button>Top action</button></div>",
+        "<iframe id='f' srcdoc=\"",
+        "<div class='scope'><button>Frame action</button></div>",
+        "<button>Outside scope</button>",
+        "\"></iframe>"
+    );
+    assert_success(
+        &execute_command(
+            &json!({"id": "2", "action": "navigate", "url": html}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({"id": "3", "action": "frame", "selector": "#f"}),
+            &mut state,
+        )
+        .await,
+    );
+    let snap = execute_command(
+        &json!({"id": "4", "action": "snapshot", "selector": ".scope"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&snap);
+    let tree = get_data(&snap)["snapshot"].as_str().unwrap();
+    assert!(tree.contains("Frame action"), "frame scope missing: {tree}");
+    assert!(!tree.contains("Top action"), "top document leaked: {tree}");
+    assert!(!tree.contains("Outside scope"), "scope not applied: {tree}");
+    let _ = execute_command(&json!({"id": "99", "action": "close"}), &mut state).await;
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_semantic_find_honors_selected_frame() {
     let mut state = DaemonState::new();
     assert_success(
