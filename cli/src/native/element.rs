@@ -1531,7 +1531,14 @@ pub async fn resolve_element_object_id(
 
 pub(crate) const IS_CONNECTED_JS: &str = "function() { return this.isConnected; }";
 
-/// Reports whether a resolved node has been removed from its document, releasing it if so.
+/// Whether an `isConnected` check proved the node is still in its document.
+/// A failed call or a thrown exception proves nothing, so it is not a yes.
+fn confirms_connected(result: &Result<EvaluateResult, String>) -> bool {
+    matches!(result, Ok(r) if r.exception_details.is_none()
+        && r.result.value == Some(Value::Bool(true)))
+}
+
+/// Releases a resolved node unless the browser confirms it is still in its document.
 async fn is_detached(client: &CdpClient, session_id: &str, object_id: &str) -> bool {
     let result: Result<EvaluateResult, String> = client
         .send_command_typed(
@@ -1546,7 +1553,7 @@ async fn is_detached(client: &CdpClient, session_id: &str, object_id: &str) -> b
             Some(session_id),
         )
         .await;
-    let detached = matches!(result, Ok(r) if r.result.value == Some(Value::Bool(false)));
+    let detached = !confirms_connected(&result);
     if detached {
         let _ = client
             .send_command(
@@ -2353,6 +2360,30 @@ pub(crate) fn styles_js(properties: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn evaluate_result(value: Value) -> Result<EvaluateResult, String> {
+        Ok(serde_json::from_value(value).unwrap())
+    }
+
+    #[test]
+    fn only_a_true_is_connected_confirms_a_cached_node() {
+        assert!(confirms_connected(&evaluate_result(serde_json::json!({
+            "result": { "type": "boolean", "value": true }
+        }))));
+        assert!(!confirms_connected(&evaluate_result(serde_json::json!({
+            "result": { "type": "boolean", "value": false }
+        }))));
+        assert!(!confirms_connected(&evaluate_result(serde_json::json!({
+            "result": { "type": "object", "subtype": "error" },
+            "exceptionDetails": { "exceptionId": 1, "text": "Uncaught", "lineNumber": 0, "columnNumber": 0 }
+        }))));
+        assert!(!confirms_connected(&evaluate_result(serde_json::json!({
+            "result": { "type": "undefined" }
+        }))));
+        assert!(!confirms_connected(&Err(
+            "Cannot find context with specified id".to_string()
+        )));
+    }
 
     fn ax(role: &str, name: &str, id: Option<i64>, ignored: bool) -> AXNode {
         let val = |t: &str, v: &str| AXValue {
