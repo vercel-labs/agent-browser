@@ -6075,6 +6075,9 @@ fn response_text(value: &Value) -> Option<String> {
                 "snapshot", "text", "html", "report", "value", "content", "title", "url", "path",
             ] {
                 if let Some(s) = data.get(key).and_then(|v| v.as_str()) {
+                    if key == "title" && s.is_empty() && data.get("url").is_some() {
+                        continue;
+                    }
                     return Some(s.to_string());
                 }
             }
@@ -6483,6 +6486,24 @@ mod tests {
             result["content"][0]["text"],
             "https://example.com/a/very/long/path"
         );
+    }
+
+    #[test]
+    fn tool_text_shows_the_url_of_a_page_without_a_title() {
+        for (data, expected) in [
+            (
+                json!({ "title": "", "url": "https://example.com/orders.json" }),
+                "https://example.com/orders.json",
+            ),
+            (
+                json!({ "title": "Orders", "url": "https://example.com/orders" }),
+                "Orders",
+            ),
+            (json!({ "title": "" }), "(no output)"),
+        ] {
+            let result = tool_result_from_run(page_content_run(data));
+            assert_eq!(result["content"][0]["text"], expected);
+        }
     }
 
     #[test]
