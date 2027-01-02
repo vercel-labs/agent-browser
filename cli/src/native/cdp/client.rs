@@ -3151,8 +3151,11 @@ mod tests {
                 .decode(TEST_KEY_DER)
                 .unwrap(),
         ));
+        // rustls 0.23.49 deprecated ServerConfig::builder().
+        #[allow(deprecated)]
+        let server_builder = rustls::ServerConfig::builder();
         let server_config = Arc::new(
-            rustls::ServerConfig::builder()
+            server_builder
                 .with_no_client_auth()
                 .with_single_cert(vec![certificate.clone()], key)
                 .unwrap(),
@@ -3181,8 +3184,11 @@ mod tests {
 
         let mut roots = rustls::RootCertStore::empty();
         roots.add(certificate).unwrap();
+        // rustls 0.23.49 deprecated ClientConfig::builder().
+        #[allow(deprecated)]
+        let client_builder = rustls::ClientConfig::builder();
         let client_config = Arc::new(
-            rustls::ClientConfig::builder()
+            client_builder
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         );
