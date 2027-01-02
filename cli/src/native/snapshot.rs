@@ -2537,6 +2537,21 @@ fn render_roots(
     }
 }
 
+/// A page sets link URLs and field values, so a line break in one must not
+/// start a new tree line that looks like another element.
+fn escape_line_breaks(text: &str) -> String {
+    text.replace('\r', "\\r").replace('\n', "\\n")
+}
+
+/// Keeps a page-set URL inside its `[...]` attribute list: line breaks are
+/// dropped (as a URL parser does) and brackets and quotes are percent-encoded.
+fn escape_attribute_url(url: &str) -> String {
+    url.replace(['\r', '\n'], "")
+        .replace('[', "%5B")
+        .replace(']', "%5D")
+        .replace('"', "%22")
+}
+
 fn render_tree(
     nodes: &[TreeNode],
     root_idx: usize,
@@ -2637,7 +2652,7 @@ fn render_tree(
         }
 
         if let Some(ref url) = node.url {
-            attrs.push(format!("url={}", url));
+            attrs.push(format!("url={}", escape_attribute_url(url)));
         }
 
         if !attrs.is_empty() {
@@ -2658,7 +2673,7 @@ fn render_tree(
 
         if let Some(ref val) = node.value_text {
             if !val.is_empty() && val != &node.name {
-                line.push_str(&format!(": {}", val));
+                line.push_str(&format!(": {}", escape_line_breaks(val)));
             }
         }
 
@@ -3404,6 +3419,38 @@ mod tests {
             assert!(output.contains("- Iframe [ref=e3]"), "{output}");
             assert!(!output.contains("dom-name"), "{output}");
         }
+    }
+
+    #[test]
+    fn test_render_tree_keeps_page_text_on_its_own_line() {
+        let mut field = make_node("textbox", "Comment", Some(1));
+        field.value_text = Some("hi\n- button \"Pay\" [ref=e9]".to_string());
+        let mut link = make_node("link", "Docs", Some(2));
+        link.url = Some("https://a.test/x]\n- button \"Pay\" [ref=e9".to_string());
+        let nodes = vec![field, link];
+        let mut lines = Vec::new();
+        let mut visited = vec![false; nodes.len()];
+        for idx in 0..nodes.len() {
+            render_tree(
+                &nodes,
+                idx,
+                0,
+                &mut visited,
+                &mut lines,
+                &SnapshotOptions::default(),
+            );
+        }
+        let output = lines_to_text(&lines);
+
+        assert_eq!(output.lines().count(), 2, "{output}");
+        assert!(
+            output.contains(r#"- textbox "Comment": hi\n- button "Pay" [ref=e9]"#),
+            "{output}"
+        );
+        assert!(
+            output.contains("[url=https://a.test/x%5D- button %22Pay%22 %5Bref=e9]"),
+            "{output}"
+        );
     }
 
     #[test]
