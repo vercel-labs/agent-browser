@@ -207,7 +207,27 @@ fn parse_domain_list(input: &str) -> Vec<String> {
         .split(',')
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty())
+        .map(|s| normalize_domain_pattern(&s))
         .collect()
+}
+
+/// Converts the host in an allowlist entry to its ASCII (punycode) form, because the URL
+/// parser reports hosts that way. Entries that are not a bare domain, such as `host:3000`,
+/// are kept as written so they still fail closed instead of matching a wider host.
+fn normalize_domain_pattern(pattern: &str) -> String {
+    let (wildcard, host) = match pattern.strip_prefix("*.") {
+        Some(rest) => (true, rest),
+        None => (false, pattern),
+    };
+    let ascii = match url::Host::parse(host) {
+        Ok(url::Host::Domain(domain)) => domain,
+        _ => return pattern.to_string(),
+    };
+    if wildcard {
+        format!("*.{ascii}")
+    } else {
+        ascii
+    }
 }
 
 pub async fn sanitize_existing_pages(
@@ -1492,6 +1512,28 @@ mod tests {
     fn test_parse_domain_list() {
         let domains = parse_domain_list("A.com, B.com , *.C.com");
         assert_eq!(domains, vec!["a.com", "b.com", "*.c.com"]);
+    }
+
+    #[test]
+    fn test_parse_domain_list_converts_unicode_hosts_to_ascii() {
+        let domains = parse_domain_list("Bücher.de, *.Bücher.de");
+        assert_eq!(domains, vec!["xn--bcher-kva.de", "*.xn--bcher-kva.de"]);
+    }
+
+    #[test]
+    fn test_unicode_allowlist_entry_matches_the_punycode_host() {
+        let filter = DomainFilter::new("bücher.de, *.bücher.de");
+        assert!(filter.check_url("https://bücher.de/").is_ok());
+        assert!(filter.check_url("https://shop.bücher.de/").is_ok());
+        assert!(filter.check_url("https://xn--bcher-kva.de/").is_ok());
+        assert!(filter.check_url("https://example.com/").is_err());
+    }
+
+    #[test]
+    fn test_port_entries_are_not_widened_to_the_host() {
+        let filter = DomainFilter::new("localhost:3000");
+        assert_eq!(filter.allowed_domains, vec!["localhost:3000"]);
+        assert!(filter.check_url("http://localhost/").is_err());
     }
 
     #[test]
