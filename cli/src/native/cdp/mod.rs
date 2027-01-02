@@ -1,3 +1,4 @@
+pub mod blood;
 pub mod chrome;
 pub mod client;
 pub mod discovery;

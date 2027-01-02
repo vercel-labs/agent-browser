@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, Mutex};
 
+use super::cdp::blood::{launch_blood, BloodLaunchOptions, BloodProcess};
 use super::cdp::chrome::{
     auto_connect_cdp, launch_chrome, ChromeProcess, LaunchOptions, CHROME_STARTUP_BUDGET,
 };
@@ -190,6 +191,40 @@ fn validate_obscura_options(options: &LaunchOptions) -> Result<(), String> {
     }
     if !options.args.is_empty() {
         return Err("Custom Chrome arguments (--args) are not supported with Obscura".to_string());
+    }
+    Ok(())
+}
+
+/// Validates that unsupported Chrome-only options are not used with Blood Browser.
+fn validate_blood_options(options: &LaunchOptions) -> Result<(), String> {
+    if options
+        .extensions
+        .as_ref()
+        .map(|e| !e.is_empty())
+        .unwrap_or(false)
+    {
+        return Err("Extensions are not supported with Blood".to_string());
+    }
+    if options.profile.is_some() {
+        return Err("Profiles are not supported with Blood".to_string());
+    }
+    if options.storage_state.is_some() {
+        return Err("Storage state is not supported with Blood".to_string());
+    }
+    if options.allow_file_access {
+        return Err("File access is not supported with Blood".to_string());
+    }
+    if !options.headless {
+        return Err("Headed mode is not supported with Blood (headless only)".to_string());
+    }
+    if options.webgpu {
+        return Err("WebGPU (--webgpu) is not supported with Blood".to_string());
+    }
+    if options.ca_cert.is_some() {
+        return Err("--ca-cert is not supported with Blood (Chromium only)".to_string());
+    }
+    if !options.args.is_empty() {
+        return Err("Custom Chrome arguments (--args) are not supported with Blood".to_string());
     }
     Ok(())
 }
@@ -757,6 +792,7 @@ pub enum BrowserProcess {
     Chrome(ChromeProcess),
     Lightpanda(LightpandaProcess),
     Obscura(ObscuraProcess),
+    Blood(BloodProcess),
 }
 
 impl BrowserProcess {
@@ -765,6 +801,7 @@ impl BrowserProcess {
             BrowserProcess::Chrome(p) => p.kill(),
             BrowserProcess::Lightpanda(p) => p.kill(),
             BrowserProcess::Obscura(p) => p.kill(),
+            BrowserProcess::Blood(p) => p.kill(),
         }
     }
 
@@ -773,6 +810,7 @@ impl BrowserProcess {
             BrowserProcess::Chrome(p) => p.wait_or_kill(timeout),
             BrowserProcess::Lightpanda(p) => p.kill(),
             BrowserProcess::Obscura(p) => p.kill(),
+            BrowserProcess::Blood(p) => p.kill(),
         }
     }
 
@@ -788,6 +826,10 @@ impl BrowserProcess {
                 p.kill();
                 Ok(())
             }
+            BrowserProcess::Blood(p) => {
+                p.kill();
+                Ok(())
+            }
         }
     }
 
@@ -797,6 +839,7 @@ impl BrowserProcess {
             BrowserProcess::Chrome(p) => p.has_exited(),
             BrowserProcess::Lightpanda(_) => false,
             BrowserProcess::Obscura(p) => p.has_exited(),
+            BrowserProcess::Blood(p) => p.has_exited(),
         }
     }
 }
@@ -1013,6 +1056,10 @@ const OBSCURA_CDP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const OBSCURA_CDP_CONNECT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const OBSCURA_TARGET_INIT_TIMEOUT: Duration = Duration::from_secs(10);
 
+const BLOOD_CDP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const BLOOD_CDP_CONNECT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const BLOOD_TARGET_INIT_TIMEOUT: Duration = Duration::from_secs(10);
+
 const CDP_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Budget for the liveness probe. A slow reply only condemns an owned browser.
 const LIVENESS_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -1065,6 +1112,14 @@ impl BrowserManager {
         )
     }
 
+    #[cfg(test)]
+    pub(super) fn owns_blood_process(&self) -> bool {
+        matches!(
+            self.browser_process.as_ref(),
+            Some(BrowserProcess::Blood(_))
+        )
+    }
+
     /// True when a *default* idle timeout must not close this browser:
     /// a headed window may be in direct human use outside the daemon's socket
     /// commands and dashboard input, and a user-attached browser
@@ -1103,9 +1158,12 @@ impl BrowserManager {
             "obscura" => {
                 validate_obscura_options(&options)?;
             }
+            "blood" => {
+                validate_blood_options(&options)?;
+            }
             _ => {
                 return Err(format!(
-                    "unknown_engine: Unknown engine '{}'. Supported engines: chrome, lightpanda, obscura, firefox",
+                    "unknown_engine: Unknown engine '{}'. Supported engines: chrome, lightpanda, obscura, blood, firefox",
                     engine
                 ));
             }
@@ -1139,6 +1197,19 @@ impl BrowserManager {
                 let url = ob.ws_url.clone();
                 (url, BrowserProcess::Obscura(ob))
             }
+            "blood" => {
+                let blood_options = BloodLaunchOptions {
+                    executable_path: options.executable_path.clone(),
+                    proxy: options.proxy.clone(),
+                    proxy_bypass: options.proxy_bypass.clone(),
+                    ignore_https_errors: options.ignore_https_errors,
+                    user_agent: options.user_agent.clone(),
+                    port: None,
+                };
+                let blood = launch_blood(&blood_options).await?;
+                let url = blood.ws_url.clone();
+                (url, BrowserProcess::Blood(blood))
+            }
             _ => {
                 let mut launch =
                     tokio::task::spawn_blocking(move || launch_chrome(&options, deadline));
@@ -1162,6 +1233,8 @@ impl BrowserManager {
             initialize_lightpanda_manager(ws_url, process).await?
         } else if engine == "obscura" {
             initialize_obscura_manager(ws_url, process).await?
+        } else if engine == "blood" {
+            initialize_blood_manager(ws_url, process, ignore_https_errors).await?
         } else {
             let client =
                 Arc::new(within_launch_deadline(deadline, CdpClient::connect(&ws_url)).await?);
@@ -4427,6 +4500,109 @@ fn obscura_target_init_timeout(last_error: Option<&str>) -> String {
     let mut message = format!(
         "Timed out after {}ms waiting for Obscura Target domain to initialize",
         OBSCURA_TARGET_INIT_TIMEOUT.as_millis(),
+    );
+    if let Some(last_error) = last_error {
+        message.push_str(&format!("\nLast error: {}", last_error));
+    }
+    message
+}
+
+async fn initialize_blood_manager(
+    ws_url: String,
+    process: BrowserProcess,
+    ignore_https_errors: bool,
+) -> Result<BrowserManager, String> {
+    let deadline = Instant::now() + BLOOD_TARGET_INIT_TIMEOUT;
+    let mut process = Some(process);
+
+    loop {
+        let client = match run_with_blood_deadline(
+            deadline,
+            connect_cdp_with_retry(
+                &ws_url,
+                BLOOD_CDP_CONNECT_TIMEOUT,
+                BLOOD_CDP_CONNECT_POLL_INTERVAL,
+            ),
+            "CDP WebSocket connection exceeded the remaining startup deadline",
+        )
+        .await
+        {
+            Ok(client) => client,
+            Err(err) => {
+                if Instant::now() >= deadline {
+                    return Err(blood_target_init_timeout(Some(&err)));
+                }
+                tokio::time::sleep(BLOOD_CDP_CONNECT_POLL_INTERVAL).await;
+                continue;
+            }
+        };
+
+        let mut manager = BrowserManager {
+            client: Arc::new(client),
+            browser_process: None,
+            ws_url: ws_url.clone(),
+            pages: Vec::new(),
+            tab_keep: HashMap::new(),
+            observed_control_sessions: HashMap::new(),
+            active_page_index: 0,
+            download_path: None,
+            ignore_https_errors,
+            visited_origins: HashSet::new(),
+            next_tab_id: 1,
+            direct_page: false,
+            pin_tab: false,
+            bound_target_id: None,
+            bound_target_gone: None,
+            wedge_suspect: None,
+            headless: true,
+            product_checked: false,
+        };
+
+        match run_with_blood_deadline(
+            deadline,
+            manager.discover_and_attach_targets(),
+            "Target domain initialization attempt exceeded the remaining startup deadline",
+        )
+        .await
+        {
+            Ok(()) => {
+                manager.browser_process = process.take();
+                return Ok(manager);
+            }
+            Err(err) => {
+                let _ = manager
+                    .close_with_timeout(Some(FAILED_INITIALIZATION_CLOSE_TIMEOUT))
+                    .await;
+                if Instant::now() >= deadline {
+                    return Err(blood_target_init_timeout(Some(&err)));
+                }
+                tokio::time::sleep(BLOOD_CDP_CONNECT_POLL_INTERVAL).await;
+            }
+        }
+    }
+}
+
+/// Bounds Blood Browser connection and target setup; failed managers still need explicit cleanup.
+async fn run_with_blood_deadline<F, T>(
+    deadline: Instant,
+    operation: F,
+    timeout_context: &'static str,
+) -> Result<T, String>
+where
+    F: Future<Output = Result<T, String>>,
+{
+    let remaining = remaining_until(deadline)
+        .ok_or_else(|| blood_target_init_timeout(Some("deadline expired before retry")))?;
+    match tokio::time::timeout(remaining, operation).await {
+        Ok(result) => result,
+        Err(_) => Err(blood_target_init_timeout(Some(timeout_context))),
+    }
+}
+
+fn blood_target_init_timeout(last_error: Option<&str>) -> String {
+    let mut message = format!(
+        "Timed out after {}ms waiting for Blood Target domain to initialize",
+        BLOOD_TARGET_INIT_TIMEOUT.as_millis(),
     );
     if let Some(last_error) = last_error {
         message.push_str(&format!("\nLast error: {}", last_error));

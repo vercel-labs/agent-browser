@@ -213,7 +213,7 @@
     },
     "engine": {
       "type": "string",
-      "enum": ["chrome", "lightpanda", "firefox", "obscura"],
+      "enum": ["chrome", "lightpanda", "firefox", "obscura", "blood"],
       "default": "chrome",
       "description": "Browser engine to use. Obscura is experimental and does not support proxy bypass rules."
     },
