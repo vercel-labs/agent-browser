@@ -1076,10 +1076,6 @@ pub async fn drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, String>
 /// closed connection, a timeout, a stale or unknown ref) is the browser's answer
 /// and reaches the agent unchanged.
 fn scroll_target_error(selector: &str, error: String) -> String {
-    let ours = ["Unknown ref", "Stale ref for", "Element not found"];
-    if ours.iter().any(|prefix| error.starts_with(prefix)) {
-        return error;
-    }
     if !error.starts_with("Could not resolve selector") {
         return error;
     }
@@ -2617,7 +2613,7 @@ mod tests {
             scroll_target_error("div", "BiDi command script.evaluate timed out".into()),
             "BiDi command script.evaluate timed out"
         );
-        let stale = "Stale ref for role=button name=OK: the page changed since the snapshot. Run snapshot again and use a fresh ref.";
+        let stale = "stale_ref: Stale ref for role=button name=OK: the page changed since the snapshot. Run snapshot again and use a fresh ref.";
         assert_eq!(scroll_target_error("@e1", stale.into()), stale);
         assert_eq!(
             scroll_target_error(

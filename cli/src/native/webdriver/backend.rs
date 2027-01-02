@@ -222,6 +222,8 @@ pub struct WebDriverSession {
     pub(super) generation: u64,
     /// The document root the retained ids belong to.
     pub(super) document: Option<String>,
+    /// The frame chain `document` was snapshotted from.
+    pub(super) document_frames: Vec<String>,
     /// The frames the caller selected, which every element lookup and action starts from.
     pub(super) active_frames: Vec<String>,
     /// The stable `tN` id of each open window handle, kept across reordering by the driver.
@@ -271,6 +273,7 @@ impl WebDriverSession {
             next_id: 1,
             generation: 0,
             document: None,
+            document_frames: Vec::new(),
             active_frames: Vec::new(),
             tab_ids: Vec::new(),
             next_tab_id: 1,
@@ -606,17 +609,22 @@ impl WebDriverSession {
     }
 
     /// Resolves `@eN`, `eN`, `ref=eN` or a CSS selector to the element and its frame chain.
+    /// A ref is checked in the page first, so a gone element fails with `stale_ref`.
     pub(super) async fn element_handle(
         &mut self,
         ref_map: &RefMap,
         selector: &str,
     ) -> Result<ElementHandle, String> {
+        if parse_ref(selector).is_some() {
+            self.call_on_element(ref_map, selector, "return true;", vec![])
+                .await?;
+        }
         self.resolve(ref_map, selector).await
     }
 
     /// Enters `frames`, clearing `active_frames` when entering the caller's own frame chain fails
     /// (since `Self::enter` has already reset the driver to top level or marked it dead).
-    async fn enter_frame(&mut self, frames: &[String]) -> Result<(), String> {
+    pub(super) async fn enter_frame(&mut self, frames: &[String]) -> Result<(), String> {
         let result = Self::enter(&self.client, frames).await;
         if frames == self.active_frames.as_slice() {
             match result {
@@ -629,7 +637,7 @@ impl WebDriverSession {
 
     /// Switches the session back to the caller's frame chain after an action ran in an element's
     /// frame. A chain the driver can no longer enter is forgotten, so later work does not build on it.
-    async fn restore_frames(&mut self, from: &[String]) -> Result<(), String> {
+    pub(super) async fn restore_frames(&mut self, from: &[String]) -> Result<(), String> {
         if from == self.active_frames.as_slice() {
             return Ok(());
         }
@@ -1594,7 +1602,7 @@ pub(super) fn is_stale(error: &str) -> bool {
 }
 
 fn stale_ref(ref_id: &str) -> String {
-    format!("Stale ref @{ref_id}: the page changed since the snapshot. Run snapshot again and use a fresh ref.")
+    format!("stale_ref: Stale ref @{ref_id}: the page changed since the snapshot. Run snapshot again and use a fresh ref.")
 }
 
 #[cfg(test)]
@@ -2245,7 +2253,7 @@ mod tests {
             urls: false,
         };
         let (tree, url) = backend
-            .snapshot(&options, &mut RefMap::new())
+            .snapshot(&options, &RefMap::new(), &mut RefMap::new())
             .await
             .unwrap();
 

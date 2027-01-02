@@ -41,6 +41,7 @@ pub fn placement(key: Key) -> Where {
         Key::UserAgent => Where::BidiOnly,
         Key::DownloadPath => Where::BidiOrAttach,
         Key::Capture => Where::CdpInPlace,
+        Key::FlowAuto => Where::CdpInPlace,
         Key::Engine => Where::Engine,
         Key::SmoothScrolling => Where::AttachInPlace,
         Key::AllowFileAccess

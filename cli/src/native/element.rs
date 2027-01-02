@@ -299,6 +299,14 @@ impl RefMap {
             .map(String::as_str)
     }
 
+    /// The page session whose snapshot issued `ref_id` for a DOM node.
+    pub fn issuing_page(&self, ref_id: &str) -> Option<&str> {
+        self.documents
+            .iter()
+            .find(|(_, document)| document.refs.values().any(|issued| issued == ref_id))
+            .map(|((page_session, _), _)| page_session.as_str())
+    }
+
     pub fn remember_durable_ref(
         &mut self,
         page_session: &str,
@@ -533,6 +541,12 @@ pub fn parse_ref(input: &str) -> Option<String> {
     None
 }
 
+/// The error for a `-s @ref` scope whose element is attached but has nothing to render, such as one
+/// a client-side navigation hid.
+pub(crate) fn unrendered_ref(selector: &str) -> String {
+    format!("stale_ref: {selector} is no longer in the accessibility tree: its element was hidden or changed since the snapshot. Run snapshot again and use a fresh ref.")
+}
+
 /// Mirror of DaemonState.active_frame_id, refreshed before every command
 /// (commands are serialized by the daemon's state lock, so this cannot
 /// race). It lets CSS-selector resolution honor `frame <sel>` without
@@ -746,7 +760,7 @@ async fn resolve_object_in_same_process_frame(
 const STALE_DOCUMENT_MARKER: &str = "is from a document that is no longer loaded";
 
 fn stale_document_error(ref_id: &str) -> String {
-    format!("Ref @{ref_id} {STALE_DOCUMENT_MARKER} (the page navigated or the frame was removed). Take a new snapshot and use a fresh ref.")
+    format!("stale_ref: Ref @{ref_id} {STALE_DOCUMENT_MARKER} (the page navigated or the frame was removed). Take a new snapshot and use a fresh ref.")
 }
 
 /// Reported when an action ran but the document it acted on was replaced
@@ -860,7 +874,7 @@ async fn resolve_ref_center(
         // backend_node_id is stale; re-query the accessibility tree below
     }
     if !entry.allow_role_fallback {
-        return Err(format!("Element ref {ref_id} is stale"));
+        return Err(format!("stale_ref: Element ref {ref_id} is stale"));
     }
 
     // Fallback: re-query the accessibility tree to find a fresh node by role/name
@@ -1418,7 +1432,7 @@ async fn resolve_ref_object_id(
         // backend_node_id is stale; re-query the accessibility tree below
     }
     if !entry.allow_role_fallback {
-        return Err(format!("Element ref {ref_id} is stale"));
+        return Err(format!("stale_ref: Element ref {ref_id} is stale"));
     }
 
     // Fallback: re-query the accessibility tree to find a fresh node by role/name
@@ -1588,7 +1602,7 @@ async fn find_node_id_by_role_name(
 ) -> Result<i64, String> {
     if nth.is_some() {
         return Err(format!(
-            "Stale ref for role={} name={} cannot be recovered: the snapshot had several matching elements. Run snapshot again and use a fresh ref.",
+            "stale_ref: Stale ref for role={} name={} cannot be recovered: the snapshot had several matching elements. Run snapshot again and use a fresh ref.",
             role, name
         ));
     }
@@ -1622,7 +1636,7 @@ fn select_unique_node_id(nodes: &[AXNode], role: &str, name: &str) -> Result<i64
         {
             if found.is_some() {
                 return Err(format!(
-                    "Stale ref for role={} name={} cannot be recovered: several elements now match. Run snapshot again and use a fresh ref.",
+                    "stale_ref: Stale ref for role={} name={} cannot be recovered: several elements now match. Run snapshot again and use a fresh ref.",
                     role, name
                 ));
             }
@@ -1638,7 +1652,7 @@ fn select_unique_node_id(nodes: &[AXNode], role: &str, name: &str) -> Result<i64
             )
         }),
         None => Err(format!(
-            "Could not locate element with role={} name={}",
+            "stale_ref: Could not locate element with role={} name={}",
             role, name
         )),
     }
@@ -2385,7 +2399,7 @@ mod tests {
 
     #[test]
     fn test_select_unique_node_id_rejects_multiple_matches() {
-        let ambiguous = "Stale ref for role=button name=Approve cannot be recovered: several elements now match. Run snapshot again and use a fresh ref.";
+        let ambiguous = "stale_ref: Stale ref for role=button name=Approve cannot be recovered: several elements now match. Run snapshot again and use a fresh ref.";
         let two_valid = vec![
             ax("button", "Approve", Some(1), false),
             ax("button", "Approve", Some(2), false),
@@ -2409,7 +2423,7 @@ mod tests {
         let nodes = vec![ax("button", "Reject", Some(1), false)];
         assert_eq!(
             select_unique_node_id(&nodes, "button", "Approve"),
-            Err("Could not locate element with role=button name=Approve".to_string())
+            Err("stale_ref: Could not locate element with role=button name=Approve".to_string())
         );
         let nodes = vec![ax("button", "Approve", None, false)];
         assert_eq!(

@@ -180,6 +180,8 @@ const TOOL_PLUGIN_RUN: &str = "agent_browser_plugin_run";
 const TOOL_DOCTOR: &str = "agent_browser_doctor";
 const TOOL_DASHBOARD_START: &str = "agent_browser_dashboard_start";
 const TOOL_DASHBOARD_STOP: &str = "agent_browser_dashboard_stop";
+const TOOL_PIP: &str = "agent_browser_pip";
+const TOOL_PIP_STOP: &str = "agent_browser_pip_stop";
 const TOOL_INSTALL: &str = "agent_browser_install";
 const TOOL_UPGRADE: &str = "agent_browser_upgrade";
 const TOOL_CHAT: &str = "agent_browser_chat";
@@ -470,6 +472,8 @@ const DEBUG_PROFILE_TOOLS: &[&str] = &[
     TOOL_DOCTOR,
     TOOL_DASHBOARD_START,
     TOOL_DASHBOARD_STOP,
+    TOOL_PIP,
+    TOOL_PIP_STOP,
     TOOL_INSTALL,
     TOOL_UPGRADE,
     TOOL_CHAT,
@@ -975,12 +979,12 @@ fn tools() -> Vec<Value> {
         tool(
             TOOL_SNAPSHOT,
             "Snapshot page",
-            "Return an accessibility-tree snapshot with reusable element refs. A BFCache restore keeps a document's refs valid on Chrome CDP only (BiDi and WebDriver Classic return refsValid: false), while replaced elements in the restored document fail as stale. Presentational iframes use the Iframe role for snapshots and stale-ref recovery. If an action reports that a stale ref cannot be recovered, or that a ref is from a document that is no longer loaded, take a new snapshot and use a fresh ref. A snapshot that reports the document changed while it was being captured should be taken again. Controls with an empty or duplicated accessible name carry a hint=\"...\" read from the DOM after the ref. A capture that fails, such as a selector that matches nothing, leaves the previous refs in place while the document is unchanged.",
+            "Return an accessibility-tree snapshot with reusable element refs. A BFCache restore keeps a document's refs valid on Chrome CDP only (BiDi and WebDriver Classic return refsValid: false), while replaced elements in the restored document fail as stale. Presentational iframes use the Iframe role for snapshots and stale-ref recovery. If an action reports that a stale ref cannot be recovered, or that a ref is from a document that is no longer loaded, take a new snapshot and use a fresh ref; those failures set response.code to stale_ref. A snapshot that reports the document changed while it was being captured should be taken again. Controls with an empty or duplicated accessible name carry a hint=\"...\" read from the DOM after the ref. A capture that fails, such as a selector that matches nothing, leaves the previous refs in place while the document is unchanged.",
             json!({
                 "interactive": { "type": "boolean", "default": true, "description": "Only include interactive elements." },
                 "compact": { "type": "boolean", "default": false, "description": "Remove empty structural elements, retaining only matching content and its direct ancestors. With interactive:false, retain visible text." },
                 "depth": { "type": "integer", "minimum": 0, "description": "Limit tree depth." },
-                "selector": { "type": "string", "description": "Scope the snapshot to every element matching a CSS selector. BiDi also accepts text= and xpath= scope selectors." },
+                "selector": { "type": "string", "description": "Scope the snapshot to every element matching a CSS selector, or to the subtree of a ref such as @e4 from an earlier snapshot, including inside iframes and closed shadow roots. A ref whose element is gone fails with code stale_ref. BiDi also accepts text= and xpath= scope selectors." },
                 "includeUrls": { "type": "boolean", "default": false, "description": "Include href URLs on links." },
                 "delta": { "type": "boolean", "default": false, "description": "Return full state once, then unchanged or bounded structural deltas. Apply changes to refs and treeChange (zero-based startLine, deleteCount, lines) to the previous tree." },
                 "full": { "type": "boolean", "default": false, "description": "Force full state while updating the delta baseline." }
@@ -2055,6 +2059,22 @@ fn parity_tools() -> Vec<Value> {
             &[],
         ),
         tool(
+            TOOL_PIP,
+            "PiP",
+            "Open a small always-on-top window on the user's screen that shows the active session live, with the agent's last action and where it clicked. Use it when the user wants to watch the browser while you work. Starts the dashboard when it is not running. macOS only; elsewhere it returns the dashboard URL to open instead.",
+            json!({
+                "port": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "Dashboard port to start when no dashboard is running. Defaults to 4848." }
+            }),
+            &[],
+        ),
+        tool(
+            TOOL_PIP_STOP,
+            "PiP stop",
+            "Close the PiP window.",
+            json!({}),
+            &[],
+        ),
+        tool(
             TOOL_INSTALL,
             "Install",
             "Install browser binaries. On macOS versions below 13, the command stops before downloading Chrome for Testing and prints instructions to update macOS or install Chrome manually. If `sw_vers -productVersion` is unavailable, exits with an error, returns no version, or returns a malformed version, the command reports a detection error and stops before making a network request.",
@@ -2411,6 +2431,8 @@ fn is_open_world_tool(name: &str) -> bool {
             | TOOL_DOCTOR
             | TOOL_DASHBOARD_START
             | TOOL_DASHBOARD_STOP
+            | TOOL_PIP
+            | TOOL_PIP_STOP
             | TOOL_INSTALL
             | TOOL_UPGRADE
     )
@@ -2764,6 +2786,8 @@ fn call_tool(params: Option<&Value>, config: &McpConfig) -> Result<Value, Protoc
         TOOL_DOCTOR => call_doctor(arguments),
         TOOL_DASHBOARD_START => call_dashboard_start(arguments),
         TOOL_DASHBOARD_STOP => call_literal(arguments, &["dashboard", "stop"]),
+        TOOL_PIP => call_cli_tool(arguments, pip_args(arguments)?, None),
+        TOOL_PIP_STOP => call_literal(arguments, &["pip", "stop"]),
         TOOL_INSTALL => call_install(arguments),
         TOOL_UPGRADE => call_literal(arguments, &["upgrade"]),
         TOOL_CHAT => call_chat(arguments),
@@ -2842,6 +2866,7 @@ fn call_cli_tool_at(
                 | "upgrade"
                 | "doctor"
                 | "dashboard"
+                | "pip"
                 | "profiles"
                 | "skills"
                 | "plugin"
@@ -4879,6 +4904,15 @@ fn dashboard_start_args(arguments: &Value) -> Result<Vec<String>, ProtocolError>
     if let Some(origins) = optional_string(arguments, "allowedOrigins")? {
         args.push("--allowed-origins".to_string());
         args.push(origins);
+    }
+    Ok(args)
+}
+
+fn pip_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
+    let mut args = vec!["pip".to_string()];
+    if let Some(port) = optional_u64(arguments, "port")? {
+        args.push("--port".to_string());
+        args.push(port.to_string());
     }
     Ok(args)
 }
@@ -9559,6 +9593,31 @@ mod tests {
                 "--allowed-origins",
                 "https://dashboard.example.com"
             ]
+        );
+    }
+
+    #[test]
+    fn pip_tools_map_to_the_cli() {
+        let tool = tools()
+            .into_iter()
+            .find(|tool| tool["name"].as_str() == Some(TOOL_PIP))
+            .unwrap();
+        assert_eq!(tool["inputSchema"]["properties"]["port"]["minimum"], 1);
+        assert_eq!(tool["inputSchema"]["properties"]["port"]["maximum"], 65535);
+        assert!(tools()
+            .iter()
+            .any(|tool| tool["name"].as_str() == Some(TOOL_PIP_STOP)));
+
+        assert_eq!(pip_args(&json!({})).unwrap(), vec!["pip"]);
+        assert_eq!(
+            pip_args(&json!({ "port": 4900 })).unwrap(),
+            vec!["pip", "--port", "4900"]
+        );
+        let parsed =
+            crate::pip::parse_pip_command(&pip_args(&json!({ "port": 4900 })).unwrap()[1..]);
+        assert_eq!(
+            parsed,
+            Ok(crate::pip::PipCommand::Open { port: Some(4900) })
         );
     }
 
