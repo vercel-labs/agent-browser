@@ -2467,14 +2467,28 @@ impl DaemonState {
     /// background, `--auto-connect` and providers are left alone because
     /// relaunching them can pick or start another browser, and
     /// Firefox/WebDriver sessions have their own handling.
+    /// Whether a background re-attach is still pending after the failed attempt
+    /// closed the dead attached connection.
+    pub fn has_pending_attached_browser_reattach(&self) -> bool {
+        self.attached_connection_lost
+            && self.browser.is_none()
+            && matches!(self.attached_target, Some(AttachedTarget::CdpPort(_)))
+    }
+
     pub async fn reattach_lost_attached_browser_background(&mut self) {
         const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
         // A port is resolved to the browser's current WebSocket URL on every
         // attach. A WebSocket URL names one browser instance
         // (`/devtools/browser/<uuid>`), which a restarted Chrome no longer
         // serves, so URL attachments keep the existing command-time handling.
-        let local_attached = matches!(self.attached_target, Some(AttachedTarget::CdpPort(_)))
-            && self.protocol() == Some(Protocol::Cdp);
+        // After a failed re-attach the dead connection has been closed, so
+        // browser is gone and protocol() is None. The pending flag still
+        // identifies that port attachment, and clearing it here would stop
+        // later background retries.
+        let port_attached = matches!(self.attached_target, Some(AttachedTarget::CdpPort(_)));
+        let local_attached = port_attached
+            && (self.protocol() == Some(Protocol::Cdp)
+                || (self.attached_connection_lost && self.browser.is_none()));
         if !local_attached || self.active_provider_session.is_some() {
             self.attached_connection_lost = false;
             return;
@@ -37023,6 +37037,24 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         state.attached_target = Some(AttachedTarget::CdpPort(9222));
         handle_close(&mut state).await.unwrap();
         assert_eq!(state.attached_target, None);
+    }
+
+    #[tokio::test]
+    async fn test_failed_background_reattach_keeps_retrying_after_connection_closed() {
+        let mut state = DaemonState::new();
+        // Port 1 is not a browser debug endpoint, so a retry cannot succeed.
+        state.attached_target = Some(AttachedTarget::CdpPort(1));
+        state.attached_connection_lost = true;
+        assert!(state.browser.is_none());
+        assert!(state.has_pending_attached_browser_reattach());
+
+        state.reattach_lost_attached_browser_background().await;
+
+        assert!(
+            state.attached_connection_lost,
+            "a pending re-attach must survive after the failed attempt closed the dead connection"
+        );
+        assert!(state.has_pending_attached_browser_reattach());
     }
 
     #[tokio::test]

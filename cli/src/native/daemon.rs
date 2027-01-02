@@ -661,7 +661,10 @@ fn spawn_background_tick_if_idle(
             .unwrap_or(false);
         if process_exited {
             let _ = close_all_browser_backends(&mut state).await;
-        } else if state.browser.is_some() || state.bidi.is_some() {
+        } else if state.browser.is_some()
+            || state.bidi.is_some()
+            || state.has_pending_attached_browser_reattach()
+        {
             state.reattach_lost_attached_browser_background().await;
             if let Err(error) = state.drain_cdp_events_background().await {
                 let _ = writeln!(
