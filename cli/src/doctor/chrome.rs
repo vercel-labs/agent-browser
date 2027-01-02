@@ -149,6 +149,27 @@ pub(super) fn check(checks: &mut Vec<Check>) {
                     .with_fix("install obscura or unset AGENT_BROWSER_ENGINE"),
                 );
             }
+        } else if engine == "blood" {
+            // Same lookup as launch, so doctor and launch agree on where the
+            // binary is.
+            if crate::native::cdp::blood::find_blood().is_some() {
+                checks.push(Check::new(
+                    "chrome.engine_blood",
+                    category,
+                    Status::Pass,
+                    "Blood Browser binary found",
+                ));
+            } else {
+                checks.push(
+                    Check::new(
+                        "chrome.engine_blood",
+                        category,
+                        Status::Fail,
+                        "AGENT_BROWSER_ENGINE=blood but no blood-browser binary found",
+                    )
+                    .with_fix("install blood-browser or unset AGENT_BROWSER_ENGINE"),
+                );
+            }
         }
     }
 }

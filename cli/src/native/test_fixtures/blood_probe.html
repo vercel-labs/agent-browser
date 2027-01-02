@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Blood adapter probe</title></head>
+<body>
+<h1>Blood adapter probe</h1>
+<p id="message">JavaScript pending</p>
+<button id="increment" type="button">Count: 0</button>
+<script>
+document.querySelector('#message').textContent = 'JavaScript ready';
+let count = 0;
+document.querySelector('#increment').addEventListener('click', function () {
+  count += 1;
+  this.textContent = 'Count: ' + count;
+});
+</script>
+</body>
+</html>

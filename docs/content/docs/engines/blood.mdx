@@ -1,0 +1,107 @@
+---
+title: Blood Browser
+description: Use Blood Browser as an experimental headless CDP engine in agent-browser.
+---
+
+[Blood Browser](https://github.com/context-dot-dev/blood-browser) is an open-source headless browser written from scratch in the Blood programming language with no Chromium inside. It exposes a Chrome DevTools Protocol (CDP) server, so `agent-browser` can drive it through the native Rust daemon.
+
+## Installation
+
+Install `blood-browser` via the shell installer or npm:
+
+```bash
+# Shell installer (Linux x86-64/arm64, macOS Apple Silicon)
+curl -fsSL https://raw.githubusercontent.com/context-dot-dev/blood-browser/main/install.sh | sh
+
+# Or via npm (Node >= 20)
+npm install -g @context-dot-dev/blood-browser
+```
+
+See the [Blood Browser documentation](https://bloodbrowser.context.dev) for Docker and direct release downloads.
+
+## Usage
+
+Select the `blood` engine via the `--engine` flag, environment variable, or config file:
+
+```bash
+# Via CLI flag (uses blood-browser on PATH or BLOOD_BROWSER_PATH)
+agent-browser --engine blood open https://example.com
+
+# Via explicit binary path
+agent-browser --engine blood --executable-path /path/to/blood-browser open https://example.com
+
+# Via environment variable
+export AGENT_BROWSER_ENGINE=blood
+export BLOOD_BROWSER_PATH=/path/to/blood-browser
+agent-browser open https://example.com
+```
+
+Or set it in `agent-browser.json`:
+
+```json
+{
+  "engine": "blood",
+  "executablePath": "/path/to/blood-browser"
+}
+```
+
+Binary resolution order:
+
+1. `--executable-path` / `AGENT_BROWSER_EXECUTABLE_PATH`
+2. `BLOOD_BROWSER_PATH`
+3. `blood-browser` on `PATH`
+4. `~/.local/bin/blood-browser`, `~/.blood-browser/blood-browser`, or `/usr/local/bin/blood-browser`
+
+## Supported and unsupported options
+
+Blood Browser is headless only and runs over loopback CDP (`blood-browser serve --cdp --host=127.0.0.1 --port=<port>`) without requiring a token.
+
+<table>
+  <thead>
+    <tr>
+      <th>Feature</th>
+      <th>Status</th>
+      <th>Notes</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Navigation, snapshots, clicks, JS evaluation</td>
+      <td>Supported</td>
+      <td>Driven over Blood's native CDP server</td>
+    </tr>
+    <tr>
+      <td><code>--proxy</code> / <code>--proxy-bypass</code></td>
+      <td>Supported</td>
+      <td>Forwarded as <code>--proxy-server</code> and <code>--proxy-bypass-list</code></td>
+    </tr>
+    <tr>
+      <td><code>--ignore-https-errors</code></td>
+      <td>Supported</td>
+      <td>Forwarded as <code>--ignore-certificate-errors</code></td>
+    </tr>
+    <tr>
+      <td><code>--user-agent</code></td>
+      <td>Supported</td>
+      <td>Forwarded as <code>--user-agent</code></td>
+    </tr>
+    <tr>
+      <td><code>--headed</code></td>
+      <td>Rejected</td>
+      <td>Blood Browser is headless only</td>
+    </tr>
+    <tr>
+      <td><code>--webgpu</code>, <code>--ca-cert</code>, <code>--args</code>, extensions, profiles, storage state, file access</td>
+      <td>Rejected</td>
+      <td>Chromium-specific launch options</td>
+    </tr>
+  </tbody>
+</table>
+
+## Experimental status
+
+Blood Browser is pre-alpha and does not have full Chrome parity (no audio/video playback, no headed window, and heavy web apps may behave differently than Chromium). Startup discovery and CDP target initialization each have a 10-second deadline with bounded process cleanup on failure.
+
+MCP tools use the same engine: set `AGENT_BROWSER_EXECUTABLE_PATH` (or `BLOOD_BROWSER_PATH`) in the MCP server's environment and pass `extraArgs: ["--engine", "blood"]`.
+
+For source-build testing, see the [Blood adapter contributor guide](https://github.com/vercel-labs/agent-browser/blob/main/AGENTS.md#blood-adapter).

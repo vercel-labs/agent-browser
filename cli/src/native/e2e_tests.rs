@@ -1641,6 +1641,174 @@ async fn e2e_obscura_auto_launch_can_open_page() {
     verify_obscura_page(true).await;
 }
 
+fn required_blood_binary() -> String {
+    let path = std::env::var("BLOOD_BIN")
+        .expect("BLOOD_BIN is required for explicitly invoked Blood E2E verification");
+    assert!(!path.trim().is_empty(), "BLOOD_BIN must not be empty");
+    assert!(
+        std::path::Path::new(&path).is_file(),
+        "BLOOD_BIN must point to an existing executable: {path}"
+    );
+    path
+}
+
+async fn blood_fixture() -> ObscuraFixture {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request).await;
+            let body = include_str!("test_fixtures/blood_probe.html");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+    ObscuraFixture { url, server }
+}
+
+async fn blood_command(state: &mut DaemonState, command: Value) -> Value {
+    tokio::time::timeout(
+        tokio::time::Duration::from_secs(30),
+        execute_command(&command, state),
+    )
+    .await
+    .expect("Blood command must not hang")
+}
+
+fn blood_test_environment() -> EnvGuard<'static> {
+    let env = EnvGuard::new(
+        &[
+            &ENGINE_TEST_ENV_KEYS[..],
+            &["BLOOD_BROWSER_PATH", "BLOOD_BROWSER_TOKEN"],
+        ]
+        .concat(),
+    );
+    for key in ENGINE_TEST_ENV_KEYS {
+        env.remove(key);
+    }
+    env.remove("BLOOD_BROWSER_PATH");
+    env.remove("BLOOD_BROWSER_TOKEN");
+    env
+}
+
+async fn verify_blood_page(auto_launch: bool) {
+    let blood_bin = required_blood_binary();
+    let env = blood_test_environment();
+    let fixture = blood_fixture().await;
+    if auto_launch {
+        env.set("AGENT_BROWSER_ENGINE", "blood");
+        env.set("AGENT_BROWSER_EXECUTABLE_PATH", &blood_bin);
+    }
+    // The daemon reads its settings once, when the state is created.
+    let mut state = DaemonState::new();
+    if !auto_launch {
+        let resp = blood_command(
+            &mut state,
+            json!({
+                "id": "1", "action": "launch", "headless": true,
+                "engine": "blood", "executablePath": blood_bin,
+            }),
+        )
+        .await;
+        assert_success(&resp);
+        assert_eq!(get_data(&resp)["launched"], true);
+    }
+    let resp = blood_command(
+        &mut state,
+        json!({
+            "id": "2", "action": "navigate", "url": fixture.url,
+        }),
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(get_data(&resp)["url"], fixture.url);
+    assert_eq!(get_data(&resp)["title"], "Blood adapter probe");
+    assert_eq!(state.engine, "blood");
+    assert!(
+        state
+            .browser
+            .as_ref()
+            .is_some_and(|manager| manager.owns_blood_process()),
+        "Blood verification must own a Blood process, not an attached browser"
+    );
+
+    let resp = blood_command(
+        &mut state,
+        json!({
+            "id": "3", "action": "evaluate", "script": "document.querySelector('#message').textContent",
+        }),
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(get_data(&resp)["result"], "JavaScript ready");
+
+    let resp = blood_command(
+        &mut state,
+        json!({
+            "id": "4", "action": "snapshot",
+        }),
+    )
+    .await;
+    assert_success(&resp);
+    assert!(
+        get_data(&resp)["snapshot"]
+            .as_str()
+            .is_some_and(|text| text.contains("Blood adapter probe")),
+        "{resp}"
+    );
+
+    let resp = blood_command(
+        &mut state,
+        json!({
+            "id": "5", "action": "click", "selector": "#increment",
+        }),
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = blood_command(
+        &mut state,
+        json!({
+            "id": "6", "action": "evaluate", "script": "document.querySelector('#increment').textContent",
+        }),
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(get_data(&resp)["result"], "Count: 1");
+
+    let resp = blood_command(&mut state, json!({ "id": "7", "action": "close" })).await;
+    assert_success(&resp);
+    assert_eq!(get_data(&resp)["closed"], true);
+}
+
+#[test]
+fn test_blood_e2e_clears_inherited_connection_modes() {
+    let _blood_env = blood_test_environment();
+    assert!(std::env::var("AGENT_BROWSER_CDP").is_err());
+    assert!(std::env::var("AGENT_BROWSER_AUTO_CONNECT").is_err());
+    assert!(std::env::var("AGENT_BROWSER_PROVIDER").is_err());
+    assert!(std::env::var("BLOOD_BROWSER_TOKEN").is_err());
+}
+
+/// Requires a real BLOOD_BIN; missing binaries fail rather than silently skip verification.
+#[tokio::test]
+#[ignore = "requires BLOOD_BIN; run serially"]
+async fn e2e_blood_launch_can_open_page() {
+    verify_blood_page(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires BLOOD_BIN; run serially"]
+async fn e2e_blood_auto_launch_can_open_page() {
+    verify_blood_page(true).await;
+}
+
 // ---------------------------------------------------------------------------
 // Runtime stream lifecycle
 // ---------------------------------------------------------------------------
