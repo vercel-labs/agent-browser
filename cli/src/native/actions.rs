@@ -1020,6 +1020,13 @@ pub struct DaemonState {
     cdp_headers: Option<(String, Vec<(String, String)>)>,
     /// External browser this session attached to; target-less launches resolve to it.
     attached_target: Option<AttachedTarget>,
+    /// Earliest time the background tick may try to re-attach an attached
+    /// Chrome/CDP browser whose connection died, so a browser that stays down
+    /// is not redialed on every tick (#1847).
+    attached_reattach_after: Option<tokio::time::Instant>,
+    /// Set when an attached browser's CDP connection died, until the session
+    /// re-attaches or attaches somewhere else (#1847).
+    attached_connection_lost: bool,
     effective_ca_cert: Option<EffectiveCaCert>,
     /// Resolved TLS trust options for provider API, cleanup, and CDP connections.
     pub trust: crate::tls::TrustOptions,
@@ -1112,6 +1119,18 @@ fn record_har_entry_into(
 /// for screencasts and WebMCP.
 pub(crate) fn engine_has_chrome_extensions(engine: &str) -> bool {
     engine.eq_ignore_ascii_case("chrome")
+}
+
+/// Whether a local debug endpoint accepts TCP connections right now.
+async fn attached_endpoint_accepts_connections(endpoint: &str) -> bool {
+    matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            tokio::net::TcpStream::connect(endpoint),
+        )
+        .await,
+        Ok(Ok(_))
+    )
 }
 
 impl DaemonState {
@@ -1514,6 +1533,8 @@ impl DaemonState {
             launch_identity: None,
             cdp_headers: None,
             attached_target: None,
+            attached_reattach_after: None,
+            attached_connection_lost: false,
             effective_ca_cert: None,
             trust: crate::tls::process_options(),
             network_auto_attach_installed: false,
@@ -2419,6 +2440,115 @@ impl DaemonState {
         let applied = self.apply_drained_events(drained).await;
         self.reconcile_pending_release().await;
         applied
+    }
+
+    /// The local debug endpoint of a session attached by port.
+    fn attached_debug_endpoint(&self) -> Option<String> {
+        match self.attached_target.as_ref()? {
+            AttachedTarget::CdpPort(port) => Some(format!("127.0.0.1:{port}")),
+            _ => None,
+        }
+    }
+
+    /// Re-attaches a session whose attached Chrome/CDP browser went away and
+    /// came back, without waiting for the next command (#1847).
+    ///
+    /// The background tick only reaps browsers through `has_process_exited`,
+    /// which has no child process to watch for an attached browser. When the
+    /// external browser restarts, the dead connection, its tracked tabs and the
+    /// stream server's cached tab list stayed as they were until a command ran
+    /// and relaunched. This applies the same recovery that command would: the
+    /// attached target is resolved again (a restarted Chrome hands out a new
+    /// `webSocketDebuggerUrl`), and the launch path rebinds the stream server to
+    /// the new connection and broadcasts the fresh tab list.
+    ///
+    /// Only sessions attached by `--cdp <port>` (or `connect <port>`) to a
+    /// Chromium browser are covered. Remote endpoints are not probed from the
+    /// background, `--auto-connect` and providers are left alone because
+    /// relaunching them can pick or start another browser, and
+    /// Firefox/WebDriver sessions have their own handling.
+    /// Whether a background re-attach is still pending after the failed attempt
+    /// closed the dead attached connection.
+    pub fn has_pending_attached_browser_reattach(&self) -> bool {
+        self.attached_connection_lost
+            && self.browser.is_none()
+            && matches!(self.attached_target, Some(AttachedTarget::CdpPort(_)))
+    }
+
+    pub async fn reattach_lost_attached_browser_background(&mut self) {
+        const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+        // A port is resolved to the browser's current WebSocket URL on every
+        // attach. A WebSocket URL names one browser instance
+        // (`/devtools/browser/<uuid>`), which a restarted Chrome no longer
+        // serves, so URL attachments keep the existing command-time handling.
+        // After a failed re-attach the dead connection has been closed, so
+        // browser is gone and protocol() is None. The pending flag still
+        // identifies that port attachment, and clearing it here would stop
+        // later background retries.
+        let port_attached = matches!(self.attached_target, Some(AttachedTarget::CdpPort(_)));
+        let local_attached = port_attached
+            && (self.protocol() == Some(Protocol::Cdp)
+                || (self.attached_connection_lost && self.browser.is_none()));
+        if !local_attached || self.active_provider_session.is_some() {
+            self.attached_connection_lost = false;
+            return;
+        }
+        let dead_connection = self
+            .browser
+            .as_ref()
+            .is_some_and(|mgr| !mgr.owns_browser() && !mgr.client.is_transport_open());
+        if dead_connection {
+            self.attached_connection_lost = true;
+        }
+        // A failed attempt closes the dead connection, so later ticks recognise
+        // the pending re-attach by this flag and the missing browser.
+        let pending = dead_connection
+            || (self.attached_connection_lost
+                && self.browser.is_none()
+                && self.attached_target.is_some());
+        if !pending {
+            if self.browser.is_some() {
+                self.attached_connection_lost = false;
+            }
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        if self
+            .attached_reattach_after
+            .is_some_and(|after| now < after)
+        {
+            return;
+        }
+        self.attached_reattach_after = Some(now + RETRY_INTERVAL);
+        // A relaunch closes the dead connection before it dials. While the
+        // browser is still down that would drop the session's browser and its
+        // stream tabs, so only dial once the endpoint accepts connections.
+        let Some(endpoint) = self.attached_debug_endpoint() else {
+            return;
+        };
+        if !attached_endpoint_accepts_connections(&endpoint).await {
+            return;
+        }
+        let result = Box::pin(auto_launch_with(
+            self,
+            Vec::new(),
+            &Value::Null,
+            false,
+            None,
+        ))
+        .await;
+        if result.is_ok() {
+            self.attached_connection_lost = false;
+        }
+        if let Err(error) = result {
+            // The browser is still down. Keep the dead session as it is, so the
+            // next command reports or recovers it exactly as before.
+            let _ = writeln!(
+                std::io::stderr(),
+                "Attached browser connection lost; background re-attach failed: {}",
+                error
+            );
+        }
     }
 
     /// Releases the button a Firefox dialog left held once the browser reports the prompt that
@@ -36907,6 +37037,24 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         state.attached_target = Some(AttachedTarget::CdpPort(9222));
         handle_close(&mut state).await.unwrap();
         assert_eq!(state.attached_target, None);
+    }
+
+    #[tokio::test]
+    async fn test_failed_background_reattach_keeps_retrying_after_connection_closed() {
+        let mut state = DaemonState::new();
+        // Port 1 is not a browser debug endpoint, so a retry cannot succeed.
+        state.attached_target = Some(AttachedTarget::CdpPort(1));
+        state.attached_connection_lost = true;
+        assert!(state.browser.is_none());
+        assert!(state.has_pending_attached_browser_reattach());
+
+        state.reattach_lost_attached_browser_background().await;
+
+        assert!(
+            state.attached_connection_lost,
+            "a pending re-attach must survive after the failed attempt closed the dead connection"
+        );
+        assert!(state.has_pending_attached_browser_reattach());
     }
 
     #[tokio::test]
